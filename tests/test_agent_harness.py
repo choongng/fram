@@ -15,6 +15,7 @@ from tau_agent import (
     TextContent,
     ToolCall,
     ToolResultMessage,
+    UserMessage,
 )
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
@@ -492,3 +493,17 @@ async def test_every_request_carries_the_conversation_long_lived_hint(long_lived
     [event async for event in harness.prompt("Hi")]
 
     assert provider.long_lived == [long_lived, long_lived]
+
+
+def test_discard_follow_up_drops_that_message_not_an_equal_one() -> None:
+    harness = AgentHarness(AgentHarnessConfig(provider=FakeProvider([]), model="fake", system=""))
+    theirs = UserMessage(content="Go on.", timestamp=1)
+    ours = UserMessage(content="Go on.", timestamp=1)
+    assert theirs == ours
+    harness.follow_up_message(theirs)
+    harness.follow_up_message(ours)
+
+    harness.discard_follow_up(ours)
+
+    [left] = harness.queued_messages.follow_up
+    assert left is theirs

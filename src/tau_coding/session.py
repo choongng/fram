@@ -2241,7 +2241,7 @@ class CodingSession:
             self._withdraw_follow_up(nudge)
 
     def _withdraw_follow_up(self, message: AgentMessage) -> None:
-        if message in self._harness.queued_messages.follow_up:
+        if any(queued is message for queued in self._harness.queued_messages.follow_up):
             self._harness.discard_follow_up(message)
             self._message_origins.pop(id(message), None)
 

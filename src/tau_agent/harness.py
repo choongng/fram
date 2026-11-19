@@ -173,9 +173,12 @@ class AgentHarness:
         return self._follow_up_queue.pop() if self._follow_up_queue else None
 
     def discard_follow_up(self, message: AgentMessage) -> None:
-        """Drop `message` from the follow-up queue if it is still waiting there."""
-        if message in self._follow_up_queue:
-            self._follow_up_queue.remove(message)
+        """Drop `message`, this object and not an equal one, from the follow-up
+        queue if it is still waiting there."""
+        for index, queued in enumerate(self._follow_up_queue):
+            if queued is message:
+                del self._follow_up_queue[index]
+                return
 
     def pop_latest_steering(self) -> AgentMessage | None:
         return self._steering_queue.pop() if self._steering_queue else None
