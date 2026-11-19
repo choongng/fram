@@ -728,7 +728,7 @@ class CodingSession:
         # The project the resolution is about: the root of the workspace.
         self._project_trust_path = project_trust_path or CanonicalProjectPath(config.cwd)
         self._project_trust_commit_pending = False
-        self._persistence_unsubscribe: Callable[[], None] | None = None
+        self._harness_unsubscribe: Callable[[], None] | None = None
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
@@ -746,7 +746,7 @@ class CodingSession:
             tools=lambda: self._harness.config.tools, stop_run=lambda: self._harness.cancel()
         )
         self._message_origins: dict[int, tuple[AgentMessage, MessageDelivery, MessageSource]] = {}
-        self._attach_persistence_listener()
+        self._attach_harness_listener()
         self._stop_observing_queued_requests = observe_queued_requests(self._report_queued_request)
 
     @classmethod
@@ -2195,6 +2195,19 @@ class CodingSession:
         self._message_origins.pop(id(message), None)
         return message_text(message)
 
+    def _keep_follow_ups(self, event: AgentEvent) -> None:
+        """Track the run's follow-up nudges: queue one after an unfinished turn,
+        count those sent, and withdraw one the run ends without sending."""
+        if isinstance(event, AgentStartEvent):
+            self._tool_guards.reset()
+            self._output_limit_nudges.reset()
+        elif isinstance(event, MessageEndEvent):
+            self._output_limit_nudges.sent(event.message)
+        elif isinstance(event, TurnEndEvent):
+            self._follow_up_unfinished_turn(event)
+        elif isinstance(event, AgentEndEvent):
+            self._drop_undelivered_nudge()
+
     def _follow_up_unfinished_turn(self, event: TurnEndEvent) -> None:
         """Ask again when a reply was cut off, or wrote its tool call as text."""
         message = event.message
@@ -2325,20 +2338,12 @@ class CodingSession:
             # The run's loop holds the guard from here; later reads of the
             # provider (compaction, naming) get the bare one.
             self._unguard_requests()
-            self._tool_guards.reset()
-            self._output_limit_nudges.reset()
-        if isinstance(event, MessageEndEvent):
-            self._output_limit_nudges.sent(event.message)
-        if isinstance(event, AgentEndEvent):
-            self._drop_undelivered_nudge()
         if isinstance(event, MessageEndEvent) and isinstance(event.message, AssistantMessage):
             self._record_model_profile(event.message)
             cache_miss = self._prompt_cache_misses.observe(event.message)
             if cache_miss is not None:
                 await self._extension_runtime.emit_event(cache_miss)
                 yield cache_miss
-        if isinstance(event, TurnEndEvent):
-            self._follow_up_unfinished_turn(event)
         if isinstance(event, TurnEndEvent) and self._run_continues_after(event):
             async for signal in self._compact_between_turns():
                 yield signal
@@ -3964,14 +3969,14 @@ class CodingSession:
         self._preview_model = None
         self._preview_thinking = None
         self._prompt_cache_misses = replacement._prompt_cache_misses
-        # Detach the replacement's persistence listener so writes advance
-        # this session's parent pointers, not the discarded replacement's.
-        if replacement._persistence_unsubscribe is not None:
-            replacement._persistence_unsubscribe()
-            replacement._persistence_unsubscribe = None
+        # Detach the replacement's listener, so writes advance this session's
+        # parent pointers and only this session queues follow-ups.
+        if replacement._harness_unsubscribe is not None:
+            replacement._harness_unsubscribe()
+            replacement._harness_unsubscribe = None
         # This session keeps its own observer, which follows the adopted config.
         replacement._stop_observing_queued_requests()
-        self._attach_persistence_listener()
+        self._attach_harness_listener()
         self._invalidate_context_usage_cache()
         self._last_parent_id = replacement._last_parent_id
         self._skills = replacement._skills
@@ -4729,21 +4734,22 @@ class CodingSession:
         self._invalidate_context_usage_cache()
         return repair
 
-    def _attach_persistence_listener(self) -> None:
-        """(Re-)attach push persistence to the current harness.
+    def _attach_harness_listener(self) -> None:
+        """(Re-)attach the session's own listener to the current harness.
 
-        Persistence subscribes to harness events rather than running in the
-        event consumer, which the TUI tears down on interrupt.
+        It subscribes to harness events rather than running in the event
+        consumer, which the TUI tears down on interrupt.
         """
-        if self._persistence_unsubscribe is not None:
-            self._persistence_unsubscribe()
-            self._persistence_unsubscribe = None
+        if self._harness_unsubscribe is not None:
+            self._harness_unsubscribe()
+            self._harness_unsubscribe = None
         # Command-only tests construct sessions with stub harnesses.
         subscribe = getattr(self._harness, "subscribe", None)
         if subscribe is not None:
-            self._persistence_unsubscribe = subscribe(self._persist_on_message_end)
+            self._harness_unsubscribe = subscribe(self._on_harness_event)
 
-    async def _persist_on_message_end(self, event: AgentEvent) -> None:
+    async def _on_harness_event(self, event: AgentEvent) -> None:
+        self._keep_follow_ups(event)
         if isinstance(event, MessageEndEvent):
             self._ended_message_ids.add(id(event.message))
             await self._persist_message(event.message)
