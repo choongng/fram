@@ -278,3 +278,54 @@ async def test_turn_end_after_tools_that_all_terminate_continues_only_if_queued(
     )
     [turn_end] = [event for event in events if isinstance(event, TurnEndEvent)]
     assert turn_end.continuation == "if_queued"
+
+
+@pytest.mark.anyio
+async def test_turn_end_at_the_hard_cap_says_the_run_ends() -> None:
+    max_turns = 2
+    provider = FakeProvider([_tool_turn(i) for i in range(max_turns + 1)])
+    events = await _collect(
+        run_agent_loop(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            messages=[UserMessage(content="work")],
+            tools=[_tool()],
+            max_turns=max_turns,
+        )
+    )
+    turn_ends = [event for event in events if isinstance(event, TurnEndEvent)]
+    # The capped turn's tool calls lead only to the cap's error turn.
+    assert [event.continuation for event in turn_ends] == ["continue", "end", "end"]
+    assert len(provider.calls) == max_turns
+
+
+@pytest.mark.anyio
+async def test_turn_end_after_a_cancel_says_the_run_ends() -> None:
+    signal = SimpleCancellationToken()
+
+    async def cancel(
+        _call_id: str, _args: Mapping[str, JSONValue], _signal: object, _update: object
+    ) -> AgentToolResult:
+        signal.cancel()
+        return AgentToolResult(content="ok")
+
+    tool = AgentTool(
+        name="poke",
+        label="Poke",
+        description="Run poke.",
+        parameters={"type": "object"},
+        execute_fn=cancel,
+    )
+    events = await _collect(
+        run_agent_loop(
+            provider=FakeProvider([_tool_turn(0), _tool_turn(1)]),
+            model="fake",
+            system="You are Tau.",
+            messages=[UserMessage(content="work")],
+            tools=[tool],
+            signal=signal,
+        )
+    )
+    turn_ends = [event for event in events if isinstance(event, TurnEndEvent)]
+    assert [event.continuation for event in turn_ends] == ["end", "end"]

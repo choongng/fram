@@ -263,12 +263,16 @@ async def run_agent_loop(
                 finish_turn, assistant, tool_results, messages, new_messages, signal
             )
             ends = final_report or (decision is not None and decision.action == "end")
+            # The next pass would only add an aborted or turn-cap error turn.
+            no_request_follows = (signal is not None and signal.is_cancelled()) or (
+                max_turns is not None and turn >= max_turns and not report_at_max_turns
+            )
             yield TurnEndEvent(
                 message=assistant,
                 tool_results=tool_results,
                 continuation=(
                     "end"
-                    if ends
+                    if ends or no_request_follows
                     else "continue"
                     if has_more_tools or (decision is not None and decision.action == "continue")
                     else "if_queued"

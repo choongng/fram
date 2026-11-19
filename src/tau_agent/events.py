@@ -29,10 +29,11 @@ class TurnEndEvent(WireModel):
     type: Literal["turn_end"] = "turn_end"
     message: AgentMessage
     tool_results: list[ToolResultMessage] = Field(default_factory=list)
-    #: What the loop does after this turn: "end" the run whatever is queued
-    #: (an error, a cancel, the final report, a `finish_turn` end), "continue"
-    #: with another request (tools to answer, a `finish_turn` continue), or
-    #: send one only "if_queued", when a steering or follow-up message waits.
+    #: What the loop does after this turn: send no more requests whatever is
+    #: queued, "end" (an error, a cancel, the turn cap, the final report, a
+    #: `finish_turn` end), "continue" with another request (tools to answer, a
+    #: `finish_turn` continue), or send one only "if_queued", when a steering or
+    #: follow-up message waits.
     continuation: Literal["end", "continue", "if_queued"] = "if_queued"
 
 
