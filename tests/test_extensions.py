@@ -146,13 +146,18 @@ class RecordingSession:
             trusted=True, source="saved"
         )
         self.is_running = running
-        self.can_queue_messages = running
+        # A real session stops queueing while its run ends, still running.
+        self.run_is_ending = False
         self.messages: tuple[AgentMessage, ...] = ()
         self.steered: list[str] = []
         self.followed_up: list[str] = []
         self.custom_entries: list[tuple[str, dict[str, JSONValue]]] = []
         self.labels: list[tuple[str, str | None]] = []
         self.queued_custom: list[tuple[str, str | None, dict[str, JSONValue] | None]] = []
+
+    @property
+    def can_queue_messages(self) -> bool:
+        return self.is_running and not self.run_is_ending
 
     def queue_steering_message(
         self,
@@ -3891,7 +3896,7 @@ def test_send_user_message_asks_for_a_turn_when_the_run_is_past_its_queues(
     runtime = ExtensionRuntime()
     api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
     session = RecordingSession(tmp_path, running=True)
-    session.can_queue_messages = False
+    session.run_is_ending = True
     runtime.bind(session)
     delivered: list[str] = []
 
