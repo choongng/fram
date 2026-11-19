@@ -4808,6 +4808,9 @@ class CodingSession:
             if aclose is not None:
                 with suppress(Exception):
                     await aclose()
+        # A consumer that stopped reading before agent_end left the run's
+        # follow-up to a cut-off reply queued; it would read as the user's.
+        self._drop_undelivered_nudge()
         for message in self._harness.messages:
             message_id = id(message)
             if (
