@@ -947,7 +947,7 @@ Observation events mirror the canonical agent/session stream. Handlers receive
 | `agent_end` | `messages`, `will_retry` on the session form |
 | `agent_settled` | —; the started run has finished teardown and has no automatic retry, compaction, or continuation remaining; dispatched to extensions after interruption even if the cancelling frontend can no longer consume the streamed event |
 | `turn_start` | `turn_index`, Unix-millisecond `timestamp` |
-| `turn_end` | matching `turn_index`, `message`, `tool_results` |
+| `turn_end` | matching `turn_index`, `message`, `tool_results`, `run_continues` |
 | `message_start` / `message_end` | `message`; assistant usage is at `message.usage` |
 | `message_update` | `message`, nested `assistant_message_event` |
 | `tool_execution_start` | `tool_call_id`, `tool_name`, `args` |
@@ -998,6 +998,23 @@ def setup_loop(tau):
     @tau.on("turn_end")
     def on_turn_end(event: TurnEndEvent, context):
         assert event.turn_index >= 0
+```
+
+`turn_end` also carries `run_continues`, which Pi's does not: whether the run
+sends another request after this turn. It is true when the turn called tools or
+a message is queued, and that includes the follow-up Tau itself queues after a
+reply cut off at the output limit. It is taken before any extension handler
+runs, so a message a handler queues is not in it. A handler that asks the model
+to go on when it stops can return early when `run_continues` is true, and leave
+Tau's own follow-ups alone:
+
+```python
+def setup_loop(tau):
+    @tau.on("turn_end")
+    def on_turn_end(event: TurnEndEvent, context):
+        if event.run_continues:
+            return
+        tau.send_user_message("Check the tests pass before you stop.")
 ```
 
 These enriched payloads are defined in `tau_coding.extensions`. The portable

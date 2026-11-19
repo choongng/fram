@@ -2344,15 +2344,16 @@ class CodingSession:
             if cache_miss is not None:
                 await self._extension_runtime.emit_event(cache_miss)
                 yield cache_miss
-        if isinstance(event, TurnEndEvent) and self._run_continues_after(event):
+        if isinstance(event, TurnEndEvent) and self.run_continues_after(event.message):
             async for signal in self._compact_between_turns():
                 yield signal
 
-    def _run_continues_after(self, event: TurnEndEvent) -> bool:
-        """Whether the loop will send another request in this run."""
+    def run_continues_after(self, message: AgentMessage) -> bool:
+        """Whether the loop sends another request in this run after a turn ended
+        on `message`: it called tools, or a message is queued, the session's own
+        follow-up to a cut-off reply among them."""
         if self._harness.cancel_requested:
             return False
-        message = event.message
         if isinstance(message, AssistantMessage) and message.stop_reason in {"error", "aborted"}:
             return False
         has_tool_calls = isinstance(message, AssistantMessage) and bool(message.tool_calls)
@@ -4738,7 +4739,9 @@ class CodingSession:
         """(Re-)attach the session's own listener to the current harness.
 
         It subscribes to harness events rather than running in the event
-        consumer, which the TUI tears down on interrupt.
+        consumer, which the TUI tears down on interrupt. It attaches before the
+        extension runtime does, so extensions see `turn_end` with the session's
+        follow-up already queued.
         """
         if self._harness_unsubscribe is not None:
             self._harness_unsubscribe()

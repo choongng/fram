@@ -26,6 +26,7 @@ from tau_coding import (
     CodingSessionConfig,
 )
 from tau_coding.guards import LOOP_CUT_NUDGE, OUTPUT_LIMIT_NUDGE
+from test_extensions import _register_inline_extension
 
 # Reasoning that opens like this, then goes round the same block until the
 # output limit with no tool call.
@@ -317,3 +318,19 @@ async def test_in_a_row_bound_still_stops_a_model_that_never_acts(tmp_path: Path
 
     assert len(_nudges(session)) == 2
     assert len(provider.calls) == 3
+
+
+@pytest.mark.anyio
+async def test_extensions_see_whether_the_run_continues_past_a_turn(tmp_path: Path) -> None:
+    # The session queues its nudge before extensions see `turn_end`, so a
+    # handler that asks again at a stop can leave the turns the session nudges.
+    provider = FakeProvider([_acts(), *[_truncated() for _ in range(3)]])
+    session = await _session(tmp_path, provider)
+    api = _register_inline_extension(session.extension_runtime, "observer")
+    continues: list[bool] = []
+    api.on("turn_end", lambda event, context: continues.append(event.run_continues))  # type: ignore[attr-defined]
+
+    await _run(session)
+
+    # Acted, nudged, nudged, then past the bound of two in a row: the stop.
+    assert continues == [True, True, True, False]
