@@ -348,10 +348,12 @@ async def test_extensions_see_whether_the_run_continues_past_a_turn(tmp_path: Pa
     provider = FakeProvider([_acts(), *[_truncated() for _ in range(3)]])
     session = await _session(tmp_path, provider)
     api = _register_inline_extension(session.extension_runtime, "observer")
-    continues: list[bool] = []
-    api.on("turn_end", lambda event, context: continues.append(event.run_continues))  # type: ignore[attr-defined]
+    seen: list[tuple[bool, bool]] = []
+    api.on("turn_end", lambda event, context: seen.append((event.run_continues, event.run_ends)))  # type: ignore[attr-defined]
 
     await _run(session)
 
-    # Acted, nudged, nudged, then past the bound of two in a row: the stop.
-    assert continues == [True, True, True, False]
+    # Acted, nudged, nudged, then past the bound of two in a row: the stop,
+    # where a message queued now would still be sent.
+    assert seen == [(True, False), (True, False), (True, False), (False, False)]
+

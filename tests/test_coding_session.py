@@ -26,6 +26,7 @@ from tau_agent import (
     Usage,
     UserMessage,
 )
+from tau_agent.events import TurnEndEvent
 from tau_agent.harness import SimpleCancellationToken
 from tau_agent.messages import AssistantMessageDiagnostic, assistant_content
 from tau_agent.provider_events import AssistantErrorEvent
@@ -8609,7 +8610,10 @@ async def test_a_cancelled_run_does_not_compact_between_turns(tmp_path: Path) ->
             cwd=tmp_path,
         )
     )
-    turn = AssistantMessage(content=[ToolCall(id="c", name="bash", arguments={})])
+    turn = TurnEndEvent(
+        message=AssistantMessage(content=[ToolCall(id="c", name="bash", arguments={})]),
+        continuation="continue",
+    )
     assert session.run_continues_after(turn)
 
     signal = SimpleCancellationToken()

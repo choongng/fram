@@ -2344,20 +2344,19 @@ class CodingSession:
             if cache_miss is not None:
                 await self._extension_runtime.emit_event(cache_miss)
                 yield cache_miss
-        if isinstance(event, TurnEndEvent) and self.run_continues_after(event.message):
+        if isinstance(event, TurnEndEvent) and self.run_continues_after(event):
             async for signal in self._compact_between_turns():
                 yield signal
 
-    def run_continues_after(self, message: AgentMessage) -> bool:
-        """Whether the loop sends another request in this run after a turn ended
-        on `message`: it called tools, or a message is queued, the session's own
-        follow-up to a cut-off reply among them."""
-        if self._harness.cancel_requested:
+    def run_continues_after(self, event: TurnEndEvent) -> bool:
+        """Whether the loop sends another request in this run after `event`'s
+        turn: it says it continues, or it continues if a message is queued and
+        one is, the session's own follow-up to a cut-off reply among them."""
+        if self._harness.cancel_requested or event.continuation == "end":
             return False
-        if isinstance(message, AssistantMessage) and message.stop_reason in {"error", "aborted"}:
-            return False
-        has_tool_calls = isinstance(message, AssistantMessage) and bool(message.tool_calls)
-        return has_tool_calls or self._harness.has_queued_messages()
+        if event.continuation == "continue":
+            return True
+        return self._harness.has_queued_messages()
 
     async def _compact_between_turns(self) -> AsyncIterator[CodingSessionEvent]:
         """Compact over the threshold while the loop waits between two turns.

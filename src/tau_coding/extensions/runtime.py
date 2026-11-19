@@ -19,7 +19,7 @@ import tau_coding.built_in_extensions as built_in_extension_registry
 from tau_agent.events import AgentEvent, AgentStartEvent
 from tau_agent.events import TurnEndEvent as AgentTurnEndEvent
 from tau_agent.events import TurnStartEvent as AgentTurnStartEvent
-from tau_agent.messages import AgentMessage, AssistantMessage, TextContent
+from tau_agent.messages import AgentMessage, TextContent
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
@@ -182,7 +182,7 @@ class BoundSession(Protocol):
     @property
     def can_queue_messages(self) -> bool: ...
 
-    def run_continues_after(self, message: AgentMessage) -> bool: ...
+    def run_continues_after(self, event: AgentTurnEndEvent) -> bool: ...
 
     @property
     def messages(self) -> tuple[AgentMessage, ...]: ...
@@ -2130,21 +2130,22 @@ class ExtensionRuntime:
                 turn_index=self._extension_turn_index,
                 message=event.message,
                 tool_results=list(event.tool_results),
-                run_continues=self._run_continues_after(event.message),
+                run_continues=self._run_continues_after(event),
+                run_ends=event.continuation == "end",
             )
         await self.emit_event(extension_event)
         if isinstance(event, AgentTurnEndEvent):
             self._extension_turn_index += 1
 
-    def _run_continues_after(self, message: AgentMessage) -> bool:
-        """The bound session's answer; without one, whether the turn called tools.
+    def _run_continues_after(self, event: AgentTurnEndEvent) -> bool:
+        """The bound session's answer; without one, the loop's own.
 
         The session's own listener runs before this runtime's, so its
         follow-up to a cut-off turn is already queued when it answers.
         """
         if self._session is not None:
-            return self._session.run_continues_after(message)
-        return isinstance(message, AssistantMessage) and bool(message.tool_calls)
+            return self._session.run_continues_after(event)
+        return event.continuation == "continue"
 
     async def _emit_lifecycle(self, event_name: str, payload: object) -> None:
         for owner, handler in self._handlers_for(event_name):

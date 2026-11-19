@@ -14,6 +14,7 @@ from tau_agent import (
     ToolResultMessage,
     UserMessage,
 )
+from tau_agent.events import TurnEndEvent
 from tau_agent.loop import run_agent_loop
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
@@ -229,3 +230,51 @@ async def test_cancel_at_the_cap_adds_no_turn_limit_note() -> None:
 
     assert len(provider.calls) == 1
     assert _user_texts(messages) == ["work"]
+
+
+@pytest.mark.anyio
+async def test_turn_end_says_what_the_loop_does_next() -> None:
+    max_turns = 3
+    # The model calls a tool every turn; the last, the report turn, ends the run
+    # though it called one.
+    provider = FakeProvider([_tool_turn(i) for i in range(max_turns + 1)])
+    events = await _collect(
+        run_agent_loop(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            messages=[UserMessage(content="work")],
+            tools=[_tool()],
+            max_turns=max_turns,
+            report_at_max_turns=True,
+        )
+    )
+    turn_ends = [event for event in events if isinstance(event, TurnEndEvent)]
+    assert [event.continuation for event in turn_ends] == ["continue"] * max_turns + ["end"]
+
+
+@pytest.mark.anyio
+async def test_turn_end_after_tools_that_all_terminate_continues_only_if_queued() -> None:
+    async def submit(
+        _call_id: str, _args: Mapping[str, JSONValue], _signal: object, _update: object
+    ) -> AgentToolResult:
+        return AgentToolResult(content="Submitted", terminate=True)
+
+    tool = AgentTool(
+        name="poke",
+        label="Poke",
+        description="Run poke.",
+        parameters={"type": "object"},
+        execute_fn=submit,
+    )
+    events = await _collect(
+        run_agent_loop(
+            provider=FakeProvider([_tool_turn(0)]),
+            model="fake",
+            system="You are Tau.",
+            messages=[UserMessage(content="work")],
+            tools=[tool],
+        )
+    )
+    [turn_end] = [event for event in events if isinstance(event, TurnEndEvent)]
+    assert turn_end.continuation == "if_queued"

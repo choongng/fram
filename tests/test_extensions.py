@@ -6,7 +6,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -158,6 +158,9 @@ class RecordingSession:
     @property
     def can_queue_messages(self) -> bool:
         return self.is_running and not self.run_is_ending
+
+    def run_continues_after(self, event: Any) -> bool:
+        return bool(event.continuation == "continue")
 
     def queue_steering_message(
         self,

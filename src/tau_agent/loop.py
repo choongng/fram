@@ -122,7 +122,7 @@ async def run_agent_loop(
         yield MessageStartEvent(message=error)
         yield MessageEndEvent(message=error)
         await _finish_turn(finish_turn, error, (), messages, new_messages, signal)
-        yield TurnEndEvent(message=error)
+        yield TurnEndEvent(message=error, continuation="end")
         yield AgentEndEvent(messages=new_messages)
         return
 
@@ -157,7 +157,7 @@ async def run_agent_loop(
                 yield MessageStartEvent(message=error)
                 yield MessageEndEvent(message=error)
                 await _finish_turn(finish_turn, error, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=error)
+                yield TurnEndEvent(message=error, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -169,7 +169,7 @@ async def run_agent_loop(
                 yield MessageStartEvent(message=aborted)
                 yield MessageEndEvent(message=aborted)
                 await _finish_turn(finish_turn, aborted, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=aborted)
+                yield TurnEndEvent(message=aborted, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -212,7 +212,7 @@ async def run_agent_loop(
             new_messages.append(assistant)
             if assistant.stop_reason in {"error", "aborted"}:
                 await _finish_turn(finish_turn, assistant, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=assistant)
+                yield TurnEndEvent(message=assistant, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -262,8 +262,19 @@ async def run_agent_loop(
             decision = await _finish_turn(
                 finish_turn, assistant, tool_results, messages, new_messages, signal
             )
-            yield TurnEndEvent(message=assistant, tool_results=tool_results)
-            if final_report or (decision is not None and decision.action == "end"):
+            ends = final_report or (decision is not None and decision.action == "end")
+            yield TurnEndEvent(
+                message=assistant,
+                tool_results=tool_results,
+                continuation=(
+                    "end"
+                    if ends
+                    else "continue"
+                    if has_more_tools or (decision is not None and decision.action == "continue")
+                    else "if_queued"
+                ),
+            )
+            if ends:
                 yield AgentEndEvent(messages=new_messages)
                 return
 
