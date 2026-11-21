@@ -1730,6 +1730,43 @@ async def test_openai_compatible_provider_streams_tool_calls() -> None:
 
 
 @pytest.mark.anyio
+async def test_openai_compatible_provider_keeps_tool_call_id_and_name_on_empty_deltas() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1",'
+                '"function":{"name":"read","arguments":""}}]}}]}\n\n'
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"",'
+                '"function":{"name":"","arguments":"{\\"path\\":"}}]}}]}\n\n'
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"",'
+                '"function":{"name":"","arguments":"\\"a\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(api_key="test-key", base_url="https://example.test/v1"),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="test-model",
+                system="You are Tau.",
+                messages=[UserMessage(content="Read a")],
+                tools=[],
+            )
+        )
+
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.tool_calls == (
+        ToolCall(id="call-1", name="read", arguments={"path": "a"}),
+    )
+
+
+@pytest.mark.anyio
 async def test_openai_compatible_provider_gives_id_less_tool_calls_unique_ids() -> None:
     """Some local servers stream tool calls without ids; each needs its own."""
 
