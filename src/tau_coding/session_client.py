@@ -53,7 +53,9 @@ from tau_coding.system_prompt import ProjectContextFile
 from tau_exec import Sink, Workspace
 
 if TYPE_CHECKING:
+    from tau_coding.credentials import OAuthCredential
     from tau_coding.project_trust import ProjectTrustResolution
+    from tau_coding.provider_login import CustomProviderLogin
     from tau_coding.reload import CodingReloadSummary
     from tau_coding.resources import ResourceDiagnostic, ThemeFile
 
@@ -479,6 +481,36 @@ class SessionClient(Protocol):
     async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None: ...
 
     async def reload_provider_settings(self) -> None: ...
+
+    # -- logins --------------------------------------------------------------
+    #
+    # A login is kept in the session's home, which need not be the frontend's:
+    # one attached with `tau attach` holds a session another process serves.
+    # Each save reloads the session's provider settings; choosing the provider
+    # is left to `set_provider`.
+
+    async def stored_credential_names(self) -> tuple[str, ...]:
+        """Return the names of the credentials the session's home keeps."""
+        ...
+
+    async def save_api_key_login(self, provider_name: str, api_key: str) -> None:
+        """Keep an API key for a built-in provider in the session's home."""
+        ...
+
+    async def save_oauth_login(self, provider_name: str, credential: OAuthCredential) -> None:
+        """Keep an OAuth credential for a built-in provider in the session's home.
+
+        The browser flow that got it is the frontend's, where the browser is.
+        """
+        ...
+
+    async def save_custom_provider(self, login: CustomProviderLogin) -> None:
+        """Define an OpenAI-compatible provider, with its key, in the session's home."""
+        ...
+
+    async def forget_login(self, provider_name: str) -> bool:
+        """Delete a built-in provider's stored credential. False when there was none."""
+        ...
 
     async def refresh_model_catalogs(self) -> None: ...
 

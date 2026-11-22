@@ -242,6 +242,10 @@ else. The session, and a turn in progress, stay with the server.
   `streamingBehavior` sent during a TUI's turn fails, as during any turn.
 - If the server stops, the TUI leaves and `tau attach` exits with status 1 and a
   line on standard error. It exits the same way when it cannot connect.
+- `/login`, `/login custom` and `/logout` keep the credential and the provider's
+  settings in the server's Tau home, not in the attaching process's `TAU_HOME`.
+  A subscription login opens its browser on the attaching machine, where the
+  browser is, and sends the token it gets to the server to keep.
 
 ### `seq`
 

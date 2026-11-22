@@ -98,6 +98,7 @@ from tau_coding.provider_config import (
     ProviderSelection,
     ProviderSettings,
     ScopedModelConfig,
+    load_provider_settings,
     save_provider_settings,
 )
 from tau_coding.resources import ResourceDiagnostic
@@ -110,6 +111,7 @@ from tau_coding.session import (
 )
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
+from tau_coding.session_wire import LoginsNotSupportedError
 from tau_coding.skills import Skill, format_skill_invocation
 from tau_coding.system_prompt import (
     ProjectContextFile,
@@ -11371,7 +11373,7 @@ async def test_tui_login_openai_codex_saves_oauth_credentials(
     assert session.reload_count == 0
     assert session.provider_reload_count == 1
     assert session.provider_name == "openai-codex"
-    assert tui_app.load_provider_settings().default_provider == "openai"
+    assert load_provider_settings().default_provider == "openai"
     assert all("access-token" not in item.text for item in app.state.items)
     credentials = (tmp_path / ".tau" / "credentials.json").read_text(encoding="utf-8")
     assert '"type": "oauth"' in credentials
@@ -11402,7 +11404,7 @@ async def test_tui_login_custom_provider_writes_catalog_and_preferences(
 
     paths = TauPaths(home=tmp_path / ".tau")
     catalog = user_catalog_path(paths).read_text(encoding="utf-8")
-    settings = tui_app.load_provider_settings(paths)
+    settings = load_provider_settings(paths)
 
     assert 'name = "nebius"' in catalog
     assert 'display_name = "Nebius AI Studio"' in catalog
@@ -11459,7 +11461,7 @@ async def test_tui_login_preserves_existing_scoped_models_and_providers(
     async with app.run_test():
         await app._handle_login_result(entry, "stored-openrouter-key")
 
-    saved = tui_app.load_provider_settings()
+    saved = load_provider_settings()
     assert saved.default_provider == "local"
     assert saved.get_provider("local").default_model == "qwen"
     assert saved.get_provider("openrouter").credential_name == "openrouter"
@@ -11485,7 +11487,45 @@ async def test_tui_login_provider_does_not_change_default_startup_provider(
 
     assert session.provider_reload_count == 1
     assert session.provider_name == "openrouter"
-    assert tui_app.load_provider_settings().default_provider == "openai"
+    assert load_provider_settings().default_provider == "openai"
+
+
+@pytest.mark.anyio
+async def test_tui_login_on_a_server_without_login_calls_says_so_and_writes_nothing_here(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[tuple[str, str | None]] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notifications.append((message, severity if isinstance(severity, str) else None))
+
+    async def unsupported(*args: object) -> None:
+        raise LoginsNotSupportedError(
+            "Logins are not supported by this server; log in where the session runs"
+        )
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    monkeypatch.setattr(app.client, "save_api_key_login", unsupported)
+    entry = tui_app.builtin_provider_entry("openrouter")
+    assert entry is not None
+
+    async with app.run_test():
+        await app._handle_login_result(entry, "stored-openrouter-key")
+
+    assert notifications == [
+        (
+            "Could not save login: Logins are not supported by this server; "
+            "log in where the session runs",
+            "error",
+        )
+    ]
+    assert session.provider_name != "openrouter"
+    assert not (tmp_path / ".tau" / "credentials.json").exists()
 
 
 @pytest.mark.anyio

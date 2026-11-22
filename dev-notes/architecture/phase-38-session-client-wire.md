@@ -129,6 +129,31 @@ tau serve --socket "$dir/s.sock" --token-file "$dir/token" &
 tau attach --socket "$dir/s.sock" --token-file "$dir/token"
 ```
 
+## Logins
+
+A login is kept in the session's home, and an attached TUI's process is not
+where that is. So the TUI writes no credential, catalog or `providers.json`
+itself. It asks its `SessionClient`, which has five calls for this:
+`stored_credential_names`, `save_api_key_login`, `save_oauth_login`,
+`save_custom_provider` and `forget_login`. `LocalSessionClient` carries them out
+in `resource_paths.home_paths` with the functions of
+`tau_coding.provider_login`, and reloads the session's provider settings after
+each change. Over the wire they are five more `Session` calls.
+
+A subscription login runs its browser flow, and the token exchange, in the
+attaching process. The browser is on that machine, and so is the `localhost`
+callback the flow listens on. A server may have neither. The credential the flow
+gets travels to the server, which keeps it. The wire carries it no worse than
+the session's own traffic: the connection is the server's own socket, behind its
+token.
+
+The wire's version is a hash of the sources, so a server of a build without
+these calls refuses the connection. One that was made to accept it anyway
+answers `no_such_method`. `RemoteSessionClient` turns that into
+`LoginsNotSupportedError`, which says that logins are not supported by this
+server, and the TUI shows it. Nothing is written in the attaching process
+instead.
+
 ## Left open
 
 - The events of a run reach only the client that started it. Other holders see
@@ -142,8 +167,7 @@ tau attach --socket "$dir/s.sock" --token-file "$dir/token"
   extension's renderers, Textual widgets and key interceptors are absent there.
   It needs a second extension runtime fed by the loop's bus events, which the
   wire does not carry.
-- An attached TUI does not reconnect, and its login screens write the credential
-  store of its own process.
+- An attached TUI does not reconnect.
 - `LocalSessionClient.session` is still public and `tui_launch` still hands the
   session the app's trust prompt. `tau attach` builds no session, so neither
   stands in its way.

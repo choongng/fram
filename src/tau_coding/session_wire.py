@@ -89,9 +89,11 @@ from tau_agent.session.entries import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandContext, CommandRegistry, CommandResult, SlashCommand
+from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
 from tau_coding.extensions.api import NotifyLevel, Placement
 from tau_coding.project_trust import ProjectTrustResolution
+from tau_coding.provider_login import CustomProviderLogin
 from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resources import ResourceDiagnostic, ThemeFile
@@ -539,6 +541,18 @@ class SessionCalls(Protocol):
 
     async def reload_provider_settings(self) -> None: ...
 
+    async def stored_credential_names(self) -> Sequence[str]: ...
+
+    async def save_api_key_login(self, provider_name: str, api_key: str) -> None: ...
+
+    async def save_oauth_login(self, provider_name: str, credential: Json) -> None:
+        """`credential` is an `OAuthCredential`."""
+        ...
+
+    async def save_custom_provider(self, login: CustomProviderLogin) -> None: ...
+
+    async def forget_login(self, provider_name: str) -> bool: ...
+
     async def refresh_model_catalogs(self) -> None: ...
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]: ...
@@ -668,6 +682,11 @@ _SESSION_METHODS = (
     "describe_models",
     "set_provider",
     "reload_provider_settings",
+    "stored_credential_names",
+    "save_api_key_login",
+    "save_oauth_login",
+    "save_custom_provider",
+    "forget_login",
     "refresh_model_catalogs",
     "toggle_scoped_model",
     "cycle_scoped_model",
@@ -1077,6 +1096,21 @@ class SessionServer:
 
     async def reload_provider_settings(self) -> None:
         await self._client.reload_provider_settings()
+
+    async def stored_credential_names(self) -> Sequence[str]:
+        return list(await self._client.stored_credential_names())
+
+    async def save_api_key_login(self, provider_name: str, api_key: str) -> None:
+        await self._client.save_api_key_login(provider_name, api_key)
+
+    async def save_oauth_login(self, provider_name: str, credential: Json) -> None:
+        await self._client.save_oauth_login(provider_name, _load(OAuthCredential, credential))
+
+    async def save_custom_provider(self, login: CustomProviderLogin) -> None:
+        await self._client.save_custom_provider(login)
+
+    async def forget_login(self, provider_name: str) -> bool:
+        return await self._client.forget_login(provider_name)
 
     async def refresh_model_catalogs(self) -> None:
         await self._client.refresh_model_catalogs()
@@ -1544,6 +1578,32 @@ class RemoteSessionClient:
     async def reload_provider_settings(self) -> None:
         await self._calls.reload_provider_settings()
 
+    # -- logins --------------------------------------------------------------
+    #
+    # Kept where the session is, so in the server's home, not this process's.
+    # A server of a build without these calls says so, and nothing is written
+    # here instead.
+
+    async def stored_credential_names(self) -> tuple[str, ...]:
+        async with _login_calls():
+            return tuple(await self._calls.stored_credential_names())
+
+    async def save_api_key_login(self, provider_name: str, api_key: str) -> None:
+        async with _login_calls():
+            await self._calls.save_api_key_login(provider_name, api_key)
+
+    async def save_oauth_login(self, provider_name: str, credential: OAuthCredential) -> None:
+        async with _login_calls():
+            await self._calls.save_oauth_login(provider_name, _dump(OAuthCredential, credential))
+
+    async def save_custom_provider(self, login: CustomProviderLogin) -> None:
+        async with _login_calls():
+            await self._calls.save_custom_provider(login)
+
+    async def forget_login(self, provider_name: str) -> bool:
+        async with _login_calls():
+            return await self._calls.forget_login(provider_name)
+
     async def refresh_model_catalogs(self) -> None:
         await self._calls.refresh_model_catalogs()
 
@@ -1627,6 +1687,22 @@ class RemoteSessionClient:
             await self._connection.aclose()
 
 
+class LoginsNotSupportedError(NotImplementedError):
+    """The served session's build has no calls to keep logins in its home."""
+
+
+@contextlib.asynccontextmanager
+async def _login_calls() -> typing.AsyncIterator[None]:
+    try:
+        yield
+    except RemoteError as exc:
+        if exc.code != "no_such_method":
+            raise
+        raise LoginsNotSupportedError(
+            "Logins are not supported by this server; log in where the session runs"
+        ) from exc
+
+
 async def connect_session(link: Link, **options: Any) -> RemoteSessionClient:
     """Connect to a served session over `link` and return its client.
 
@@ -1650,6 +1726,7 @@ __all__ = [
     "CommandResultData",
     "FrontendCalls",
     "Json",
+    "LoginsNotSupportedError",
     "RemoteSessionClient",
     "RemoteSessionError",
     "SessionCalls",

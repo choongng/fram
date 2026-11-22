@@ -79,14 +79,13 @@ from tau_agent.provider_events import (
 from tau_agent.tools import AgentTool
 from tau_agent.types import JSONValue
 from tau_coding.branding import BRANDING
-from tau_coding.catalog_loader import save_user_catalog_entries
 from tau_coding.commands import (
     LOGIN_PROVIDER_ALIASES,
     CommandRegistry,
     create_default_command_registry,
     format_reload_summary,
 )
-from tau_coding.credentials import FileCredentialStore, OAuthCredential
+from tau_coding.credentials import OAuthCredential
 from tau_coding.events import (
     AgentSettledEvent,
     AutoRetryStartEvent,
@@ -122,14 +121,7 @@ from tau_coding.provider_catalog import (
     ProviderCatalogEntry,
     builtin_provider_entry,
 )
-from tau_coding.provider_config import (
-    OpenAICompatibleProviderConfig,
-    load_provider_settings,
-    provider_config_from_catalog_entry,
-    save_provider_settings,
-    upsert_openai_compatible_provider,
-    upsert_saved_provider,
-)
+from tau_coding.provider_login import CustomProviderLogin
 from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
@@ -5422,7 +5414,7 @@ class TauTuiApp(App[None]):
             if command.login_provider is not None:
                 self._open_login(command.login_provider, method=command.login_method)
             if command.logout_picker_requested:
-                self._open_logout_picker()
+                await self._open_logout_picker()
             if command.logout_provider is not None:
                 await self._logout(command.logout_provider)
             if command.model_selection_model is not None:
@@ -7769,33 +7761,21 @@ class TauTuiApp(App[None]):
             return
         if result is None:
             return
-        provider = OpenAICompatibleProviderConfig(
-            name=result.provider_name,
-            base_url=result.base_url.rstrip("/"),
-            api_key_env=result.api_key_env,
-            credential_name=result.provider_name,
-            models=result.models,
-            default_model=result.default_model,
-        )
-        catalog_entry = ProviderCatalogEntry(
-            name=provider.name,
-            display_name=result.display_name,
-            kind="openai-compatible",
-            base_url=provider.base_url,
-            api_key_env=provider.api_key_env,
-            credential_name=provider.credential_name,
-            models=provider.models,
-            default_model=provider.default_model,
-            docs_url=provider.base_url,
-        )
         try:
-            save_user_catalog_entries((catalog_entry,))
-            FileCredentialStore().set(provider.credential_name or provider.name, result.api_key)
-            settings = load_provider_settings()
-            updated = upsert_openai_compatible_provider(settings, provider, set_default=False)
-            save_provider_settings(updated)
-            await self.client.reload_provider_settings()
-            await self.client.set_provider(provider.name, persist_default=False)
+            # The session keeps the provider in its home, which is not this
+            # process's when the TUI is attached to a served session.
+            await self.client.save_custom_provider(
+                CustomProviderLogin(
+                    provider_name=result.provider_name,
+                    display_name=result.display_name,
+                    base_url=result.base_url,
+                    api_key_env=result.api_key_env,
+                    models=result.models,
+                    default_model=result.default_model,
+                    api_key=result.api_key,
+                )
+            )
+            await self.client.set_provider(result.provider_name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save custom provider: {exc}", severity="error")
             return
@@ -7858,10 +7838,7 @@ class TauTuiApp(App[None]):
             )
             return
         try:
-            FileCredentialStore().set(entry.credential_name, api_key)
-            provider = provider_config_from_catalog_entry(entry.name)
-            upsert_saved_provider(provider, set_default=False)
-            await self.client.reload_provider_settings()
+            await self.client.save_api_key_login(entry.name, api_key)
             await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
@@ -7893,10 +7870,9 @@ class TauTuiApp(App[None]):
             )
             return
         try:
-            FileCredentialStore().set_oauth(entry.credential_name, credential)
-            provider = provider_config_from_catalog_entry(entry.name)
-            upsert_saved_provider(provider, set_default=False)
-            await self.client.reload_provider_settings()
+            # The browser flow ran here, where the browser is; the credential
+            # it got is kept in the session's home.
+            await self.client.save_oauth_login(entry.name, credential)
             await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
@@ -7904,8 +7880,13 @@ class TauTuiApp(App[None]):
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()
 
-    def _open_logout_picker(self) -> None:
-        providers = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG)
+    async def _open_logout_picker(self) -> None:
+        try:
+            names = await self.client.stored_credential_names()
+        except Exception as exc:  # noqa: BLE001 - surface logout failures in the TUI
+            self._notify(f"Could not list stored credentials: {exc}", severity="error")
+            return
+        providers = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG, names)
         if not providers:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
@@ -7933,16 +7914,14 @@ class TauTuiApp(App[None]):
         if entry.credential_name is None:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
-        credential_store = FileCredentialStore()
-        if not _credential_store_has_entry(credential_store, entry.credential_name):
-            self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
-            return
 
         try:
-            credential_store.delete(entry.credential_name)
-            await self.client.reload_provider_settings()
+            forgotten = await self.client.forget_login(entry.name)
         except Exception as exc:  # noqa: BLE001 - surface logout failures in the TUI
             self._notify(f"Could not log out: {exc}", severity="error")
+            return
+        if not forgotten:
+            self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
 
         if entry.kind == "openai-codex":
@@ -8982,23 +8961,13 @@ def _api_key_login_providers(
 
 def _stored_credential_providers(
     providers: Sequence[ProviderCatalogEntry],
+    stored_names: Sequence[str],
 ) -> tuple[ProviderCatalogEntry, ...]:
-    credential_store = FileCredentialStore()
+    stored = frozenset(stored_names)
     return tuple(
         provider
         for provider in providers
-        if provider.credential_name is not None
-        and _credential_store_has_entry(credential_store, provider.credential_name)
-    )
-
-
-def _credential_store_has_entry(
-    credential_store: FileCredentialStore,
-    credential_name: str,
-) -> bool:
-    return (
-        credential_store.get(credential_name) is not None
-        or credential_store.get_oauth(credential_name) is not None
+        if provider.credential_name is not None and provider.credential_name in stored
     )
 
 
