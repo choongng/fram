@@ -281,6 +281,7 @@ def setup_loop(tau):                         # LoopAPI
     await tau.context.create_model_provider()  # a provider of its own; see below
     tau.context.resolve_model(provider="local")  # ModelChoice it would use; checked
     tau.context.provider_settings     # ProviderSettings, for a child session; or None
+    tau.context.resource_paths        # TauResourcePaths, for a child session; or None
     tau.context.skills                # the Skills the session finds
     tau.context.model_speed("qwen3")  # measured tokens/s; see below
 
@@ -1278,6 +1279,13 @@ hold every model `resolve_model` accepts. Pass them as
 `CodingSessionConfig(provider_settings=...)` to a child session the extension
 builds, with a provider from `create_model_provider`, so the child sizes its
 context and remakes its provider as the session would.
+
+`tau.context.resource_paths` is where the session finds its home: its
+credentials, settings, extensions and user skills. Pass them as
+`CodingSessionConfig(resource_paths=...)` to the same child, so that it reads
+the session's home rather than `TAU_HOME`, and checks the providers it may start
+its own children on against the session's credentials. The child gives them its
+own `cwd` and decides its own project trust.
 
 Pass `CodingSessionConfig(persist_provider_settings=False)` to that child as
 well. The settings it is given hold models only the running session knows, and a

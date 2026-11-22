@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from tau_coding.paths import TauPaths
     from tau_coding.project_trust import ProjectTrustResolution
     from tau_coding.provider_config import ProviderSettings
+    from tau_coding.resources import TauResourcePaths
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
     from tau_exec.executor import Executor, ToolExecute, ToolPrepare, ToolSpec
@@ -1195,6 +1196,20 @@ class ExtensionContext:
             self._runtime.session_view, "provider_settings", None
         )
         return settings
+
+    @property
+    def resource_paths(self) -> TauResourcePaths | None:
+        """Return where the session finds its home: credentials, settings, resources.
+
+        For a child session the extension builds with `CodingSession.load`:
+        pass them as `CodingSessionConfig.resource_paths`, so the child reads
+        its credentials, extensions and user skills from this session's home
+        and not from `TAU_HOME`. The child gives them its own cwd and decides
+        its own project trust. None for a session that does not say.
+        """
+        self._generation.assert_active()
+        paths: TauResourcePaths | None = getattr(self._runtime.session_view, "resource_paths", None)
+        return paths
 
     @property
     def skills(self) -> tuple[Skill, ...]:

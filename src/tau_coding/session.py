@@ -1334,6 +1334,17 @@ class CodingSession:
         """
         return self._provider_settings
 
+    @property
+    def resource_paths(self) -> TauResourcePaths:
+        """Return where this session finds its home and its project's resources.
+
+        Its credentials, settings, extensions and user skills are under them.
+        Pass them as `CodingSessionConfig.resource_paths` to a child session
+        built for this one, so that the child reads the same home rather than
+        `TAU_HOME`; the child sets its own cwd and project trust on them.
+        """
+        return self._resource_paths
+
     def _default_model(self, provider_name: str) -> str:
         effective = self._provider_registry.effective(provider_name)
         if effective is not None and isinstance(effective.definition, DynamicProvider):

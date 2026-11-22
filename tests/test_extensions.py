@@ -3149,6 +3149,17 @@ async def test_context_project_trusted_follows_session_trust_override(
     await session.aclose()
 
 
+async def test_context_resource_paths_are_the_sessions_home(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]))
+    assert config.resource_paths is not None
+    session = await CodingSession.load(config)
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "observer"))
+
+    assert api.context.resource_paths == session.resource_paths
+    assert session.resource_paths.root == config.resource_paths.root
+    await session.aclose()
+
+
 async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
     tmp_path: Path,
 ) -> None:
