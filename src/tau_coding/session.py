@@ -593,6 +593,12 @@ class CodingSessionConfig:
     #: Set for a session started by `LoopAPI.start_child`: what its extensions
     #: are told of the launch. See `tau_coding.child_sessions`.
     child_launch: ChildLaunch | None = None
+    #: Whether model, thinking and scoped-model choices are saved to the home's
+    #: provider settings. A child session sets it False: it runs with settings
+    #: it is given, which may be its parent's merged with model catalogs only
+    #: the running parent knows, and with no settings file those would be what
+    #: is written. Its choices then last for its own run.
+    persist_provider_settings: bool = True
     long_lived: bool = False
     """An interactive session that waits on its user and on background work.
 
@@ -2843,6 +2849,8 @@ class CodingSession:
         """Add or remove a model from the persisted scoped model list."""
         if self._provider_settings is None:
             raise ProviderConfigError("Provider settings are not available for this session")
+        if not self._saves_provider_settings():
+            raise ProviderConfigError("This session does not save provider settings")
         available = set(self.available_model_choices)
         existing = choice in self.scoped_model_choices
         durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
@@ -3200,8 +3208,13 @@ class CodingSession:
             else None
         )
 
+    def _saves_provider_settings(self) -> bool:
+        """Whether choices are saved: `CodingSessionConfig.persist_provider_settings`."""
+        config: CodingSessionConfig | None = getattr(self, "_config", None)  # doubles have none
+        return config is None or config.persist_provider_settings
+
     def _persist_default_model_choice(self) -> None:
-        if self._durable_provider_settings is None:
+        if self._durable_provider_settings is None or not self._saves_provider_settings():
             return
         durable_provider = self._durable_provider_settings.get_provider(self.provider_name)
         if self.model not in durable_provider.models and not isinstance(
@@ -3219,7 +3232,7 @@ class CodingSession:
         self._sync_thinking_level_to_active_model()
 
     def _persist_thinking_level_choice(self) -> None:
-        if self._provider_settings is None:
+        if self._provider_settings is None or not self._saves_provider_settings():
             return
         provider = self._active_provider_config()
         if provider is None or self._thinking_level not in provider_thinking_levels(
@@ -3976,6 +3989,7 @@ class CodingSession:
                 tool_result_inline_tokens=self._config.tool_result_inline_tokens,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
+                persist_provider_settings=self._config.persist_provider_settings,
                 extension_paths=self._config.extension_paths,
                 extensions_enabled=self._config.extensions_enabled,
                 project_extensions_enabled=self._config.project_extensions_enabled,

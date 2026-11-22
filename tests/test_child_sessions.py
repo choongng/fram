@@ -250,6 +250,37 @@ async def test_cancel_during_a_tool_ends_the_child_cleanly(tmp_path: Path) -> No
     await parent.aclose()
 
 
+async def test_a_child_saves_no_provider_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It runs with its parent's settings; what it chooses lasts for its run.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    monkeypatch.setattr(
+        coding_session_module, "create_model_provider", lambda p, **k: ScriptedProvider([])
+    )
+    home = TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents")
+    saved = home.home / "providers.json"
+    parent, api = await _parent(
+        tmp_path,
+        {"m1": ScriptedProvider([_reply("ok")])},
+        model="small",
+        provider_name="main",
+        provider_settings=_configured("main"),
+        resource_paths=TauResourcePaths(
+            root=home.home, cwd=tmp_path, agents_root=home.agents_home, paths=home
+        ),
+    )
+    handle = await api.start_child(ChildSpec(prompt="look", provider="main", model="small"))
+    await handle.wait()
+
+    await handle._session.set_thinking_level("high")
+    assert not saved.exists()
+    # The same choice in the parent is saved.
+    await parent.set_thinking_level("high")
+    assert saved.exists()
+    await parent.aclose()
+
+
 async def test_max_turns_and_allowed_tool_names_hold(tmp_path: Path) -> None:
     workspace = FakeWorkspace(forkable=True)
     workspace.script("ls", output="a\n")

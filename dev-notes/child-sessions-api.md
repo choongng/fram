@@ -87,6 +87,12 @@ session is bound:
 - With `session_start=True`, the child's extensions get `session_start` with the
   new reason `"child"` before the run begins, each time the child is started or
   resumed. Without it they get none, as a child built by hand gets none today.
+- A child saves no provider settings. It loads with
+  `CodingSessionConfig(persist_provider_settings=False)`, because the settings
+  it runs with are its parent's merged with model catalogs the parent found
+  while it ran. Saved from the child, and with no settings file yet, those
+  runtime-only models would be written to the home's `providers.json`. A model
+  or thinking choice in the child lasts for its own run.
 
 ### Storage
 

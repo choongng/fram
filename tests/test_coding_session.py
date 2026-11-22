@@ -6124,6 +6124,55 @@ async def test_cross_provider_preview_uses_previewed_models_and_thinking_capabil
 
 
 @pytest.mark.anyio
+async def test_a_session_that_persists_no_settings_writes_none_of_its_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As a child is given them: its parent's settings, merged with a model
+    # (``runtime-only``) that a catalog reported while the parent ran.
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    settings = ProviderSettings(
+        default_provider="local",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="local",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("qwen", "runtime-only"),
+                default_model="qwen",
+                thinking_levels=("off", "high"),
+            ),
+        ),
+    )
+    tau_paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="qwen",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+            cwd=tmp_path,
+            provider_name="local",
+            provider_settings=settings,
+            resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
+            persist_provider_settings=False,
+        )
+    )
+    monkeypatch.setattr(
+        coding_session_module, "create_model_provider", lambda *a, **k: FakeProvider([])
+    )
+
+    await session.select_provider_model(ModelChoice("local", "runtime-only"), persist_default=True)
+    await session.set_thinking_level("high")
+    session.preview_model_choice(ModelChoice("local", "qwen"))
+    await _collect_session_events(session.prompt("hello"))
+    with pytest.raises(ProviderConfigError, match="does not save"):
+        session.toggle_scoped_model(ModelChoice("local", "qwen"))
+
+    assert session.model == "qwen"
+    assert not (tau_paths.home / "providers.json").exists()
+
+
+@pytest.mark.anyio
 async def test_preview_selection_commit_persists_durable_default_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

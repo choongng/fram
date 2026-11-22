@@ -1266,6 +1266,13 @@ hold every model `resolve_model` accepts. Pass them as
 builds, with a provider from `create_model_provider`, so the child sizes its
 context and remakes its provider as the session would.
 
+Pass `CodingSessionConfig(persist_provider_settings=False)` to that child as
+well. The settings it is given hold models only the running session knows, and a
+model or thinking choice the child makes would otherwise save them to the home's
+`providers.json`. With the flag off the child's choices last for its own run,
+and it refuses to change the scoped model list. Children that `start_child`
+loads have it off already.
+
 ### How fast a model runs
 
 `tau.context.model_speed(model, provider=None, context_tokens=0)` reads what Tau

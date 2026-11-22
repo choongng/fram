@@ -686,6 +686,7 @@ class ChildSessions:
                     project_extensions_enabled=shared.project_extensions_enabled,
                     workspace_placement=shared.workspace_placement,
                     child_launch=launch,
+                    persist_provider_settings=False,
                     bash_timeout=(
                         float(bash_timeout)
                         if isinstance(bash_timeout, int | float)
