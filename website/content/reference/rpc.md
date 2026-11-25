@@ -61,6 +61,45 @@ events. `abort` drops messages that are held this way.
 Use `agent_settled`, not `agent_end`, to decide that a run is fully idle: retries, overflow
 compaction, or queued continuations can follow `agent_end`.
 
+## Extension dialogs
+
+When an extension calls `ui.select`, `ui.confirm` or `ui.input`, Tau writes an
+`extension_ui_request` record and the extension waits. The client answers with
+an `extension_ui_response` that carries the same `id`. The records are Pi's.
+
+```json
+{"type":"extension_ui_request","id":"9f2c","method":"select","title":"Allow?","options":["Allow","Block"],"timeout":10000}
+{"type":"extension_ui_request","id":"41aa","method":"confirm","title":"Clear session?","message":"All messages will be lost."}
+{"type":"extension_ui_request","id":"c07e","method":"input","title":"Branch name","placeholder":"feature/..."}
+```
+
+```json
+{"type":"extension_ui_response","id":"9f2c","value":"Allow"}
+{"type":"extension_ui_response","id":"41aa","confirmed":true}
+{"type":"extension_ui_response","id":"c07e","cancelled":true}
+```
+
+- `select` and `input` take a string `value`; `confirm` takes `confirmed`. Any
+  of them may be answered with `"cancelled": true`, which the extension sees as
+  `None` (`False` for `confirm`).
+- `timeout`, when present, is in milliseconds. When it passes, Tau resolves the
+  dialog as cancelled on its own; the client should close what it was showing.
+  An answer that arrives later is ignored.
+- A response gets no `response` record of its own, and an `id` nobody is waiting
+  for is ignored.
+- A response is read at once, also while an earlier command is still being
+  carried out. A `prompt` whose `input` hook asks a question does not block the
+  answer.
+- When stdin closes, waiting dialogs resolve as cancelled.
+
+`ui.notify` arrives as a request with `"method": "notify"`, a `message` and a
+`notifyType` of `info`, `warning` or `error`. It needs no answer. Before this,
+RPC mode printed notifications on stderr.
+
+Pi's other methods (`editor`, `setStatus`, `setWidget`, `setTitle`,
+`set_editor_text`) are not sent: the loop side of a Tau extension has no call
+that would produce them.
+
 ## Framing
 
 Split records only on LF (`\n`). A trailing CR is accepted for CRLF input. Unicode line
@@ -105,6 +144,6 @@ spelling.
 
 Tau mirrors Pi where its public `CodingSession` has equivalent behavior. Direct `bash` is
 supported, but `abort_bash` requires a future cancellable session API. Queue delivery modes,
-retry controls, cloning, image prompts, and the extension UI request/response subprotocol remain
+retry controls, cloning, and image prompts remain
 staged compatibility work. See `dev-notes/design/rpc-runtime-interchangeability-plan.md` for the
 contract, completed frontend-critical phase, and remaining production phases.

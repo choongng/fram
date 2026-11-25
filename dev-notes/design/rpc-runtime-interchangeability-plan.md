@@ -88,8 +88,10 @@ thinking selection, direct commands, transcript restoration, and session browsin
 
 - Extend session prompt/queue APIs with provider-neutral image content.
 - Implement an RPC extension UI bridge for select, confirm, input, editor, notifications, status,
-  widgets, titles, and editor text.
+  widgets, titles, and editor text. *Done for select, confirm, input and notifications in
+  [phase 34](../architecture/phase-34-tau-serve.md); the rest have no caller on the loop side.*
 - Correlate dialog responses and handle cancellation/timeouts without blocking stdin dispatch.
+  *Done in phase 34.*
 
 ### Phase D — conformance and client validation
 
