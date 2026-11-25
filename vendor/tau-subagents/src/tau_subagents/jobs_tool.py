@@ -127,8 +127,8 @@ class JobActions:
 
     The workspace, the session's id and the log cap arrive as callables rather
     than values, because a session's workspace and id are only what they are
-    some time after `setup()` runs. A getter for the id or the cap that raises
-    costs one field of a job, never the whole call.
+    some time after `setup_loop` runs. A getter for the id or the cap that
+    raises costs one field of a job, never the whole call.
 
     `recorded` reads the session's `subagents:job` entries and `record`
     appends one. With neither, the jobs this object started are known for as

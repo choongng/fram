@@ -206,7 +206,7 @@ async def test_real_app_mounts_extension_strip_and_viewer(tmp_path) -> None:  # 
 
         # 3. A run appears in the real manager; the manager's change signal
         #    (repointed at the controller by the extension) refreshes the strip.
-        manager = strip._manager  # the real SubagentManager from setup()
+        manager = strip._manager  # the real SubagentManager from setup_loop()
         assert manager.sources_changed is not None, "controller never wired the push"
         run = _run(
             "agent-1",

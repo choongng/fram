@@ -7,7 +7,7 @@ Two layers, per the design's test plan:
   ``SimpleNamespace`` manager (no full host wiring needed).
 * Seam wiring — a ``FakeComponentBridge`` implementing tau's
   :class:`ComponentBridge`, exercising the controller's registrations and the
-  key interceptor, plus a runtime-level check that ``setup()`` registers on a
+  key interceptor, plus a runtime-level check that ``setup_frontend()`` registers on a
   component host and skips cleanly on a null host.
 
 These re-home the behaviours the deleted core UX pilot tests used to cover
@@ -952,7 +952,7 @@ async def test_controller_on_change_refreshes_strip_after_spawn() -> None:
         assert "explore" in _strip_text(strip)
 
 
-# --- setup() wiring at the runtime level -----------------------------------
+# --- setup_frontend() wiring at the runtime level --------------------------
 
 
 async def test_setup_registers_components_on_component_host(tmp_path) -> None:  # noqa: ANN001

@@ -447,7 +447,7 @@ class SubagentManager:
 
     def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI
         self._api = api
-        # Read here, not at spawn time: a manager is built in `setup()`,
+        # Read here, not at spawn time: a manager is built in `setup_loop`,
         # which runs inside the scope its session's parent set, whereas a
         # queued or scheduled spawn can start from some other task's context.
         self.nesting = current_nesting()
@@ -467,7 +467,7 @@ class SubagentManager:
         self._outbox: dict[str, Callable[[DeliverAs], None]] = {}
         self._stall_timer: asyncio.TimerHandle | None = None
         # Roster change signal: fired when the run list or a run's status
-        # changes. On the component seam it is wired (in setup()) to the UI
+        # changes. On the component seam it is wired (by the frontend) to the UI
         # controller's on_change, which refreshes the extension's own strip
         # and any open viewer. (The name predates the seam migration: it once
         # pointed at tau core's removed transcript-sources callback.)
