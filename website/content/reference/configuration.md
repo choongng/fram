@@ -465,6 +465,42 @@ Then start a new session and try `! gst`. Notes:
 - Unrecognized fields are ignored for compatibility with newer Tau versions;
   recognized fields remain strictly validated.
 
+## Workspace placement
+
+The built-in tools (`read`, `write`, `edit`, `bash`) and the tools extensions
+publish with `setup_executor` act on the session's workspace. By default the
+workspace runs in Tau's own process. With `--workspace local-process`, or this
+setting in `~/.tau/settings.json`, it runs in a `tau-exec` process of its own
+instead, started for the session and ended with it:
+
+```json
+{
+  "workspacePlacement": "local-process"
+}
+```
+
+The tools do the same in either placement, on the same files. What changes:
+
+- Reading, editing and diffing a large file no longer holds up the TUI: the work
+  happens in the other process.
+- A project's extensions (`--project-extensions`) are found and imported only in
+  that process, and only their `setup_executor` runs there. A `setup_loop` or
+  `setup_frontend` they define is not called, as in-process.
+- Extensions loaded there import from Tau's own environment. An extension whose
+  imports are missing says so when it loads.
+- If that process cannot start, the session runs the workspace in Tau's process
+  and shows a warning. If it dies during a session, each tool call after that
+  fails with an error naming how it ended; it is not restarted, so start a new
+  session.
+- Its log is `~/.tau/logs/tau-exec.log`. Jobs a session keeps running in the
+  background are reclaimed across Tau runs with a key kept in
+  `~/.tau/tau-exec.key`, readable only by you. If that file is a symbolic link,
+  others can read it, or it is damaged, it is not used, and the session shows a
+  warning that says why; such a run's jobs are not reclaimed by the next.
+
+The default is `in-process`. The session list records which placement each
+session was started with; resuming a session uses the current setting.
+
 ## TUI settings
 
 The built-in frontend reads optional settings from `~/.tau/tui.json`:

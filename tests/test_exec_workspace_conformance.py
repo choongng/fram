@@ -6,7 +6,9 @@ cannot learn through the interface. Add an implementation by adding a factory to
 
 The same suite runs against `RemoteWorkspace`, over a socketpair and over a
 link in memory, serving each of the others: what is true of a workspace is true
-of it from across a connection.
+of it from across a connection. It runs against `LocalProcessWorkspace` too, a
+local workspace in a `tau-exec` process of its own (the `local_process`
+placement), as a session gets it.
 
 Symbolic links are not here. `FakeWorkspace` has none, so the cases that need
 them are with the implementations that do (`test_exec_local_workspace.py`).
@@ -43,6 +45,8 @@ from tau_exec import (
     WsPath,
     run,
 )
+from tau_exec.daemon import WorkspaceOptions
+from tau_exec.launcher import LocalProcessWorkspace, launch_local_process
 from tau_exec.line_anchors import anchored_rows
 from tau_exec.remote import WORKSPACE, RemoteWorkspace, WorkspaceServer
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
@@ -132,6 +136,21 @@ def local_subject(tmp_path: Path) -> Subject:
     )
 
 
+async def process_subject(tmp_path: Path) -> Subject:
+    """A local workspace in a daemon of its own, as `--workspace local-process` makes it."""
+    local = local_subject(tmp_path)
+    await local.workspace.aclose()
+    workspace = await launch_local_process(
+        WorkspaceOptions(
+            root=WsPath(str(tmp_path / "project")),
+            state_dir=WsPath(str(tmp_path / "state")),
+            jobs_watch_seconds=0.05,
+        ),
+        log_file=tmp_path / "exec.log",
+    )
+    return Subject(workspace, local.known_program, local.add_program)
+
+
 async def over_a_connection(
     served: Workspace, link: str
 ) -> tuple[Workspace, Callable[[], Awaitable[None]]]:
@@ -159,6 +178,8 @@ async def remote_subject(served: Subject, link: str) -> Subject:
 
 
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
+# Run as they are, not again over a connection: they are reached over one already.
+PLACED: dict[str, Callable[[Path], Awaitable[Subject]]] = {"process": process_subject}
 REMOTE = "remote-"
 MEMORY = "memory-"
 
@@ -172,12 +193,13 @@ def anyio_backend() -> str:
     params=[
         *sorted(SUBJECTS),
         *(link + name for link in (REMOTE, MEMORY) for name in sorted(SUBJECTS)),
+        *sorted(PLACED),
     ]
 )
 async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Subject]:
     name: str = request.param
     link, _, kind = name.rpartition("-")
-    made = SUBJECTS[kind](tmp_path)
+    made = await PLACED[kind](tmp_path) if kind in PLACED else SUBJECTS[kind](tmp_path)
     if link:
         made = await remote_subject(made, link + "-")
     yield made
@@ -189,6 +211,17 @@ async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterat
 @pytest.fixture
 def workspace(subject: Subject) -> Workspace:
     return subject.workspace
+
+
+def handles_outlive_it(workspace: Workspace) -> None:
+    """Skip a case that uses a workspace's handles after closing the workspace.
+
+    Closing a `LocalProcessWorkspace` ends its daemon and the connection to it,
+    and every handle it gave out with them; `test_exec_launcher.py` checks
+    from outside what closing it ends.
+    """
+    if isinstance(workspace, LocalProcessWorkspace):
+        pytest.skip("closing this workspace ends its process, and the handles it gave out")
 
 
 def fake_repository(tmp_path: Path) -> Workspace:
@@ -214,10 +247,23 @@ def local_repository(tmp_path: Path) -> Workspace:
     return LocalWorkspace(root, state_dir=tmp_path / "state")
 
 
+async def process_repository(tmp_path: Path) -> Workspace:
+    await local_repository(tmp_path).aclose()
+    return await launch_local_process(
+        WorkspaceOptions(
+            root=WsPath(str(tmp_path / "repository")), state_dir=WsPath(str(tmp_path / "state"))
+        ),
+        log_file=tmp_path / "exec.log",
+    )
+
+
 # A workspace whose root is a git repository with one commit, holding README.md.
 REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
     "fake": fake_repository,
     "local": local_repository,
+}
+PLACED_REPOSITORIES: dict[str, Callable[[Path], Awaitable[Workspace]]] = {
+    "process": process_repository
 }
 
 
@@ -225,12 +271,17 @@ REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
     params=[
         *sorted(REPOSITORIES),
         *(link + name for link in (REMOTE, MEMORY) for name in sorted(REPOSITORIES)),
+        *sorted(PLACED_REPOSITORIES),
     ]
 )
 async def repository(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Workspace]:
     name: str = request.param
     link, _, kind = name.rpartition("-")
-    made = REPOSITORIES[kind](tmp_path)
+    made = (
+        await PLACED_REPOSITORIES[kind](tmp_path)
+        if kind in PLACED_REPOSITORIES
+        else REPOSITORIES[kind](tmp_path)
+    )
     if not link:
         yield made
         await made.aclose()
@@ -969,6 +1020,7 @@ async def test_cancelling_the_wait_stops_the_command(workspace: Workspace) -> No
 
 
 async def test_aclose_stops_commands_still_running(workspace: Workspace) -> None:
+    handles_outlive_it(workspace)
     sink: ListSink[bytes] = ListSink()
     process = await workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
 
@@ -1185,6 +1237,7 @@ async def test_discarding_a_fork_leaves_nothing_behind(repository: Workspace) ->
 
 
 async def test_closing_a_workspace_discards_its_open_forks(repository: Workspace) -> None:
+    handles_outlive_it(repository)
     fork = await repository.fork(kind="worktree", label="t1")
     await fork.write_file("new.txt", b"dirty\n")
 
@@ -1383,6 +1436,7 @@ async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
 
 
 async def test_closing_a_workspace_ends_the_jobs_it_started(jobs: Workspace) -> None:
+    handles_outlive_it(jobs)
     job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
     assert (await job.info()).status == "running"
 
@@ -1395,6 +1449,7 @@ async def test_closing_a_workspace_ends_the_jobs_it_started(jobs: Workspace) -> 
 
 
 async def test_a_persisted_job_outlives_its_workspace(jobs: Workspace) -> None:
+    handles_outlive_it(jobs)
     job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
     token = await job.persist()
     assert isinstance(token, bytes)
@@ -1489,6 +1544,7 @@ async def test_persisting_through_a_reclaimed_hold_spares_the_job(jobs: Workspac
 
 
 async def test_a_reclaimed_job_is_not_ended_with_the_workspace(jobs: Workspace) -> None:
+    handles_outlive_it(jobs)
     job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
     again = await jobs.reclaim_job(await job.persist())
 
@@ -1568,6 +1624,7 @@ async def test_a_closed_workspace_sweeps_no_jobs(jobs: Workspace) -> None:
 
 
 async def test_a_closed_workspace_reclaims_no_jobs(jobs: Workspace) -> None:
+    handles_outlive_it(jobs)
     job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
     token = await job.persist()
     await jobs.aclose()
@@ -1669,6 +1726,7 @@ async def test_cancelling_the_wait_for_a_watch_stops_it(jobs: Workspace) -> None
 
 
 async def test_closing_a_workspace_ends_its_watches(jobs: Workspace) -> None:
+    handles_outlive_it(jobs)
     sink: ListSink[JobInfo] = ListSink()
     watch = await jobs.watch_jobs(sink)
 

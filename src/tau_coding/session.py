@@ -286,8 +286,15 @@ from tau_coding.tools import (
     create_bash_tool,
     model_hints_for,
 )
-from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_coding.workspace_placement import (
+    WorkspaceDescriptor,
+    WorkspacePlacement,
+    executor_token_key,
+)
+from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace, WsPath
 from tau_exec.builtin_tools import register_builtin_tools
+from tau_exec.daemon import WorkspaceOptions
+from tau_exec.launcher import LaunchError, LocalProcessWorkspace, launch_local_process
 
 _logger = logging.getLogger(__name__)
 
@@ -362,29 +369,60 @@ def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPat
 
 
 async def _session_workspace(
-    config: CodingSessionConfig, *, jobs_dir: Path
-) -> tuple[Workspace, bool]:
-    """Return the workspace a session acts on and whether the session owns it.
+    config: CodingSessionConfig, *, paths: TauPaths
+) -> tuple[Workspace, bool, tuple[ResourceDiagnostic, ...]]:
+    """Return the workspace a session acts on, whether the session owns it, and notes.
 
     A handle the caller passed, or one its executor hands out, is the caller's
     to close. With neither, the session makes the local workspace over its
-    working directory and closes it when it ends. That workspace keeps its own
-    files beside the session file, or in a temporary directory when the session
-    has no file. Its jobs go in `jobs_dir`, the one registry every session of
-    this Tau home shares.
+    working directory and closes it when it ends: in this process, or in a
+    `tau-exec` process of its own when `workspace_placement` says so. That
+    workspace keeps its own files beside the session file, or in a temporary
+    directory when the session has no file. Its jobs go in the one registry
+    every session of this Tau home shares.
+
+    A daemon that will not start leaves the session with the workspace in this
+    process, and a warning that says why.
     """
     if config.workspace is not None:
-        return config.workspace, False
+        return config.workspace, False, ()
     if config.executor is not None:
-        return await config.executor.workspace(), False
+        return await config.executor.workspace(), False, ()
     # Beside the session file, so the outputs it keeps, which the transcript's
     # markers name, last as long as the transcript does.
     session_path = _storage_path(config.storage)
-    return LocalWorkspace(
-        config.cwd,
-        state_dir=None if session_path is None else session_executor_state_dir(session_path),
-        jobs_dir=jobs_dir,
-    ), True
+    state_dir = None if session_path is None else session_executor_state_dir(session_path)
+    notes: tuple[ResourceDiagnostic, ...] = ()
+    if config.workspace_placement == "local_process":
+        token_key, key_note = await asyncio.to_thread(
+            executor_token_key, paths.executor_token_key_path
+        )
+        if key_note is not None:
+            notes = (ResourceDiagnostic(kind="workspace", message=key_note),)
+        options = WorkspaceOptions(
+            root=WsPath(str(config.cwd)),
+            state_dir=None if state_dir is None else WsPath(str(state_dir)),
+            jobs_dir=WsPath(str(paths.jobs_dir)),
+            shell_command_prefix=config.shell_command_prefix,
+            bash_default_timeout=bash_default_timeout_seconds(),
+            token_key=token_key,
+        )
+        try:
+            placed = await launch_local_process(options, log_file=paths.executor_log_path)
+        except LaunchError as error:
+            notes = (
+                *notes,
+                ResourceDiagnostic(
+                    kind="workspace",
+                    message=(
+                        "the workspace runs in this process, not in one of its own, "
+                        f"because {error}"
+                    ),
+                ),
+            )
+        else:
+            return placed, True, notes
+    return LocalWorkspace(config.cwd, state_dir=state_dir, jobs_dir=paths.jobs_dir), True, notes
 
 
 async def _finish_aborted_session_close(session: CodingSession) -> None:
@@ -531,6 +569,15 @@ class CodingSessionConfig:
     """
     index_on_first_persist: bool = False
     shell_command_prefix: str | None = None
+    workspace_placement: WorkspacePlacement = "in_process"
+    """Where the workspace this session makes for itself runs.
+
+    ``"in_process"`` (the default) runs it, and the executor over it, in this
+    process. ``"local_process"`` starts a `tau-exec` daemon on this machine
+    for them, so that a tool's work never stalls the loop; a daemon that will
+    not start falls back to this process, with a warning. It has no effect on
+    a session given its `executor` or `workspace`.
+    """
     tool_result_inline_tokens: int | None = None
     skills_enabled: bool = True
     """Whether skill discovery is enabled for this session.
@@ -603,7 +650,10 @@ class CodingSession:
         project_trust_path: CanonicalProjectPath | None = None,
         workspace: Workspace | None = None,
         owns_workspace: bool = False,
+        workspace_diagnostics: tuple[ResourceDiagnostic, ...] = (),
         executor: Executor | None = None,
+        workspace_label: str | None = None,
+        workspace_descriptor: WorkspaceDescriptor | None = None,
     ) -> None:
         self._config = config
         # Whose tools this session offers. None when its tools were passed in.
@@ -612,6 +662,10 @@ class CodingSession:
         # it from the config; a session built directly gets the local one.
         self._workspace: Workspace = LocalWorkspace(config.cwd) if workspace is None else workspace
         self._owns_workspace = owns_workspace or workspace is None
+        self._workspace_label = str(config.cwd) if workspace_label is None else workspace_label
+        self._workspace_descriptor = workspace_descriptor
+        # What became of the placement asked for; it lasts as the workspace does.
+        self._workspace_diagnostics = workspace_diagnostics
         self._state = state
         self._harness = harness
         self._extension_runtime = extension_runtime or ExtensionRuntime()
@@ -760,6 +814,10 @@ class CodingSession:
             durable_providers=(
                 config.provider_settings.providers if config.provider_settings else ()
             ),
+            # The workspace's process is not known yet: see below.
+            defer_executor_setup=(
+                config.workspace is None and config.workspace_placement == "local_process"
+            ),
         )
         extension_runtime.load(
             unfiltered_resource_paths,
@@ -779,11 +837,25 @@ class CodingSession:
         config = replace(config, cwd=canonical_cwd)
         # The workspace holds the project, so it exists before anything of the
         # project's is looked at: first to decide trust, then to read it.
-        workspace, owns_workspace = await _session_workspace(
-            config, jobs_dir=runtime_paths.jobs_dir
+        workspace, owns_workspace, workspace_diagnostics = await _session_workspace(
+            config, paths=runtime_paths
         )
         if owns_workspace:
             unheld.append(workspace)
+        workspace_info = await workspace.info()
+        # Only a workspace the session made is one it can make again.
+        workspace_descriptor = (
+            WorkspaceDescriptor(
+                placement=(
+                    "local_process"
+                    if isinstance(workspace, LocalProcessWorkspace)
+                    else "in_process"
+                ),
+                root=workspace_info.root,
+            )
+            if owns_workspace
+            else None
+        )
         summary, trust_resolution = await coordinator.resolve_workspace(
             workspace,
             override=config.trust_override,
@@ -816,6 +888,10 @@ class CodingSession:
                 include_project_dir=True,
                 include_user_dir=False,
             )
+        # `setup_executor` runs where the workspace is.
+        await extension_runtime.attach_executor_host(
+            workspace if isinstance(workspace, LocalProcessWorkspace) else None
+        )
 
         resources = await _load_session_resources(
             resource_paths,
@@ -1010,7 +1086,10 @@ class CodingSession:
             project_trust_path=summary.cwd,
             workspace=workspace,
             owns_workspace=owns_workspace,
+            workspace_diagnostics=workspace_diagnostics,
             executor=executor,
+            workspace_label=workspace_info.root,
+            workspace_descriptor=workspace_descriptor,
         )
         harness.config.after_tool_call = session._after_tool_call
         harness.config.before_tool_call = session._refuse_unproductive_call
@@ -1062,6 +1141,21 @@ class CodingSession:
     def cwd(self) -> Path:
         """Return the session working directory."""
         return self._config.cwd
+
+    @property
+    def workspace_label(self) -> str:
+        """Return the name this session's workspace is known by: its root.
+
+        It names the session's project where a name is all that is needed,
+        such as a transcript's header or a folder under the Tau home. Unlike
+        `cwd` it is not a directory of this machine, unless the workspace is.
+        """
+        return self._workspace_label
+
+    @property
+    def workspace_descriptor(self) -> WorkspaceDescriptor | None:
+        """Return where this session's workspace runs, or None for one it was given."""
+        return self._workspace_descriptor
 
     @property
     def workspace(self) -> Workspace:
@@ -1860,7 +1954,12 @@ class CodingSession:
                 ResourceDiagnostic(kind="project-trust", message=message, severity="error")
                 for message in self._project_trust_resolution.diagnostics
             )
-        return self._resource_diagnostics + trust_diagnostics + self._extension_runtime.diagnostics
+        return (
+            self._workspace_diagnostics
+            + self._resource_diagnostics
+            + trust_diagnostics
+            + self._extension_runtime.diagnostics
+        )
 
     @property
     def extension_runtime(self) -> ExtensionRuntime:
@@ -3195,6 +3294,7 @@ class CodingSession:
                     agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
                 )
             ),
+            defer_executor_setup=isinstance(self._workspace, LocalProcessWorkspace),
         )
         staged_runtime.load(
             unfiltered_paths,
@@ -3238,6 +3338,9 @@ class CodingSession:
                 include_project_dir=True,
                 include_user_dir=False,
             )
+        await staged_runtime.attach_executor_host(
+            self._workspace if isinstance(self._workspace, LocalProcessWorkspace) else None
+        )
 
         resources = await _load_session_resources(
             staged_paths,
@@ -3640,6 +3743,7 @@ class CodingSession:
                 reasoning_guard=self._reasoning_guard,
                 thinking_level=self._thinking_level,
                 shell_command_prefix=self._config.shell_command_prefix,
+                workspace_placement=self._config.workspace_placement,
                 tool_result_inline_tokens=self._config.tool_result_inline_tokens,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
@@ -3911,6 +4015,9 @@ class CodingSession:
         outgoing_workspace = self._workspace if self._owns_workspace else None
         self._workspace = replacement._workspace
         self._owns_workspace = replacement._owns_workspace
+        self._workspace_label = replacement._workspace_label
+        self._workspace_descriptor = replacement._workspace_descriptor
+        self._workspace_diagnostics = replacement._workspace_diagnostics
         replacement._owns_workspace = False
         # The executor goes with the workspace it was made over. The old one
         # holds nothing to close: its workspace is the handle closed below.
@@ -4077,6 +4184,7 @@ class CodingSession:
                 inference_provider=self._inference_provider,
                 inference_provider_mode=self._inference_provider_mode,
                 session_id=self._config.session_id,
+                workspace=self._workspace_descriptor,
             )
         self._config = replace(self._config, index_on_first_persist=False)
         self._ensure_session_file_initialized()
@@ -4744,6 +4852,7 @@ class CodingSession:
                 inference_provider_mode=self._inference_provider_mode,
                 preserve_inference_provider=False,
                 cwd=self.cwd,
+                workspace=self._workspace_descriptor,
             )
 
     async def recall_branch(self) -> RecalledBranch:
@@ -4868,6 +4977,7 @@ class CodingSession:
             provider_name=self.provider_name,
             inference_provider=self._inference_provider,
             session_id=self._config.session_id,
+            workspace=self._workspace_descriptor,
         )
 
     async def _try_auto_compact(
@@ -5545,10 +5655,13 @@ async def _session_executor(config: CodingSessionConfig, workspace: Workspace) -
     A session that was given no executor makes one in this process, over its
     workspace, with `read`, `write`, `edit` and `bash` on it;
     `shell_command_prefix` is for that `bash`, and an executor the caller
-    built was given its own.
+    built was given its own. A workspace in a `tau-exec` process of its own
+    comes with the executor made there, with the same tools.
     """
     if config.executor is not None:
         return config.executor
+    if isinstance(workspace, LocalProcessWorkspace):
+        return workspace.executor
     local = LocalExecutor(workspace)
     await register_builtin_tools(
         local,

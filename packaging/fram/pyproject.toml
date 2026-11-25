@@ -37,6 +37,8 @@ fram = "fram.cli:main"
 # tau-subagents' background-job runner. The extension's text tells the model to
 # run it by this name, so it keeps it.
 tau-job = "tau_subagents.job_run:main"
+# The executor daemon (src/tau_exec/daemon.py), the same program as tau's.
+tau-exec = "tau_exec.daemon:main"
 
 # Tau reads its display name, command and marks from this (see
 # src/tau_coding/branding.py).

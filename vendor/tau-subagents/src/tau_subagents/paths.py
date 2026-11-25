@@ -23,17 +23,21 @@ def encode_cwd(cwd: str) -> str:
     return cwd.replace("/", "-").replace("\\", "-").lstrip("-") or "root"
 
 
-def project_dir_name(cwd: Path) -> str:
-    """Return `<slug>-<hash>` for a cwd, matching Tau's session-dir naming.
+def project_dir_name(label: str) -> str:
+    """Return `<slug>-<hash>` for a workspace label, as Tau names session folders.
 
     A port of `tau_coding.paths.project_session_dir` naming (slug of the
-    resolved path, home-relative when possible, plus the first 6 hex chars of
-    its SHA-256) so `~/.tau/subagents/` entries line up visually with
+    path, home-relative when possible, plus the first 6 hex chars of its
+    SHA-256) so `~/.tau/subagents/` entries line up visually with
     `~/.tau/sessions/` entries for the same project.
+
+    The label is the session's `context.workspace_label`, its workspace's
+    root. It is named as it is spelled, never looked up on this machine: for
+    a workspace of this machine it is already the directory Tau resolved.
     """
-    resolved = cwd.resolve()
-    digest = sha256(str(resolved).encode("utf-8")).hexdigest()[:6]
-    slug = _slugify_path(resolved)
+    path = Path(label)
+    digest = sha256(label.encode("utf-8")).hexdigest()[:6]
+    slug = _slugify_path(path)
     return f"{slug or 'project'}-{digest}"
 
 

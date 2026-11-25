@@ -32,7 +32,7 @@ KEPT_DIRS = ("tau_ai/",)  # provider layer: Codex originator and User-Agent
 
 # Literals kept whole: a short name must not excuse new text that begins with it.
 KEPT_EXACT = {
-    ("tau_coding/extensions/loader.py", "tau"),  # the extension API's `tau` name
+    ("tau_exec/extension_discovery.py", "tau"),  # the `[tool.tau]` manifest table
     ("tau_coding/extensions/loader.py", "(tau)` entry point"),  # the extension signature
     ("tau_coding/oauth.py", "tau"),  # OAuth originator
     ("tau_coding/rpc.py", "tau"),  # RPC source identifier

@@ -1669,8 +1669,8 @@ Workspace reads during session setup (10):
 | 18 | `resources.py:191` `_discover_system_prompt_file`, `258` `_discover_append_system_prompt_files` | reads `SYSTEM.md`, `APPEND_SYSTEM.md` | project-level files through the workspace |
 | 19 | `resources.py:50` `TauResourcePaths` | one object listing host and project directories as `Path` | split into host paths and `WsPath`s |
 | 20 | `session.py:6336` `_load_session_resources` | synchronous; the one caller of 15-18 | async; one batched read |
-| 21 | `project_trust.py:143` `canonicalize_project_path`, `172` `ProtectedResourceDetector` (180-287), `500` `ProjectTrustCoordinator.resolve` | resolves and globs the project to count protected inputs | detection through the workspace; the trust store stays host; the key gains the workspace ID |
-| 22 | `extensions/loader.py:79` `extension_dirs`, `275` `_discover_in_dir`, `303` `_manifest_entries`, `367` `_load_extension` | finds and imports project extension code in the loop, and calls its `setup()` | three entry points (P0e, 8.4); for project code only `setup_executor` (8.3) |
+| 21 | `project_trust.py:143` `canonicalize_project_path`, `172` `ProtectedResourceDetector` (180-287), `500` `ProjectTrustCoordinator.resolve` | resolves and globs the project to count protected inputs | detection through the workspace; the trust store stays host; the key gains the workspace ID. **P2a**: unchanged, since both placements share the host's files and are keyed by host directory; the lasting key for a workspace that does not comes from the descriptor in P2b |
+| 22 | `extensions/loader.py:79` `extension_dirs`, `275` `_discover_in_dir`, `303` `_manifest_entries`, `367` `_load_extension` | finds and imports project extension code in the loop, and calls its `setup()` | three entry points (P0e, 8.4); for project code only `setup_executor` (8.3). **P2a**: in `local_process` the daemon finds and imports a project's extensions, by rules shared with the loop's loader (`tau_exec.extension_discovery`); the loop never reads them |
 | 23 | `session.py:1615-1651` `_buffer_result`, `outputs_dir`; the `read` exception at `session.py:1584`; `tool_buffers.py:609` `_write_buffer`, `617` `_write_output` | saves outputs beside the session file, except `read` results, and tells the model to `read` them | saved for every tool; the marker names the executor's copy (10.3) |
 | 24 | `session.py:5656` `_resolve_export_destination` | writes an export into `cwd` | host directory by default; into the workspace only on request |
 
@@ -1689,8 +1689,8 @@ Session identity (2):
 
 | # | Where | What it does today | Becomes |
 | --- | --- | --- | --- |
-| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | **moved to P2a**: a label derived from `WorkspaceInfo`, stored with the workspace descriptor |
-| 32 | `cli.py:329` `--cwd` and its defaults (655, 675, 722) | chooses the directory | joined by `--workspace` in P2 |
+| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | **moved to P2a**: a label derived from `WorkspaceInfo`, stored with the workspace descriptor. **P2a**: the index records a `WorkspaceDescriptor` (placement, root) and keeps `cwd` as its label; `ExtensionContext.workspace_label` replaces the vendored copy's `context.cwd` reads. `CodingSessionConfig.cwd`, `SessionInfoEntry(cwd=...)` and the TUI's uses stay host paths |
+| 32 | `cli.py:329` `--cwd` and its defaults (655, 675, 722) | chooses the directory | joined by `--workspace` in P2. **P2a**: `--workspace in-process\|local-process` and the `workspacePlacement` setting |
 
 Stays host-side and is **not** converted: `updater.py` and
 `extension_installer.py` (they run `uv` and `git` on the host's own
@@ -2652,7 +2652,72 @@ regression the default stays in-process.
 6. Suite parametrised over placements; executor-death tests.
 7. Measurements; dev-note; user docs.
 
+**Where P2a was built differently.** Commits 1 to 7 are built. The [phase 36
+note](../architecture/phase-36-local-process-executor.md) describes what exists
+and gives the measurements. The exit criterion, a week of daily use with
+`local_process` as the default, is still to be met, so the default stays
+`in_process`.
+
+- The trust key (10.1 row 21). `local_process` shares the host's files, so both
+  placements stay keyed by host directory; a lasting key for a workspace that
+  does not share them waits for P2b, which has one.
+- The label (10.1 row 31). The session index records a `WorkspaceDescriptor`
+  (placement and root) on create and touch, and the record's `cwd` is the
+  descriptor's root. The vendored subagents read `workspace_label`, no longer
+  `context.cwd`. `CodingSessionConfig.cwd`, `SessionInfoEntry`, the TUI's uses
+  and the vendored child session's `Path(label)` still take the label for a host
+  path. Resuming a session uses the current placement, not the recorded one. The
+  descriptor's placement comes from the workspace's type: the daemon's
+  `LocalWorkspace` reports `in_process` in its `WorkspaceInfo`, and is left so.
+- The token key. A daemon signs persisted jobs' tokens with a key of its own, so
+  a job persisted under one daemon could not be reclaimed under the next. Each
+  daemon is given the same key instead, kept in the Tau home as `tau-exec.key`
+  (mode 0600). This closes the key part of the reclaim gap for `local_process`
+  only. A key file that is a symbolic link, that others can read, or that is the
+  wrong length is not used: the run signs with a key of its own, and the session
+  says why.
+- A dead daemon is not restarted. Every call after it has gone raises
+  `ExecutorProcessGone`, which the loop reports as a tool error, until a new
+  session starts. A daemon that cannot start leaves the workspace in process,
+  with a warning.
+- A shipped extension's module-level code runs in both processes: the loop
+  imports it for `setup_loop` and `setup_frontend`, the daemon for
+  `setup_executor`. Its `setup_loop` runs before its executor tools exist in the
+  daemon; they are attached once the daemon has loaded it.
+- A project's extensions are named to the daemon by an absolute host path, which
+  holds only while the daemon shares the host's files. Loaded there, they lose
+  the loop's message for an entry point Tau removed. Two project extensions of
+  one name are reported as a duplicate only after the daemon has run the
+  `setup_executor` of each.
+- After a reload that fails once the staged runtime has opened its generation in
+  the daemon, that generation is not closed until the session ends.
+- Dependencies of executor-placed extensions (14, item 2). An extension loaded
+  in the daemon imports from the daemon's environment and nothing else; a failed
+  import says so. Per-extension environments are future work.
+- Not the whole suite runs in both placements, only representatives of it: the
+  workspace conformance suite, which gains a `process` subject (and repository)
+  served by a real daemon, and `test_session_in_both_placements.py`, which runs
+  the built-in tools, a scripted turn, image reads, project resources, and a
+  shipped and a project extension's tools in both. The rest of the suite builds
+  its sessions over a `FakeWorkspace` or a given one, where the placement does
+  not apply. There is no separate executor conformance suite to parametrise; the
+  executor's own tests are of `LocalExecutor` and of `RemoteExecutor` over a
+  socketpair.
+- Seven conformance cases use a workspace's handles after closing it. Closing a
+  `LocalProcessWorkspace` ends its daemon and every handle with it, so those
+  cases are skipped for it, and `test_exec_launcher.py` checks from outside the
+  daemon that closing it ends the commands and jobs it ran.
+
 ### P2b: container executor
+
+**Deferred.** P2b is not built in this round; P3 is built ahead of it. What
+waits with it: the Docker and Incus attachments and the hostile-container
+discipline below; sharing a socket across users (section 5); the delivery
+question of section 14, item 1; and the evaluation of `fork(kind="sandbox")`
+that follows P2b. Rows 28 to 30 of 10.1, first assigned here, moved to P3. The
+debts P1 and P0b left for P2b are in the "built differently" list of P1: what an
+error tells the other side, path containment for a lent workspace, and the key,
+owner and process-group gaps of reclaim over the wire.
 
 **Deliverable.** `--workspace docker:<name>` and `--workspace incus:<name>`
 attach to `tau-exec` running inside an existing container. The core daemon needs
@@ -2901,7 +2966,12 @@ and is recorded in section 3 (D13 to D26). What is still open:
    or restricting shipped (user-directory) extensions to the daemon's own
    dependencies and requiring anything heavier to be installed in the image.
    Conflicting versions between two extensions rule out the shared environment
-   in general.
+   in general. *Settled for P2a: the third. An extension loaded in the daemon,
+   shipped or a project's, imports from the daemon's environment, which in
+   `local_process` is Tau's own, and nothing else. An import that fails for want
+   of a module is reported with a note saying so. An environment per extension
+   is future work, needed once the daemon runs somewhere Tau's environment is
+   not (P2b).*
 3. **Several workspaces** (8.6): whether the primary can change; what attaching
    mid-session costs the prompt cache; what sub-agents inherit; untrusted
    secondary workspaces.

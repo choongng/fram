@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sys
-import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import EntryPoint, entry_points
@@ -15,6 +14,11 @@ from types import ModuleType
 from typing import Literal
 
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_exec.extension_discovery import (
+    DiscoveryProblem,
+    discover_in_directory,
+    manifest_entries,
+)
 
 # An extension module defines one entry point for each place its code runs. A
 # module may define any of the three; each is called with that place's API.
@@ -92,6 +96,8 @@ class LoadedExtension:
     setup_loop: Callable[..., object] | None = None
     setup_executor: Callable[..., object] | None = None
     setup_frontend: Callable[..., object] | None = None
+    package_dir: Path | None = None
+    """The directory a package extension's entry file was imported as, if any."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,16 +191,9 @@ def discover_extensions(
     if include_resource_dirs:
         directories: list[tuple[Path, ExtensionSource]] = []
         user_directory = paths.root / "extensions"
-        if (
-            include_project_dir
-            and paths.project_dir is not None
-            and paths.project_resources_enabled
-            # Run from the home directory, the project's directory is the
-            # user's own. Its extensions are the user's, with all three entry
-            # points, and are never loaded as a project's.
-            and not _same_directory(paths.project_dir / "extensions", user_directory)
-        ):
-            directories.append((paths.project_dir / "extensions", "project"))
+        project_directory = project_extension_dir(paths) if include_project_dir else None
+        if project_directory is not None:
+            directories.append((project_directory, "project"))
         if include_user_dir:
             directories.append((user_directory, "user"))
         seen_directories: set[Path] = set()
@@ -254,6 +253,21 @@ def discover_extensions(
             add(entry)
 
     return tuple(discovered), tuple(diagnostics)
+
+
+def project_extension_dir(paths: TauResourcePaths) -> Path | None:
+    """Return the directory a project's extensions are in, or None if it has none here.
+
+    Run from the home directory, the project's directory is the user's own.
+    Its extensions are the user's, with all three entry points, and are never
+    loaded as a project's.
+    """
+    if paths.project_dir is None or not paths.project_resources_enabled:
+        return None
+    directory = paths.project_dir / "extensions"
+    if _same_directory(directory, paths.root / "extensions"):
+        return None
+    return directory
 
 
 def load_extensions(
@@ -324,90 +338,34 @@ def _discover_in_dir(
     *,
     source: ExtensionSource,
 ) -> Iterator[DiscoveredExtension]:
-    if not directory.is_dir():
-        return
-    for path in sorted(directory.iterdir(), key=lambda item: item.name):
-        if path.name.startswith(("_", ".")):
-            continue
-        if path.is_file() and path.suffix == ".py":
-            yield DiscoveredExtension(name=path.stem, path=path, source=source)
-        elif path.is_dir():
-            manifest_entries = _manifest_entries(path, diagnostics)
-            if manifest_entries:
-                yield from (replace(entry, source=source) for entry in manifest_entries)
-                continue
-            entry_file = path / "extension.py"
-            if entry_file.is_file():
-                yield DiscoveredExtension(
-                    name=path.name,
-                    path=entry_file,
-                    package_dir=path,
-                    source=source,
-                )
+    problems: list[DiscoveryProblem] = []
+    for found in discover_in_directory(directory, problems):
+        # Each problem is told in the order it was found among the extensions.
+        diagnostics.extend(_problem_diagnostic(problem) for problem in problems)
+        problems.clear()
+        yield DiscoveredExtension(
+            name=found.name, path=found.path, package_dir=found.package_dir, source=source
+        )
+    diagnostics.extend(_problem_diagnostic(problem) for problem in problems)
 
 
 def _manifest_entries(
     directory: Path, diagnostics: list[ResourceDiagnostic]
 ) -> list[DiscoveredExtension]:
-    """Resolve entry files declared in `<dir>/pyproject.toml` under `[tool.tau]`.
+    """Resolve entry files declared in `<dir>/pyproject.toml` (see `manifest_entries`)."""
+    problems: list[DiscoveryProblem] = []
+    found = manifest_entries(directory, problems)
+    diagnostics.extend(_problem_diagnostic(problem) for problem in problems)
+    return [
+        DiscoveredExtension(name=entry.name, path=entry.path, package_dir=entry.package_dir)
+        for entry in found
+    ]
 
-    Pi's loader resolves a directory's `package.json` `pi.extensions` field
-    before falling back to the `index.ts` convention ("complex packages must
-    use package.json manifest"); `tool.tau.extensions` is the Python-shaped
-    equivalent. An empty result means "no usable manifest" and callers fall
-    back to the `extension.py` convention.
-    """
-    manifest = directory / "pyproject.toml"
-    if not manifest.is_file():
-        return []
-    try:
-        with manifest.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        diagnostics.append(
-            ResourceDiagnostic(
-                kind="extension",
-                path=manifest,
-                message=f"could not parse pyproject.toml: {exc}",
-            )
-        )
-        return []
-    tool_table = data.get("tool")
-    tau_table = tool_table.get("tau") if isinstance(tool_table, dict) else None
-    declared = tau_table.get("extensions") if isinstance(tau_table, dict) else None
-    if declared is None:
-        return []
-    if not isinstance(declared, list) or not all(isinstance(item, str) for item in declared):
-        diagnostics.append(
-            ResourceDiagnostic(
-                kind="extension",
-                path=manifest,
-                message="`tool.tau.extensions` must be a list of file paths",
-                severity="error",
-            )
-        )
-        return []
-    entries: list[DiscoveredExtension] = []
-    for item in declared:
-        entry_file = directory / item
-        if not entry_file.is_file():
-            diagnostics.append(
-                ResourceDiagnostic(
-                    kind="extension",
-                    path=manifest,
-                    message=f"declared extension entry does not exist: {item}",
-                    severity="error",
-                )
-            )
-            continue
-        # Manifest entries always load as packages: the manifest exists to
-        # point at structured layouts (e.g. src/<pkg>/extension.py), where
-        # sibling modules must stay reachable through relative imports.
-        name = entry_file.parent.name if entry_file.stem == "extension" else entry_file.stem
-        entries.append(
-            DiscoveredExtension(name=name, path=entry_file, package_dir=entry_file.parent)
-        )
-    return entries
+
+def _problem_diagnostic(problem: DiscoveryProblem) -> ResourceDiagnostic:
+    return ResourceDiagnostic(
+        kind="extension", path=problem.path, message=problem.message, severity=problem.severity
+    )
 
 
 def _load_extension(
@@ -521,6 +479,7 @@ def _loaded(
         setup_loop=entry_points.get(LOOP_ENTRY_ATTRIBUTE),
         setup_executor=entry_points.get(EXECUTOR_ENTRY_ATTRIBUTE),
         setup_frontend=entry_points.get(FRONTEND_ENTRY_ATTRIBUTE),
+        package_dir=entry.package_dir if path is not None else None,
     )
 
 

@@ -435,3 +435,45 @@ def test_session_manager_sorts_newest_updated_first(tmp_path: Path) -> None:
 
     assert [session.id for session in sessions] == ["older", "newer"]
     assert newer in sessions
+
+
+def test_the_index_records_a_sessions_workspace(tmp_path: Path) -> None:
+    from tau_coding.workspace_placement import WorkspaceDescriptor
+
+    paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
+    manager = SessionManager(paths)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    record = manager.create_session(cwd=cwd, model="fake")
+    assert record.workspace is None
+
+    descriptor = WorkspaceDescriptor(placement="local_process", root=str(cwd))
+    manager.touch_session(record.id, workspace=descriptor)
+    manager.touch_session(record.id)
+
+    reread = SessionManager(paths).get_session(record.id)
+    assert reread is not None
+    assert reread.workspace == descriptor
+    assert reread.cwd == cwd
+
+
+def test_a_workspace_this_tau_cannot_read_leaves_the_index_readable(tmp_path: Path) -> None:
+    import json
+
+    paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
+    manager = SessionManager(paths)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    first = manager.create_session(cwd=cwd, model="fake")
+    second = manager.create_session(cwd=cwd, model="fake")
+    index = manager.project_index_path(cwd.resolve())
+    lines = index.read_text(encoding="utf-8").splitlines()
+    damaged = json.loads(lines[0])
+    damaged["workspace"] = {"placement": "local_process", "root": "/p", "port": 7}
+    lines[0] = json.dumps(damaged)
+    index.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    records = {record.id: record for record in SessionManager(paths).list_sessions(cwd)}
+
+    assert set(records) == {first.id, second.id}
+    assert records[damaged["id"]].workspace is not None

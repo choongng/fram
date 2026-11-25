@@ -45,7 +45,7 @@ _SECONDS_PER_DAY = 86_400
 
 
 def output_file_path(
-    cwd: Path,
+    label: str,
     parent_session_id: str | None,
     agent_id: str,
     home: Path | None = None,
@@ -54,18 +54,19 @@ def output_file_path(
 ) -> Path:
     """Return the transcript path for one run.
 
-    Durable (default): `~/.tau/subagents/<slug>-<hash>/<session>/tasks/`.
+    Durable (default): `~/.tau/subagents/<slug>-<hash>/<session>/tasks/`,
+    named for the workspace's `label`.
     Ephemeral (`durable=False`, i.e. `transcriptRetentionDays: 0`): the old
     per-uid directory in the system temp dir.
     """
     if durable:
-        base = transcripts_root(home) / project_dir_name(cwd)
+        base = transcripts_root(home) / project_dir_name(label)
     else:
         uid = os.getuid() if hasattr(os, "getuid") else 0
         base = (
             Path(tempfile.gettempdir())
             / f"tau-subagents-{uid}"
-            / encode_cwd(str(cwd))
+            / encode_cwd(label)
         )
     return (
         base
@@ -126,11 +127,12 @@ class OutputFileWriter:
     """Appends transcript entries for one run to its JSONL output file."""
 
     def __init__(
-        self, path: Path, agent_id: str, cwd: Path, *, inherited: int = 0
+        self, path: Path, agent_id: str, label: str, *, inherited: int = 0
     ) -> None:
         self.path = path
         self._agent_id = agent_id
-        self._cwd = cwd
+        # The workspace's label, recorded as each entry's `cwd`.
+        self._label = label
         # index 0 is the prompt, written by write_initial. Forks additionally
         # seed `inherited` parent messages into the session; skipping them
         # keeps the whole parent transcript out of the durable file.
@@ -213,7 +215,7 @@ class OutputFileWriter:
             "type": entry_type,
             "message": message,
             "timestamp": (at or datetime.now(UTC)).isoformat(),
-            "cwd": str(self._cwd),
+            "cwd": self._label,
         }
 
     def _append(self, entry: dict[str, object]) -> None:

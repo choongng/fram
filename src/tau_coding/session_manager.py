@@ -5,15 +5,16 @@ from __future__ import annotations
 import os
 import re
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import time
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
 from tau_coding.paths import TauPaths
+from tau_coding.workspace_placement import WorkspaceDescriptor
 
 _MAX_SESSION_ID_BYTES = 128
 _RESERVED_SESSION_IDS = frozenset({"default", "index"})
@@ -68,11 +69,21 @@ class SessionRecordModel(BaseModel):
     title: str | None = None
     created_at: float
     updated_at: float
+    workspace: Any = None
+    """A `WorkspaceDescriptor`'s JSON. Not checked here: one this Tau cannot
+    read is dropped by `WorkspaceDescriptor.from_json`, and leaves the record,
+    and the rest of the index, readable."""
 
 
 @dataclass(frozen=True, slots=True)
 class CodingSessionRecord:
-    """Metadata for one durable coding session."""
+    """Metadata for one durable coding session.
+
+    `cwd` is the session's label: the directory it is listed under and
+    resumed from. `workspace` is the workspace it last ran in, which a record
+    written before Tau kept it, or by a session that has not yet run a turn,
+    does not have.
+    """
 
     id: str
     path: Path
@@ -84,6 +95,7 @@ class CodingSessionRecord:
     provider_name: str | None = None
     inference_provider: str | None = None
     inference_provider_mode: InferenceProviderMode = "automatic"
+    workspace: WorkspaceDescriptor | None = None
 
     @classmethod
     def from_model(cls, model: SessionRecordModel) -> CodingSessionRecord:
@@ -102,6 +114,7 @@ class CodingSessionRecord:
                 model.inference_provider_mode
                 or ("fixed" if model.inference_provider is not None else "automatic")
             ),
+            workspace=WorkspaceDescriptor.from_json(model.workspace),
         )
 
     def to_model(self) -> SessionRecordModel:
@@ -117,6 +130,7 @@ class CodingSessionRecord:
             provider_name=self.provider_name,
             inference_provider=self.inference_provider,
             inference_provider_mode=self.inference_provider_mode,
+            workspace=None if self.workspace is None else self.workspace.to_json(),
         )
 
 
@@ -272,6 +286,7 @@ class SessionManager:
         inference_provider_mode: InferenceProviderMode | None = None,
         title: str | None = None,
         session_id: str | None = None,
+        workspace: WorkspaceDescriptor | None = None,
     ) -> CodingSessionRecord:
         """Create and index a new session record."""
         record = self.prepare_session(
@@ -283,6 +298,8 @@ class SessionManager:
             title=title,
             session_id=session_id,
         )
+        if workspace is not None:
+            record = replace(record, workspace=workspace)
         self.index_session(record)
         return record
 
@@ -407,8 +424,12 @@ class SessionManager:
         preserve_inference_provider: bool = True,
         title: str | None = None,
         cwd: Path | None = None,
+        workspace: WorkspaceDescriptor | None = None,
     ) -> CodingSessionRecord | None:
-        """Update a session's last-used metadata; ``cwd`` is a lookup hint."""
+        """Update a session's last-used metadata; ``cwd`` is a lookup hint.
+
+        `workspace`, when given, is the workspace the session now runs in.
+        """
         existing = self.get_session(session_id, cwd=cwd)
         if existing is None:
             return None
@@ -429,6 +450,7 @@ class SessionManager:
             title=title if title is not None else existing.title,
             created_at=existing.created_at,
             updated_at=time(),
+            workspace=workspace if workspace is not None else existing.workspace,
         )
         self._upsert(updated)
         return updated
