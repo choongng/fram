@@ -17,13 +17,14 @@ import anyio
 from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
 
+from tau_agent.events import MessageEndEvent, MessageStartEvent, MessageUpdateEvent
 from tau_agent.messages import AssistantMessage, UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry
 from tau_coding.context_window import parse_auto_compaction_threshold
-from tau_coding.events import CodingSessionEvent, QueueUpdateEvent
+from tau_coding.events import CodingSessionEvent, CompactionEndEvent, QueueUpdateEvent
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
@@ -247,6 +248,9 @@ class RpcCore:
 
     The last `ring_size` events are kept, encoded, so that a client that was
     away can be sent what it missed (`events_after`).
+
+    `attach` gives a client the whole state at one `seq`: what it then makes
+    of the events numbered above it is what a client that never left has.
     """
 
     def __init__(self, session: RpcSession, *, ring_size: int = DEFAULT_EVENT_RING_SIZE) -> None:
@@ -260,6 +264,13 @@ class RpcCore:
         # Messages no run would deliver, each waiting for a run of its own:
         # the text, and whether the session has already prepared it.
         self._held_prompts: deque[tuple[str, bool]] = deque()
+        # While a run is in progress: the transcript as the events sent so far
+        # describe it. The session's own list runs ahead of the events by a
+        # user message and behind them by an assistant message, so a snapshot
+        # taken from it mid-run would not agree with the events that follow.
+        self._transcript: list[object] | None = None
+        # The assistant message being streamed, as of the last event about it.
+        self._partial: AssistantMessage | None = None
         # A dialog can only be answered while a client can still be read.
         self._readable_clients = 0
         self._ui = RpcUiBridge(self.publish, can_ask=lambda: self._readable_clients > 0)
@@ -347,11 +358,59 @@ class RpcCore:
 
     def publish(self, value: object) -> None:
         """Number one event and send it to every connected client."""
+        self._observe(value)
         line = _encode(value)
         self._seq += 1
         self._remember(line)
         for client in tuple(self._clients):
             client.send_event(line, self._seq)
+
+    def _observe(self, event: object) -> None:
+        """Keep the transcript and the partial message in step with one event."""
+        if isinstance(event, MessageEndEvent):
+            self._partial = None
+            if self._transcript is not None:
+                self._transcript.append(event.message)
+        elif isinstance(event, (MessageStartEvent, MessageUpdateEvent)):
+            if isinstance(event.message, AssistantMessage):
+                self._partial = event.message
+        elif isinstance(event, CompactionEndEvent) and self._transcript is not None:
+            # Compaction replaced the messages; later events add to the new ones.
+            self._transcript = list(self._session.messages)
+
+    def _state(self) -> dict[str, object]:
+        return {
+            "model": _model_wire(self._session),
+            "thinkingLevel": self._session.thinking_level,
+            "isStreaming": self._active_prompt_tasks > 0,
+            "isCompacting": False,
+            "steeringMode": "one-at-a-time",
+            "followUpMode": "one-at-a-time",
+            "sessionFile": _session_file(self._session),
+            "sessionId": self._session.session_id or "",
+            "sessionName": self._session.session_title,
+            "autoCompactionEnabled": self._session.auto_compaction_enabled,
+            "autoCompactionThreshold": self._session.auto_compact_token_threshold,
+            "reasoningGuardEnabled": self._session.reasoning_guard.enabled,
+            "reasoningBudgetChars": self._session.reasoning_budget_chars,
+            "messageCount": len(self._session.messages),
+            "pendingMessageCount": self._session.queued_message_count,
+        }
+
+    def _snapshot(self) -> dict[str, object]:
+        """Return everything a client needs to stand where the stream stands.
+
+        All of it is read without a pause, so it is the state at one `seq`.
+        """
+        messages = self._session.messages if self._transcript is None else self._transcript
+        return {
+            "mode": "snapshot",
+            "seq": self._seq,
+            "state": self._state(),
+            "messages": list(messages),
+            "partialMessage": self._partial,
+            "pendingDialogs": self._ui.pending_requests(),
+        }
 
     async def handle(self, client: RpcClient, command: dict[str, object]) -> None:
         """Carry out one command and answer the client that sent it."""
@@ -383,12 +442,17 @@ class RpcCore:
                     if queued:
                         self.publish(self._session.queue_update_event())
                     return
-                stream = self._session.prompt(message, streaming_behavior=behavior)
+                self._transcript = list(self._session.messages)
                 try:
+                    stream = self._session.prompt(message, streaming_behavior=behavior)
                     first_event = await anext(stream)
                 except StopAsyncIteration:
+                    self._transcript = None
                     client.respond(request_id, command_type)
                     return
+                except BaseException:
+                    self._transcript = None
+                    raise
                 self._active_prompt_tasks += 1
                 client.respond(request_id, command_type)
                 self._task_group().start_soon(self._run_prompt, stream, first_event)
@@ -400,27 +464,10 @@ class RpcCore:
                 client.respond(request_id, command_type)
                 return
             if command_type == "get_state":
-                client.respond(
-                    request_id,
-                    command_type,
-                    {
-                        "model": _model_wire(self._session),
-                        "thinkingLevel": self._session.thinking_level,
-                        "isStreaming": self._active_prompt_tasks > 0,
-                        "isCompacting": False,
-                        "steeringMode": "one-at-a-time",
-                        "followUpMode": "one-at-a-time",
-                        "sessionFile": _session_file(self._session),
-                        "sessionId": self._session.session_id or "",
-                        "sessionName": self._session.session_title,
-                        "autoCompactionEnabled": self._session.auto_compaction_enabled,
-                        "autoCompactionThreshold": self._session.auto_compact_token_threshold,
-                        "reasoningGuardEnabled": self._session.reasoning_guard.enabled,
-                        "reasoningBudgetChars": self._session.reasoning_budget_chars,
-                        "messageCount": len(self._session.messages),
-                        "pendingMessageCount": self._session.queued_message_count,
-                    },
-                )
+                client.respond(request_id, command_type, self._state())
+                return
+            if command_type == "attach":
+                client.respond(request_id, command_type, self._snapshot())
                 return
             if command_type == "get_messages":
                 client.respond(request_id, command_type, {"messages": list(self._session.messages)})
@@ -722,6 +769,8 @@ class RpcCore:
                 stream, first_event = held
         finally:
             self._active_prompt_tasks -= 1
+            self._transcript = None
+            self._partial = None
 
     async def _queue_or_hold(self, message: str, behavior: Literal["steer", "follow_up"]) -> bool:
         """Queue a message with the run in progress, or hold it for a run of its own.

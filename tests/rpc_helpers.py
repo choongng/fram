@@ -58,3 +58,56 @@ class WireClient:
         request_id = str(record.setdefault("id", f"r{len(self.records)}-{id(record)}"))
         self.send(record)
         return await self.response(request_id)
+
+
+def reconstruct_transcript(snapshot: Record, events: list[Record]) -> list[object]:
+    """Return the transcript a client holds: a snapshot, and the events after it.
+
+    This is the whole rule a client needs. A record numbered at or below the
+    snapshot's `seq` is already in the snapshot.
+    """
+    messages = list(snapshot["messages"])  # type: ignore[call-overload]
+    seen = snapshot["seq"]
+    for event in events:
+        if event["seq"] <= seen:  # type: ignore[operator]
+            continue
+        seen = event["seq"]
+        if event["type"] == "message_end":
+            messages.append(event["message"])
+    return messages
+
+
+class GatedProvider:
+    """A provider that replays streams and can be held before any one event.
+
+    `hold_before(n)` makes the provider wait before it yields its nth event,
+    counted over all its streams from 0. `held` is set when it gets there and
+    `release()` lets it go on.
+    """
+
+    def __init__(self, streams: list[list[object]]) -> None:
+        self._streams = [list(stream) for stream in streams]
+        self._yielded = 0
+        self._hold_before: int | None = None
+        self.held = anyio.Event()
+        self._released = anyio.Event()
+
+    @property
+    def event_count(self) -> int:
+        return sum(len(stream) for stream in self._streams)
+
+    def hold_before(self, index: int) -> None:
+        self._hold_before = index
+
+    def release(self) -> None:
+        self._released.set()
+
+    async def stream_response(self, **kwargs: object):  # type: ignore[no-untyped-def]
+        del kwargs
+        stream = self._streams.pop(0) if self._streams else []
+        for event in stream:
+            if self._yielded == self._hold_before:
+                self.held.set()
+                await self._released.wait()
+            self._yielded += 1
+            yield event
