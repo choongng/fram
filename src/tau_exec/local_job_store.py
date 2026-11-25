@@ -46,6 +46,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -60,7 +61,10 @@ LOG_NAME = "out.log"
 DONE_NAME = "done.json"
 
 LAST_LINE_WIDTH = 120
-_SECONDS_PER_DAY = 86_400
+
+#: The least age, in seconds, at which `JobStore.sweep` deletes a directory
+#: that has no done marker, whatever age it was asked to sweep at.
+SWEEP_UNFINISHED_SECONDS = 3600.0
 
 # Injected by callers that need to fake an answer: a recycled pid cannot be
 # conjured in a test, and the real `/proc` must never be a test's dependency.
@@ -273,7 +277,7 @@ class JobStore:
             return None
         for directory in self._project_dirs():
             candidate = directory / job_id
-            if not candidate.is_dir():
+            if not _is_real_dir(candidate):
                 continue
             return _read_listed(candidate)
         return None
@@ -388,42 +392,59 @@ class JobStore:
                 return text[:LAST_LINE_WIDTH]
         return None
 
-    def sweep(self, *, retention_days: int) -> int:
-        """Delete finished job directories older than the retention; return count.
+    def sweep(self, *, older_than: float) -> int:
+        """Delete the directories of jobs that ended over `older_than` seconds ago.
 
-        Age is the marker's mtime, falling back to the directory's for a job
-        whose marker we cannot read. A job that is running or overdue is never
-        touched, and nothing here raises: a sweep runs unattended and a
-        directory it cannot read is simply left for another day.
+        Returns how many went. A job that ended is as old as its marker. A
+        directory with no marker is as old as the newest of itself, its
+        manifest and its log, and is kept until that is `SWEEP_UNFINISHED_SECONDS`
+        old however small `older_than` is: it may be a job that is being
+        started, or one that has exited and whose marker is about to land. A
+        job that is running or overdue is never touched.
+
+        Only what this store made is deleted: a directory named as a job id, in
+        a project directory, neither of them a symbolic link. Nothing here
+        raises: a sweep runs unattended and a directory it cannot read is
+        simply left for another day.
         """
-        if retention_days <= 0:
-            return 0
-        cutoff = _now() - retention_days * _SECONDS_PER_DAY
+        now = _now()
         removed = 0
         for directory in self._project_dirs():
             for child in _job_dirs(directory):
-                if self._sweep_one(child, cutoff):
+                if self._sweep_one(child, now, older_than):
                     removed += 1
             # What a spawn that never finished, or a removal that was cut
-            # short, left under a hidden name. It is no job, so not counted.
+            # short, left under a hidden name. It is no job, so not counted,
+            # and it is given the same floor as a job with no marker.
+            floor = now - max(older_than, SWEEP_UNFINISHED_SECONDS)
             for hidden in _hidden_dirs(directory):
-                if _mtime(hidden) < cutoff:
+                logged = _real_file_mtime(hidden / LOG_NAME) or 0.0
+                if max(_mtime(hidden), logged) < floor:
                     shutil.rmtree(hidden, ignore_errors=True)
         return removed
 
-    def _sweep_one(self, directory: Path, cutoff: float) -> bool:
+    def _sweep_one(self, directory: Path, now: float, older_than: float) -> bool:
         try:
-            marker = directory / DONE_NAME
-            age = marker.stat().st_mtime if marker.is_file() else _mtime(directory)
-            if age >= cutoff:
+            if _JOB_ID.fullmatch(directory.name) is None or not _is_real_dir(directory):
                 return False
-            # Whatever state a readable manifest implies decides it, so a job
-            # still running past its own retention is kept rather than erased.
-            if (directory / MANIFEST_NAME).is_file() and _read_job(directory).status() in (
-                "running",
-                "overdue",
-            ):
-                return False
+            ended = _real_file_mtime(directory / DONE_NAME)
+            if ended is not None:
+                if ended >= now - older_than:
+                    return False
+            else:
+                touched = [
+                    os.lstat(directory).st_mtime,
+                    _real_file_mtime(directory / MANIFEST_NAME),
+                    _real_file_mtime(directory / LOG_NAME),
+                ]
+                newest = max(when for when in touched if when is not None)
+                if newest >= now - max(older_than, SWEEP_UNFINISHED_SECONDS):
+                    return False
+                # Whatever state a readable manifest implies decides it, so a
+                # job still running past its own retention is kept.
+                if _read_job(directory).status() in ("running", "overdue"):
+                    return False
+            # It refuses a symbolic link, and does not follow one inside.
             _remove_job_dir(directory)
         except OSError:
             return False
@@ -467,7 +488,7 @@ class JobStore:
     def _project_dirs(self) -> list[Path]:
         """Return the project directories under the root, oldest path first."""
         try:
-            return sorted(child for child in self.root.iterdir() if child.is_dir())
+            return sorted(child for child in self.root.iterdir() if _is_real_dir(child))
         except OSError:
             return []
 
@@ -819,10 +840,32 @@ def _job_dirs(directory: Path) -> list[Path]:
         return sorted(
             child
             for child in directory.iterdir()
-            if not child.name.startswith(_HIDDEN) and child.is_dir()
+            if not child.name.startswith(_HIDDEN) and _is_real_dir(child)
         )
     except OSError:
         return []
+
+
+def _is_real_dir(path: Path) -> bool:
+    """Whether `path` is a directory itself, and not a link to one.
+
+    The registry makes directories and never links, so a link under its root
+    was put there by somebody else, and what it points at is not the
+    registry's to list, read or delete.
+    """
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _real_file_mtime(path: Path) -> float | None:
+    """When a regular file was last written; None if it is anything else."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    return found.st_mtime if stat.S_ISREG(found.st_mode) else None
 
 
 def _hidden_dirs(directory: Path) -> list[Path]:

@@ -73,6 +73,7 @@ from tau_exec.workspace import (
     WorkspaceInfo,
     WsPath,
     check_fork_label,
+    check_sweep_age,
     split_glob_pattern,
 )
 
@@ -361,6 +362,13 @@ class LocalWorkspace:
 
     def _list_jobs(self, limit: int) -> list[JobInfo]:
         return [self._jobs.info(job) for job in self._jobs.recent(limit=limit)]
+
+    async def sweep_jobs(self, *, older_than: float) -> int:
+        self._refuse_when_closed()
+        check_sweep_age(older_than)
+        if not _RUNS_JOBS:
+            raise JobsUnavailableError("a local workspace runs jobs on POSIX systems only")
+        return await asyncio.to_thread(self._jobs.sweep, older_than=older_than)
 
     async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
         """Report changes in the registry, read every `jobs_watch_seconds`.

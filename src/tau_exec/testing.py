@@ -63,6 +63,7 @@ from tau_exec.workspace import (
     WorkspaceInfo,
     WsPath,
     check_fork_label,
+    check_sweep_age,
     split_glob_pattern,
 )
 
@@ -410,6 +411,21 @@ class FakeWorkspace:
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
         newest_first = sorted(self.jobs, key=lambda job: job.id, reverse=True)
         return [await job.info() for job in newest_first[: max(limit, 0)]]
+
+    async def sweep_jobs(self, *, older_than: float) -> int:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        check_sweep_age(older_than)
+        cutoff = time.time() - older_than
+        kept = []
+        for job in self.jobs:
+            ended_at = (await job.info()).ended_at
+            if ended_at is None or ended_at >= cutoff:
+                kept.append(job)
+        swept = len(self.jobs) - len(kept)
+        # In place: a fork lists and sweeps the same jobs through this list.
+        self.jobs[:] = kept
+        return swept
 
     async def aclose(self) -> None:
         self.closed = True

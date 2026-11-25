@@ -186,6 +186,36 @@ async def test_watch_stops_with_the_session(
     assert session.followed_up == []
 
 
+
+async def test_a_session_start_has_the_workspace_forget_old_jobs(
+    tmp_path: Path,
+) -> None:
+    """The registry is the workspace's, so the sweep is asked of it."""
+    store = JobStore(root=Path(os.environ["TAU_JOBS_DIR"]))
+    old = store.finish(
+        _make(store, tmp_path, label="old"),
+        rc=0,
+        outcome="exited",
+        ended_at=time.time(),
+    )
+    recent = store.finish(
+        _make(store, tmp_path, label="recent"),
+        rc=0,
+        outcome="exited",
+        ended_at=time.time(),
+    )
+    long_ago = time.time() - (JOBS_RETENTION_DAYS_DEFAULT + 1) * 86_400
+    os.utime(old.dir / "done.json", (long_ago, long_ago))
+
+    runtime, session, _ = await _start_watched_session(tmp_path)
+
+    try:
+        listed = {info.id for info in await session.workspace.list_jobs()}
+        assert listed == {recent.id}
+    finally:
+        await runtime.emit_session_shutdown("quit")
+
+
 def test_jobs_settings_keys_parse_default_and_drop(tmp_path: Path) -> None:
     assert JOBS_RETENTION_DAYS_DEFAULT == 30
     assert JOBS_LOG_MAX_BYTES_DEFAULT == 0

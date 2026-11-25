@@ -61,7 +61,6 @@ from .agents_menu import (
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
-from .jobs import JobStore
 from .jobs_tool import JobActions, build_jobs_tool
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
@@ -2121,11 +2120,14 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         # Called from `session_start`, so a start that arrives without a
         # shutdown (a host force-clear) rebuilds rather than doubling up.
         await stop_watcher()
-        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set. The
-        # sweep reads every job directory, so it goes off the loop; it is its
-        # own guard, leaving a directory it cannot read alone.
+        # The registry is the workspace's, so the workspace forgets what is
+        # old in it. Zero days keeps every record, and a workspace that runs
+        # no jobs has none to forget.
         if retention_days > 0:
-            await asyncio.to_thread(JobStore().sweep, retention_days=retention_days)
+            with contextlib.suppress(Exception):
+                await tau.context.workspace.sweep_jobs(
+                    older_than=retention_days * 86_400
+                )
         watcher = JobWatcher(tau.context.workspace)
         watcher.subscribe(on_job_change)
         # A workspace that runs no jobs, or cannot say what they are just

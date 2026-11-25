@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -1470,6 +1471,49 @@ async def test_a_reclaimed_job_is_not_ended_with_the_workspace(jobs: Workspace) 
 async def test_a_token_that_names_no_job_reclaims_nothing(jobs: Workspace, token: bytes) -> None:
     with pytest.raises(JobNotFoundError):
         await jobs.reclaim_job(token)
+
+
+async def test_a_sweep_forgets_the_jobs_that_ended_long_enough_ago(jobs: Workspace) -> None:
+    ended = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    token = await ended.persist()
+    done = await ended.wait(timeout=20)
+    assert done is not None
+    running = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+
+    # Too recent to go by a day's measure, and then old enough by none.
+    assert await jobs.sweep_jobs(older_than=86_400) == 0
+    assert {info.id for info in await jobs.list_jobs()} == {done.id, (await running.info()).id}
+    assert await jobs.sweep_jobs(older_than=0) == 1
+
+    # The running job is kept however old, and the other is gone for good.
+    assert [info.id for info in await jobs.list_jobs()] == [(await running.info()).id]
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(token)
+    assert await jobs.sweep_jobs(older_than=0) == 0
+
+
+async def test_a_sweep_refuses_a_negative_age(jobs: Workspace) -> None:
+    with pytest.raises(ValueError):
+        await jobs.sweep_jobs(older_than=-1)
+
+
+@pytest.mark.parametrize("age", [math.nan, math.inf, -math.inf])
+async def test_a_sweep_refuses_an_age_that_is_no_number_of_seconds(
+    jobs: Workspace, age: float
+) -> None:
+    done = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    assert await done.wait(timeout=20) is not None
+
+    with pytest.raises(ValueError):
+        await jobs.sweep_jobs(older_than=age)
+    assert len(await jobs.list_jobs()) == 1
+
+
+async def test_a_closed_workspace_sweeps_no_jobs(jobs: Workspace) -> None:
+    await jobs.aclose()
+
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.sweep_jobs(older_than=0)
 
 
 async def test_a_closed_workspace_reclaims_no_jobs(jobs: Workspace) -> None:

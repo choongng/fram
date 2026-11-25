@@ -41,6 +41,7 @@ asked for.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -486,6 +487,24 @@ class Workspace(Protocol):
         """
         ...
 
+    async def sweep_jobs(self, *, older_than: float) -> int:
+        """Forget the jobs that ended more than `older_than` seconds ago.
+
+        Returns how many were forgotten. Their records and logs are gone: they
+        are no longer listed, and their tokens reclaim nothing. A job that is
+        still running is kept however long ago it started, persisted or not.
+        A record that says neither that its job is running nor how it ended (a
+        job that is being started, or whose end is not yet written down) may
+        be kept longer than `older_than`, so that a sweep never takes a job
+        from under whoever is starting or finishing it.
+
+        An executor's registry grows until it is asked this, so whoever starts
+        jobs decides how long their records are worth keeping. Raises
+        `ValueError` for an age that is negative or not finite, and
+        `JobsUnavailableError` where `start_job` does.
+        """
+        ...
+
     async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
         """Feed `events` a `JobInfo` each time a job in the registry changes.
 
@@ -614,6 +633,16 @@ def check_fork_label(label: str) -> None:
         )
 
 
+def check_sweep_age(older_than: float) -> None:
+    """Raise `ValueError` unless `older_than` is an age `sweep_jobs` takes.
+
+    A number of seconds, not negative. NaN is refused by name: it compares
+    false with everything, so it would pass for an age and sweep every job.
+    """
+    if not math.isfinite(older_than) or older_than < 0:
+        raise ValueError(f"older_than must be a number of seconds, not negative: {older_than!r}")
+
+
 class JobsUnavailableError(RuntimeError):
     """This workspace runs no jobs."""
 
@@ -693,6 +722,7 @@ __all__ = [
     "WorkspaceInfo",
     "WsPath",
     "check_fork_label",
+    "check_sweep_age",
     "run",
     "split_glob_pattern",
 ]
