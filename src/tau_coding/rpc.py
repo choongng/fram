@@ -12,6 +12,7 @@ from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Literal, Protocol, cast
+from uuid import uuid4
 
 import anyio
 from anyio.streams.memory import MemoryObjectSendStream
@@ -193,13 +194,21 @@ class RpcClient:
         """Send one encoded event, which the core numbered `seq`."""
         self._write_line(_with_seq(line, seq) if self._numbered else line)
 
-    def send_line(self, line: str) -> None:
+    @property
+    def numbered(self) -> bool:
+        """Whether this client asked for a `seq` on its records."""
+        return self._numbered
+
+    def send_line(self, line: str, *, seq: int | None = None) -> None:
         """Send one encoded record that is not an event: a response.
 
         It takes no number of its own. It carries the number of the last event
-        sent before it, so the client knows where in the stream it stands.
+        sent before it, so the client knows where in the stream it stands, or
+        `seq` when the events that follow it start from somewhere else.
         """
-        self._write_line(_with_seq(line, self._core.seq) if self._numbered else line)
+        if self._numbered:
+            line = _with_seq(line, self._core.seq if seq is None else seq)
+        self._write_line(line)
 
     def respond(
         self,
@@ -208,6 +217,7 @@ class RpcClient:
         data: object | None = None,
         *,
         include_data: bool = False,
+        seq: int | None = None,
     ) -> None:
         """Answer a command that succeeded."""
         response: dict[str, object] = {
@@ -219,7 +229,7 @@ class RpcClient:
             response["id"] = request_id
         if data is not None or include_data:
             response["data"] = data
-        self.send_line(_encode(response))
+        self.send_line(_encode(response), seq=seq)
 
     def fail(self, request_id: object, command: str, error: str) -> None:
         """Answer a command that failed, or a line that was not a command."""
@@ -249,14 +259,21 @@ class RpcCore:
     The last `ring_size` events are kept, encoded, so that a client that was
     away can be sent what it missed (`events_after`).
 
-    `attach` gives a client the whole state at one `seq`: what it then makes
-    of the events numbered above it is what a client that never left has.
+    `attach` puts a client where the stream stands. With the `seq` it last
+    saw, and while the ring still holds what followed, it is sent those events
+    again. Otherwise it is sent a snapshot: the whole state at one `seq`.
+    Either way, what it makes of the events from there on is what a client that
+    never left has. A `transcript_reset` event tells it when that stops being
+    true, because the messages were replaced and not added to.
     """
 
     def __init__(self, session: RpcSession, *, ring_size: int = DEFAULT_EVENT_RING_SIZE) -> None:
         self._session = session
         self._clients: list[RpcClient] = []
         self._seq = 0
+        # Names this core's numbering: a `seq` from another server's life must
+        # not be taken for one of this one's.
+        self._stream_id = uuid4().hex[:16]
         self._ring: deque[tuple[int, str]] = deque(maxlen=ring_size)
         self._ring_chars = 0
         self._tasks: anyio.abc.TaskGroup | None = None
@@ -356,14 +373,26 @@ class RpcCore:
         del client
         self._ui.resolve(response)
 
-    def publish(self, value: object) -> None:
-        """Number one event and send it to every connected client."""
+    def publish(self, value: object, *, numbered_only: bool = False) -> None:
+        """Number one event and send it to every connected client.
+
+        `numbered_only` is for the events Pi's protocol does not have. A
+        client that did not ask for numbers is a Pi client, and is not sent
+        them.
+        """
         self._observe(value)
         line = _encode(value)
         self._seq += 1
         self._remember(line)
         for client in tuple(self._clients):
-            client.send_event(line, self._seq)
+            if client.numbered or not numbered_only:
+                client.send_event(line, self._seq)
+        if isinstance(value, CompactionEndEvent) and not value.aborted:
+            self._transcript_reset("compaction")
+
+    def _transcript_reset(self, reason: str) -> None:
+        """Tell clients that the messages were replaced: they must attach anew."""
+        self.publish({"type": "transcript_reset", "reason": reason}, numbered_only=True)
 
     def _observe(self, event: object) -> None:
         """Keep the transcript and the partial message in step with one event."""
@@ -406,6 +435,7 @@ class RpcCore:
         return {
             "mode": "snapshot",
             "seq": self._seq,
+            "stream": self._stream_id,
             "state": self._state(),
             "messages": list(messages),
             "partialMessage": self._partial,
@@ -467,7 +497,28 @@ class RpcCore:
                 client.respond(request_id, command_type, self._state())
                 return
             if command_type == "attach":
-                client.respond(request_id, command_type, self._snapshot())
+                since = command.get("seq")
+                missed = None
+                if (
+                    client.numbered
+                    and isinstance(since, int)
+                    and not isinstance(since, bool)
+                    and command.get("stream", self._stream_id) == self._stream_id
+                ):
+                    missed = self.events_after(since)
+                if since is None or missed is None:
+                    client.respond(request_id, command_type, self._snapshot())
+                    return
+                # The response stands where the client left off, and the
+                # events it missed follow it, so the client reads on in order.
+                client.respond(
+                    request_id,
+                    command_type,
+                    {"mode": "replay", "seq": since, "stream": self._stream_id},
+                    seq=cast(int, since),
+                )
+                for seq, line in missed:
+                    client.send_event(line, seq)
                 return
             if command_type == "get_messages":
                 client.respond(request_id, command_type, {"messages": list(self._session.messages)})
@@ -543,6 +594,7 @@ class RpcCore:
             if command_type == "compact":
                 instructions = _optional_string(command, "customInstructions")
                 result = await self._session.compact_detailed(instructions)
+                self._transcript_reset("compaction")
                 client.respond(
                     request_id,
                     command_type,
@@ -607,6 +659,7 @@ class RpcCore:
                 raise ValueError("abort_bash is not supported by Tau yet")
             if command_type == "new_session":
                 await self._session.new_session()
+                self._transcript_reset("new_session")
                 client.respond(request_id, command_type, {"cancelled": False})
                 return
             if command_type == "switch_session":
@@ -615,6 +668,7 @@ class RpcCore:
                     raise ValueError("switch_session requires sessionPath")
                 session_id = _resolve_session_id(self._session, session_ref)
                 await self._session.resume(session_id)
+                self._transcript_reset("switch_session")
                 client.respond(request_id, command_type, {"cancelled": False})
                 return
             if command_type == "get_session_stats":
@@ -711,6 +765,7 @@ class RpcCore:
                     "",
                 )
                 await self._session.branch_to_entry(entry_id)
+                self._transcript_reset("fork")
                 client.respond(
                     request_id,
                     command_type,

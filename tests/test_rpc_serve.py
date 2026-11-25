@@ -13,7 +13,8 @@ import anyio
 import pytest
 
 from pi_event_helpers import assistant_done, assistant_start, text_delta
-from serve_helpers import SocketClient, serving, short_directory
+from rpc_helpers import ClientModel, GatedProvider
+from serve_helpers import SocketClient, attach, follow, serving, short_directory
 from tau_agent import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
@@ -27,6 +28,7 @@ from tau_coding.rpc_serve import (
     prepare_private_dir,
     write_token_file,
 )
+from test_rpc_attach import load_session, tool_turn_streams
 
 
 @pytest.fixture
@@ -579,3 +581,52 @@ def test_serving_opens_no_network_listener() -> None:
         "start_server",
         "create_server",
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resume", [True, False], ids=["with-seq", "without-seq"])
+@pytest.mark.parametrize("held_at", range(9))
+async def test_a_client_that_drops_in_a_turn_and_attaches_again_converges(
+    tmp_path: Path, short_tmp: Path, held_at: int, resume: bool
+) -> None:
+    """The exit test of step A3, at every point of a turn with a tool call.
+
+    The client leaves as soon as its prompt is accepted. The turn runs on to
+    the point where the provider is held, and there the client comes back:
+    with the `seq` it last saw, to be replayed what it missed, or without one,
+    for a snapshot. Its transcript at the end is the session's.
+    """
+    provider = GatedProvider(tool_turn_streams())
+    assert provider.event_count == 9
+    provider.hold_before(held_at)
+    session = await load_session(tmp_path, provider)
+    model = ClientModel()
+
+    async with serving(session, ServeOptions(socket_path=short_tmp / "s.sock")) as info:
+        client = await SocketClient.connect(info.socket_path)
+        assert await attach(client, model, resume=resume) == "snapshot"
+        await client.send({"type": "prompt", "message": "hi", "id": "p"})
+        await follow(client, model, lambda record: record.get("id") == "p")
+        await client.aclose()
+
+        with anyio.fail_after(5):
+            await provider.held.wait()
+        assert session.messages  # the turn went on with nobody attached
+
+        client = await SocketClient.connect(info.socket_path)
+        assert await attach(client, model, resume=resume) == ("replay" if resume else "snapshot")
+        provider.release()
+        await follow(client, model, lambda record: record["type"] == "agent_settled")
+        await client.send({"type": "get_messages", "id": "m"})
+        final = await follow(client, model, lambda record: record.get("id") == "m")
+        await client.aclose()
+
+    assert model.messages == final["data"]["messages"]  # type: ignore[index]
+    assert [message["role"] for message in model.messages] == [  # type: ignore[index]
+        "user",
+        "assistant",
+        "toolResult",
+        "assistant",
+    ]
+    assert len(session.messages) == 4
+    assert model.resets == 0

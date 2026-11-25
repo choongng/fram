@@ -11,6 +11,7 @@ import anyio
 from anyio.abc import SocketStream
 from anyio.streams.buffered import BufferedByteReceiveStream
 
+from rpc_helpers import ClientModel
 from tau_coding.rpc import RpcSession
 from tau_coding.rpc_serve import ServeInfo, ServeOptions, serve_session
 
@@ -113,3 +114,24 @@ class SocketClient:
     @property
     def events(self) -> list[Record]:
         return [record for record in self.records if record["type"] != "response"]
+
+
+async def attach(client: SocketClient, model: ClientModel, *, resume: bool) -> str:
+    """Attach on a fresh connection and return the mode the server chose."""
+    await client.send({**model.attach_command(resume=resume), "id": "attach"})
+    response = await client.read_until(
+        lambda record: record["type"] == "response" and record.get("id") == "attach"
+    )
+    return model.attached(response)
+
+
+async def follow(
+    client: SocketClient, model: ClientModel, done: Callable[[Record], bool]
+) -> Record:
+    """Read on, applying each record to the model, to the first that satisfies `done`."""
+    while True:
+        record = await client.read()
+        assert record is not None, "the server closed the connection"
+        model.apply(record)
+        if done(record):
+            return record

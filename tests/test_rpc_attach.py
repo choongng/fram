@@ -11,7 +11,8 @@ from tau_agent import AssistantMessage
 from tau_agent.messages import ToolCall
 from tau_agent.provider_events import TextDeltaEvent, ToolCallEndEvent
 from tau_agent.session import JsonlSessionStorage
-from tau_coding import CodingSession, CodingSessionConfig
+from tau_coding import CodingSession, CodingSessionConfig, SessionManager
+from tau_coding.paths import TauPaths
 from tau_coding.rpc import RpcConnection, RpcCore
 
 
@@ -143,3 +144,99 @@ async def test_attach_works_for_a_client_without_numbers(tmp_path: Path) -> None
 
     assert "seq" not in attached
     assert attached["data"]["seq"] == 0  # type: ignore[index]
+
+
+@pytest.mark.anyio
+async def test_attach_with_a_seq_replays_what_followed_it(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        first = _join(core, tasks)
+        start = await first.request({"type": "attach"})
+        await first.request({"type": "prompt", "message": "hi"})
+        await first.wait_for(lambda record: record["type"] == "agent_settled")
+
+        late = _join(core, tasks)
+        stream = start["data"]["stream"]  # type: ignore[index]
+        replay = await late.request({"type": "attach", "seq": 3, "stream": stream})
+        late_events = list(late.events)
+        elsewhere = await late.request({"type": "attach", "seq": 3, "stream": "another"})
+        ahead = await late.request({"type": "attach", "seq": core.seq + 1, "stream": stream})
+        first.close()
+        late.close()
+
+    assert replay["data"] == {"mode": "replay", "seq": 3, "stream": stream}
+    assert replay["seq"] == 3
+    # The response comes first, and then exactly what the other client was sent.
+    assert late.records[0] is replay
+    assert late_events == first.events[3:]
+    assert [event["seq"] for event in late_events] == list(range(4, core.seq + 1))
+    # A seq from some other server's life, or one not reached yet, cannot be
+    # resumed from.
+    assert elsewhere["data"]["mode"] == "snapshot"  # type: ignore[index]
+    assert ahead["data"]["mode"] == "snapshot"  # type: ignore[index]
+
+
+@pytest.mark.anyio
+async def test_attach_falls_back_to_a_snapshot_when_the_ring_no_longer_reaches(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    core = RpcCore(session, ring_size=4)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        first = _join(core, tasks)
+        await first.request({"type": "prompt", "message": "hi"})
+        await first.wait_for(lambda record: record["type"] == "agent_settled")
+
+        late = _join(core, tasks)
+        inside = await late.request({"type": "attach", "seq": core.seq - 4})
+        outside = await late.request({"type": "attach", "seq": core.seq - 5})
+        first.close()
+        late.close()
+
+    assert inside["data"]["mode"] == "replay"  # type: ignore[index]
+    assert len(late.events) == 4
+    assert outside["data"]["mode"] == "snapshot"  # type: ignore[index]
+    assert len(outside["data"]["messages"]) == 4  # type: ignore[index]
+
+
+@pytest.mark.anyio
+async def test_replacing_the_messages_is_announced_to_numbered_clients_only(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=GatedProvider(tool_turn_streams()),  # type: ignore[arg-type]
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            cwd=tmp_path,
+            session_id=record.id,
+            session_manager=manager,
+        )
+    )
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        pi_client = _join(core, tasks, numbered=False)
+        numbered = _join(core, tasks)
+        await numbered.request({"type": "prompt", "message": "hi"})
+        await numbered.wait_for(lambda record: record["type"] == "agent_settled")
+        before = len(pi_client.records)
+        created = await numbered.request({"type": "new_session"})
+        assert created["success"] is True, created
+        after = await numbered.request({"type": "attach"})
+        pi_client.close()
+        numbered.close()
+
+    assert numbered.events[-1] == {
+        "type": "transcript_reset",
+        "reason": "new_session",
+        "seq": core.seq,
+    }
+    assert pi_client.records[before:] == []
+    assert after["data"]["messages"] == []  # type: ignore[index]

@@ -111,3 +111,48 @@ class GatedProvider:
                 await self._released.wait()
             self._yielded += 1
             yield event
+
+
+class ClientModel:
+    """What a client keeps from one connection to the next.
+
+    Its rules are the ones the protocol asks of a client. On a new connection
+    it sends `attach` and ignores every record before the response. A snapshot
+    replaces what it holds. From there on events arrive in order and without
+    gaps, and the message of each `message_end` is added to the transcript.
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[object] = []
+        self.seq: int | None = None
+        self.stream: object = None
+        self.resets = 0
+
+    def attach_command(self, *, resume: bool) -> Record:
+        if resume and self.seq is not None:
+            return {"type": "attach", "seq": self.seq, "stream": self.stream}
+        return {"type": "attach"}
+
+    def attached(self, response: Record) -> str:
+        data = response["data"]
+        assert isinstance(data, dict)
+        if data["mode"] == "snapshot":
+            self.messages = list(data["messages"])
+        else:
+            assert data["seq"] == self.seq
+        self.seq = data["seq"]
+        self.stream = data["stream"]
+        assert response.get("seq", self.seq) == self.seq
+        return str(data["mode"])
+
+    def apply(self, record: Record) -> None:
+        if record["type"] == "response":
+            assert record["seq"] == self.seq
+            return
+        assert self.seq is not None
+        assert record["seq"] == self.seq + 1, "events must arrive in order, without gaps"
+        self.seq += 1
+        if record["type"] == "message_end":
+            self.messages.append(record["message"])
+        elif record["type"] == "transcript_reset":
+            self.resets += 1
