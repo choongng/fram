@@ -5,6 +5,7 @@ nothing else of Tau's. Its one dependency outside the standard library is
 `cbor2`. See section 7 of dev-notes/design/disaggregation.md.
 """
 
+from tau_wire.bootstrap import Acceptor, Hello, Welcome, connect, source_version
 from tau_wire.connection import Connection, InboundCall, PendingCall, Target, current_call
 from tau_wire.errors import (
     CANCELLED,
@@ -46,6 +47,11 @@ from tau_wire.schema import Capability, EncodeError, ValidationError, from_wire,
 from tau_wire.streams import RemoteSink, Sink, declare_sink_type
 
 __all__ = [
+    "Acceptor",
+    "Hello",
+    "Welcome",
+    "connect",
+    "source_version",
     "BOOTSTRAP_ID",
     "CANCELLED",
     "DEFAULT_LIMITS",

@@ -287,6 +287,14 @@ class Connection:
         self._ended: BaseException | None = None
         self._closing = False
         self._done = asyncio.Event()
+        self._end_callbacks: list[Callable[[Connection], None]] = []
+        self._awaiting_hello = False
+        self._hello_timer: asyncio.TimerHandle | None = None
+        self._hello_seconds = 0.0
+        self._close_after_reply = False
+        self._closer: asyncio.Task[None] | None = None
+        self.grace_seconds = 0
+        self.resume_token = b""
 
     # -- life -----------------------------------------------------------------
 
@@ -295,12 +303,40 @@ class Connection:
         if self._reader is not None:
             raise RuntimeError("the connection was already started")
         self._loop = asyncio.get_running_loop()
+        if self._awaiting_hello:
+            self._hello_timer = self._loop.call_later(
+                self._hello_seconds, self.fail, ProtocolError("no hello in time")
+            )
         self._reader = asyncio.create_task(self._read_frames(), name="tau-wire-read")
         self._writer = asyncio.create_task(self._write_frames(), name="tau-wire-write")
 
     @property
     def max_frame(self) -> int:
         return self._max_frame
+
+    def set_max_frame(self, max_frame: int) -> None:
+        """Lower the frame bound to what the handshake settled."""
+        self._max_frame = max_frame
+        self._io.decoder.max_frame = max_frame
+
+    def on_end(self, callback: Callable[[Connection], None]) -> None:
+        """Have `callback` run when the connection ends, before it is cleaned up."""
+        self._end_callbacks.append(callback)
+
+    def expect_hello(self, seconds: float) -> None:
+        """Before `start`: take nothing but the `hello` call first, and that soon."""
+        self._awaiting_hello = True
+        self._hello_seconds = seconds
+
+    def greeted(self) -> None:
+        """The handshake is done."""
+        if self._hello_timer is not None:
+            self._hello_timer.cancel()
+            self._hello_timer = None
+
+    def close_after_reply(self) -> None:
+        """Called by a handler: close the connection once its reply has gone."""
+        self._close_after_reply = True
 
     @property
     def closed(self) -> bool:
@@ -316,7 +352,8 @@ class Connection:
 
         Returns when every handler has stopped and every target is closed.
         """
-        if self._ended is None and self._writer is not None and not self._closing:
+        flushable = self._writer is not None and self._opened.is_set()
+        if self._ended is None and flushable and not self._closing:
             self._closing = True
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._flushed(), CLOSE_FLUSH_SECONDS)
@@ -337,6 +374,10 @@ class Connection:
         if self._ended is not None:
             return
         self._ended = reason
+        self.greeted()
+        for callback in self._end_callbacks:
+            callback(self)
+        self._end_callbacks.clear()
         for future in self._calls.values():
             if not future.done():
                 future.set_exception(Disconnected(str(reason) or type(reason).__name__))
@@ -424,6 +465,10 @@ class Connection:
 
     def _on_frame(self, frame: Frame) -> None:
         kind = frame.kind
+        if self._awaiting_hello:
+            if kind is not Kind.CALL or frame.capability_id != BOOTSTRAP_ID:
+                raise ProtocolError("the first frame must be the hello call")
+            self._awaiting_hello = False
         if kind is Kind.CALL:
             self._on_call(frame)
         elif kind is Kind.RETURN:
@@ -650,6 +695,8 @@ class Connection:
         if not call.replied:
             call.replied = True
             self._send(Frame(Kind.ERROR, call.capability_id, call.correlation_id, _CANCELLED))
+        if self._close_after_reply and self._closer is None and self._ended is None:
+            self._closer = asyncio.create_task(self.aclose(), name="tau-wire-close")
 
     def _send_error(self, frame: Frame, error: RemoteError) -> None:
         body: dict[str, object] = {"code": error.code, "message": error.message}
