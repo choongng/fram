@@ -1484,6 +1484,44 @@ places, diverge. What divergence implies:
 - Whether the directory should then move out of `vendor/` (it is no longer
   vendored in any useful sense) is a follow-up, not part of P0b.
 
+**Verdict (P0b): diverge.** The seam did not hold. The review of P0b's first
+part counted at least five places where the converted extension needs behaviour
+that older Tau lacks, against the two the seam allowed for:
+
+1. the workspace's jobs (`start_job`, `list_jobs`, `watch_jobs`, and in part 2
+   `persist`, `reclaim_job` and `sweep_jobs`), which the jobs tool, `/jobs` and
+   the finish notices are now written against;
+2. the workspace's file calls, which the project's agent types, settings and
+   memory are read through (rows 10 to 12);
+3. command handlers that answer with a coroutine, which `/jobs` and `/agents`
+   need because their answer is the workspace's to read;
+4. the extension's own session entries read back (`tau.context.entries`), which
+   is how a job started in an earlier session is found;
+5. a prompt section set after load (`tau.set_prompt_section`), which carries the
+   project's agent types now that they cannot be read while the extension loads.
+
+The second part of the seam, a local shim over `Path` and `subprocess` standing
+in for `ctx.workspace`, was never written: a shim for jobs would have been a
+second implementation of `tau_exec.jobs`, kept in step by hand. So the
+consequences above apply as of P0b part 2:
+
+- The fork point is upstream commit `e327c586`, recorded in the [packaging
+  note](../fram-packaging.md) with the hand-patch procedure.
+- Removed from the extension: `setup()` and the `own_renderers` switch that
+  served it, the `report_tool_options` probe of `AgentTool`, the
+  `refresh_system_prompt` checks, the fallback for a Tau without project trust,
+  the `getattr` readings of `tau.events` and of the context's `thinking_level`,
+  and with them the tests that simulated an older Tau or skipped on one. One
+  test went with them that had only ever been skipped here, for a "thinking-off
+  twin" this Tau does not have.
+- Left in place: `getattr` used as duck typing on events, messages and UI
+  bridges, which is not a version check; `sub_agent_role(agent_listed=...)`,
+  which an append-mode prompt still needs; and the Pi-parity wording in comments
+  that explains where a behaviour came from.
+- The vendored README says the copy runs only with the Tau it ships in.
+- The lint and wrap exemptions for `vendor/` and the directory's name are left
+  as they are, as follow-ups outside P0b.
+
 ## 10. Inventory
 
 Every place found, by `grep` and by reading, that touches the workspace or

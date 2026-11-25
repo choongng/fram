@@ -112,23 +112,30 @@ The seam itself is a change to upstream files (unlike the rest of this note);
 
 ## Bundled tau-subagents
 
-Fram ships [tau-subagents](https://github.com/rian-dolphin/tau-subagents) (MIT,
-by Rian Dolphin) and loads it by default.
+Fram ships a fork of
+[tau-subagents](https://github.com/rian-dolphin/tau-subagents) (MIT, by Rian
+Dolphin) and loads it by default.
 
-**Where the code comes from.** `vendor/tau-subagents/` is a squashed
-`git subtree` of a fork of tau-subagents that carries changes not yet upstream.
-A subtree, not a submodule, because the fork is not public; the files are
-ordinary tracked files, so every clone and CI run has them. The squash commit's
-`git-subtree-split` trailer records the fork commit. To take new work from the
-fork:
+**Where the code comes from.** `vendor/tau-subagents/` began as a squashed
+`git subtree` of a private fork. It has since diverged for good (decision D12,
+section 9.4 of [the disaggregation design](design/disaggregation.md)): the copy
+here is written against this repository's Tau and no longer runs on any other.
 
-```bash
-git subtree pull --prefix vendor/tau-subagents <fork URL> <branch> --squash
-```
+**The fork point.** The last upstream commit pulled is
+`e327c5861d11876180feb56b689c1692a4380aaa` ("Merge whole-results: return
+sub-agent reports whole and condense long ones"), taken in the squash commit
+`e43f2b71` and merged by `2689a389` on 2026-11-17. Everything under
+`vendor/tau-subagents/` after that merge is this repository's own work. The Tau
+it was forked against is this repository's, at tau-ai 0.4.10.
 
-Make fixes in the tau-subagents repository and pull them, rather than editing
-`vendor/` here. Ruff and the Markdown wrap check skip `vendor/`, since the code
-keeps its own style.
+**Taking upstream work.** `git subtree pull` is no longer the update path, and
+`git subtree push` no longer means anything. An upstream fix arrives by hand:
+`git format-patch <range>` in the upstream repository, then
+`git am --directory=vendor/tau-subagents <patches>` here, or a re-implementation
+where the patch no longer applies. A fix made here that upstream should have is
+sent as an ordinary patch against upstream's tree. Ruff and the Markdown wrap
+check still skip `vendor/`; whether they should, and whether the directory
+should keep that name, are open follow-ups.
 
 **How it ships.** `pyproject.toml` force-includes
 `vendor/tau-subagents/src/tau_subagents` as the `tau_subagents` package, its
@@ -149,21 +156,23 @@ So it follows the user-extension rules: `--no-extensions` turns it off, a child
 session started with `isolated: true` does not get it, and the TUI sidebar lists
 it with the session's other extensions. The name is the one Tau gives a
 tau-subagents checkout, so `fram -e /path/to/tau-subagents` (or a checkout in
-`~/.fram/extensions/`) loads in its place.
+`~/.fram/extensions/`) loads in its place. That checkout has to be this
+repository's copy: upstream tau-subagents registers through `setup()`, which
+this Tau does not call.
 
 **Turning it off.** `fram` maps `FRAM_NO_SUBAGENTS=1` onto Tau's
 `TAU_DISABLE_PACKAGE_EXTENSIONS`, adding `tau_subagents` to any names already
 there.
 
-**Versioning.** Syncing tau-subagents does not need its own Fram release; it
-goes out with the next one.
+**Versioning.** A change to the bundled copy does not need its own Fram release;
+it goes out with the next one.
 
 **Its tests.** `fram-ci.yml` runs `vendor/tau-subagents/tests` against Fram's
 Tau through `scripts/test_vendored_subagents.py`, so a change to Fram's Tau that
-breaks the extension fails CI. The suite also passes on tau-ai 0.3.5, which
-tau-subagents locks, and on upstream 0.4. Where the versions differ, its tests
-accept each one; the one behavior 0.4 dropped, `skills: true` pinning discovery
-under worktree isolation, is a strict expected failure there.
+breaks the extension fails CI. The suite is this repository's responsibility in
+full and is written for this Tau alone: the tests that accepted the behaviour of
+several Tau releases, and the skips for releases that lacked a feature, went
+with the divergence.
 
 ## Publishing to PyPI
 

@@ -35,13 +35,6 @@ def _role(*, can_spawn: bool = True, agent_listed: bool = False) -> str:
     )
 
 
-def _tau_rebuilds_prompts() -> bool:
-    """Whether this Tau can rebuild a prompt after tools are taken away."""
-    from tau_coding import CodingSession
-
-    return hasattr(CodingSession, "refresh_system_prompt")
-
-
 async def _spawn_system_prompt(
     tmp_path: Path, arguments: dict[str, object]
 ) -> str:
@@ -122,15 +115,11 @@ async def test_a_child_that_cannot_spawn_is_not_told_when_to(
 ) -> None:
     # `explore` is limited to read and bash; an isolated child has no
     # extension tools at all.
-    # Only the first can have a prompt that names a tool it has lost, and
-    # only on a Tau that cannot rebuild the prompt.
-    explore_listed = not _tau_rebuilds_prompts()
-    for arguments, agent_listed in (
-        ({"subagent_type": "explore"}, explore_listed),
-        ({"isolated": True}, False),
-    ):
+    # Neither has a prompt that names a tool it has lost: the prompt is
+    # rebuilt once the tools are taken away.
+    for arguments in ({"subagent_type": "explore"}, {"isolated": True}):
         system = await _spawn_system_prompt(tmp_path, arguments)
-        assert _role(can_spawn=False, agent_listed=agent_listed) in system
+        assert _role(can_spawn=False) in system
         assert SPAWN_RULE not in system
 
 
@@ -149,14 +138,9 @@ async def test_a_child_at_the_limit_is_not_left_with_a_prompt_that_lists_agent(
     last = str(delegating[2].calls[0]["system"])
     assert _role() in first and SNIPPET in first
     assert SPAWN_RULE not in last
-    if _tau_rebuilds_prompts():
-        # The prompt was rebuilt without the tools the child lost.
-        assert SNIPPET not in last
-        assert _role(can_spawn=False) in last
-    else:
-        # The prompt still lists the tool, and the role says it is not there.
-        assert SNIPPET in last
-        assert _role(can_spawn=False, agent_listed=True) in last
+    # The prompt was rebuilt without the tools the child lost.
+    assert SNIPPET not in last
+    assert _role(can_spawn=False) in last
 
 
 async def test_nested_append_children_have_one_role_each(

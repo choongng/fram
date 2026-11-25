@@ -23,7 +23,8 @@ classifiers = [
 keywords = ["tau", "subagents", "extension", "agents", "tui"]
 # textual is a direct dependency: the extension's agents strip and
 # conversation viewer are real Textual widgets mounted through tau's component
-# seam. The floor matches tau-ai 0.3.0's own textual requirement.
+# seam. The tau-ai floor is a formality: this copy runs only with the Tau
+# it ships in, which is installed from the same repository.
 dependencies = [
  "tau-ai>=0.3.0",
  "textual>=8.2.8",

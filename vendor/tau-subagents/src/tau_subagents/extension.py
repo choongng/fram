@@ -181,16 +181,9 @@ CONDENSE_REQUEST_MESSAGE = (
 )
 
 
-def report_tool_options(tool_class: type = AgentTool) -> dict[str, str]:
-    """`AgentTool` arguments for a tool whose result is a child's report.
-
-    They ask Tau to show the result whole rather than cut it to a window.
-    Empty on a Tau whose `AgentTool` has no `output_window`; that Tau cuts
-    the result as it always did.
-    """
-    if "output_window" in getattr(tool_class, "__dataclass_fields__", {}):
-        return {"output_window": "whole"}
-    return {}
+#: A tool whose result is a child's report asks Tau to show the result whole
+#: rather than cut it to a window.
+REPORT_OUTPUT_WINDOW = "whole"
 
 
 # Event types that change what a viewer would show (session.messages / status).
@@ -452,7 +445,7 @@ class AgentRun:
 class SubagentManager:
     """Spawns and tracks subagent runs for one Tau session."""
 
-    def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI, or upstream's ExtensionAPI
+    def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI
         self._api = api
         # Read here, not at spawn time: a manager is built in `setup()`,
         # which runs inside the scope its session's parent set, whereas a
@@ -489,14 +482,11 @@ class SubagentManager:
     def _inherited_trust_config(self) -> dict[str, object]:
         """Hand the parent's project-trust decision to a child session.
 
-        Tau 0.4+ gates project resources (`.tau/skills`, project extensions)
-        on trust, and a headless child would otherwise resolve as untrusted
-        and lose them. Earlier Tau has no trust gate and no such field.
+        Tau gates project resources (`.tau/skills`, project extensions) on
+        trust, and a headless child would otherwise resolve as untrusted and
+        lose them.
         """
-        try:
-            trusted = self._api.context.project_trusted
-        except AttributeError:
-            return {}
+        trusted = self._api.context.project_trusted
         return {"trust_override": "approve" if trusted else "decline"}
 
     def _notify_run(self, run: AgentRun) -> None:
@@ -1043,9 +1033,7 @@ class SubagentManager:
             # Forks run the parent's live thinking level (captured at
             # tool-call time). Any other level would put a different thinking
             # config in the fork's request and cost (part of) the shared
-            # prompt cache. When Tau does not expose the level (pre-0.4.0)
-            # the capture is None and the provider's persisted per-model
-            # level applies instead.
+            # prompt cache.
             thinking_level=(
                 capture.thinking_level
                 if definition.fork
@@ -1127,12 +1115,12 @@ class SubagentManager:
                 and self.nesting.depth + 1 < self.max_depth
             )
             # A child that loads this extension has `agent` in its prompt's
-            # tool list. Where the tool is then taken away, later Tau
-            # rebuilds the prompt (below), except an append-mode one, which
-            # is the parent's.
-            prompt_rebuilt = hasattr(
-                CodingSession, "refresh_system_prompt"
-            ) and not (definition.prompt_mode == "append" and parent_prompt)
+            # tool list. Where the tool is then taken away, the prompt is
+            # rebuilt (below), except an append-mode one, which is the
+            # parent's.
+            prompt_rebuilt = not (
+                definition.prompt_mode == "append" and parent_prompt
+            )
             role = sub_agent_role(
                 can_spawn=can_spawn,
                 agent_listed=not run.requested_isolated and not prompt_rebuilt,
@@ -1182,12 +1170,13 @@ class SubagentManager:
                 **extra_config,
             )
         )
-        # The child needs its provider config to build the thinking-off twin
-        # tau sends an output-limit nudge with; without it every nudge went
-        # out with thinking on. Set after load, not passed as
-        # CodingSessionConfig.runtime_provider_config: tau rebuilds a provider
-        # it does not own from that config at load, at the session's thinking
-        # level, which would replace the one created above at the agent's.
+        # Tau sends an output-limit nudge through a twin of the provider with
+        # thinking off, and builds the twin from this config; a child without
+        # it sends every nudge with thinking on. It is set here, after the
+        # load, and not passed as CodingSessionConfig.runtime_provider_config:
+        # given the config at load, Tau makes the session's provider from it
+        # at the session's thinking level, in place of the one made above at
+        # the agent's.
         session._runtime_provider_config = selection.provider  # noqa: SLF001
         run.session = session
         for message in run.pending_steers:
@@ -1214,10 +1203,9 @@ class SubagentManager:
                 if tool.name not in SPAWN_TOOLS
             ]
         # Tau listed the tools in the system prompt during the load, before
-        # any were removed above. Later Tau can rebuild the prompt.
-        refresh = getattr(session, "refresh_system_prompt", None)
-        if refresh is not None and not definition.fork:
-            refresh()
+        # any were removed above, so it is rebuilt.
+        if not definition.fork:
+            session.refresh_system_prompt()
         final_text: list[str] = []
         async for event in session.prompt(run.prompt):
             self._observe(run, event, final_text)
@@ -2095,7 +2083,7 @@ def _register_message_renderers(tau) -> None:  # noqa: ANN001
 
 def setup_loop(tau) -> None:  # noqa: ANN001 - a LoopAPI
     """Register subagent tools, the /agents command, and shutdown cleanup."""
-    _register_loop(tau, ui=_UiLink(tau.events), own_renderers=False)
+    _register_loop(tau, ui=_UiLink(tau.events))
 
 
 def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
@@ -2117,30 +2105,12 @@ def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
     tau.events.on(UI_DETACH_CHANNEL, detach)
 
 
-def setup(tau) -> None:  # noqa: ANN001 - upstream's ExtensionAPI
-    """Register everything at once, on a Tau that has one entry point.
-
-    This is the compatibility seam with upstream Tau, which calls `setup()`
-    and nothing else. A Tau that knows the three entry points calls
-    `setup_loop` and `setup_frontend` above and never this.
-    """
-    _register_message_renderers(tau)
-    _register_loop(tau, ui=_UiHost(lambda: tau.context.ui), own_renderers=True)
-
-
-def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
+def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
     """Register what runs beside the model's loop.
 
-    `ui` is the frontend half or a link to it. `own_renderers` is for a Tau
-    whose tools carry the functions that draw their rows.
+    `ui` is the link to the frontend half, which draws the tools' rows.
     """
     manager = SubagentManager(tau)
-
-    def drawn(name: str) -> dict[str, object]:
-        if not own_renderers:
-            return {}
-        render_call, render_result = TOOL_RENDERERS[name]
-        return {"render_call": render_call, "render_result": render_result}
 
     scheduler = SubagentScheduler(manager)
     # The one watcher of the workspace's jobs, built at `session_start` rather
@@ -2866,8 +2836,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             prompt_snippet=(
                 AGENT_SNIPPET_DELEGATE if manager.nesting.delegate else AGENT_SNIPPET
             ),
-            **drawn("agent"),
-            **report_tool_options(),  # type: ignore[arg-type]
+            output_window=REPORT_OUTPUT_WINDOW,
         )
     )
     tau.register_tool(
@@ -2901,8 +2870,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id"],
             },
             execute_fn=run_get_result_tool,
-            **drawn("get_subagent_result"),
-            **report_tool_options(),  # type: ignore[arg-type]
+            output_window=REPORT_OUTPUT_WINDOW,
         )
     )
     tau.register_tool(
@@ -2930,7 +2898,6 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id", "message"],
             },
             execute_fn=run_steer_tool,
-            **drawn("steer_subagent"),
         )
     )
     tau.register_tool(
@@ -2956,7 +2923,6 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id"],
             },
             execute_fn=run_stop_tool,
-            **drawn("stop_subagent"),
         )
     )
     tau.register_tool(build_jobs_tool(run_jobs_tool))

@@ -3,12 +3,12 @@
 Claude Code-style autonomous subagents for [Tau](https://github.com/huggingface/tau),
 ported from [pi-subagents](https://github.com/tintinweb/pi-subagents).
 
-> **Requires upstream tau-ai ≥ 0.3.0.** Upstream tau adopted pi's event and
-> extension protocol wholesale (tau #375), so everything this extension needs
-> — the extension API, the component seam, dialogs, message renderers, the
-> `skills_enabled` config, provider usage fields — is present in every
-> supported Tau. Older 0.2.x releases (and the pre-0.2.0 fork branches) are no
-> longer supported.
+> **This copy runs only with the Tau it ships in.** It is a fork of
+> tau-subagents that left its upstream at commit `e327c586`, and it is written
+> against this repository's Tau: the workspace and its jobs, the loop and
+> frontend entry points, project trust. It keeps no guards for other Tau
+> releases and does not load on upstream Tau. Upstream's releases are at
+> <https://github.com/rian-dolphin/tau-subagents>.
 
 Gives the model an `agent` tool that delegates a task to a **subagent** — a
 second, scoped Tau coding session running in-process with its own system
@@ -28,23 +28,19 @@ Also registers:
 
 ## Install
 
-The implementation lives in `src/tau_subagents/`; `pyproject.toml` declares
-the entry point via Tau's extension manifest (`[tool.tau]
-extensions = ["src/tau_subagents/extension.py"]`), so the repo itself is
-loadable as a Tau extension. Either try it per-run:
+Nothing to install: Fram bundles this copy and loads it by default
+(`FRAM_NO_SUBAGENTS=1` leaves it out). The implementation lives in
+`src/tau_subagents/`; `pyproject.toml` declares the entry point via Tau's
+extension manifest (`[tool.tau]
+extensions = ["src/tau_subagents/extension.py"]`), so this directory is also
+loadable from a checkout of the repository it ships in:
 
 ```bash
-tau -e /path/to/tau-subagents
+tau -e /path/to/checkout/vendor/tau-subagents
 ```
 
-or install it permanently by symlinking the clone into Tau's user extensions:
-
-```bash
-git clone git@github.com:rian-dolphin/tau-subagents.git ~/code/tau-subagents
-ln -s ~/code/tau-subagents ~/.tau/extensions/tau-subagents
-```
-
-Update with `git pull`, then restart `tau` (or `/reload`).
+A checkout of upstream tau-subagents is a different program and does not load
+on this Tau.
 
 Beyond Tau, the extension takes a direct dependency on `textual`: the agents
 strip and conversation viewer are extension-owned Textual widgets (see "The
@@ -206,10 +202,7 @@ Notes:
   prefix bills as input on the fork's first turn.
 - Provider, model, and thinking level are snapshotted at the tool call, so
   a queued fork runs what the parent had when it forked even if the parent
-  switches `/model` or thinking level before the fork starts. On tau-ai
-  < 0.4.0 the live thinking level is not exposed to extensions; the fork
-  then passes no override and the provider's persisted per-model level
-  applies.
+  switches `/model` or thinking level before the fork starts.
 - The fork's output file records only its own messages
   (`inheritedMessages: N` marks the seeded prefix).
 
@@ -318,9 +311,7 @@ that:
   working directory. This only makes a difference under
   `isolation: worktree`, where default discovery would otherwise resolve
   against the worktree copy — e.g. uncommitted project skills would be
-  invisible to the isolated child. On Tau 0.4 and later it has no effect:
-  Tau binds a child's resource discovery to the child's own working
-  directory.
+  invisible to the isolated child.
 - `skills: none` / `false` — disables the child's skill discovery entirely
   (no `<available_skills>` index, no `/skill:` expansion).
 

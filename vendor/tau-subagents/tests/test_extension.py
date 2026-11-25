@@ -12,8 +12,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-from tau_exec import LocalWorkspace
 from types import SimpleNamespace
 
 import pytest
@@ -25,8 +23,8 @@ from tau_ai import (
     AssistantStartEvent,
     FakeProvider,
 )
-from tau_coding import OpenAICompatibleProviderConfig, TauResourcePaths
-from tau_coding.extensions import ExtensionContext, ExtensionRuntime
+from tau_coding import TauResourcePaths
+from tau_coding.extensions import ExtensionRuntime
 from tau_exec import LocalExecutor, LocalWorkspace
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.testing import FakeWorkspace
@@ -106,7 +104,8 @@ class RecordingSession:
         self.session_id = "session-1"
         self.system_prompt = "You are Tau."
         self.is_running = running
-        # Tau 0.4+ reads the parent's trust decision; the project is trusted.
+        self.thinking_level = "medium"
+        # A child inherits the parent's trust decision; the project is trusted.
         self.project_trust_resolution: object = SimpleNamespace(trusted=True)
         self.steered: list[str] = []
         self.followed_up: list[str] = []
@@ -118,7 +117,7 @@ class RecordingSession:
 
     @property
     def can_queue_messages(self) -> bool:
-        """Later Tau asks this, not `is_running`, before it queues a message."""
+        """Tau asks this, not `is_running`, before it queues a message."""
         return self.is_running
 
     def queue_steering_message(
@@ -615,9 +614,8 @@ async def test_max_turns_grace_abort(tmp_path: Path) -> None:
     # ("Provider produced no assistant message"), so the counter reads 3 —
     # still far below the 6 turns the provider offered.
     assert "turns=3" in result.text
-    # Two real provider calls. Tau 0.3 adds a post-cancel call the provider
-    # answers with an empty (cancelled) stream; Tau 0.4+ makes no such call.
-    assert len(provider.calls) in (2, 3)
+    # Two real provider calls, and none after the cancel.
+    assert len(provider.calls) == 2
 
 
 async def test_resume_continues_session(tmp_path: Path) -> None:
@@ -1312,10 +1310,6 @@ async def test_recovered_error_does_not_mark_run_failed() -> None:
     assert failed.error == "context overflow"
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("tau_coding").CodingSession, "_compact_between_turns"),
-    reason="needs a Tau that compacts between the turns of a run",
-)
 async def test_child_compacts_between_turns_by_its_model_window(tmp_path: Path) -> None:
     # A long unattended task outgrows the child's window. Sized by Tau's 128k
     # default, a child on a ~98k local server only compacted after a refusal.
@@ -1799,9 +1793,6 @@ async def test_skills_none_disables_native_discovery(tmp_path: Path) -> None:
     assert "idxskill" not in noskills_system
 
 
-@pytest.mark.skipif(
-    not hasattr(ExtensionContext, "project_trusted"), reason="needs Tau with project trust"
-)
 async def test_a_child_inherits_the_parents_project_trust(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     parent = RecordingSession(tmp_path)
@@ -2888,8 +2879,7 @@ async def test_foreground_run_returns_result(tmp_path: Path) -> None:
     assert "agent-1 [completed]" in result.text
     # The result carries the completion-card details for the tool's
     # render_result hook (the foreground twin of the background notification).
-    # Asked of the runtime, since which object holds the hook is the host's
-    # business: the tool on a Tau with `setup()`, the frontend on a later one.
+    # Asked of the runtime: the frontend half holds the hook, not the tool.
     assert runtime.render_tool_result("agent", result, False) is not None
     assert result.details is not None
     assert result.details["status"] == "completed"
@@ -3014,11 +3004,8 @@ async def test_fork_inherits_history_prompt_and_model(tmp_path: Path) -> None:
         },
     )
     assert "fork done" in result.text
-    # Parent's provider and model. The pinned tau-ai (< 0.4.0) does not
-    # expose the live thinking level, so the capture is None and the
-    # provider's persisted per-model level applies; see
-    # test_fork_passes_captured_thinking_level for the >= 0.4.0 path.
-    assert resolutions == [["fake", "fake", None]]
+    # Parent's provider, model and live thinking level.
+    assert resolutions == [["fake", "fake", "medium"]]
     call = provider.calls[0]
     # System prompt is the parent's, byte-identical.
     assert call["system"] == "You are Tau."
@@ -3039,7 +3026,7 @@ async def test_fork_inherits_history_prompt_and_model(tmp_path: Path) -> None:
 
 
 async def test_fork_passes_captured_thinking_level(tmp_path: Path) -> None:
-    """With tau-ai >= 0.4.0 the parent's live thinking level is captured at
+    """The parent's live thinking level is captured at
     the tool call and forwarded verbatim, so the fork's thinking config
     matches the parent's request (anything else costs prompt cache)."""
     runtime = _load_runtime(tmp_path)
@@ -3049,7 +3036,7 @@ async def test_fork_passes_captured_thinking_level(tmp_path: Path) -> None:
     provider = CapturingProvider([_text_stream("fork done")])
     resolutions = _patch_fork_resolution(module, provider)
 
-    # capture_fork reads `thinking_level` off the context when present.
+    # capture_fork reads `thinking_level` off the context.
     context = SimpleNamespace(
         system_prompt="You are Tau.",
         # Differs from the live session's "fake" to prove the snapshot wins
@@ -3061,11 +3048,6 @@ async def test_fork_passes_captured_thinking_level(tmp_path: Path) -> None:
     )
     capture = fork_mod.capture_fork(context)
     assert capture.thinking_level == "high"
-    assert fork_mod.capture_fork(
-        SimpleNamespace(
-            system_prompt="s", model="m", provider_name="p", transcript=()
-        )
-    ).thinking_level is None
 
     # ...and the manager hands the captured level to the provider factory.
     module.capture_fork = lambda ctx: capture  # type: ignore[attr-defined]
@@ -3391,108 +3373,3 @@ async def test_child_session_gets_runtime_provider_config(
 
     assert len(sessions) == 1, result.text
     assert sessions[0]._runtime_provider_config is selected
-
-
-async def test_child_with_runtime_provider_config_builds_thinking_off_twin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With the config, tau can build the thinking-off twin for a nudge."""
-    import tau_coding.session as tau_session
-
-    if not hasattr(tau_session.CodingSession, "_thinking_off_provider"):
-        pytest.skip("installed tau predates the thinking-off twin")
-    runtime = _load_runtime(tmp_path)
-    runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
-    config = OpenAICompatibleProviderConfig(
-        name="fake",
-        models=("fake",),
-        default_model="fake",
-        thinking_levels=("off", "low", "medium"),
-        thinking_models=("fake",),
-        thinking_default="medium",
-        thinking_parameter="reasoning_effort",
-    )
-    main = FakeProvider([_text_stream("done")])
-    off = FakeProvider([])
-    _patch_provider_factory(module, main)
-    module.resolve_provider_selection = (  # type: ignore[attr-defined]
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=config, model="fake"
-        )
-    )
-    built: list[object] = []
-
-    def create(*args: object, thinking_level: object, **kwargs: object) -> FakeProvider:
-        built.append(thinking_level)
-        return off
-
-    monkeypatch.setattr(tau_session, "_create_runtime_provider", create)
-    sessions = _record_child_sessions(module, monkeypatch)
-
-    result = await _agent_tool(runtime).execute("call-1", {"prompt": "t", "description": "d"})
-
-    assert len(sessions) == 1, result.text
-    assert sessions[0]._thinking_off_provider(main) is off
-    assert built == ["off"]
-
-
-class _OneEntryPointTau:
-    """Upstream Tau's `ExtensionAPI`, as far as `setup()` uses it while loading.
-
-    It records what is registered. A tool keeps the functions that draw its
-    row, as it does on a Tau with one entry point.
-    """
-
-    def __init__(self) -> None:
-        self.tools: dict[str, object] = {}
-        self.commands: list[str] = []
-        self.message_renderers: list[str] = []
-        self.hooks: list[str] = []
-        self.bus_channels: list[str] = []
-        self.events = SimpleNamespace(
-            on=lambda channel, handler: self.bus_channels.append(channel),
-            emit=lambda channel, payload: None,
-        )
-
-    def register_tool(self, tool: object) -> None:
-        self.tools[tool.name] = tool  # type: ignore[attr-defined]
-
-    def register_command(self, name: str, handler: object, **_: object) -> None:
-        self.commands.append(name)
-
-    def register_message_renderer(self, custom_type: str, renderer: object) -> None:
-        self.message_renderers.append(custom_type)
-
-    def on(self, event: str, handler: object) -> None:
-        self.hooks.append(event)
-
-
-def test_setup_registers_everything_on_a_tau_with_one_entry_point(
-    tmp_path: Path,
-) -> None:
-    # The compatibility seam: upstream Tau calls `setup()` and nothing else,
-    # so it has to register what `setup_loop` and `setup_frontend` do between
-    # them, with each tool carrying its own renderers.
-    _load_runtime(tmp_path)
-    module = _extension_module()
-    tau = _OneEntryPointTau()
-
-    module.setup(tau)  # type: ignore[attr-defined]
-
-    renderers = module.TOOL_RENDERERS  # type: ignore[attr-defined]
-    assert set(renderers) <= set(tau.tools)
-    assert {"agent", "get_subagent_result", "steer_subagent", "stop_subagent"} <= set(
-        tau.tools
-    )
-    for name, (render_call, render_result) in renderers.items():
-        tool = tau.tools[name]
-        assert tool.render_call is render_call  # type: ignore[attr-defined]
-        assert tool.render_result is render_result  # type: ignore[attr-defined]
-    assert tau.message_renderers == ["subagent-notification", "subagent-stall"]
-    assert "agents" in tau.commands
-    assert {"session_start", "session_shutdown", "turn_end", "agent_settled"} <= set(
-        tau.hooks
-    )
-    # No bus link to a frontend half: `setup()` hosts the widgets itself.
-    assert module.UI_ATTACH_CHANNEL not in tau.bus_channels  # type: ignore[attr-defined]

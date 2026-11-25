@@ -118,7 +118,7 @@ class _FakeSession:
         self.extension_names = ("subagents",)
         self.session_stats = SessionStats()
         self.system_prompt = "You are Tau."
-        # Read by newer Tau TUIs (0.4+); older ones ignore them.
+        self.project_trust_resolution: object = SimpleNamespace(trusted=True)
         self.system_prompt_files: tuple[Path, ...] = ()
         self.has_provider_context_usage = False
         self.extension_tool_sources: dict[str, str] = {}

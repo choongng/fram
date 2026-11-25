@@ -280,6 +280,7 @@ class _FakeApi:
             session_id=session_id,
             provider_name="fake",
             model="fake",
+            project_trusted=True,
         )
         self.followed_up: list[str] = []
         self.notifications: list[str] = []

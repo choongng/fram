@@ -205,8 +205,8 @@ async def test_a_run_out_of_turns_is_not_asked_to_condense(tmp_path: Path) -> No
 
 async def test_a_tool_call_in_the_condense_turn_ends_it(tmp_path: Path) -> None:
     # "Saved to report.md" is not the report, and neither is whatever the
-    # child says after the tool call: the turn is cancelled at the call. Tau
-    # 0.3 still makes the next request after a cancel; later versions do not.
+    # child says after the tool call: the turn is cancelled at the call,
+    # and no request follows a cancel.
     runtime, _session, _module, provider = _setup(
         tmp_path,
         [
@@ -220,7 +220,7 @@ async def test_a_tool_call_in_the_condense_turn_ends_it(tmp_path: Path) -> None:
         "call-1", {"prompt": "p", "description": "d"}
     )
 
-    assert len(provider.calls) in (2, 3)
+    assert len(provider.calls) == 2
     assert "[completed]" in result.text and "turns=1" in result.text
     assert result.text.endswith(LONG) and "condensed" not in result.text
 

@@ -52,8 +52,7 @@ def test_user_folders_follow_tau_home(fram: Path) -> None:
     assert resolve_store_path("s") == fram / "subagent-schedules" / "s.json"
 
 
-def test_project_folders_follow_tau_project_dirname(fram: Path, tmp_path: Path) -> None:
-    cwd = tmp_path / "proj"
+def test_project_folders_follow_tau_project_dirname(fram: Path) -> None:
     assert project_memory_path("project", "a") == ".fram/agent-memory/a"
     assert project_memory_path("local", "a") == ".fram/agent-memory-local/a"
     assert user_memory_dir("a") == fram / "agent-memory" / "a"

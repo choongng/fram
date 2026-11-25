@@ -96,7 +96,7 @@ async def test_a_resumed_run_appends_to_its_output_file(tmp_path: Path) -> None:
     await agent_tool.execute("call-2", {"resume": "agent-1", "prompt": "keep going"})
 
     texts = [json.dumps(entry["message"]) for entry in _entries(output_path)]
-    # Match the reply text: Tau 0.4+ also writes `timing.timeToFirstOutputMs`.
+    # Match the reply text: Tau also writes `timing.timeToFirstOutputMs`.
     assert sum('"text": "First"' in text for text in texts) == 1
     assert any("keep going" in text for text in texts)
     assert any("Second" in text for text in texts)
