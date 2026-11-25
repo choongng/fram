@@ -227,6 +227,7 @@ class AgentHarness:
                 after_tool_call=self._config.after_tool_call,
                 long_lived=self._config.long_lived,
                 finish_turn=self._config.finish_turn,
+                get_system=lambda: self._config.system,
             ):
                 if isinstance(event, AgentEndEvent):
                     # Before the listeners hear of it: one that sends a

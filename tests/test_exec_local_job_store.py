@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -361,6 +362,10 @@ def test_last_line_skips_blanks_and_truncates(tmp_path: Path) -> None:
     assert store.last_line(job) == "\ufffd\ufffd done"
 
 
+#: A day, in the seconds `sweep` counts an age in.
+DAY = 86_400.0
+
+
 def test_sweep_removes_an_old_finished_job_and_keeps_a_running_one(
     tmp_path: Path,
 ) -> None:
@@ -374,14 +379,14 @@ def test_sweep_removes_an_old_finished_job_and_keeps_a_running_one(
     # The running job's directory is older still, and must survive.
     os.utime(running.dir, (old - 100, old - 100))
 
-    assert store.sweep(retention_days=1) == 1
+    assert store.sweep(older_than=DAY) == 1
 
     assert not finished.dir.exists()
     assert running.dir.is_dir()
     assert store.get(running.id) is not None
-    # Nothing left to remove, and a disabled retention removes nothing.
-    assert store.sweep(retention_days=1) == 0
-    assert store.sweep(retention_days=0) == 0
+    # Nothing left to remove, and a running job is kept whatever the age.
+    assert store.sweep(older_than=DAY) == 0
+    assert store.sweep(older_than=0) == 0
 
 
 def test_sweep_leaves_an_unreadable_job_to_age_by_directory_mtime(
@@ -392,12 +397,16 @@ def test_sweep_leaves_an_unreadable_job_to_age_by_directory_mtime(
     (job.dir / "job.json").write_text("{not json")
 
     # Fresh by directory mtime: left alone, and nothing raised.
-    assert store.sweep(retention_days=1) == 0
+    assert store.sweep(older_than=DAY) == 0
     assert job.dir.is_dir()
 
     old = 1_700_000_000.0
     os.utime(job.dir, (old, old))
-    assert store.sweep(retention_days=1) == 1
+    # Its manifest and its log count too: the newest of the three is its age.
+    assert store.sweep(older_than=DAY) == 0
+    for name in ("job.json", "out.log"):
+        os.utime(job.dir / name, (old, old))
+    assert store.sweep(older_than=DAY) == 1
     assert not job.dir.exists()
 
 
@@ -435,7 +444,7 @@ def test_sweep_takes_a_job_out_of_the_registry_before_removing_it(
 
     monkeypatch.setattr(job_store.shutil, "rmtree", watched_rmtree)
 
-    assert store.sweep(retention_days=1) == 1
+    assert store.sweep(older_than=DAY) == 1
     assert listed_while_removing == [[]]
     assert list(job.dir.parent.iterdir()) == []
 
@@ -462,19 +471,121 @@ def test_a_job_that_leaves_while_it_is_read_is_not_listed(
     assert store.get(staying.id) is not None
 
 
-def test_sweep_removes_what_an_unfinished_spawn_left(tmp_path: Path) -> None:
+def _age(directory: Path, seconds: float) -> None:
+    """Make a job's directory and everything in it look `seconds` old."""
+    when = time.time() - seconds
+    for path in (*directory.iterdir(), directory):
+        os.utime(path, (when, when), follow_symlinks=False)
+
+
+def test_sweep_deletes_only_directories_named_as_job_ids(tmp_path: Path) -> None:
     store = JobStore(root=tmp_path / "jobs")
-    log_path = store.prepare("20231114-221320-abcd", tmp_path)
-    staging = log_path.parent
+    job = _make(store, tmp_path)
+    notes = job.dir.parent / "notes"
+    notes.mkdir()
+    (notes / "kept.txt").write_text("not a job")
+    stray = store.root / "stray.txt"
+    stray.write_text("not a project")
+    _age(notes, 10 * DAY)
+    _age(job.dir, 10 * DAY)
 
-    assert store.sweep(retention_days=1) == 0
-    assert staging.is_dir()
+    assert store.sweep(older_than=0) == 1
 
-    old = 1_700_000_000.0
-    os.utime(staging, (old, old))
-    # Not a job, so not counted, but gone.
-    assert store.sweep(retention_days=1) == 0
-    assert not staging.exists()
+    assert not job.dir.exists()
+    assert (notes / "kept.txt").read_text() == "not a job"
+    assert stray.read_text() == "not a project"
+
+
+def test_sweep_does_not_follow_a_link_where_a_project_directory_would_be(
+    tmp_path: Path,
+) -> None:
+    store = JobStore(root=tmp_path / "jobs")
+    _make(store, tmp_path)
+    victim = tmp_path / "victim"
+    precious = victim / "20200101-000000-abcd"
+    precious.mkdir(parents=True)
+    (precious / "data").write_text("precious")
+    _age(precious, 10 * DAY)
+    (store.root / "link").symlink_to(victim, target_is_directory=True)
+
+    store.sweep(older_than=0)
+
+    assert (precious / "data").read_text() == "precious"
+    # Nor is what it points at listed as this registry's.
+    assert store.get(precious.name) is None
+    assert precious.name not in {job.id for job in store.recent()}
+
+
+def test_sweep_does_not_follow_a_link_where_a_job_directory_would_be(tmp_path: Path) -> None:
+    store = JobStore(root=tmp_path / "jobs")
+    job = _make(store, tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "data").write_text("precious")
+    _age(victim, 10 * DAY)
+    link = job.dir.parent / "20200101-000000-abcd"
+    link.symlink_to(victim, target_is_directory=True)
+    os.utime(link, (0, 0), follow_symlinks=False)
+
+    store.sweep(older_than=0)
+
+    assert (victim / "data").read_text() == "precious"
+    assert link.is_symlink()
+    assert store.get(link.name) is None
+
+
+def test_sweep_does_not_follow_a_link_inside_a_job_directory(tmp_path: Path) -> None:
+    store = JobStore(root=tmp_path / "jobs")
+    job = _make(store, tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "data").write_text("precious")
+    (job.dir / "inside").symlink_to(victim, target_is_directory=True)
+    _age(job.dir, 10 * DAY)
+
+    assert store.sweep(older_than=0) == 1
+
+    assert not job.dir.exists()
+    assert (victim / "data").read_text() == "precious"
+
+
+def test_sweep_leaves_a_job_that_is_being_started_whatever_age_is_asked(
+    tmp_path: Path,
+) -> None:
+    """Between `prepare` and `create` a job is a hidden directory and a log.
+
+    It is not a job, so a sweep that removes it does not count it.
+    """
+    store = JobStore(root=tmp_path / "jobs")
+    log = store.prepare("20260101-000000-abcd", tmp_path)
+
+    assert store.sweep(older_than=0) == 0
+    assert log.is_file()
+
+    _age(log.parent, job_store.SWEEP_UNFINISHED_SECONDS - 60)
+    assert store.sweep(older_than=0) == 0
+    _age(log.parent, job_store.SWEEP_UNFINISHED_SECONDS + 60)
+    assert store.sweep(older_than=0) == 0
+    assert not log.parent.exists()
+
+
+def test_sweep_leaves_a_job_that_has_exited_and_has_no_marker_yet(tmp_path: Path) -> None:
+    """It reads `lost` until its supervisor writes the marker, a moment later."""
+    store = JobStore(root=tmp_path / "jobs")
+    job = store.create(
+        label="over", argv=("true",), cwd=str(tmp_path), pid=0, pgid=0, started_at=1_700_000_000.0
+    )
+    assert job.status() == "lost"
+
+    assert store.sweep(older_than=0) == 0
+    assert job.dir.is_dir()
+
+    # A log written to lately keeps it, however long ago it started.
+    _age(job.dir, 10 * DAY)
+    os.utime(job.dir / "out.log")
+    assert store.sweep(older_than=0) == 0
+    _age(job.dir, job_store.SWEEP_UNFINISHED_SECONDS + 60)
+    assert store.sweep(older_than=0) == 1
 
 
 @pytest.mark.parametrize("bad", ["", "[]", "null", "{}"])

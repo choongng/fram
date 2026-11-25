@@ -15,15 +15,21 @@ cannot drift into two vocabularies for one registry.
 `extension.format_job_notice` is the third voice — a notice says something
 happened, a row says what a job is now — and it stays there.
 
-A `Job` is what `start_job` returns, so the tool can read, follow and signal
-the jobs this session started. Every job is listed, whoever started it, and
-the rows of this session's own are marked.
+Every job the tool starts is persisted, so it outlives the session, and the
+token `persist` returns is written into the session as a `subagents:job`
+entry. A job is reached again by reclaiming it from the workspace: with the
+token the session recorded for it, or, for a job some other session or a
+shell started, with its id, which is the token of a workspace whose registry
+is open to whoever holds the workspace. So `log`, `wait` and `kill` take any
+id that `list` shows, in this session, after a `/reload` and after a resume,
+and this module keeps no `Job` between calls.
 
-The `Job`s are kept by session id and outside this module's own globals. Tau
-imports an extension loaded from a path afresh on `/reload`, and a session
-that could no longer reach the jobs it had started would have nothing to
-stop them with. So they are kept as `nesting` keeps its variable: on a
-synthetic module in `sys.modules`, which every copy of this one finds by name.
+The rows of the jobs this session started are marked, and which those are is
+read off the jobs themselves: a job is started with the session's id as its
+owner, and the workspace gives the owner back with every row. So the mark does
+not depend on the session's entries, which follow the branch the session is
+on: after `/tree` moves the session to before a spawn, the entry for that job
+is on a branch the session has left, and the job is still this session's.
 
 Nothing here imports `extension.py`. That would be a cycle, and it would mean
 the tool could only run inside the extension; taking the workspace, the
@@ -38,8 +44,8 @@ model as a generic tool failure.
 
 from __future__ import annotations
 
+import contextlib
 import os
-import sys
 import time
 from collections.abc import (
     Awaitable,
@@ -49,11 +55,17 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from types import ModuleType
 from typing import Any
 
 from tau_agent.tools import AgentTool, AgentToolResult
-from tau_exec import FileChunk, Job, JobInfo, JobSpec, Workspace
+from tau_exec import (
+    FileChunk,
+    Job,
+    JobInfo,
+    JobNotFoundError,
+    JobSpec,
+    Workspace,
+)
 
 #: Rows `list` shows when the caller does not name a number.
 DEFAULT_LIST_LIMIT = 50
@@ -74,33 +86,36 @@ LABEL_COLUMN = 40
 #: Marks an error result in `details`; the text is what the model reads.
 RESULT_PREFIX = "jobs:"
 
-#: How far back `/jobs <id>` looks for a job this session did not start.
+#: How far back the list is read to tell a job that cannot be reached from
+#: an id that names no job.
 COMMAND_LOOKUP_LIMIT = 1000
 
 #: What a row of a job this session started ends with.
 OWN_MARK = "(this session)"
 
-_SHARED_MODULE = "_tau_subagents_shared"
-#: Change the suffix whenever what is stored under it changes shape.
-_SHARED_ATTRIBUTE = "job_handles_v1"
+#: The namespace of the session entry that records a job this session started.
+JOB_ENTRY = "subagents:job"
 
 
-def session_jobs(session_id: str) -> dict[str, Job]:
-    """The jobs a session started, by id, kept for as long as the process runs.
+def job_entry(job_id: str, token: bytes) -> dict[str, Any]:
+    """What is written into the session for a job it started."""
+    return {"id": job_id, "token": token.hex()}
 
-    The same dictionary for every copy of this module, so one built after a
-    `/reload` holds what the copy before it started.
+
+def recorded_tokens(entries: Iterable[Mapping[str, Any]]) -> dict[str, bytes]:
+    """The reclaim tokens in a session's `subagents:job` entries, by job id.
+
+    An entry that is not one of ours in shape is passed over: a session file
+    is read for years, and by versions that wrote it differently.
     """
-    shared = sys.modules.get(_SHARED_MODULE)
-    if shared is None:
-        shared = ModuleType(_SHARED_MODULE)
-        sys.modules[_SHARED_MODULE] = shared
-    by_session: dict[str, dict[str, Job]] | None
-    by_session = getattr(shared, _SHARED_ATTRIBUTE, None)
-    if by_session is None:
-        by_session = {}
-        setattr(shared, _SHARED_ATTRIBUTE, by_session)
-    return by_session.setdefault(session_id, {})
+    tokens: dict[str, bytes] = {}
+    for entry in entries:
+        job_id, token = entry.get("id"), entry.get("token")
+        if not isinstance(job_id, str) or not isinstance(token, str):
+            continue
+        with contextlib.suppress(ValueError):
+            tokens[job_id] = bytes.fromhex(token)
+    return tokens
 
 
 #: The verb list, spelled once for the schema, the dispatch and its errors.
@@ -112,13 +127,17 @@ class JobActions:
 
     The workspace, the session's id and the log cap arrive as callables rather
     than values, because a session's workspace and id are only what they are
-    some time after `setup()` runs. A getter for the id or the cap that raises
-    costs one field of a job, never the whole call.
+    some time after `setup_loop` runs. A getter for the id or the cap that
+    raises costs one field of a job, never the whole call.
 
-    `started` is the jobs this session started, by id: the ones it holds a
-    `Job` for, and so the ones `log`, `wait` and `kill` can reach. It is
-    `session_jobs` of the session's id, and so outlives this object. A session
-    with no id yet keeps them here, for as long as this object lasts.
+    `recorded` reads the session's `subagents:job` entries and `record`
+    appends one. With neither, the jobs this object started are known for as
+    long as it lasts, which is what a test and a session with no storage get.
+
+    `started` is the token of each job this session is known to have started,
+    by id: those recorded on the session's active branch and those this object
+    started. It is what a job is reclaimed with, and not the whole of what the
+    session started, which `is_own` answers from a job's owner.
     """
 
     def __init__(
@@ -127,16 +146,26 @@ class JobActions:
         *,
         session_id: Callable[[], str | None],
         log_max_bytes: Callable[[], int] | None = None,
+        recorded: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
+        record: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._workspace = workspace
         self._session_id = session_id
         self._log_max_bytes = log_max_bytes
-        self._unnamed: dict[str, Job] = {}
+        self._recorded = recorded
+        self._record = record
+        self._tokens: dict[str, bytes] = {}
 
     @property
-    def started(self) -> dict[str, Job]:
-        session = self._session()
-        return self._unnamed if not session else session_jobs(session)
+    def started(self) -> dict[str, bytes]:
+        tokens: dict[str, bytes] = {}
+        if self._recorded is not None:
+            # A session that cannot be read just now has recorded nothing.
+            with contextlib.suppress(Exception):
+                tokens.update(recorded_tokens(self._recorded()))
+        # What this object started wins: it is the newer word on a job.
+        tokens.update(self._tokens)
+        return tokens
 
     async def call(self, arguments: Mapping[str, Any]) -> AgentToolResult:
         """Dispatch one action; anything wrong comes back as error text."""
@@ -196,10 +225,24 @@ class JobActions:
         )
         try:
             job = await self._workspace().start_job(spec)
-            info = await job.info()
         except (OSError, ValueError, RuntimeError) as exc:
             return failure(f"Could not start job: {exc}")
-        self.started[info.id] = job
+        try:
+            # A job of this tool is one that survives the session, and a
+            # workspace ends the jobs it started unless they are persisted.
+            token = await job.persist()
+            info = await job.info()
+        except Exception as exc:  # noqa: BLE001 - reported, with the job ended
+            # A job that cannot be kept would die with the session, unseen.
+            with contextlib.suppress(Exception):
+                await job.kill(how="kill")
+            return failure(f"Could not keep the job past this session: {exc}")
+        self._tokens[info.id] = token
+        if self._record is not None:
+            # A session that cannot be written to still has the job: it is
+            # marked for as long as this object lasts, and reached by its id.
+            with contextlib.suppress(Exception):
+                await self._record(job_entry(info.id, token))
         return success(
             f"Started job {info.id} ({info.label}).\n"
             f"Status: {info.status}. This session is told when it finishes;"
@@ -214,7 +257,7 @@ class JobActions:
         if error is not None:
             return failure(error)
         jobs = await self._workspace().list_jobs(limit=limit)
-        return success(format_job_list(jobs, own=self.started))
+        return success(format_job_list(jobs, own=self._own(jobs)))
 
     async def log(self, arguments: Mapping[str, Any]) -> AgentToolResult:
         """Return the last bytes of one job's log, and what was skipped."""
@@ -284,8 +327,8 @@ class JobActions:
         """What `/jobs [id]` prints: the table, or one job and its log's tail.
 
         Plain text and nothing else, because print mode has no components to
-        render into. The tail is the human-sized one, and there is one only
-        for a job this session started: the others have a row.
+        render into. The tail is the human-sized one. A job the workspace
+        lists and will not hand over has a row and the reason.
         """
         try:
             return await self._command(argument.strip())
@@ -296,8 +339,8 @@ class JobActions:
         workspace = self._workspace()
         if not argument:
             jobs = await workspace.list_jobs(limit=DEFAULT_LIST_LIMIT)
-            return format_job_list(jobs, own=self.started)
-        job = self.started.get(argument)
+            return format_job_list(jobs, own=self._own(jobs))
+        job = await self._reclaim(argument)
         if job is not None:
             info = await job.info()
             chunk = await job.tail(max_bytes=COMMAND_LOG_TAIL_BYTES)
@@ -305,8 +348,21 @@ class JobActions:
         jobs = await workspace.list_jobs(limit=COMMAND_LOOKUP_LIMIT)
         for info in jobs:
             if info.id == argument:
-                return "\n".join([format_job_row(info), "", not_this_sessions(info)])
-        return unknown_job_message(argument, self.started)
+                return "\n".join([format_job_row(info), "", out_of_reach(info)])
+        return unknown_job_message(argument, self._own(jobs))
+
+    async def _reclaim(self, job_id: str) -> Job | None:
+        """A hold on the job `job_id` names, or `None` if there is none to have.
+
+        By the token this session recorded when it started the job, and for
+        any other job by its id, which is the token wherever the registry is
+        open to everyone who holds the workspace.
+        """
+        token = self.started.get(job_id, job_id.encode())
+        try:
+            return await self._workspace().reclaim_job(token)
+        except JobNotFoundError:
+            return None
 
     async def _need_job(
         self, value: object
@@ -315,14 +371,30 @@ class JobActions:
         job_id, error = _required_str(value, "id")
         if error is not None:
             return None, failure(error)
-        job = self.started.get(job_id)
+        job = await self._reclaim(job_id)
         if job is not None:
             return job, None
         jobs = await self._workspace().list_jobs(limit=COMMAND_LOOKUP_LIMIT)
         for info in jobs:
             if info.id == job_id:
-                return None, failure(not_this_sessions(info))
-        return None, failure(unknown_job_message(job_id, self.started))
+                return None, failure(out_of_reach(info))
+        return None, failure(unknown_job_message(job_id, self._own(jobs)))
+
+    def is_own(self, info: JobInfo) -> bool:
+        """Whether this session started the job `info` describes.
+
+        By the owner the job was started with, which is this session's id. A
+        session with no id marks the jobs this object started, which is all it
+        can know.
+        """
+        session = self._session()
+        if session is not None and info.owner == session:
+            return True
+        return info.id in self._tokens
+
+    def _own(self, jobs: Iterable[JobInfo]) -> list[str]:
+        """The ids, among `jobs`, of those this session started."""
+        return [info.id for info in jobs if self.is_own(info)]
 
     def _configured_log_cap(self) -> int:
         """`jobsLogMaxBytes`, or no cap when there is no settings reader."""
@@ -359,7 +431,12 @@ def failure(message: str) -> AgentToolResult:
 
 
 def unknown_job_message(job_id: str, started: Iterable[str]) -> str:
-    """An unknown id, plus the ids `log`, `wait` and `kill` would take."""
+    """An unknown id, plus the ids of the jobs this session started.
+
+    `started` is to be the ids of this session's jobs that the workspace still
+    lists, so that no id is suggested here that would be unknown in its turn:
+    a job whose record was swept is one this session started and cannot reach.
+    """
     # An id sorts by when its job started, so this is the newest first.
     own = sorted(started, reverse=True)
     if own:
@@ -372,13 +449,13 @@ def unknown_job_message(job_id: str, started: Iterable[str]) -> str:
     )
 
 
-def not_this_sessions(info: JobInfo) -> str:
+def out_of_reach(info: JobInfo) -> str:
     """Why a listed job cannot be reached from here, and what can be done."""
     return (
-        f"Job {info.id} ({info.label}) was not started by this session, so"
-        " its log cannot be read here and it cannot be waited for or"
-        " signalled. action='list' shows its status, and this session is"
-        " told when it finishes."
+        f"Job {info.id} ({info.label}) is listed, but the workspace would not"
+        " hand it to this session, so its log cannot be read here and it"
+        " cannot be waited for or signalled. action='list' shows its status,"
+        " and this session is told when it finishes."
     )
 
 
@@ -415,8 +492,7 @@ def format_job_list(
 ) -> str:
     """The table the `list` action and `/jobs` print: newest first.
 
-    `own` is the ids of the jobs this session started. Their rows are marked,
-    since those are the ones `log`, `wait` and `kill` take.
+    `own` is the ids of the jobs this session started. Their rows are marked.
     """
     if not jobs:
         return (
@@ -425,8 +501,6 @@ def format_job_list(
         )
     lines = [f"{len(jobs)} job(s), newest first:"]
     lines.extend(format_job_row(job, now=now, own=job.id in own) for job in jobs)
-    if any(job.id in own for job in jobs):
-        lines.append(f"log, wait and kill take the ids marked {OWN_MARK}.")
     lines.append("From a shell: tau-job --help.")
     return "\n".join(lines)
 
@@ -483,7 +557,9 @@ def build_jobs_tool(
                         " log: the last bytes of a job's log. wait: block"
                         " until a job finishes or the timeout passes. kill:"
                         " signal a job's process group. log, wait and kill"
-                        " reach the jobs this session started."
+                        " take the id of any job that list shows. list shows"
+                        " the jobs other sessions started too, and kill can"
+                        " end those as well."
                     ),
                 },
                 "argv": {

@@ -12,6 +12,7 @@ import asyncio
 import errno
 import gc
 import os
+import signal
 import sys
 import time
 from collections.abc import AsyncIterator
@@ -28,6 +29,7 @@ from tau_exec import (
     ForkNotSavedError,
     ForkResult,
     JobInfo,
+    JobNotFoundError,
     JobSpec,
     ListSink,
     LocalWorkspace,
@@ -38,12 +40,14 @@ from tau_exec import (
     WsPath,
 )
 from tau_exec.remote import (
+    _TOKEN_KEY,
     OUTPUT_ITEM_BYTES,
     READ_ATTEMPTS,
     TRAVELLING_ERRORS,
     WORKSPACE,
     RemoteWorkspace,
     WorkspaceServer,
+    _signed,
     error_raised,
     error_reply,
     wire_version,
@@ -556,6 +560,7 @@ def test_the_code_says_what_kind_of_error_it_was() -> None:
     }
 
     assert codes.pop("FileNotFoundError") == codes.pop("Narrower") == "not_found"
+    assert codes.pop("JobNotFoundError") == "not_found"
     assert codes.pop("PermissionError") == "denied"
     assert codes.pop("ValueError") == codes.pop("ToolInputError") == "bad_arguments"
     assert set(codes.values()) == {"failed"}
@@ -664,8 +669,68 @@ async def test_letting_go_of_a_job_leaves_it_running() -> None:
             (job_id, "running")
         ]
 
-    # Neither closing the workspace nor the connection's end stopped it.
-    assert (await fake.jobs[0].info()).status == "running"
+
+async def test_a_job_ends_with_the_connection_unless_it_was_persisted() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        kept = await far.workspace.start_job(JobSpec(label="kept", argv=RUNS_ON))
+        await far.workspace.start_job(JobSpec(label="ended", argv=RUNS_ON))
+        token = await kept.persist()
+        # The connection ends without the workspace being closed.
+        await far.client.aclose()
+
+    assert [(await job.info()).status for job in fake.jobs] == ["running", "done"]
+    assert (await fake.jobs[1].info()).outcome == "signalled"
+    # A later connection to the same executor reclaims it by its token.
+    async with remote(fake) as far:
+        again = await far.workspace.reclaim_job(token)
+        assert (await again.info()).id == fake.jobs[0].id
+
+
+@posix_only
+async def test_a_job_ends_with_the_connection_with_all_it_started(tmp_path: Path) -> None:
+    """The job's own process dies at TERM. Its child ignores TERM and runs on."""
+    child_pid = tmp_path / "child.pid"
+    inner = f"echo $$ > {child_pid}; exec sleep 30"
+    command = f"(trap '' TERM; exec /bin/sh -c '{inner}') & wait"
+    local = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs")
+    pid = 0
+    try:
+        async with remote(local) as far:
+            job = await far.workspace.start_job(
+                JobSpec(label="tree", argv=["/bin/sh", "-c", command])
+            )
+            await eventually(lambda: child_pid.is_file() and child_pid.read_text().strip() != "")
+            pid = int(child_pid.read_text())
+            del job
+            await far.client.aclose()
+
+        await eventually(lambda: not alive(pid), timeout=10)
+    finally:
+        if pid > 0:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        await local.aclose()
+
+
+def test_a_server_refuses_an_empty_token_key() -> None:
+    with pytest.raises(ValueError, match="must not be empty"):
+        WorkspaceServer(FakeWorkspace(), token_key=b"")
+
+
+async def test_a_signed_token_reclaims_only_a_job_that_was_persisted() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        job = await far.workspace.start_job(JobSpec(label="server", argv=RUNS_ON))
+        job_id = (await job.info()).id.encode()
+
+        # Signed as `persist` would sign it, but the job's record says no.
+        with pytest.raises(JobNotFoundError, match="no persisted job"):
+            await far.workspace.reclaim_job(_signed(job_id, _TOKEN_KEY))
+        # And a token signed by another executor names nothing here.
+        await job.persist()
+        with pytest.raises(JobNotFoundError, match="no persisted job"):
+            await far.workspace.reclaim_job(_signed(job_id, b"another executor's key"))
 
 
 async def test_cancelling_the_wait_for_a_job_leaves_it_running() -> None:
@@ -799,9 +864,10 @@ async def test_revoking_a_workspace_takes_back_its_forks_and_its_jobs() -> None:
     ):
         with pytest.raises(PermissionError, match="lent for one call"):
             await refused
-    # The fork went with the loan. The jobs are nobody's, and run on.
+    # The fork went with the loan, and its job with it. The workspace's job is
+    # the lender's, and ends when the lender closes its workspace.
     assert fake.forks[0].discarded is True
-    assert [(await made.info()).status for made in fake.jobs] == ["running", "running"]
+    assert [(await made.info()).status for made in fake.jobs] == ["running", "done"]
     await client.aclose()
     await acceptor.aclose()
     await no_stray_tasks()
@@ -872,6 +938,9 @@ async def test_revoking_reaches_a_fork_that_was_concluded_or_discarded() -> None
             await fork.start_job(JobSpec(label="in a fork", argv=RUNS_ON))
             for fork in (discarded, concluded)
         ]
+        # Persisted, so that they outlive their forks and only the holds go.
+        for job in jobs:
+            await job.persist()
         await discarded.discard()
         await concluded.conclude(description="done")
 
@@ -896,6 +965,8 @@ async def test_revoking_reaches_the_fork_of_a_fork_and_a_fork_let_go_of() -> Non
         deep_job = await grandchild.start_job(JobSpec(label="deep", argv=RUNS_ON))
         gone = await workspace.fork(kind="worktree", label="gone")
         orphan_job = await gone.start_job(JobSpec(label="orphan", argv=RUNS_ON))
+        for job in (deep_job, orphan_job):
+            await job.persist()
         # The peer gives the fork back and keeps the hold on its job.
         await gone.aclose()
         await eventually(lambda: len(served._forks) == 1)
@@ -991,6 +1062,22 @@ async def test_a_job_started_while_the_workspace_is_revoked_gives_no_hold() -> N
             return
         await refused(job.info(), job.tail(max_bytes=10), job.wait(timeout=0), job.kill())
     assert (await fake.jobs[0].info()).status == "running"
+
+
+async def test_a_job_started_while_a_lent_workspace_closes_is_ended() -> None:
+    fake = SlowWorkspace()
+    fake.script(RUNS_ON, output="started", hangs=True)
+    served = WorkspaceServer(fake, lent=True, jobs_close_grace=0.1)
+    starting = asyncio.ensure_future(served.start_job(JobSpec(label="x", argv=RUNS_ON)))
+    await fake.entered.wait()
+
+    await served.aclose()
+    fake.go.set()
+
+    # The caller is told the job did not start, so it does not run.
+    with pytest.raises(WorkspaceClosedError):
+        await starting
+    assert (await fake.jobs[0].info()).status == "done"
 
 
 async def test_nothing_is_served_while_a_workspace_is_being_revoked() -> None:

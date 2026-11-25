@@ -3,12 +3,12 @@
 Claude Code-style autonomous subagents for [Tau](https://github.com/huggingface/tau),
 ported from [pi-subagents](https://github.com/tintinweb/pi-subagents).
 
-> **Requires upstream tau-ai ≥ 0.3.0.** Upstream tau adopted pi's event and
-> extension protocol wholesale (tau #375), so everything this extension needs
-> — the extension API, the component seam, dialogs, message renderers, the
-> `skills_enabled` config, provider usage fields — is present in every
-> supported Tau. Older 0.2.x releases (and the pre-0.2.0 fork branches) are no
-> longer supported.
+> **This copy runs only with the Tau it ships in.** It is a fork of
+> tau-subagents that left its upstream at commit `e327c586`, and it is written
+> against this repository's Tau: the workspace and its jobs, the loop and
+> frontend entry points, project trust. It keeps no guards for other Tau
+> releases and does not load on upstream Tau. Upstream's releases are at
+> <https://github.com/rian-dolphin/tau-subagents>.
 
 Gives the model an `agent` tool that delegates a task to a **subagent** — a
 second, scoped Tau coding session running in-process with its own system
@@ -28,23 +28,19 @@ Also registers:
 
 ## Install
 
-The implementation lives in `src/tau_subagents/`; `pyproject.toml` declares
-the entry point via Tau's extension manifest (`[tool.tau]
-extensions = ["src/tau_subagents/extension.py"]`), so the repo itself is
-loadable as a Tau extension. Either try it per-run:
+Nothing to install: Fram bundles this copy and loads it by default
+(`FRAM_NO_SUBAGENTS=1` leaves it out). The implementation lives in
+`src/tau_subagents/`; `pyproject.toml` declares the entry point via Tau's
+extension manifest (`[tool.tau]
+extensions = ["src/tau_subagents/extension.py"]`), so this directory is also
+loadable from a checkout of the repository it ships in:
 
 ```bash
-tau -e /path/to/tau-subagents
+tau -e /path/to/checkout/vendor/tau-subagents
 ```
 
-or install it permanently by symlinking the clone into Tau's user extensions:
-
-```bash
-git clone git@github.com:rian-dolphin/tau-subagents.git ~/code/tau-subagents
-ln -s ~/code/tau-subagents ~/.tau/extensions/tau-subagents
-```
-
-Update with `git pull`, then restart `tau` (or `/reload`).
+A checkout of upstream tau-subagents is a different program and does not load
+on this Tau.
 
 Beyond Tau, the extension takes a direct dependency on `textual`: the agents
 strip and conversation viewer are extension-owned Textual widgets (see "The
@@ -137,7 +133,14 @@ Three built-in types ship with the extension:
 
 Add your own as markdown files at `.tau/agents/<name>.md` (project) or
 `~/.tau/agents/<name>.md` (user). The filename is the type name, the body is
-the subagent's system prompt, and frontmatter supports:
+the subagent's system prompt, and frontmatter supports the keys below.
+
+The user's types are files of the machine Tau runs on. The project's are read
+through the session's workspace, so they are found wherever the project is.
+The `agent` tool's description is written when the extension loads, before
+there is a project to read, so it lists the built-in and the user's types; a
+"Project agent types" section of the system prompt lists the project's, and is
+rewritten at each session start.
 
 ```markdown
 ---
@@ -199,10 +202,7 @@ Notes:
   prefix bills as input on the fork's first turn.
 - Provider, model, and thinking level are snapshotted at the tool call, so
   a queued fork runs what the parent had when it forked even if the parent
-  switches `/model` or thinking level before the fork starts. On tau-ai
-  < 0.4.0 the live thinking level is not exposed to extensions; the fork
-  then passes no override and the provider's persisted per-model level
-  applies.
+  switches `/model` or thinking level before the fork starts.
 - The fork's output file records only its own messages
   (`inheritedMessages: N` marks the seeded prefix).
 
@@ -267,16 +267,19 @@ system temp directory. `TAU_SUBAGENTS_DIR` overrides the durable root
 Set `memory: user|project|local` on an agent type to give it a persistent
 memory directory:
 
-    user      ~/.tau/agent-memory/<name>/
-    project   <cwd>/.tau/agent-memory/<name>/
-    local     <cwd>/.tau/agent-memory-local/<name>/
+    user      ~/.tau/agent-memory/<name>/         on the machine Tau runs on
+    project   .tau/agent-memory/<name>/           in the project's workspace
+    local     .tau/agent-memory-local/<name>/     in the project's workspace
 
 At spawn, a memory block is injected into the child's system prompt (before
 any preloaded skills) showing the first 200 lines of `MEMORY.md` and
 instructions to keep it as an index linking to detail files. Agents whose
 toolset can write (has `write` or `edit`) get read-write memory — the
-directory is created and read/write/edit tools are ensured; read-only
-toolsets get a read-only memory block and no directory is created.
+read/write/edit tools are ensured; read-only toolsets get a read-only memory
+block. A user-scope directory is created for an agent that can write. A
+project or local one is not: it is read through the workspace, which makes the
+folders above a file when the agent first writes one there. A memory
+directory that is a symbolic link is refused in every scope.
 
 ## Run records
 
@@ -308,9 +311,7 @@ that:
   working directory. This only makes a difference under
   `isolation: worktree`, where default discovery would otherwise resolve
   against the worktree copy — e.g. uncommitted project skills would be
-  invisible to the isolated child. On Tau 0.4 and later it has no effect:
-  Tau binds a child's resource discovery to the child's own working
-  directory.
+  invisible to the isolated child.
 - `skills: none` / `false` — disables the child's skill discovery entirely
   (no `<available_skills>` index, no `/skill:` expansion).
 
@@ -600,10 +601,19 @@ timestamp). Scheduled spawns are always background, bypass the concurrency
 queue, and deliver the normal completion notification; `schedule` is
 incompatible with `resume`, `inherit_context`, and `run_in_background:
 false`, matching pi. Jobs persist per session in
-`<cwd>/.tau/subagent-schedules/<session_id>.json` (PID-locked, atomic);
+`~/.tau/subagent-schedules/<session_id>.json` (PID-locked, atomic);
 missed fires are skipped, past one-shots are disabled. Manage jobs via
 `/agents → Scheduled jobs` (list + cancel). Times are naive local time —
 across a DST transition a fire can land up to an hour off.
+
+The store is in the Tau home and not in the project, unlike pi's: a schedule
+is a prompt the session runs later, so it is kept where nothing running in the
+project can write one. It used to be at
+`<cwd>/.tau/subagent-schedules/<session_id>.json`. A session that still has a
+store there gets its schedules carried over the first time it starts, as long
+as it has no store in the Tau home yet and its workspace is the Tau process
+itself. The old file is left where it is and is never read again; delete it
+when you like.
 
 ## Inheriting the parent conversation (`inherit_context`)
 
@@ -617,13 +627,30 @@ time, so queued background runs see the conversation as of the tool call.
 Compaction summaries appear as `[User]` turns (Tau folds them into user
 messages during replay) rather than pi's `[Summary]:` framing.
 
+## Background jobs
+
+The `jobs` tool starts a command that is not tied to the turn that started
+it (`action: "spawn"`), and `list`, `log`, `wait` and `kill` follow it.
+`/jobs` prints the same list, and `/jobs <id>` a job's state and the end of
+its log. From a shell, `tau-job` reads and writes the same registry, which
+is under the Tau home (`~/.tau/jobs/`, or `TAU_JOBS_DIR`).
+
+A job outlives the session that started it. The tool asks the workspace to
+keep each job (`Job.persist()`) and writes the token it gets back into the
+session, so any later session can reach the job again: every action takes
+the id of any job in the list, whichever session or shell started it. The
+list marks the rows this session started. A finished job's record is kept
+for `jobsRetentionDays` and then forgotten at a session start; a job that is
+still running is never forgotten. Give a long job a time cap: nothing else
+stops one that nobody is following.
+
 ## Settings
 
 Settings are read from two JSON files and shallow-merged, project overriding
 user (missing or malformed files are ignored):
 
-    ~/.tau/subagents.json          user defaults
-    <cwd>/.tau/subagents.json      project overrides
+    ~/.tau/subagents.json          user defaults, on the machine Tau runs on
+    .tau/subagents.json            project overrides, read through the workspace
 
 | key | type | default | meaning |
 |---|---|---|---|

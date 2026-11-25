@@ -419,7 +419,8 @@ class RemoteExecutor:
             named = workspace.stub
         elif self._lend_workspace:
             # A workspace of the caller's own: the executor is lent it.
-            named = lent = WorkspaceServer(workspace)
+            # Its jobs are the caller's, however the loan ends.
+            named = lent = WorkspaceServer(workspace, lent=True)
         try:
             return await self._call(tool, arguments, named, ctx)
         finally:

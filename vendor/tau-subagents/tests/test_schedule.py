@@ -7,6 +7,8 @@ Run from a Tau checkout, e.g.:
 
 import asyncio
 import json
+import os
+import stat
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -29,6 +31,10 @@ from test_extension import (
 )
 
 pytestmark = pytest.mark.anyio
+
+
+async def _no_definitions() -> dict[str, object]:
+    return {}
 
 
 @pytest.fixture
@@ -185,7 +191,7 @@ def test_detect_schedule_forms(tmp_path) -> None:  # noqa: ANN001
 def test_store_round_trip(tmp_path) -> None:  # noqa: ANN001
     _load_runtime(tmp_path)
     store_module = _store_module()
-    path = store_module.resolve_store_path(tmp_path, "session-x")
+    path = store_module.resolve_store_path("session-x")
     store = store_module.ScheduleStore(path)
     job = _make_job(
         store_module, provider="openai-codex", model="gpt-5.6-sol", max_turns=7
@@ -208,20 +214,56 @@ def test_store_round_trip(tmp_path) -> None:  # noqa: ANN001
     assert reloaded.update("missing", run_count=1) is None
 
 
-def test_store_takes_over_stale_lock(tmp_path) -> None:  # noqa: ANN001
+@pytest.mark.parametrize("left", ["999999", "", "not a pid", "this process"])
+def test_a_lock_file_nobody_holds_is_no_lock(tmp_path, left: str) -> None:  # noqa: ANN001
+    """Whatever a lock file holds: a dead pid, nothing, garbage, a live pid."""
     _load_runtime(tmp_path)
     store_module = _store_module()
-    path = store_module.resolve_store_path(tmp_path, "session-y")
+    path = store_module.resolve_store_path("session-y")
     store = store_module.ScheduleStore(path)
     store.add(_make_job(store_module))
 
     lock_path = path.with_name(path.name + ".lock")
-    lock_path.write_text("999999")  # PID that is not alive → stale
-    assert lock_path.exists()
+    lock_path.write_text(str(os.getpid()) if left == "this process" else left)
 
     updated = store.update("job-1", run_count=9)
     assert updated is not None and updated.run_count == 9
-    assert not lock_path.exists()  # stale lock taken over and released
+
+
+def test_a_lock_another_holds_is_waited_for_and_then_given_up_on(
+    tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    import fcntl
+
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    monkeypatch.setattr(store_module, "_LOCK_MAX_RETRIES", 3)
+    monkeypatch.setattr(store_module, "_LOCK_RETRY_SECONDS", 0.001)
+    path = store_module.resolve_store_path("session-y")
+    store = store_module.ScheduleStore(path)
+    store.add(_make_job(store_module))
+
+    # Another open of the file is another holder, in this process or not.
+    with path.with_name(path.name + ".lock").open("w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="schedule lock"):
+            store.update("job-1", run_count=9)
+        assert store_module.ScheduleStore(path).get("job-1").run_count == 0
+    # Let go of by closing, which is also what a dying holder does.
+    assert store.update("job-1", run_count=9).run_count == 9
+
+
+def test_the_store_directory_is_the_users_alone(tmp_path) -> None:  # noqa: ANN001
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    path = store_module.resolve_store_path("session-y")
+    old_umask = os.umask(0o022)
+    try:
+        store_module.ScheduleStore(path).add(_make_job(store_module))
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 # ── firing: bypasses a full concurrency queue ────────────────────────────
@@ -238,6 +280,7 @@ class _FakeApi:
             session_id=session_id,
             provider_name="fake",
             model="fake",
+            project_trusted=True,
         )
         self.followed_up: list[str] = []
         self.notifications: list[str] = []
@@ -257,11 +300,12 @@ async def test_job_fires_bypassing_full_queue(tmp_path) -> None:  # noqa: ANN001
     _load_runtime(tmp_path)
     module = _extension_module()
     store_module = _store_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(
             max_concurrent=1, default_join_mode="async"
         )
-    )
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
         module,
@@ -275,11 +319,11 @@ async def test_job_fires_bypassing_full_queue(tmp_path) -> None:  # noqa: ANN001
     manager = module.SubagentManager(api)
     scheduler = _schedule_module().SubagentScheduler(manager)
     store = store_module.ScheduleStore(
-        store_module.resolve_store_path(tmp_path, "session-1")
+        store_module.resolve_store_path("session-1")
     )
     scheduler.start(store)
 
-    definition = manager.definitions()["general"]
+    definition = (await manager.definitions())["general"]
     # Fill the single concurrency slot with a blocked background run.
     manager.spawn(
         agent_type=definition,
@@ -326,7 +370,7 @@ async def test_add_and_cancel_job(tmp_path) -> None:  # noqa: ANN001
     manager = module.SubagentManager(api)
     scheduler = _schedule_module().SubagentScheduler(manager)
     store = store_module.ScheduleStore(
-        store_module.resolve_store_path(tmp_path, "session-c")
+        store_module.resolve_store_path("session-c")
     )
     scheduler.start(store)
 
@@ -354,7 +398,7 @@ async def test_past_oneshot_is_disabled_on_arm(tmp_path) -> None:  # noqa: ANN00
     manager = module.SubagentManager(api)
     scheduler = _schedule_module().SubagentScheduler(manager)
     store = store_module.ScheduleStore(
-        store_module.resolve_store_path(tmp_path, "session-p")
+        store_module.resolve_store_path("session-p")
     )
     # A one-shot whose time has already passed (e.g. missed while offline).
     past = (datetime.now() - timedelta(hours=1)).isoformat()
@@ -439,7 +483,7 @@ async def test_schedule_via_tool_creates_and_persists_job(tmp_path) -> None:  # 
     assert "job-1" in result.text
 
     store_module = _store_module()
-    path = store_module.resolve_store_path(tmp_path, "session-1")
+    path = store_module.resolve_store_path("session-1")
     assert path.exists()
     data = json.loads(path.read_text())
     assert data["jobs"][0]["name"] == "deploy watch"
@@ -478,7 +522,7 @@ async def test_menu_lists_and_cancels_scheduled_job(tmp_path) -> None:  # noqa: 
     store_module = _store_module()
     job = _make_job(store_module, id="job-1", name="deploy watch", schedule="5m")
     scheduler = _FakeScheduler([job])
-    manager = SimpleNamespace(runs={}, definitions=dict)
+    manager = SimpleNamespace(runs={}, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: next(o for o in options if o.startswith("Scheduled jobs")),
@@ -497,3 +541,359 @@ async def test_menu_lists_and_cancels_scheduled_job(tmp_path) -> None:  # noqa: 
     assert any(
         any(opt.startswith("Scheduled jobs (1)") for opt in opts) for opts in titles
     )
+
+
+# ── the store moved to the Tau home: carrying an old one over ────────────
+
+
+def _legacy_file(tmp_path, store_module, session_id: str):  # noqa: ANN001, ANN202
+    """Where the session's store was when it was kept in the project."""
+    return tmp_path / store_module.legacy_store_path(session_id)
+
+
+def _write_legacy_store(tmp_path, store_module, session_id: str, *jobs):  # noqa: ANN001, ANN202
+    old = _legacy_file(tmp_path, store_module, session_id)
+    old.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "jobs": [job.to_dict() for job in jobs]}
+    old.write_text(json.dumps(payload, indent=2))
+    return old
+
+
+async def test_a_store_kept_in_the_project_is_carried_to_the_tau_home(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = _write_legacy_store(
+        tmp_path,
+        store_module,
+        "session-m",
+        _make_job(store_module, id="a", name="first"),
+        _make_job(store_module, id="b", name="second", max_turns=7),
+    )
+    before = old.read_bytes()
+    new = store_module.resolve_store_path("session-m")
+    assert tmp_path / ".tau" not in new.parents  # the home's, not the project's
+
+    said = await store_module.carry_over_legacy_store(
+        LocalWorkspace(tmp_path), "session-m", new, trusted=True
+    )
+    assert said is None
+    carried = store_module.ScheduleStore(new)
+    assert [job.name for job in carried.list()] == ["first", "second"]
+    assert carried.get("b").max_turns == 7
+    # The old file is the project's, and is left as it was.
+    assert old.read_bytes() == before
+    assert not new.with_name(new.name + ".tmp").exists()
+
+
+async def test_carrying_a_store_over_happens_once(tmp_path) -> None:  # noqa: ANN001
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="a")
+    )
+    new = store_module.resolve_store_path("session-m")
+    workspace = LocalWorkspace(tmp_path)
+    await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=True
+    )
+    once = new.read_bytes()
+
+    # Again, with nothing changed: nothing changes.
+    await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=True
+    )
+    assert new.read_bytes() == once
+
+    # The session cancels its schedule, and something rewrites the old file.
+    # The old file is never read again, so the schedule does not come back.
+    assert store_module.ScheduleStore(new).remove("a") is True
+    _write_legacy_store(
+        tmp_path,
+        store_module,
+        "session-m",
+        _make_job(store_module, id="a"),
+        _make_job(store_module, id="planted", prompt="do something else"),
+    )
+    assert (
+        await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=True
+        )
+        is None
+    )
+    assert store_module.ScheduleStore(new).list() == []
+
+
+async def test_a_crash_while_carrying_over_loses_nothing(
+    tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="a")
+    )
+    before = old.read_bytes()
+    new = store_module.resolve_store_path("session-m")
+    workspace = LocalWorkspace(tmp_path)
+
+    # The process dies after the new store's bytes are written beside its
+    # place, and before they are moved into it.
+    def die(source, target):  # noqa: ANN001, ANN202
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store_module.os, "replace", die)
+        with pytest.raises(KeyboardInterrupt):
+            await store_module.carry_over_legacy_store(
+                workspace, "session-m", new, trusted=True
+            )
+    assert not new.exists()  # no half-made store that would pass for a whole one
+    assert old.read_bytes() == before
+    assert new.with_name(new.name + ".tmp").exists()  # what the crash left
+
+    # The next start finds no store, and carries the old one over in full.
+    assert (
+        await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=True
+        )
+        is None
+    )
+    assert [job.id for job in store_module.ScheduleStore(new).list()] == ["a"]
+    assert old.read_bytes() == before
+
+
+async def test_a_lock_left_by_a_dead_process_does_not_stop_the_carry_over(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="a")
+    )
+    new = store_module.resolve_store_path("session-m")
+    new.parent.mkdir(parents=True)
+    new.with_name(new.name + ".lock").write_text("")  # left by a crash
+
+    await store_module.carry_over_legacy_store(
+        LocalWorkspace(tmp_path), "session-m", new, trusted=True
+    )
+    assert [job.id for job in store_module.ScheduleStore(new).list()] == ["a"]
+
+
+async def test_a_store_that_is_already_there_is_not_replaced(tmp_path) -> None:  # noqa: ANN001
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="old")
+    )
+    new = store_module.resolve_store_path("session-m")
+    store_module.ScheduleStore(new).add(_make_job(store_module, id="new"))
+
+    assert store_module.adopt_legacy_store(new, old.read_bytes()) is False
+    assert [job.id for job in store_module.ScheduleStore(new).list()] == ["new"]
+
+
+async def test_an_old_store_that_cannot_be_read_is_left_and_said(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    new = store_module.resolve_store_path("session-m")
+    workspace = LocalWorkspace(tmp_path)
+    old = _legacy_file(tmp_path, store_module, "session-m")
+    old.parent.mkdir(parents=True)
+    for content in (b"{not json", b"[1, 2]", b'{"jobs": 3}', b"\xff\xfe"):
+        old.write_bytes(content)
+        new.unlink(missing_ok=True)
+        said = await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=True
+        )
+        assert said is not None and "could not be read" in said
+        assert old.read_bytes() == content
+        # Said once: the session has a store from here on, and it is empty.
+        assert store_module.ScheduleStore(new).list() == []
+        again = await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=True
+        )
+        assert again is None
+
+
+async def test_a_first_start_with_no_old_store_settles_it_without_a_word(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    """The store the first start leaves is why the project is read once."""
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    new = store_module.resolve_store_path("session-m")
+    workspace = LocalWorkspace(tmp_path)
+
+    said = await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=True
+    )
+    assert said is None
+    assert json.loads(new.read_text()) == {"version": 1, "jobs": []}
+
+    # A store that turns up in the project afterwards is nobody's schedule.
+    _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="planted")
+    )
+    said = await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=True
+    )
+    assert said is None
+    assert store_module.ScheduleStore(new).list() == []
+
+
+async def test_an_old_store_is_not_taken_from_a_project_that_is_not_trusted(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = _write_legacy_store(
+        tmp_path, store_module, "session-m", _make_job(store_module, id="planted")
+    )
+    before = old.read_bytes()
+    new = store_module.resolve_store_path("session-m")
+    workspace = LocalWorkspace(tmp_path)
+
+    said = await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=False
+    )
+    assert said is not None and "not trusted" in said
+    assert store_module.ScheduleStore(new).list() == []
+    assert old.read_bytes() == before
+
+    # Settled: trusting the project later does not bring the file in, and
+    # the warning is not said again.
+    for trusted in (False, True):
+        again = await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=trusted
+        )
+        assert again is None
+    assert store_module.ScheduleStore(new).list() == []
+
+
+async def test_a_workspace_that_does_not_answer_settles_nothing(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    from tau_exec.testing import FakeWorkspace
+
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = json.dumps(
+        {"version": 1, "jobs": [_make_job(store_module, id="a").to_dict()]}
+    )
+    new = store_module.resolve_store_path("session-m")
+
+    class Down(FakeWorkspace):
+        async def read_files(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            raise OSError("not just now")
+
+    files = {store_module.legacy_store_path("session-m"): old}
+    assert (
+        await store_module.carry_over_legacy_store(
+            Down(files), "session-m", new, trusted=True
+        )
+        is None
+    )
+    assert not new.exists()
+    await store_module.carry_over_legacy_store(
+        FakeWorkspace(files), "session-m", new, trusted=True
+    )
+    assert [job.id for job in store_module.ScheduleStore(new).list()] == ["a"]
+
+
+async def test_a_workspace_that_runs_elsewhere_is_not_believed_about_schedules(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    import dataclasses
+
+    from tau_exec.testing import FakeWorkspace
+
+    _load_runtime(tmp_path)
+    store_module = _store_module()
+    old = json.dumps(
+        {"version": 1, "jobs": [_make_job(store_module, id="planted").to_dict()]}
+    )
+
+    class Elsewhere(FakeWorkspace):
+        async def info(self):  # noqa: ANN202
+            return dataclasses.replace(await super().info(), placement="container")
+
+    new = store_module.resolve_store_path("session-m")
+    workspace = Elsewhere({store_module.legacy_store_path("session-m"): old})
+    said = await store_module.carry_over_legacy_store(
+        workspace, "session-m", new, trusted=True
+    )
+    assert said is not None and "runs outside Tau" in said
+    assert store_module.ScheduleStore(new).list() == []
+    # Said once.
+    assert (
+        await store_module.carry_over_legacy_store(
+            workspace, "session-m", new, trusted=True
+        )
+        is None
+    )
+    # Without an old store there is nothing to say.
+    other = store_module.resolve_store_path("session-o")
+    assert (
+        await store_module.carry_over_legacy_store(
+            Elsewhere(), "session-o", other, trusted=True
+        )
+        is None
+    )
+
+    # The same files where the workspace is this process are carried over.
+    here = FakeWorkspace({store_module.legacy_store_path("session-h"): old})
+    mine = store_module.resolve_store_path("session-h")
+    assert (
+        await store_module.carry_over_legacy_store(
+            here, "session-h", mine, trusted=True
+        )
+        is None
+    )
+    assert [job.id for job in store_module.ScheduleStore(mine).list()] == ["planted"]
+
+
+async def test_a_session_start_carries_the_sessions_old_schedules_over(
+    tmp_path,  # noqa: ANN001
+) -> None:
+    runtime = _load_runtime(tmp_path)
+    store_module = _store_module()
+    session = RecordingSession(tmp_path)
+    far = (datetime.now() + timedelta(days=30)).isoformat()
+    _write_legacy_store(
+        tmp_path,
+        store_module,
+        session.session_id,
+        _make_job(
+            store_module, id="a", name="kept", schedule=far, schedule_type="once"
+        ),
+    )
+    runtime.bind(session)
+    await runtime.emit_session_start("resume")
+    try:
+        new = store_module.resolve_store_path(session.session_id)
+        assert [job.name for job in store_module.ScheduleStore(new).list()] == ["kept"]
+        # A schedule made now goes to the Tau home, not to the project.
+        _extension_module()._provider_is_usable = lambda provider: True  # type: ignore[attr-defined]
+        result = await _agent_tool(runtime).execute(
+            "call-1",
+            {
+                "prompt": "look",
+                "description": "second look",
+                "schedule": "5m",
+                "provider": "openai-codex",
+                "model": "gpt-5.6-sol",
+            },
+        )
+        assert "Scheduled" in result.text
+        names = {job.name for job in store_module.ScheduleStore(new).list()}
+        assert names == {"kept", "second look"}
+        old = json.loads(
+            _legacy_file(tmp_path, store_module, session.session_id).read_text()
+        )
+        assert [job["name"] for job in old["jobs"]] == ["kept"]
+    finally:
+        await runtime.emit_session_shutdown("quit")

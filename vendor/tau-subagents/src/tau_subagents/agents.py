@@ -2,8 +2,9 @@
 
 Agent types are markdown files with frontmatter, mirroring pi-subagents:
 
-    .tau/agents/<name>.md          project agent types (win on conflicts)
-    ~/.tau/agents/<name>.md        user agent types
+    .tau/agents/<name>.md          project agent types (win on conflicts),
+                                   read through the project's workspace
+    ~/.tau/agents/<name>.md        user agent types, on this machine
 
 (`TAU_HOME` moves `~/.tau` and `TAU_PROJECT_DIRNAME` renames the project
 `.tau`, as they do for Tau.)
@@ -23,13 +24,21 @@ isolation; `skills: none`/`false` disables skill discovery entirely.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from tau_coding.resources import parse_markdown_resource
 from tau_coding.thinking import THINKING_LEVELS
+from tau_exec import Workspace
 
-from .paths import project_tau_dir, tau_home
+from .paths import project_tau_dirname, tau_home
+
+# "fork" is reserved: a file of that name would silently turn forks into
+# ordinary subagents (fork-ness is not a frontmatter feature).
+RESERVED_TYPE = "fork"
+# An agent file is a prompt. One longer than this is not loaded.
+AGENT_FILE_MAX_BYTES = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,21 +94,75 @@ DEFAULT_AGENT_TYPES: tuple[AgentDefinition, ...] = (
 )
 
 
-def load_agent_definitions(cwd: Path, home: Path | None = None) -> dict[str, AgentDefinition]:
-    """Load agent types: built-in defaults, then user files, then project files."""
-    definitions = {definition.name: definition for definition in DEFAULT_AGENT_TYPES}
-    for agents_dir in (tau_home(home) / "agents", project_tau_dir(cwd) / "agents"):
-        if not agents_dir.is_dir():
-            continue
-        for path in sorted(agents_dir.glob("*.md")):
-            # "fork" is reserved: a user file would silently turn forks into
-            # ordinary subagents (fork-ness is not a frontmatter feature).
-            if path.stem == "fork":
-                continue
-            definition = _load_definition(path)
-            if definition is not None:
-                definitions[definition.name] = definition
+async def load_agent_definitions(
+    workspace: Workspace, home: Path | None = None
+) -> dict[str, AgentDefinition]:
+    """Load agent types: built-in defaults, then user files, then project files.
+
+    The user's files are in the Tau home, on this machine. The project's are
+    files of the project, listed and read through its workspace.
+    """
+    definitions = await asyncio.to_thread(load_user_agent_definitions, home)
+    definitions.update(await load_project_agent_definitions(workspace))
     return definitions
+
+
+def load_user_agent_definitions(home: Path | None = None) -> dict[str, AgentDefinition]:
+    """The built-in agent types and the user's: all there is without a project."""
+    definitions = {definition.name: definition for definition in DEFAULT_AGENT_TYPES}
+    agents_dir = tau_home(home) / "agents"
+    if not agents_dir.is_dir():
+        return definitions
+    for path in sorted(agents_dir.glob("*.md")):
+        if path.stem == RESERVED_TYPE:
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        definitions[path.stem] = parse_agent_definition(path.stem, raw, str(path))
+    return definitions
+
+
+async def load_project_agent_definitions(workspace: Workspace) -> dict[str, AgentDefinition]:
+    """The agent types the project defines, by name."""
+    agents_dir = f"{project_tau_dirname()}/agents"
+    # A project that cannot be read defines no types. A remote workspace fails
+    # in more ways than a file does (a lost connection, an error on the far
+    # side), and each is a project that cannot be read.
+    try:
+        entries = await workspace.list_dir(agents_dir)
+    except Exception:
+        return {}
+    # A link is read like the file it names, as a glob of the folder read it.
+    paths = sorted(
+        entry.path
+        for entry in entries
+        if entry.kind in ("file", "symlink")
+        and entry.path.endswith(".md")
+        and _stem(entry.path) != RESERVED_TYPE
+    )
+    if not paths:
+        return {}
+    try:
+        chunks = await workspace.read_files(paths, max_bytes_each=AGENT_FILE_MAX_BYTES)
+    except Exception:
+        return {}
+    definitions: dict[str, AgentDefinition] = {}
+    for path, chunk in zip(paths, chunks, strict=True):
+        # A prompt cut short would run as if it were whole, so it is left out.
+        if chunk is None or not chunk.eof:
+            continue
+        try:
+            raw = chunk.data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        definitions[_stem(path)] = parse_agent_definition(_stem(path), raw, path)
+    return definitions
+
+
+def _stem(path: str) -> str:
+    return PurePosixPath(path).stem
 
 
 def format_agent_type_list(definitions: dict[str, AgentDefinition]) -> str:
@@ -111,16 +174,13 @@ def format_agent_type_list(definitions: dict[str, AgentDefinition]) -> str:
     return "\n".join(lines)
 
 
-def _load_definition(path: Path) -> AgentDefinition | None:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+def parse_agent_definition(name: str, raw: str, source: str) -> AgentDefinition:
+    """Read one agent type from the text of its file."""
     metadata, body = parse_markdown_resource(raw)
     tools = _parse_tools(metadata.get("tools"))
     return AgentDefinition(
-        name=path.stem,
-        description=metadata.get("description") or f"Custom agent type from {path}",
+        name=name,
+        description=metadata.get("description") or f"Custom agent type from {source}",
         system_prompt=body.strip() or None,
         tools=tools,
         model=metadata.get("model") or None,

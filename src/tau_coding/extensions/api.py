@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -967,6 +968,24 @@ class ExtensionContext:
         executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
         return executor
 
+    def entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
+        """Return what `append_entry` wrote under `namespace`, oldest first.
+
+        The entries on the session's active branch, those written before a
+        resume or a `/reload` among them, so an extension that keeps its state
+        in the session reads it back here. An entry on a branch the session
+        has left is not returned, and comes back when the session returns to
+        that branch. Compaction keeps them: it summarizes messages, and an
+        entry from before it is still read here.
+
+        Each dictionary is a deep copy, as `transcript` gives copies of the
+        messages, so changing one changes nothing in the session.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may keep no entries.
+        read = getattr(self._runtime.session_view, "read_custom_entries", None)
+        return () if read is None else tuple(copy.deepcopy(data) for data in read(namespace))
+
     @property
     def paths(self) -> TauPaths:
         """Return the resolved Tau filesystem paths for this session."""
@@ -1323,6 +1342,18 @@ class LoopAPI:
         self._runtime.register_compaction_instruction(
             self._source_id, self._extension_name, instructions
         )
+
+    def set_prompt_section(self, title: str, body: str | None) -> None:
+        """Replace this extension's prompt section titled `title`; no body removes it.
+
+        Unlike :meth:`add_prompt_section` this may be called after load, from a
+        tool or an event handler: the session rebuilds its system prompt, and a
+        run going on sends the new one with its next request. Use it for
+        context whose truth changes mid-session, such as a project set up by a
+        tool the model just called.
+        """
+        self._generation.assert_active()
+        self._runtime.set_prompt_section(self._source_id, self._extension_name, title, body)
 
     def register_skill_dir(self, path: str | Path) -> None:
         """Contribute a directory of skills, loaded from disk without copying.

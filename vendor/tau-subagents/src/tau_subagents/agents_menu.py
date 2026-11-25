@@ -68,7 +68,7 @@ async def show_agents_menu(
     """Top-level menu (pi's showAgentsMenu): runs, agent types, scheduled jobs."""
     while True:
         runs = list(manager.runs.values())
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         options: list[str] = []
         if runs:
             running = sum(1 for run in runs if run.status in ACTIVE_STATUSES)
@@ -193,7 +193,7 @@ async def show_run_actions(ui: DialogUi, run: AgentRun) -> None:
 async def show_agent_types(manager: SubagentManager, ui: DialogUi) -> None:
     """Agent-type list; selecting a type shows its details."""
     while True:
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         names = sorted(definitions)
         choice = await ui.select("Agent types", names)
         if choice is None or choice not in definitions:

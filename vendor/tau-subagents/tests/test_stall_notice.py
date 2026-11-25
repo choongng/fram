@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from tau_ai import FakeProvider
+from tau_exec import LocalWorkspace
 from test_extension import (
     RecordingSession,
     _agent_tool,
@@ -45,17 +46,17 @@ def _manager_with(module, api: _Api, seconds: int):  # noqa: ANN001, ANN202
     return manager
 
 
-def test_stall_setting_defaults_on_and_can_be_turned_off(tmp_path: Path) -> None:
+async def test_stall_setting_defaults_on_and_can_be_turned_off(tmp_path: Path) -> None:
     from tau_subagents.settings import load_subagent_settings
 
     home, cwd = tmp_path / "home", tmp_path / "cwd"
-    assert load_subagent_settings(cwd, home=home).stall_notice_seconds == 900
+    assert (await load_subagent_settings(LocalWorkspace(cwd), home=home)).stall_notice_seconds == 900
     (cwd / ".tau").mkdir(parents=True)
     config = cwd / ".tau" / "subagents.json"
     config.write_text('{"stallNoticeSeconds": 0}')
-    assert load_subagent_settings(cwd, home=home).stall_notice_seconds == 0
+    assert (await load_subagent_settings(LocalWorkspace(cwd), home=home)).stall_notice_seconds == 0
     config.write_text('{"stallNoticeSeconds": -5}')
-    assert load_subagent_settings(cwd, home=home).stall_notice_seconds == 900
+    assert (await load_subagent_settings(LocalWorkspace(cwd), home=home)).stall_notice_seconds == 900
 
 
 async def test_one_notice_per_quiet_stretch(tmp_path: Path) -> None:
@@ -126,9 +127,10 @@ async def test_a_wedged_background_agent_triggers_the_notice(tmp_path: Path) -> 
     runtime.bind(session)
     module = _extension_module()
     module.STALL_CHECK_SECONDS = 0.05  # type: ignore[attr-defined]
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(stall_notice_seconds=1)
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(stall_notice_seconds=1)
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     _patch_provider_factory(
         module,
         FakeProvider([_bash_call_stream("sleep 30", "c1"), _text_stream("never")]),

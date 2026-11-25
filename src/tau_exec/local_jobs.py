@@ -39,7 +39,7 @@ import shutil
 import signal
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -50,12 +50,15 @@ from tau_exec.local_job_store import (
     new_job_id,
     read_process_ticks,
 )
-from tau_exec.workspace import FileChunk, Job, JobInfo, KillHow
+from tau_exec.workspace import FileChunk, Job, JobInfo, JobNotFoundError, KillHow
 
 # Polling is a supervisor's only clock: a deadline is checked, never signalled.
 POLL_SECONDS = 0.25
 # Grace between the TERM at a deadline and the KILL that follows it.
 TERM_GRACE_SECONDS = 30.0
+#: Seconds a job that was not persisted has to end after ``term``, when its
+#: workspace closes, before it is sent ``kill``.
+CLOSE_GRACE_SECONDS = 2.0
 # What a detached supervisor exits with when the job itself never started.
 SPAWN_FAILED_RC = 1
 # How long a detached supervisor has to report the job it started. It reports
@@ -351,7 +354,7 @@ def kill_job(job: JobRecord, *, how: str = "term") -> bool:
     if job.status() not in LIVE_STATUSES:
         # Over already, so its pid may be somebody else's by now.
         return False
-    if job.pgid > 0 and job.pgid != os.getpgrp():
+    if job.pgid > 1 and job.pgid != os.getpgrp():
         return _kill_group(job.pgid, how=how)
     return job.pid > 0 and _kill_pid(job.pid, how=how)
 
@@ -483,12 +486,35 @@ class LocalJob:
     """A `Job` of a `LocalWorkspace`: a registry and the id of one job in it.
 
     It holds nothing else, so two of them for one id are the same job, and one
-    made for a job somebody else started reads that job just as well.
+    made for a job somebody else started reads that job just as well. The
+    reclaim token of a job is its id: the registry is a directory, and whoever
+    can read it can already find the job.
+
+    `on_persist` is called when `persist` is, by the workspace that would
+    otherwise end the job when it closes.
     """
 
-    def __init__(self, store: JobStore, job_id: str) -> None:
+    #: How often `end` looks whether the job's process group is gone.
+    END_POLL_SECONDS = 0.05
+
+    def __init__(
+        self,
+        store: JobStore,
+        job_id: str,
+        *,
+        on_persist: Callable[[str], object] = lambda job_id: None,
+    ) -> None:
         self._store = store
         self._id = job_id
+        self._on_persist = on_persist
+        # Set by `end` once it has sent ``term``: the group it was sent to, and
+        # when that group is to be killed. Kept so that an `end` that was
+        # cancelled can be asked again and finish what it began.
+        self._ending: tuple[int, float] | None = None
+
+    @property
+    def id(self) -> str:
+        return self._id
 
     async def info(self) -> JobInfo:
         return await asyncio.to_thread(self._store.info_of, self._id)
@@ -509,6 +535,54 @@ class LocalJob:
 
     async def kill(self, *, how: KillHow = "term") -> bool:
         return await asyncio.to_thread(self._kill, how)
+
+    async def persist(self) -> bytes:
+        if not await asyncio.to_thread(self._store.mark_persisted, self._id):
+            # Not recorded, so the job is still the workspace's to end, and a
+            # token would reclaim a job whose record says it was not persisted.
+            raise JobNotFoundError(f"job {self._id!r} has no record to mark persisted")
+        self._on_persist(self._id)
+        return self._id.encode()
+
+    async def end(self, *, grace: float) -> None:
+        """Stop the job and all it started, unless somebody persisted it.
+
+        ``term`` to the job's process group, and ``kill`` to the same group
+        once `grace` seconds have passed and any of it is left. The group is
+        what is watched and killed, and not the job's status: a job whose own
+        process ends at ``term`` reads ``done`` at once, while a child of it
+        that ignores the signal runs on in the group.
+
+        Cancelled part way, it can be called again: the ``term`` is not sent a
+        second time, and the grace still runs from when it was.
+        """
+        loop = asyncio.get_running_loop()
+        if self._ending is None:
+            pgid = await asyncio.to_thread(self._begin_ending)
+            if pgid is None:
+                return
+            self._ending = (pgid, loop.time() + grace)
+        pgid, deadline = self._ending
+        while _group_exists(pgid) and loop.time() < deadline:
+            await asyncio.sleep(self.END_POLL_SECONDS)
+        # Whatever the status says by now. The pgid was the job's a grace ago,
+        # when ``term`` reached it, and is not handed out again that soon.
+        _kill_group(pgid, how="kill")
+
+    def _begin_ending(self) -> int | None:
+        """Send ``term``; return the group to follow up on, or None for none.
+
+        None for a job that is gone, was persisted (by this holder or another,
+        which is why the manifest is read), or is over already. None also for
+        one whose manifest names this process's own group, which is signalled
+        by pid alone and never as a group.
+        """
+        job = self._store.get(self._id)
+        if job is None or job.persisted or not kill_job(job, how="term"):
+            return None
+        if job.pgid <= 1 or job.pgid == os.getpgrp():
+            return None
+        return job.pgid
 
     def _tail(self, start: int | None, max_bytes: int) -> FileChunk:
         job = self._store.get(self._id)
@@ -769,7 +843,28 @@ def _log_size(job: JobRecord) -> int:
 
 
 def _kill_group(pgid: int, *, how: str) -> bool:
+    """Signal a process group; False when there is none to signal.
+
+    Group 0 is the caller's own and group 1 is every process the user may
+    signal, so neither is ever a job's, whatever a manifest says.
+    """
+    if pgid <= 1:
+        return False
     return _signal(os.killpg, pgid, how)
+
+
+def _group_exists(pgid: int) -> bool:
+    """Whether any process is left in the group, by asking to signal it."""
+    if pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # Not ours to signal, which is still a group that is there.
+        return True
+    return True
 
 
 def _kill_pid(pid: int, *, how: str) -> bool:

@@ -15,6 +15,8 @@ them are with the implementations that do (`test_exec_local_workspace.py`).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import math
 import os
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -29,6 +31,7 @@ from tau_exec import (
     ForkUnavailableError,
     Job,
     JobInfo,
+    JobNotFoundError,
     JobSpec,
     ListSink,
     LocalWorkspace,
@@ -1351,6 +1354,200 @@ async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
 
     with pytest.raises(WorkspaceClosedError):
         await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+
+
+async def test_closing_a_workspace_ends_the_jobs_it_started(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    assert (await job.info()).status == "running"
+
+    await jobs.aclose()
+
+    done = await job.wait(timeout=20)
+    assert done is not None
+    assert done.status == "done"
+    assert done.outcome == "signalled"
+
+
+async def test_a_persisted_job_outlives_its_workspace(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    token = await job.persist()
+    assert isinstance(token, bytes)
+    assert token
+
+    await jobs.aclose()
+
+    assert await job.wait(timeout=0.5) is None
+    assert (await job.info()).status == "running"
+
+
+async def test_a_token_reclaims_the_job_after_every_hold_on_it_is_dropped(
+    jobs: Workspace,
+) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    started = await job.info()
+    token = await job.persist()
+    del job
+
+    again = await jobs.reclaim_job(token)
+
+    assert (await again.info()).id == started.id
+    assert (await again.info()).status == "running"
+    for _ in range(100):
+        if (await again.tail(start=0, max_bytes=100)).data == b"started":
+            break
+        await asyncio.sleep(0.05)
+    assert (await again.tail(start=0, max_bytes=100)).data == b"started"
+    assert await again.kill() is True
+    done = await again.wait(timeout=20)
+    assert done is not None
+    assert done.outcome == "signalled"
+
+
+async def test_persisting_twice_names_the_same_job(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    done = await job.wait(timeout=20)
+    assert done is not None
+
+    assert done.persisted is False
+
+    first = await jobs.reclaim_job(await job.persist())
+    second = await jobs.reclaim_job(await job.persist())
+    # A reclaimed job is persistent, and says so in the same way.
+    third = await jobs.reclaim_job(await first.persist())
+
+    persisted = dataclasses.replace(done, persisted=True)
+    assert await first.info() == persisted
+    assert await second.info() == persisted
+    assert await third.info() == persisted
+
+
+async def test_a_job_says_who_started_it(jobs: Workspace) -> None:
+    owned = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO, owner="session-1"))
+    unowned = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+
+    assert (await owned.info()).owner == "session-1"
+    assert (await unowned.info()).owner is None
+    listed = {info.id: info.owner for info in await jobs.list_jobs()}
+    assert listed == {(await owned.info()).id: "session-1", (await unowned.info()).id: None}
+
+
+async def test_a_job_that_was_not_persisted_is_reclaimed_by_its_id(jobs: Workspace) -> None:
+    """Both executors here give out the id as the token, and `list_jobs` gives the id."""
+    if isinstance(jobs, RemoteWorkspace):
+        pytest.skip("over a connection only a token from `persist` reclaims a job")
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    (listed,) = await jobs.list_jobs()
+
+    again = await jobs.reclaim_job(listed.id.encode())
+
+    assert (await again.info()).id == listed.id
+    assert (await again.info()).persisted is False
+    # The hold did not make it persistent: it still ends with its workspace.
+    await jobs.aclose()
+    done = await job.wait(timeout=20)
+    assert done is not None
+    assert done.outcome == "signalled"
+
+
+async def test_persisting_through_a_reclaimed_hold_spares_the_job(jobs: Workspace) -> None:
+    if isinstance(jobs, RemoteWorkspace):
+        pytest.skip("over a connection only a token from `persist` reclaims a job")
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    again = await jobs.reclaim_job((await job.info()).id.encode())
+
+    await again.persist()
+    await jobs.aclose()
+
+    assert (await job.info()).persisted is True
+    assert (await job.info()).status == "running"
+
+
+async def test_a_reclaimed_job_is_not_ended_with_the_workspace(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    again = await jobs.reclaim_job(await job.persist())
+
+    await jobs.aclose()
+
+    assert (await again.info()).status == "running"
+
+
+async def test_over_a_connection_an_id_reclaims_no_job(jobs: Workspace) -> None:
+    """`list_jobs` gives every id, so over the wire an id is not a token."""
+    if not isinstance(jobs, RemoteWorkspace):
+        pytest.skip("a local token is the job's id")
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    job_id = (await job.info()).id
+
+    # Not persisted, and then persisted: an id is refused either way.
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(job_id.encode())
+    token = await job.persist()
+    assert token != job_id.encode()
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(job_id.encode())
+    # Nor is a token with its signature changed.
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(bytes([token[0] ^ 1]) + token[1:])
+
+    assert (await (await jobs.reclaim_job(token)).info()).id == job_id
+
+
+@pytest.mark.parametrize("token", [b"", b"no-such-job", b"\xff\xfe", b"../../etc"])
+async def test_a_token_that_names_no_job_reclaims_nothing(jobs: Workspace, token: bytes) -> None:
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(token)
+
+
+async def test_a_sweep_forgets_the_jobs_that_ended_long_enough_ago(jobs: Workspace) -> None:
+    ended = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    token = await ended.persist()
+    done = await ended.wait(timeout=20)
+    assert done is not None
+    running = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+
+    # Too recent to go by a day's measure, and then old enough by none.
+    assert await jobs.sweep_jobs(older_than=86_400) == 0
+    assert {info.id for info in await jobs.list_jobs()} == {done.id, (await running.info()).id}
+    assert await jobs.sweep_jobs(older_than=0) == 1
+
+    # The running job is kept however old, and the other is gone for good.
+    assert [info.id for info in await jobs.list_jobs()] == [(await running.info()).id]
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(token)
+    assert await jobs.sweep_jobs(older_than=0) == 0
+
+
+async def test_a_sweep_refuses_a_negative_age(jobs: Workspace) -> None:
+    with pytest.raises(ValueError):
+        await jobs.sweep_jobs(older_than=-1)
+
+
+@pytest.mark.parametrize("age", [math.nan, math.inf, -math.inf])
+async def test_a_sweep_refuses_an_age_that_is_no_number_of_seconds(
+    jobs: Workspace, age: float
+) -> None:
+    done = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    assert await done.wait(timeout=20) is not None
+
+    with pytest.raises(ValueError):
+        await jobs.sweep_jobs(older_than=age)
+    assert len(await jobs.list_jobs()) == 1
+
+
+async def test_a_closed_workspace_sweeps_no_jobs(jobs: Workspace) -> None:
+    await jobs.aclose()
+
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.sweep_jobs(older_than=0)
+
+
+async def test_a_closed_workspace_reclaims_no_jobs(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    token = await job.persist()
+    await jobs.aclose()
+
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.reclaim_job(token)
 
 
 async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> None:

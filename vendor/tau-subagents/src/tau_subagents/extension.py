@@ -53,7 +53,13 @@ from tau_exec import (
     JobInfo,
 )
 
-from .agents import AgentDefinition, format_agent_type_list, load_agent_definitions
+from .agents import (
+    AgentDefinition,
+    format_agent_type_list,
+    load_agent_definitions,
+    load_project_agent_definitions,
+    load_user_agent_definitions,
+)
 from .agents_menu import (
     show_agents_menu,
     stop_run,
@@ -61,8 +67,7 @@ from .agents_menu import (
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
-from .jobs import JobStore
-from .jobs_tool import JobActions, build_jobs_tool
+from .jobs_tool import JOB_ENTRY, JobActions, build_jobs_tool
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
 from .nesting import SPAWN_TOOLS, Nesting, current_nesting, nested
@@ -97,8 +102,12 @@ from .prompts import (
     sub_agent_role,
 )
 from .schedule import SubagentScheduler
-from .schedule_store import ScheduleStore, resolve_store_path
-from .settings import SubagentSettings, load_subagent_settings
+from .schedule_store import (
+    ScheduleStore,
+    carry_over_legacy_store,
+    resolve_store_path,
+)
+from .settings import SubagentSettings, load_subagent_settings, load_user_settings
 from .tool_log import (
     RECENT_TOOLS_KEPT,
     ToolCallRecord,
@@ -172,16 +181,9 @@ CONDENSE_REQUEST_MESSAGE = (
 )
 
 
-def report_tool_options(tool_class: type = AgentTool) -> dict[str, str]:
-    """`AgentTool` arguments for a tool whose result is a child's report.
-
-    They ask Tau to show the result whole rather than cut it to a window.
-    Empty on a Tau whose `AgentTool` has no `output_window`; that Tau cuts
-    the result as it always did.
-    """
-    if "output_window" in getattr(tool_class, "__dataclass_fields__", {}):
-        return {"output_window": "whole"}
-    return {}
+#: A tool whose result is a child's report asks Tau to show the result whole
+#: rather than cut it to a window.
+REPORT_OUTPUT_WINDOW = "whole"
 
 
 # Event types that change what a viewer would show (session.messages / status).
@@ -216,6 +218,22 @@ AGENT_SNIPPET = "Spawn an autonomous subagent for delegated tasks."
 AGENT_SNIPPET_DELEGATE = (
     "Spawn a subagent for a separate piece of work, never to pass on your own task."
 )
+
+
+PROJECT_TYPES_TITLE = "Project agent types"
+# Who owns the section in a child's prompt: the manager that started the
+# child, which is not one of the child's own extensions.
+SPAWNER_SOURCE_ID = "tau-subagents:spawner"
+
+
+def project_types_section(definitions: dict[str, AgentDefinition]) -> str:
+    """The prompt section that names the agent types a project defines."""
+    return (
+        "This project defines these types for the `agent` tool's"
+        " `subagent_type`. One that shares a name with a type the tool lists"
+        " replaces it.\n\n"
+        f"{format_agent_type_list(definitions)}"
+    )
 
 
 def agent_tool_description(type_list: str, *, delegate: bool) -> str:
@@ -430,9 +448,9 @@ class AgentRun:
 class SubagentManager:
     """Spawns and tracks subagent runs for one Tau session."""
 
-    def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI, or upstream's ExtensionAPI
+    def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI
         self._api = api
-        # Read here, not at spawn time: a manager is built in `setup()`,
+        # Read here, not at spawn time: a manager is built in `setup_loop`,
         # which runs inside the scope its session's parent set, whereas a
         # queued or scheduled spawn can start from some other task's context.
         self.nesting = current_nesting()
@@ -452,7 +470,7 @@ class SubagentManager:
         self._outbox: dict[str, Callable[[DeliverAs], None]] = {}
         self._stall_timer: asyncio.TimerHandle | None = None
         # Roster change signal: fired when the run list or a run's status
-        # changes. On the component seam it is wired (in setup()) to the UI
+        # changes. On the component seam it is wired (by the frontend) to the UI
         # controller's on_change, which refreshes the extension's own strip
         # and any open viewer. (The name predates the seam migration: it once
         # pointed at tau core's removed transcript-sources callback.)
@@ -467,14 +485,11 @@ class SubagentManager:
     def _inherited_trust_config(self) -> dict[str, object]:
         """Hand the parent's project-trust decision to a child session.
 
-        Tau 0.4+ gates project resources (`.tau/skills`, project extensions)
-        on trust, and a headless child would otherwise resolve as untrusted
-        and lose them. Earlier Tau has no trust gate and no such field.
+        Tau gates project resources (`.tau/skills`, project extensions) on
+        trust, and a headless child would otherwise resolve as untrusted and
+        lose them.
         """
-        try:
-            trusted = self._api.context.project_trusted
-        except AttributeError:
-            return {}
+        trusted = self._api.context.project_trusted
         return {"trust_override": "approve" if trusted else "decline"}
 
     def _notify_run(self, run: AgentRun) -> None:
@@ -491,8 +506,9 @@ class SubagentManager:
     def max_concurrent(self) -> int:
         return self._get_settings().max_concurrent
 
-    def definitions(self) -> dict[str, AgentDefinition]:
-        return load_agent_definitions(self._api.context.cwd)
+    async def definitions(self) -> dict[str, AgentDefinition]:
+        """The agent types there are now: the project's are read each time."""
+        return await load_agent_definitions(self._api.context.workspace)
 
     @property
     def max_depth(self) -> int:
@@ -512,9 +528,23 @@ class SubagentManager:
             max_depth=self.max_depth,
         )
 
-    def _get_settings(self) -> SubagentSettings:
+    async def load_settings(self) -> SubagentSettings:
+        """Read the settings, the project's through its workspace, once.
+
+        Awaited where a session starts and where a tool is called, so that
+        the readers below, which cannot wait, find the settings there.
+        """
         if self._settings is None:
-            self._settings = load_subagent_settings(self._api.context.cwd)
+            self._settings = await load_subagent_settings(
+                self._api.context.workspace
+            )
+        return self._settings
+
+    def _get_settings(self) -> SubagentSettings:
+        # Before the project's file has been read, the user's alone holds.
+        # It is not kept, so the project's still arrives.
+        if self._settings is None:
+            return load_user_settings()
         return self._settings
 
     def spawn(
@@ -976,7 +1006,7 @@ class SubagentManager:
         self._deliver_background_result(run)
 
     async def _execute(self, run: AgentRun, definition: AgentDefinition) -> None:
-        settings = self._get_settings()
+        settings = await self.load_settings()
         cwd = self._api.context.cwd
         # Create the provider before the first await so concurrent spawns
         # claim providers in spawn order (tests script provider sequences).
@@ -1006,9 +1036,7 @@ class SubagentManager:
             # Forks run the parent's live thinking level (captured at
             # tool-call time). Any other level would put a different thinking
             # config in the fork's request and cost (part of) the shared
-            # prompt cache. When Tau does not expose the level (pre-0.4.0)
-            # the capture is None and the provider's persisted per-model
-            # level applies instead.
+            # prompt cache.
             thinking_level=(
                 capture.thinking_level
                 if definition.fork
@@ -1070,7 +1098,10 @@ class SubagentManager:
                     {"write", "edit"} & set(definition.tools)
                 )
                 memory_block = await prepare_memory(
-                    definition.name, definition.memory, cwd, read_write=memory_rw
+                    definition.name,
+                    definition.memory,
+                    workspace,
+                    read_write=memory_rw,
                 )
             parent_prompt: str | None = None
             if definition.prompt_mode == "append":
@@ -1087,12 +1118,12 @@ class SubagentManager:
                 and self.nesting.depth + 1 < self.max_depth
             )
             # A child that loads this extension has `agent` in its prompt's
-            # tool list. Where the tool is then taken away, later Tau
-            # rebuilds the prompt (below), except an append-mode one, which
-            # is the parent's.
-            prompt_rebuilt = hasattr(
-                CodingSession, "refresh_system_prompt"
-            ) and not (definition.prompt_mode == "append" and parent_prompt)
+            # tool list. Where the tool is then taken away, the prompt is
+            # rebuilt (below), except an append-mode one, which is the
+            # parent's.
+            prompt_rebuilt = not (
+                definition.prompt_mode == "append" and parent_prompt
+            )
             role = sub_agent_role(
                 can_spawn=can_spawn,
                 agent_listed=not run.requested_isolated and not prompt_rebuilt,
@@ -1142,12 +1173,13 @@ class SubagentManager:
                 **extra_config,
             )
         )
-        # The child needs its provider config to build the thinking-off twin
-        # tau sends an output-limit nudge with; without it every nudge went
-        # out with thinking on. Set after load, not passed as
-        # CodingSessionConfig.runtime_provider_config: tau rebuilds a provider
-        # it does not own from that config at load, at the session's thinking
-        # level, which would replace the one created above at the agent's.
+        # Tau sends an output-limit nudge through a twin of the provider with
+        # thinking off, and builds the twin from this config; a child without
+        # it sends every nudge with thinking on. It is set here, after the
+        # load, and not passed as CodingSessionConfig.runtime_provider_config:
+        # given the config at load, Tau makes the session's provider from it
+        # at the session's thinking level, in place of the one made above at
+        # the agent's.
         session._runtime_provider_config = selection.provider  # noqa: SLF001
         run.session = session
         for message in run.pending_steers:
@@ -1173,11 +1205,27 @@ class SubagentManager:
                 for tool in session._harness.config.tools
                 if tool.name not in SPAWN_TOOLS
             ]
+        # A session learns its project's agent types when it starts, and a
+        # child is loaded and prompted without that event. So a child that
+        # can spawn is told them here. One whose prompt is its parent's (a
+        # fork, an append-mode type) has them in it already.
+        if (
+            not definition.fork
+            and not append_active
+            and any(tool.name == "agent" for tool in session._harness.config.tools)  # noqa: SLF001
+        ):
+            project_types = await load_project_agent_definitions(child_workspace)
+            if project_types:
+                session.extension_runtime.set_prompt_section(
+                    SPAWNER_SOURCE_ID,
+                    "tau-subagents",
+                    PROJECT_TYPES_TITLE,
+                    project_types_section(project_types),
+                )
         # Tau listed the tools in the system prompt during the load, before
-        # any were removed above. Later Tau can rebuild the prompt.
-        refresh = getattr(session, "refresh_system_prompt", None)
-        if refresh is not None and not definition.fork:
-            refresh()
+        # any were removed above, so it is rebuilt.
+        if not definition.fork:
+            session.refresh_system_prompt()
         final_text: list[str] = []
         async for event in session.prompt(run.prompt):
             self._observe(run, event, final_text)
@@ -2055,7 +2103,7 @@ def _register_message_renderers(tau) -> None:  # noqa: ANN001
 
 def setup_loop(tau) -> None:  # noqa: ANN001 - a LoopAPI
     """Register subagent tools, the /agents command, and shutdown cleanup."""
-    _register_loop(tau, ui=_UiLink(tau.events), own_renderers=False)
+    _register_loop(tau, ui=_UiLink(tau.events))
 
 
 def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
@@ -2077,30 +2125,12 @@ def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
     tau.events.on(UI_DETACH_CHANNEL, detach)
 
 
-def setup(tau) -> None:  # noqa: ANN001 - upstream's ExtensionAPI
-    """Register everything at once, on a Tau that has one entry point.
-
-    This is the compatibility seam with upstream Tau, which calls `setup()`
-    and nothing else. A Tau that knows the three entry points calls
-    `setup_loop` and `setup_frontend` above and never this.
-    """
-    _register_message_renderers(tau)
-    _register_loop(tau, ui=_UiHost(lambda: tau.context.ui), own_renderers=True)
-
-
-def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
+def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
     """Register what runs beside the model's loop.
 
-    `ui` is the frontend half or a link to it. `own_renderers` is for a Tau
-    whose tools carry the functions that draw their rows.
+    `ui` is the link to the frontend half, which draws the tools' rows.
     """
     manager = SubagentManager(tau)
-
-    def drawn(name: str) -> dict[str, object]:
-        if not own_renderers:
-            return {}
-        render_call, render_result = TOOL_RENDERERS[name]
-        return {"render_call": render_call, "render_result": render_result}
 
     scheduler = SubagentScheduler(manager)
     # The one watcher of the workspace's jobs, built at `session_start` rather
@@ -2121,11 +2151,14 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         # Called from `session_start`, so a start that arrives without a
         # shutdown (a host force-clear) rebuilds rather than doubling up.
         await stop_watcher()
-        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set. The
-        # sweep reads every job directory, so it goes off the loop; it is its
-        # own guard, leaving a directory it cannot read alone.
+        # The registry is the workspace's, so the workspace forgets what is
+        # old in it. Zero days keeps every record, and a workspace that runs
+        # no jobs has none to forget.
         if retention_days > 0:
-            await asyncio.to_thread(JobStore().sweep, retention_days=retention_days)
+            with contextlib.suppress(Exception):
+                await tau.context.workspace.sweep_jobs(
+                    older_than=retention_days * 86_400
+                )
         watcher = JobWatcher(tau.context.workspace)
         watcher.subscribe(on_job_change)
         # A workspace that runs no jobs, or cannot say what they are just
@@ -2141,32 +2174,59 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             with contextlib.suppress(Exception):
                 await watcher.stop()
 
-    def start_scheduler() -> None:
+    async def start_scheduler() -> None:
         # Session-scoped: the store is built once the session id is available
         # (mirrors pi, which constructs it in session_start). Scheduling is
-        # non-essential — swallow failures so an unwritable .tau/ can't break
-        # the rest of the extension.
+        # non-essential — swallow failures so an unwritable Tau home can't
+        # break the rest of the extension.
         try:
             session_id = tau.context.session_id
             if not session_id:
                 return  # id not yet available — retry on the next session_start
-            store = ScheduleStore(resolve_store_path(tau.context.cwd, session_id))
-            scheduler.start(store)
+            path = resolve_store_path(session_id)
+            # Schedules this session made while the store was in the project
+            # come with it, the first time it starts after the move, if the
+            # user trusts the project. That start settles it either way.
+            left_behind = await carry_over_legacy_store(
+                tau.context.workspace,
+                session_id,
+                path,
+                trusted=tau.context.project_trusted,
+            )
+            if left_behind:
+                with contextlib.suppress(Exception):
+                    tau.notify(left_behind, "warning")
+            store = await asyncio.to_thread(ScheduleStore, path)
+            if not scheduler.is_active():
+                scheduler.start(store)
         except Exception:  # noqa: BLE001 - scheduling must never break the session
             pass
+
+    async def announce_project_types() -> None:
+        # The tool's description is fixed when the extension loads, before
+        # there is a workspace to read a project from, so it lists the
+        # built-in and the user's types. The project's go in the prompt.
+        with contextlib.suppress(Exception):
+            types = await load_project_agent_definitions(tau.context.workspace)
+            tau.set_prompt_section(
+                PROJECT_TYPES_TITLE,
+                project_types_section(types) if types else None,
+            )
 
     async def on_session_start(event: SessionStartEvent, context) -> None:  # noqa: ANN001
         del event, context
         if not scheduler.is_active():
-            start_scheduler()
+            await start_scheduler()
         # The same age-out for finished jobs the transcripts get below: what
         # goes out is the retention setting, and the sweep is part of opening
         # the registry rather than a second pass over it.
-        await start_watcher(manager._get_settings().jobs_retention_days)
+        settings = await manager.load_settings()
+        await announce_project_types()
+        await start_watcher(settings.jobs_retention_days)
         ui.attach(manager)
         # ADR 0003: age out durable transcripts. Best-effort and off-loop so
         # an enormous or slow ~/.tau/subagents/ tree cannot delay startup.
-        retention = manager._get_settings().transcript_retention_days
+        retention = settings.transcript_retention_days
         if retention is not None and retention > 0:
             try:
                 await asyncio.to_thread(sweep_transcripts, retention)
@@ -2175,6 +2235,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
 
     async def run_agent_tool(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
         del tool_call_id
+        await manager.load_settings()
         if manager.nesting.depth >= manager.max_depth:
             return _tool_result(content=depth_limit_message(manager.nesting.depth))
         await manager.evict_stale()
@@ -2184,7 +2245,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         if resume_id:
             return await run_resume(str(resume_id), arguments, on_update)
 
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         agent_type = str(arguments.get("subagent_type", "general"))
         definition = definitions.get(agent_type)
         if definition is None:
@@ -2393,7 +2454,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 content="Cannot combine `schedule` with `run_in_background: false`"
                 " — scheduled jobs always run in background.",
             )
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         agent_type = str(arguments.get("subagent_type", "general"))
         definition = definitions.get(agent_type)
         if definition is None:
@@ -2605,16 +2666,22 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         lambda: tau.context.workspace,
         session_id=lambda: tau.context.session_id,
         log_max_bytes=lambda: manager._get_settings().jobs_log_max_bytes,
+        # The tokens of the jobs this session started are kept in the session
+        # itself, so a reload and a resume find them where the session is.
+        recorded=lambda: tau.context.entries(JOB_ENTRY),
+        record=lambda entry: tau.append_entry(JOB_ENTRY, entry),
     )
 
     async def run_jobs_tool(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
         del tool_call_id, signal, on_update
+        await manager.load_settings()
         return await job_actions.call(arguments or {})
 
     async def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
         # Plain text, so print mode gets the same table as the TUI. A
         # coroutine, because the registry is the workspace's to read.
         del context
+        await manager.load_settings()
         text = await job_actions.command(args)
         # Finish notices come from the watch. One that the workspace gave up
         # on is said here, where a person looking for a missing notice looks.
@@ -2624,7 +2691,11 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             text = f"{text}\njob watch stopped: {stopped}"
         return text
 
-    def agents_command(args: str, context) -> str | None:  # noqa: ANN001
+    # The loop keeps only a weak reference to a task, so the menus that are
+    # open are held here until they finish.
+    menu_tasks: set[asyncio.Task[None]] = set()
+
+    def agents_command(args: str, context):  # noqa: ANN001, ANN202
         del args, context
         dialogs = tau.context.ui
         if supports_menu(dialogs):
@@ -2645,7 +2716,11 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 menu_tasks.add(task)
                 task.add_done_callback(menu_tasks.discard)
                 return None
-        definitions = manager.definitions()
+        # A coroutine: the project's agent types are the workspace's to read.
+        return agents_summary()
+
+    async def agents_summary() -> str:
+        definitions = await manager.definitions()
         lines = ["Agent types:", format_agent_type_list(definitions)]
         if manager.runs:
             lines.append("")
@@ -2682,7 +2757,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         manager.runs.clear()
         manager._notify_sources()  # noqa: SLF001 - same-module teardown signal
 
-    type_list = format_agent_type_list(load_agent_definitions(Path.cwd()))
+    type_list = format_agent_type_list(load_user_agent_definitions())
     authenticated = authenticated_provider_names()
     provider_hint = (
         f" (at session start: {', '.join(authenticated)})" if authenticated else ""
@@ -2785,8 +2860,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             prompt_snippet=(
                 AGENT_SNIPPET_DELEGATE if manager.nesting.delegate else AGENT_SNIPPET
             ),
-            **drawn("agent"),
-            **report_tool_options(),  # type: ignore[arg-type]
+            output_window=REPORT_OUTPUT_WINDOW,
         )
     )
     tau.register_tool(
@@ -2820,8 +2894,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id"],
             },
             execute_fn=run_get_result_tool,
-            **drawn("get_subagent_result"),
-            **report_tool_options(),  # type: ignore[arg-type]
+            output_window=REPORT_OUTPUT_WINDOW,
         )
     )
     tau.register_tool(
@@ -2849,7 +2922,6 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id", "message"],
             },
             execute_fn=run_steer_tool,
-            **drawn("steer_subagent"),
         )
     )
     tau.register_tool(
@@ -2875,7 +2947,6 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 "required": ["agent_id"],
             },
             execute_fn=run_stop_tool,
-            **drawn("stop_subagent"),
         )
     )
     tau.register_tool(build_jobs_tool(run_jobs_tool))

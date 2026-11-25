@@ -277,6 +277,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
+    tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
 
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
@@ -489,7 +490,21 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   `watch_jobs(sink)` puts a `JobInfo` in a sink each time a job appears in the
   registry or its status changes. A spec may set a working directory, variables
   added to the environment, a time cap and a limit on the log's size. A
-  workspace that runs jobs lists `"jobs"` in the `features` of its `info()`.
+  workspace that runs jobs lists `"jobs"` in the `features` of its `info()`. A
+  job ends with the workspace that started it: when the session closes, a job
+  still running is sent `TERM` and, two seconds later, `KILL`. Call
+  `await job.persist()` for a job that should run on. It returns a token, as
+  bytes; keep `token.hex()` with `tau.append_entry`, since an entry is JSON, and
+  in a later session `reclaim_job(bytes.fromhex(...))` gives a `Job` for the
+  same job, or raises `tau_exec.JobNotFoundError` when the job's record is gone.
+  A reclaimed job is never ended by a close. Give a persisted job a time cap,
+  since nothing else stops one whose token is lost.
+  `sweep_jobs(older_than=seconds)` forgets the jobs that ended longer ago than
+  that, and returns how many; a job with no end recorded is kept for at least an
+  hour after it last wrote anything. A `JobInfo` has the job's `owner`, which is
+  what its `JobSpec` named, and `persisted`. If the loop is killed and never
+  closes the session, a job that was not persisted keeps running until its time
+  cap.
 - `ctx.tool_call_id` identifies the call.
 - `ctx.cancel` is set when the user interrupts; a long tool should stop and
   return what it has.
@@ -1017,10 +1032,17 @@ message sent from an `agent_end` or `agent_settled` handler therefore starts a
 new turn once that run has finished. Print and RPC modes start no turn for an
 extension: there the message joins the follow-up queue and is delivered with the
 next prompt. `append_entry(namespace, data)` persists extension-owned data as a
-durable session entry replayed on resume. `set_label(entry_id, label)` creates,
-changes, or clears (`None`/empty) a bookmark on an existing session entry using
-the same validation and append-only storage as the `/tree` label editor. It
-raises for an unknown entry ID.
+durable session entry replayed on resume, and `tau.context.entries(namespace)`
+returns the data of the entries under a namespace, oldest first, so an extension
+that keeps state in the session reads it back after a resume or a `/reload`.
+Only the entries on the session's active branch are returned: after `/tree`
+moves the session to an earlier point, an entry appended past that point is not
+read, and it is read again if the session returns to that branch. Compaction
+keeps entries, so one appended before a compaction is still returned after it.
+What is returned are copies, and changing one does not change the session.
+`set_label(entry_id, label)` creates, changes, or clears (`None`/empty) a
+bookmark on an existing session entry using the same validation and append-only
+storage as the `/tree` label editor. It raises for an unknown entry ID.
 
 ### Custom message rendering
 
@@ -1137,21 +1159,33 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
 - **`prompt_section.py`** — appends a labeled multi-line system-prompt section
   (`setup_loop`).
 
-A larger, real-world extension lives in its own repository:
-[rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents)
-ports [pi-subagents](https://github.com/tintinweb/pi-subagents) — an `agent`
-tool that spawns autonomous subagents in-process with their own tools and
-system prompts, foreground and background modes, agent types defined in
+A larger, real-world extension is
+[rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents), a
+port of [pi-subagents](https://github.com/tintinweb/pi-subagents) — an `agent`
+tool that spawns autonomous subagents in-process with their own tools and system
+prompts, foreground and background modes, agent types defined in
 `.tau/agents/*.md`, `get_subagent_result` and `steer_subagent` tools, an
-`/agents` command, and a custom renderer for completion notifications. It is
-also the reference for the `[tool.tau]` manifest shape above (a `src/` layout
-package that feature-detects newer API seams).
+`/agents` command, and a custom renderer for completion notifications. This
+repository carries its own fork of it in `vendor/tau-subagents/`, written
+against the entry points and the workspace described here, and Fram loads that
+copy by default. It is the reference for the `[tool.tau]` manifest shape above
+(a `src/` layout package). The upstream repository targets upstream Tau and does
+not load on this one.
 
 ```bash
-git clone git@github.com:rian-dolphin/tau-subagents.git
-tau -e ./tau-subagents
+tau -e ./vendor/tau-subagents     # from a checkout of this repository
 # then: "Use a subagent to summarize this repository's architecture."
 ```
+
+Its `jobs` tool and `/jobs` command show what persisted jobs are for. Every job
+the tool starts is persisted and its token is written into the session, so a job
+keeps running after the session that started it has closed, and `log`, `wait`,
+`kill` and `/jobs <id>` reach any job in the list, whichever session started it.
+The list marks the jobs this session started. Its scheduled sub-agents are kept
+per session under the Tau home, in `subagent-schedules/`; a schedule file that
+an earlier release left in the project's `.tau/subagent-schedules/` is carried
+over the first time its session starts again, if the project is trusted, and the
+old file is left where it was.
 
 ## Porting from `setup()`
 

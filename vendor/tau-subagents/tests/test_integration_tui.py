@@ -118,7 +118,7 @@ class _FakeSession:
         self.extension_names = ("subagents",)
         self.session_stats = SessionStats()
         self.system_prompt = "You are Tau."
-        # Read by newer Tau TUIs (0.4+); older ones ignore them.
+        self.project_trust_resolution: object = SimpleNamespace(trusted=True)
         self.system_prompt_files: tuple[Path, ...] = ()
         self.has_provider_context_usage = False
         self.extension_tool_sources: dict[str, str] = {}
@@ -206,7 +206,7 @@ async def test_real_app_mounts_extension_strip_and_viewer(tmp_path) -> None:  # 
 
         # 3. A run appears in the real manager; the manager's change signal
         #    (repointed at the controller by the extension) refreshes the strip.
-        manager = strip._manager  # the real SubagentManager from setup()
+        manager = strip._manager  # the real SubagentManager from setup_loop()
         assert manager.sources_changed is not None, "controller never wired the push"
         run = _run(
             "agent-1",

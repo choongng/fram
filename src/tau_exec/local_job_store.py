@@ -46,6 +46,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -60,7 +61,10 @@ LOG_NAME = "out.log"
 DONE_NAME = "done.json"
 
 LAST_LINE_WIDTH = 120
-_SECONDS_PER_DAY = 86_400
+
+#: The least age, in seconds, at which `JobStore.sweep` deletes a directory
+#: that has no done marker, whatever age it was asked to sweep at.
+SWEEP_UNFINISHED_SECONDS = 3600.0
 
 # Injected by callers that need to fake an answer: a recycled pid cannot be
 # conjured in a test, and the real `/proc` must never be a test's dependency.
@@ -102,6 +106,9 @@ class JobRecord:
     error: str | None = None
     #: When the process started, in clock ticks since boot; None if not known.
     pid_ticks: int | None = None
+    #: Whether `JobStore.mark_persisted` was called: the job is meant to
+    #: outlive the workspace that started it.
+    persisted: bool = False
 
     def status(
         self,
@@ -215,6 +222,7 @@ class JobStore:
                     "deadline": deadline,
                     "unit": unit,
                     "parent_session": parent_session,
+                    "persisted": False,
                 },
             )
             # A directory, not a file: the rename fails rather than replace a
@@ -269,7 +277,7 @@ class JobStore:
             return None
         for directory in self._project_dirs():
             candidate = directory / job_id
-            if not candidate.is_dir():
+            if not _is_real_dir(candidate):
                 continue
             return _read_listed(candidate)
         return None
@@ -292,6 +300,30 @@ class JobStore:
         # row has. Within a second the manifest's own clock decides.
         jobs.sort(key=lambda job: (job.id[:_STAMP_LENGTH], job.started_at, job.id), reverse=True)
         return jobs[:limit] if limit > 0 else []
+
+    def mark_persisted(self, job_id: str) -> bool:
+        """Record in the manifest that a job outlives whoever started it.
+
+        The one change a manifest takes after the spawn. It is written whole
+        and swapped in, so a reader sees the manifest before or after and never
+        half of it. Returns False when there is no manifest to mark, which is a
+        job whose record is gone or cannot be read.
+        """
+        job = self.get(job_id)
+        if job is None or job.error is not None:
+            return False
+        if job.persisted:
+            return True
+        manifest = job.dir / MANIFEST_NAME
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
+            data["persisted"] = True
+            _write_json_atomic(manifest, data)
+        except (OSError, ValueError):
+            return False
+        return True
 
     def finish(self, job: JobRecord, *, rc: int, outcome: str, ended_at: float) -> JobRecord:
         """Write `done.json` for a job that has exited; return its new snapshot.
@@ -360,42 +392,59 @@ class JobStore:
                 return text[:LAST_LINE_WIDTH]
         return None
 
-    def sweep(self, *, retention_days: int) -> int:
-        """Delete finished job directories older than the retention; return count.
+    def sweep(self, *, older_than: float) -> int:
+        """Delete the directories of jobs that ended over `older_than` seconds ago.
 
-        Age is the marker's mtime, falling back to the directory's for a job
-        whose marker we cannot read. A job that is running or overdue is never
-        touched, and nothing here raises: a sweep runs unattended and a
-        directory it cannot read is simply left for another day.
+        Returns how many went. A job that ended is as old as its marker. A
+        directory with no marker is as old as the newest of itself, its
+        manifest and its log, and is kept until that is `SWEEP_UNFINISHED_SECONDS`
+        old however small `older_than` is: it may be a job that is being
+        started, or one that has exited and whose marker is about to land. A
+        job that is running or overdue is never touched.
+
+        Only what this store made is deleted: a directory named as a job id, in
+        a project directory, neither of them a symbolic link. Nothing here
+        raises: a sweep runs unattended and a directory it cannot read is
+        simply left for another day.
         """
-        if retention_days <= 0:
-            return 0
-        cutoff = _now() - retention_days * _SECONDS_PER_DAY
+        now = _now()
         removed = 0
         for directory in self._project_dirs():
             for child in _job_dirs(directory):
-                if self._sweep_one(child, cutoff):
+                if self._sweep_one(child, now, older_than):
                     removed += 1
             # What a spawn that never finished, or a removal that was cut
-            # short, left under a hidden name. It is no job, so not counted.
+            # short, left under a hidden name. It is no job, so not counted,
+            # and it is given the same floor as a job with no marker.
+            floor = now - max(older_than, SWEEP_UNFINISHED_SECONDS)
             for hidden in _hidden_dirs(directory):
-                if _mtime(hidden) < cutoff:
+                logged = _real_file_mtime(hidden / LOG_NAME) or 0.0
+                if max(_mtime(hidden), logged) < floor:
                     shutil.rmtree(hidden, ignore_errors=True)
         return removed
 
-    def _sweep_one(self, directory: Path, cutoff: float) -> bool:
+    def _sweep_one(self, directory: Path, now: float, older_than: float) -> bool:
         try:
-            marker = directory / DONE_NAME
-            age = marker.stat().st_mtime if marker.is_file() else _mtime(directory)
-            if age >= cutoff:
+            if _JOB_ID.fullmatch(directory.name) is None or not _is_real_dir(directory):
                 return False
-            # Whatever state a readable manifest implies decides it, so a job
-            # still running past its own retention is kept rather than erased.
-            if (directory / MANIFEST_NAME).is_file() and _read_job(directory).status() in (
-                "running",
-                "overdue",
-            ):
-                return False
+            ended = _real_file_mtime(directory / DONE_NAME)
+            if ended is not None:
+                if ended >= now - older_than:
+                    return False
+            else:
+                touched = [
+                    os.lstat(directory).st_mtime,
+                    _real_file_mtime(directory / MANIFEST_NAME),
+                    _real_file_mtime(directory / LOG_NAME),
+                ]
+                newest = max(when for when in touched if when is not None)
+                if newest >= now - max(older_than, SWEEP_UNFINISHED_SECONDS):
+                    return False
+                # Whatever state a readable manifest implies decides it, so a
+                # job still running past its own retention is kept.
+                if _read_job(directory).status() in ("running", "overdue"):
+                    return False
+            # It refuses a symbolic link, and does not follow one inside.
             _remove_job_dir(directory)
         except OSError:
             return False
@@ -425,6 +474,8 @@ class JobStore:
             outcome=job.outcome,
             log_size=_size(job.log_path),
             reason=job.error,
+            owner=job.parent_session,
+            persisted=job.persisted,
         )
 
     def info_of(self, job_id: str) -> JobInfo:
@@ -437,7 +488,7 @@ class JobStore:
     def _project_dirs(self) -> list[Path]:
         """Return the project directories under the root, oldest path first."""
         try:
-            return sorted(child for child in self.root.iterdir() if child.is_dir())
+            return sorted(child for child in self.root.iterdir() if _is_real_dir(child))
         except OSError:
             return []
 
@@ -629,6 +680,7 @@ def _job_from_manifest(
     unit: str | None,
     parent_session: str | None,
     pid_ticks: int | None = None,
+    persisted: bool = False,
 ) -> JobRecord:
     return JobRecord(
         id=job_id,
@@ -644,6 +696,7 @@ def _job_from_manifest(
         dir=directory,
         log_path=directory / LOG_NAME,
         pid_ticks=pid_ticks,
+        persisted=persisted,
     )
 
 
@@ -683,6 +736,9 @@ def _read_job(directory: Path) -> JobRecord:
             unit=_optional_str(data.get("unit")),
             parent_session=_optional_str(data.get("parent_session")),
             pid_ticks=_optional_int(data.get("pid_ticks")),
+            # A manifest written before this was recorded says nothing, and a
+            # job nobody is known to have persisted was not.
+            persisted=data.get("persisted") is True,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return _placeholder(directory, data, f"manifest malformed: {exc}")
@@ -784,10 +840,32 @@ def _job_dirs(directory: Path) -> list[Path]:
         return sorted(
             child
             for child in directory.iterdir()
-            if not child.name.startswith(_HIDDEN) and child.is_dir()
+            if not child.name.startswith(_HIDDEN) and _is_real_dir(child)
         )
     except OSError:
         return []
+
+
+def _is_real_dir(path: Path) -> bool:
+    """Whether `path` is a directory itself, and not a link to one.
+
+    The registry makes directories and never links, so a link under its root
+    was put there by somebody else, and what it points at is not the
+    registry's to list, read or delete.
+    """
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _real_file_mtime(path: Path) -> float | None:
+    """When a regular file was last written; None if it is anything else."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    return found.st_mtime if stat.S_ISREG(found.st_mode) else None
 
 
 def _hidden_dirs(directory: Path) -> list[Path]:
@@ -841,7 +919,9 @@ def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     A reader never sees a partial manifest, and a failed write leaves the
     previous file in place rather than a truncated one.
     """
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # The random part keeps two threads of one process, both marking one job
+    # persisted, from writing through one temporary file.
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with temp.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)

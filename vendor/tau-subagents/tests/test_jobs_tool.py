@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tau_exec import FileChunk, JobInfo, JobSpec, LocalWorkspace, WsPath
+from tau_agent.tools import AgentToolResult
+from tau_exec import (
+    FileChunk,
+    Job,
+    JobInfo,
+    JobNotFoundError,
+    JobSpec,
+    LocalWorkspace,
+    WsPath,
+)
 from tau_exec.testing import FakeWorkspace
 
 from tau_subagents.jobs_tool import (
@@ -32,6 +41,7 @@ from tau_subagents.jobs_tool import (
     OWN_MARK,
     JobActions,
     build_jobs_tool,
+    job_entry,
     format_job_list,
     format_job_log,
     format_job_row,
@@ -109,6 +119,19 @@ async def test_spawn_starts_a_job_and_names_its_id(
     assert job.spec.argv == GREET
 
 
+async def test_a_spawned_job_outlives_the_workspace_that_started_it(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    """A workspace ends the jobs it started, unless they were persisted."""
+    await _spawn(actions, SERVE)
+
+    await workspace.aclose()
+
+    (job,) = workspace.jobs
+    assert job.persisted
+    assert (await job.info()).status == "running"
+
+
 async def test_spawn_records_the_session_and_the_defaults(
     workspace: FakeWorkspace, actions: JobActions
 ) -> None:
@@ -182,12 +205,12 @@ async def test_list_is_newest_first_and_honours_the_limit(
     _, second = await _spawn(actions, GREET, label="second")
 
     body = (await actions.call({"action": "list"})).text
-    rows = body.splitlines()[1:-2]  # between the header and the two hints
+    rows = body.splitlines()[1:-1]  # between the header and the hint
     assert [row.split()[0] for row in rows] == [second, first]
 
     one = (await actions.call({"action": "list", "limit": 1})).text
     assert "1 job(s), newest first:" in one
-    assert len(one.splitlines()) == 4  # header, one row, the two hints
+    assert len(one.splitlines()) == 3  # header, one row, the hint
 
     bad = await actions.call({"action": "list", "limit": 0})
     assert bad.details == {"is_error": True}
@@ -372,47 +395,214 @@ async def test_list_marks_the_jobs_this_session_started(
     assert rows[1].startswith(f"{mine}  running  mine")
     assert rows[1].endswith(OWN_MARK)
     assert "theirs" in rows[2] and OWN_MARK not in rows[2]
-    assert rows[3] == f"log, wait and kill take the ids marked {OWN_MARK}."
+    assert rows[3] == "From a shell: tau-job --help."
     assert (await actions.command("")).splitlines()[1] == rows[1]
 
 
-async def test_the_jobs_a_session_started_outlive_the_actions_that_started_them(
-    workspace: FakeWorkspace, actions: JobActions
-) -> None:
-    _, job_id = await _spawn(actions, SERVE)
-
-    # What a reload leaves: other actions, for the same session.
-    again = _actions(workspace)
-    other = JobActions(lambda: workspace, session_id=lambda: "session-2")
-
-    assert job_id in again.started
-    killed = await again.call({"action": "kill", "id": job_id})
-    assert killed.text.startswith(f"Sent TERM to job {job_id}")
-    refused = await other.call({"action": "kill", "id": job_id})
-    assert "was not started by this session" in refused.text
-
-
-async def test_a_session_with_no_id_keeps_its_jobs_to_itself(
+async def test_the_mark_is_the_jobs_owner_and_not_what_the_session_recorded(
     workspace: FakeWorkspace,
 ) -> None:
-    unnamed = JobActions(lambda: workspace, session_id=lambda: None)
-    _, job_id = await _spawn(unnamed, SERVE)
+    """After `/tree` to before a spawn, its entry is on a branch left behind."""
+    entries: list[dict[str, Any]] = []
+    _, mine = await _spawn(_session_actions(workspace, entries), SERVE, label="mine")
+    # Another session's entry for a job proves nothing about this session.
+    other = JobActions(lambda: workspace, session_id=lambda: "session-2")
+    _, theirs = await _spawn(other, SERVE, label="theirs")
 
-    assert job_id in unnamed.started
-    another = JobActions(lambda: workspace, session_id=lambda: None)
-    assert job_id not in another.started
+    left_branch = _session_actions(workspace, [job_entry(theirs, theirs.encode())])
+    rows = (await left_branch.call({"action": "list"})).text.splitlines()
+
+    assert mine in rows[2] and rows[2].endswith(OWN_MARK)
+    assert theirs in rows[1] and OWN_MARK not in rows[1]
+    assert (await left_branch.command("")).splitlines()[1:3] == rows[1:3]
 
 
-async def test_a_job_another_session_started_is_listed_and_not_reached(
+async def test_a_session_with_no_id_marks_the_jobs_it_started_itself(
+    workspace: FakeWorkspace,
+) -> None:
+    await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
+    nameless = JobActions(lambda: workspace, session_id=lambda: None)
+    _, mine = await _spawn(nameless, SERVE, label="mine")
+
+    rows = (await nameless.call({"action": "list"})).text.splitlines()
+
+    assert mine in rows[1] and rows[1].endswith(OWN_MARK)
+    assert OWN_MARK not in rows[2]
+
+
+async def test_an_unknown_id_is_answered_only_with_jobs_that_are_still_listed(
+    workspace: FakeWorkspace,
+) -> None:
+    entries: list[dict[str, Any]] = []
+    actions = _session_actions(workspace, entries)
+    _, swept = await _spawn(actions, GREET)
+    _, kept = await _spawn(actions, SERVE)
+    assert await workspace.sweep_jobs(older_than=0) == 1
+    assert set(actions.started) == {swept, kept}
+
+    for answer in (
+        (await actions.call({"action": "log", "id": "no-such-job"})).text,
+        await actions.command("no-such-job"),
+        (await actions.call({"action": "log", "id": swept})).text,
+    ):
+        assert f"Jobs this session started, newest first: {kept}." in answer
+
+
+def test_the_tool_says_that_other_sessions_jobs_are_listed_and_can_be_killed() -> None:
+    async def execute(*args: object, **kwargs: object) -> AgentToolResult:
+        raise AssertionError("not called")
+
+    tool = build_jobs_tool(execute)
+    action = tool.parameters["properties"]["action"]["description"]
+
+    assert "list shows the jobs other sessions started too" in action
+    assert "kill can end those as well" in action
+
+
+def _session_actions(
+    workspace: object, entries: list[dict[str, Any]]
+) -> JobActions:
+    """The verbs for a session that keeps its entries in `entries`."""
+
+    async def record(entry: dict[str, Any]) -> None:
+        entries.append(entry)
+
+    return JobActions(
+        lambda: workspace,  # type: ignore[arg-type, return-value]
+        session_id=lambda: "session-1",
+        recorded=lambda: entries,
+        record=record,
+    )
+
+
+async def test_the_jobs_a_session_started_are_recorded_in_the_session(
+    workspace: FakeWorkspace,
+) -> None:
+    entries: list[dict[str, Any]] = []
+    _, job_id = await _spawn(_session_actions(workspace, entries), SERVE)
+
+    assert entries == [{"id": job_id, "token": job_id.encode().hex()}]
+
+    # What a reload or a resume leaves: other actions, on the same session.
+    again = _session_actions(workspace, entries)
+    assert list(again.started) == [job_id]
+    rows = (await again.call({"action": "list"})).text.splitlines()
+    assert rows[1].endswith(OWN_MARK)
+    killed = await again.call({"action": "kill", "id": job_id})
+    assert killed.text.startswith(f"Sent TERM to job {job_id}")
+
+
+async def test_a_job_is_reclaimed_by_the_token_the_session_recorded(
+    workspace: FakeWorkspace,
+) -> None:
+    """The token is the workspace's to choose; an id need not be one."""
+    entries: list[dict[str, Any]] = []
+    _, job_id = await _spawn(_session_actions(workspace, entries), SERVE)
+    asked: list[bytes] = []
+    reclaim = workspace.reclaim_job
+
+    async def opaque(token: bytes) -> object:
+        asked.append(token)
+        if token != b"opaque":
+            raise JobNotFoundError("no such job")
+        return await reclaim(job_id.encode())
+
+    workspace.reclaim_job = opaque  # type: ignore[method-assign]
+    entries[0]["token"] = b"opaque".hex()
+
+    result = await _session_actions(workspace, entries).call(
+        {"action": "log", "id": job_id}
+    )
+
+    assert asked == [b"opaque"]
+    assert result.text.endswith("up")
+
+
+async def test_entries_that_are_not_a_jobs_are_passed_over(
+    workspace: FakeWorkspace,
+) -> None:
+    entries: list[dict[str, Any]] = [
+        {"id": "a", "token": "not hex"},
+        {"id": 7, "token": "00"},
+        {"token": "00"},
+        {},
+    ]
+
+    assert _session_actions(workspace, entries).started == {}
+
+
+async def test_a_session_that_cannot_be_written_to_still_starts_the_job(
+    workspace: FakeWorkspace,
+) -> None:
+    async def record(entry: dict[str, Any]) -> None:
+        raise RuntimeError("the session file is read-only")
+
+    actions = JobActions(
+        lambda: workspace, session_id=lambda: "session-1", record=record
+    )
+
+    _, job_id = await _spawn(actions, SERVE)
+
+    assert job_id in actions.started
+    assert workspace.jobs[0].persisted
+
+
+async def test_a_job_that_cannot_be_persisted_is_ended_and_reported(
+    workspace: FakeWorkspace, actions: JobActions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(self: object) -> bytes:
+        raise RuntimeError("this executor keeps no jobs")
+
+    monkeypatch.setattr("tau_exec.testing.FakeJob.persist", refuse)
+
+    result = await actions.call({"action": "spawn", "argv": list(SERVE)})
+
+    assert result.details == {"is_error": True}
+    assert "Could not keep the job past this session" in result.text
+    assert (await workspace.jobs[0].info()).status == "done"
+    assert actions.started == {}
+
+
+async def test_a_job_another_session_started_is_reached_by_its_id(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    other = JobActions(lambda: workspace, session_id=lambda: "session-2")
+    _, theirs = await _spawn(other, SERVE, label="theirs")
+
+    assert theirs not in actions.started
+    log = await actions.call({"action": "log", "id": theirs})
+    assert log.text.endswith("up")
+    waited = await actions.call({"action": "wait", "id": theirs, "timeout": 0.01})
+    assert "Still running" in waited.text
+    killed = await actions.call({"action": "kill", "id": theirs})
+    assert killed.text.startswith(f"Sent TERM to job {theirs}")
+    assert (await actions.command(theirs)).endswith("up")
+
+
+def _hands_over_nothing(workspace: FakeWorkspace) -> None:
+    """Make `workspace` one that lists every job and reclaims none.
+
+    What an executor reached over a wire is to do for a job that was not
+    persisted, or whose token the caller does not hold.
+    """
+
+    async def refuse(token: bytes) -> Job:
+        raise JobNotFoundError(f"no job for the token {token!r}")
+
+    workspace.reclaim_job = refuse  # type: ignore[method-assign]
+
+
+async def test_a_job_the_workspace_will_not_hand_over_is_listed_and_not_reached(
     workspace: FakeWorkspace, actions: JobActions
 ) -> None:
     await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
     theirs = workspace.jobs[0]
+    _hands_over_nothing(workspace)
 
     for action in ("log", "wait", "kill"):
         result = await actions.call({"action": action, "id": theirs.id})
         assert result.details == {"is_error": True}, action
-        assert "was not started by this session" in result.text
+        assert "would not hand it to this session" in result.text
         assert "Unknown job id" not in result.text
         # And what can be done about it from here.
         assert "action='list' shows its status" in result.text
@@ -450,6 +640,9 @@ class _Unreachable:
         raise ConnectionError("the link is down")
 
     async def list_jobs(self, *, limit: int = 50) -> Any:
+        raise ConnectionError("the link is down")
+
+    async def reclaim_job(self, token: bytes) -> Any:
         raise ConnectionError("the link is down")
 
 
@@ -589,7 +782,7 @@ def test_format_job_list_is_a_stable_table() -> None:
     assert marked.splitlines()[1:4] == [
         format_job_row(RUNNING, now=NOW),
         format_job_row(DONE, own=True),
-        f"log, wait and kill take the ids marked {OWN_MARK}.",
+        "From a shell: tau-job --help.",
     ]
     assert format_job_list([]).startswith("No jobs in this project's registry.")
     assert DEFAULT_LIST_LIMIT == 50
@@ -644,11 +837,12 @@ async def test_jobs_command_shows_the_row_of_a_job_it_cannot_read(
 ) -> None:
     await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
     theirs = workspace.jobs[0].id
+    _hands_over_nothing(workspace)
 
     text = await actions.command(theirs)
 
     assert text.splitlines()[0].startswith(f"{theirs}  running  theirs")
-    assert "was not started by this session" in text
+    assert "would not hand it to this session" in text
     assert "Log of job" not in text
 
 
@@ -663,8 +857,8 @@ async def local(tmp_path: Path) -> AsyncIterator[JobActions]:
         pytest.skip("a local workspace runs jobs on POSIX systems only")
     actions = _actions(workspace)
     yield actions
-    for job in actions.started.values():
-        await job.kill(how="kill")
+    for token in actions.started.values():
+        await (await workspace.reclaim_job(token)).kill(how="kill")
     await workspace.aclose()
 
 

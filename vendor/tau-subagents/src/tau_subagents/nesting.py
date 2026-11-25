@@ -10,7 +10,7 @@ copy. The attribute name carries a version, so that a copy with a different
 tuple shape uses a different variable instead of misreading this one.
 
 A manager sets the variable around a child's load and run. The child's copy
-of the extension reads it once, in `setup()`, which Tau calls during the
+of the extension reads it once, in `setup_loop`, which Tau calls during the
 load. Code that runs in a copy of the context also sees it: an asyncio task,
 or a call through `asyncio.to_thread`. A thread started any other way does
 not.

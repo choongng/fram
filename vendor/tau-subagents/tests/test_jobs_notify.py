@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from tau_coding.extensions import ExtensionRuntime
+from tau_exec import LocalWorkspace
 from test_extension import (
     JOBS_WATCH_SECONDS,
     RecordingSession,
@@ -186,29 +187,59 @@ async def test_watch_stops_with_the_session(
     assert session.followed_up == []
 
 
-def test_jobs_settings_keys_parse_default_and_drop(tmp_path: Path) -> None:
+
+async def test_a_session_start_has_the_workspace_forget_old_jobs(
+    tmp_path: Path,
+) -> None:
+    """The registry is the workspace's, so the sweep is asked of it."""
+    store = JobStore(root=Path(os.environ["TAU_JOBS_DIR"]))
+    old = store.finish(
+        _make(store, tmp_path, label="old"),
+        rc=0,
+        outcome="exited",
+        ended_at=time.time(),
+    )
+    recent = store.finish(
+        _make(store, tmp_path, label="recent"),
+        rc=0,
+        outcome="exited",
+        ended_at=time.time(),
+    )
+    long_ago = time.time() - (JOBS_RETENTION_DAYS_DEFAULT + 1) * 86_400
+    os.utime(old.dir / "done.json", (long_ago, long_ago))
+
+    runtime, session, _ = await _start_watched_session(tmp_path)
+
+    try:
+        listed = {info.id for info in await session.workspace.list_jobs()}
+        assert listed == {recent.id}
+    finally:
+        await runtime.emit_session_shutdown("quit")
+
+
+async def test_jobs_settings_keys_parse_default_and_drop(tmp_path: Path) -> None:
     assert JOBS_RETENTION_DAYS_DEFAULT == 30
     assert JOBS_LOG_MAX_BYTES_DEFAULT == 0
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
     (cwd / ".tau").mkdir(parents=True)
-    defaults = load_subagent_settings(cwd, home=home)
+    defaults = await load_subagent_settings(LocalWorkspace(cwd), home=home)
     assert defaults.jobs_retention_days == 30
     assert defaults.jobs_log_max_bytes == 0
 
-    def write(data: dict[str, object]) -> SubagentSettings:
+    async def write(data: dict[str, object]) -> SubagentSettings:
         (cwd / ".tau" / "subagents.json").write_text(json.dumps(data))
-        return load_subagent_settings(cwd, home=home)
+        return await load_subagent_settings(LocalWorkspace(cwd), home=home)
 
-    loaded = write({"jobsRetentionDays": 3, "jobsLogMaxBytes": 4096})
+    loaded = await write({"jobsRetentionDays": 3, "jobsLogMaxBytes": 4096})
     assert loaded.jobs_retention_days == 3
     assert loaded.jobs_log_max_bytes == 4096
     # Zero is a setting, not a typo: it means the sweep or the cap is off.
-    assert write({"jobsRetentionDays": 0}).jobs_retention_days == 0
-    assert write({"jobsLogMaxBytes": 0}).jobs_log_max_bytes == 0
+    assert (await write({"jobsRetentionDays": 0})).jobs_retention_days == 0
+    assert (await write({"jobsLogMaxBytes": 0})).jobs_log_max_bytes == 0
 
     # Out of range, wrong type, and a bool are all dropped for the default.
     for bad in (-1, 3651, "thirty", True):
-        assert write({"jobsRetentionDays": bad}).jobs_retention_days == 30
+        assert (await write({"jobsRetentionDays": bad})).jobs_retention_days == 30
     for bad in (-1, 2**40 + 1, "kilobytes", True):
-        assert write({"jobsLogMaxBytes": bad}).jobs_log_max_bytes == 0
+        assert (await write({"jobsLogMaxBytes": bad})).jobs_log_max_bytes == 0

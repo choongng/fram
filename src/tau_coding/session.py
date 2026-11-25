@@ -1580,6 +1580,44 @@ class CodingSession:
         """Return the effective system prompt sent to the model."""
         return self._harness.config.system
 
+    def refresh_system_prompt(self) -> None:
+        """Rebuild the system prompt from the live resources and extension sections.
+
+        An extension that changes its prompt section after load calls this
+        through its runtime; a run going on sends the new prompt with its next
+        request. An explicit `system` override is left alone.
+        """
+        if self._config.system is not None:
+            return
+        system = build_system_prompt(self._system_prompt_options())
+        if system != self._harness.config.system:
+            self._harness.config.system = system
+            self._invalidate_context_usage_cache()
+
+    def _system_prompt_options(self) -> BuildSystemPromptOptions:
+        return BuildSystemPromptOptions(
+            cwd=self.cwd,
+            tools=self.tools,
+            skills=self.skills,
+            custom_prompt=(
+                self._config.custom_system_prompt
+                if self._config.custom_system_prompt is not None
+                else self._custom_system_prompt
+            ),
+            append_sections=_append_prompt_sections(
+                self._append_system_prompts,
+                self._append_system_prompt_paths,
+                self._config.append_system_prompt,
+            ),
+            context_files=self.context_files,
+            extra_guidelines=self._extension_runtime.prompt_guidelines,
+            extra_sections=self._extension_runtime.sourced_prompt_sections,
+            custom_prompt_source=_custom_prompt_source(
+                explicit=self._config.custom_system_prompt is not None,
+                path=self._custom_system_prompt_path,
+            ),
+        )
+
     @property
     def system_prompt_inspection(self) -> SystemPromptInspection:
         """Return the effective prompt with source attribution for local inspection."""
@@ -1595,30 +1633,7 @@ class CodingSession:
                     ),
                 ),
             )
-        inspection = build_system_prompt_inspection(
-            BuildSystemPromptOptions(
-                cwd=self.cwd,
-                tools=self.tools,
-                skills=self.skills,
-                custom_prompt=(
-                    self._config.custom_system_prompt
-                    if self._config.custom_system_prompt is not None
-                    else self._custom_system_prompt
-                ),
-                append_sections=_append_prompt_sections(
-                    self._append_system_prompts,
-                    self._append_system_prompt_paths,
-                    self._config.append_system_prompt,
-                ),
-                context_files=self.context_files,
-                extra_guidelines=self._extension_runtime.prompt_guidelines,
-                extra_sections=self._extension_runtime.sourced_prompt_sections,
-                custom_prompt_source=_custom_prompt_source(
-                    explicit=self._config.custom_system_prompt is not None,
-                    path=self._custom_system_prompt_path,
-                ),
-            )
-        )
+        inspection = build_system_prompt_inspection(self._system_prompt_options())
         if inspection.text == self.system_prompt:
             return inspection
         return SystemPromptInspection(
@@ -1992,6 +2007,16 @@ class CodingSession:
         await self._append_session_entry(entry)
         self._last_parent_id = entry.id
         await self._refresh_persisted_state(leaf_id=entry.id)
+
+    def read_custom_entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
+        """Return the data of the custom entries under `namespace`, oldest first.
+
+        Those on the active branch path, as `SessionState` replays them: what
+        `append_custom_entry` wrote in this session, and before it was resumed.
+        """
+        return tuple(
+            entry.data for entry in self._state.custom_entries if entry.namespace == namespace
+        )
 
     @property
     def session_id(self) -> str | None:
@@ -3186,6 +3211,7 @@ class CodingSession:
         before_tool_names = tuple(tool.name for tool in self._harness.config.tools)
         before_guidelines = self._extension_runtime.prompt_guidelines
         before_sections = self._extension_runtime.sourced_prompt_sections
+        before_system = self._harness.config.system
 
         # Nothing below mutates the live session. Eligible extensions are loaded
         # first so project code cannot import before the destination decision.
@@ -3371,6 +3397,19 @@ class CodingSession:
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
+        if (
+            staged_runtime.sourced_prompt_sections != after_sections
+            or staged_runtime.prompt_guidelines != after_guidelines
+        ):
+            # A `session_start` handler of the new runtime set a prompt
+            # section. The prompt staged above was built before the handler
+            # ran, and the rebuild its change asked for was of the outgoing
+            # runtime's prompt, which the staged one has just replaced. So
+            # the prompt is built again, now that the new runtime is live.
+            self.refresh_system_prompt()
+            system_prompt_rebuilt = (
+                self._config.system is None and self._harness.config.system != before_system
+            )
         staged_runtime.attach_harness_listener(self._harness.subscribe)
         # Retirement invalidates publication synchronously; async close then
         # waits for cooperative provider callback cleanup or reports bounded

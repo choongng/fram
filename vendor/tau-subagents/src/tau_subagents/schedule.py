@@ -248,7 +248,8 @@ class SubagentScheduler:
         if job is None:
             return
         store.update(job_id, last_status="running")
-        definition = self._manager.definitions().get(job.subagent_type)
+        await self._manager.load_settings()
+        definition = (await self._manager.definitions()).get(job.subagent_type)
         if definition is None:
             store.update(job_id, last_run=_now_iso(), last_status="error")
             return

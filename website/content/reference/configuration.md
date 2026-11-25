@@ -62,6 +62,7 @@ launching `tau`.
 ├── tui.json            # TUI theme, keybindings, and layout
 ├── sessions/           # saved sessions, per project
 ├── jobs/               # background jobs, per project (TAU_JOBS_DIR names another place)
+├── subagent-schedules/ # scheduled sub-agents, one file per session
 ├── skills/             # user-level skills
 ├── prompts/            # user-level prompt templates
 ├── themes/             # user-level TUI themes

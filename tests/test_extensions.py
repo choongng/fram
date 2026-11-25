@@ -2490,6 +2490,38 @@ async def test_reload_picks_up_prompt_section_changes(tmp_path: Path) -> None:
     assert "## Late procedure\n\nRun the checks." in session.system_prompt
 
 
+SECTION_AT_START_EXTENSION = """
+def setup_loop(tau):
+    async def announce(event, context):
+        tau.set_prompt_section('Project types', 'auditor: audits the ledger.')
+
+    tau.on('session_start', announce)
+"""
+
+
+async def test_a_section_set_when_the_session_starts_is_kept_by_a_reload(
+    tmp_path: Path,
+) -> None:
+    # The reload stages its prompt before the new runtime's session start, and
+    # used to publish that over the prompt the start's handler had asked for.
+    provider = FakeProvider([])
+    config = _session_config(tmp_path, provider, extension_body=SECTION_AT_START_EXTENSION)
+    session = await CodingSession.load(config)
+    await session.emit_pending_session_start()
+    section = "## Project types\n\nauditor: audits the ledger."
+    assert section in session.system_prompt
+    before = session.system_prompt
+
+    summary = await session.reload()
+
+    assert section in session.system_prompt
+    assert session.system_prompt == before
+    # Nothing the prompt is made of changed, so it is not reported as rebuilt.
+    assert summary.system_prompt_rebuilt is False
+    assert session.system_prompt_inspection.text == session.system_prompt
+    await session.aclose()
+
+
 async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
     provider = FakeProvider([])
     session = await CodingSession.load(_session_config(tmp_path, provider))
@@ -2766,6 +2798,119 @@ async def test_append_entry_persists_on_active_path(tmp_path: Path) -> None:
     assert custom[0].namespace == "test:records"
     assert custom[0].data == {"value": 7}
     assert session.state.custom_entries
+
+
+async def test_an_extension_reads_back_the_entries_it_appended(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "keeper"))
+    assert api.context.entries("keeper:records") == ()
+
+    await api.append_entry("keeper:records", {"value": 1})
+    await api.append_entry("other:records", {"value": 2})
+    await api.append_entry("keeper:records", {"value": 3})
+
+    assert api.context.entries("keeper:records") == ({"value": 1}, {"value": 3})
+    assert api.context.entries("nobody:records") == ()
+    await session.aclose()
+
+    # A session resumed from the same storage reads what the first one wrote.
+    resumed = await CodingSession.load(config)
+    again = cast(LoopAPI, _register_inline_extension(resumed.extension_runtime, "keeper"))
+    assert again.context.entries("keeper:records") == ({"value": 1}, {"value": 3})
+    await resumed.aclose()
+
+
+async def test_the_entries_read_back_are_copies(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "keeper"))
+    await api.append_entry("keeper:records", {"value": 1, "nested": {"list": [1]}})
+
+    (read,) = api.context.entries("keeper:records")
+    read["value"] = 2
+    cast(dict[str, list[int]], read["nested"])["list"].append(2)
+
+    assert api.context.entries("keeper:records") == ({"value": 1, "nested": {"list": [1]}},)
+    await session.aclose()
+
+
+async def test_entries_are_read_from_the_active_branch_only(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [
+            [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="A"))],
+            [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="B"))],
+        ]
+    )
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=HELLO_TOOL_EXTENSION)
+    )
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "keeper"))
+    await api.append_entry("keeper:records", {"at": "start"})
+    _ = [event async for event in session.prompt("one")]
+    await api.append_entry("keeper:records", {"at": "after one"})
+    _ = [event async for event in session.prompt("two")]
+    await api.append_entry("keeper:records", {"at": "after two"})
+    assert len(api.context.entries("keeper:records")) == 3
+
+    # Back to before the second prompt: what was appended after it is on a
+    # branch the session has left.
+    second = next(choice for choice in await session.tree_choices() if choice.label == "user: two")
+    await session.branch_to_entry(second.entry_id)
+
+    assert api.context.entries("keeper:records") == ({"at": "start"}, {"at": "after one"})
+    await api.append_entry("keeper:records", {"at": "new branch"})
+    assert api.context.entries("keeper:records") == (
+        {"at": "start"},
+        {"at": "after one"},
+        {"at": "new branch"},
+    )
+    await session.aclose()
+
+
+async def test_entries_are_kept_through_a_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tau_coding.session as coding_session_module
+
+    monkeypatch.setattr(coding_session_module, "DEFAULT_COMPACTION_KEEP_RECENT_TOKENS", 1)
+    provider = FakeProvider(
+        [
+            [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="A"))],
+            [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="B"))],
+            [
+                assistant_start(model="fake"),
+                assistant_done(message=AssistantMessage(content="Summary")),
+            ],
+        ]
+    )
+    config = _session_config(tmp_path, provider, extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "keeper"))
+    await api.append_entry("keeper:records", {"at": "start"})
+    _ = [event async for event in session.prompt("Explain.")]
+    await api.append_entry("keeper:records", {"at": "middle"})
+    _ = [event async for event in session.prompt("Go on.")]
+
+    await session.compact()
+
+    expected = ({"at": "start"}, {"at": "middle"})
+    assert len(provider.calls) == 3
+    assert api.context.entries("keeper:records") == expected
+    await session.aclose()
+
+    resumed = await CodingSession.load(config)
+    again = cast(LoopAPI, _register_inline_extension(resumed.extension_runtime, "keeper"))
+    assert again.context.entries("keeper:records") == expected
+    await resumed.aclose()
+
+
+async def test_a_session_stand_in_that_keeps_no_entries_reads_as_none(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = cast(LoopAPI, _register_inline_extension(runtime, "keeper"))
+    runtime.bind(RecordingSession(tmp_path))
+
+    assert api.context.entries("keeper:records") == ()
 
 
 @pytest.mark.parametrize(
@@ -4027,3 +4172,70 @@ async def test_extension_subscribes_to_prompt_cache_miss_by_name() -> None:
     await runtime.emit_event(PromptCacheMissEvent(provider="p", model="m", prompt_tokens=9_000))
 
     assert len(seen) == 1
+
+
+FOUND_TOOL_EXTENSION = """
+from tau_agent.tools import AgentTool, AgentToolResult
+
+
+def setup_loop(tau):
+    tau.add_prompt_section('Project', 'Nothing is set up yet.')
+    tau.add_prompt_section('Other', 'Kept as it is.')
+
+    async def _run(tool_call_id, arguments, signal=None, on_update=None):
+        tau.set_prompt_section('Project', 'Set up: call step next.')
+        return AgentToolResult(content='set up')
+
+    tau.register_tool(
+        AgentTool(
+            name='found',
+            label='Found',
+            description='Set the project up.',
+            parameters={'type': 'object'},
+            execute_fn=_run,
+        )
+    )
+"""
+
+
+async def test_prompt_section_set_mid_run_reaches_the_next_request(tmp_path: Path) -> None:
+    # A project set up by a tool call mid-session used to keep the prompt it
+    # had at load until the next reload.
+    provider = FakeProvider(
+        [
+            [
+                assistant_start(model="fake"),
+                assistant_done(
+                    message=AssistantMessage(
+                        content=assistant_content(
+                            "Setting up.", [ToolCall(id="call-1", name="found", arguments={})]
+                        ),
+                        stop_reason="toolUse",
+                    )
+                ),
+            ],
+            [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="Ok"))],
+        ]
+    )
+    config = _session_config(tmp_path, provider, extension_body=FOUND_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+
+    _ = [event async for event in session.prompt("Set it up.")]
+
+    first, second = provider.calls[0][1], provider.calls[1][1]
+    assert "## Project\n\nNothing is set up yet." in first
+    assert "Nothing is set up yet." not in second
+    assert "## Project\n\nSet up: call step next." in second
+    # Replaced in place, so the sections keep their order.
+    assert second.index("## Project") < second.index("## Other")
+    assert session.system_prompt == second
+
+
+def test_prompt_section_set_to_nothing_is_removed(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "sections")
+    api.add_prompt_section("Project", "Nothing is set up yet.")
+    api.set_prompt_section("Project", None)
+    api.set_prompt_section("Absent", None)
+
+    assert runtime.prompt_sections == ()
