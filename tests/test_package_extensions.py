@@ -21,11 +21,8 @@ PACKAGE_SETUP = """
 SETUP_CALLS = []
 
 
-def setup(tau):
+def setup_loop(tau):
     SETUP_CALLS.append(tau)
-
-
-NOT_CALLABLE = 42
 """
 
 
@@ -42,11 +39,12 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[list[
     """Stand in for the installed distributions' entry points.
 
     A test appends `EntryPoint`s to the yielded list; `pkgext` is an importable
-    module whose `setup` they can point at.
+    module they can name, and `pkgempty` one that defines no entry point.
     """
     site = tmp_path / "site"
     site.mkdir()
     (site / "pkgext.py").write_text(PACKAGE_SETUP, encoding="utf-8")
+    (site / "pkgempty.py").write_text("VALUE = 42\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(site))
     monkeypatch.delenv(DISABLE_PACKAGE_EXTENSIONS_ENV, raising=False)
     declared: list[EntryPoint] = []
@@ -57,16 +55,17 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[list[
     monkeypatch.setattr(loader_module, "entry_points", fake_entry_points)
     yield declared
     sys.modules.pop("pkgext", None)
+    sys.modules.pop("pkgempty", None)
 
 
-def _entry(name: str, value: str = "pkgext:setup") -> EntryPoint:
+def _entry(name: str, value: str = "pkgext") -> EntryPoint:
     return EntryPoint(name=name, value=value, group=PACKAGE_EXTENSION_GROUP)
 
 
 def _write_user_extension(paths: TauResourcePaths, name: str) -> None:
     directory = paths.root / "extensions"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{name}.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (directory / f"{name}.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
 
 
 def test_package_extensions_load_after_directories_and_explicit_paths(
@@ -76,7 +75,7 @@ def test_package_extensions_load_after_directories_and_explicit_paths(
     installed.append(_entry("from_package"))
     _write_user_extension(paths, "from_user")
     explicit = tmp_path / "from_explicit.py"
-    explicit.write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    explicit.write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
 
     result = load_extensions(paths, extra_paths=(explicit,))
 
@@ -88,7 +87,7 @@ def test_package_extensions_load_after_directories_and_explicit_paths(
     package = result.extensions[-1]
     assert package.source == "package"
     assert package.path is None
-    assert package.source_id == "package:pkgext:setup"
+    assert package.source_id == "package:pkgext"
     assert result.diagnostics == ()
 
 
@@ -137,8 +136,8 @@ def test_a_broken_package_extension_is_reported_and_the_rest_load(
 ) -> None:
     installed.extend(
         [
-            _entry("missing", "no_such_module:setup"),
-            _entry("not_callable", "pkgext:NOT_CALLABLE"),
+            _entry("missing", "no_such_module"),
+            _entry("empty", "pkgempty"),
             _entry("works"),
         ]
     )
@@ -147,10 +146,8 @@ def test_a_broken_package_extension_is_reported_and_the_rest_load(
 
     assert [extension.name for extension in result.extensions] == ["works"]
     messages = {diagnostic.name: diagnostic.message for diagnostic in result.diagnostics}
-    assert messages["missing"].startswith("failed to import no_such_module:setup")
-    assert messages["not_callable"] == (
-        "package extension entry point pkgext:NOT_CALLABLE is not callable"
-    )
+    assert messages["missing"].startswith("failed to import no_such_module")
+    assert messages["empty"].startswith("extension defines no entry point")
     assert {diagnostic.severity for diagnostic in result.diagnostics} == {"error"}
 
 

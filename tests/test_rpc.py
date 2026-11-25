@@ -30,7 +30,7 @@ from tau_coding import (
     TauPaths,
 )
 from tau_coding import cli as cli_module
-from tau_coding.extensions import ExtensionAPI
+from tau_coding.extensions import LoopAPI
 from tau_coding.extensions.loader import LoadedExtension
 from tau_coding.provider_config import ProviderModelMetadata
 from tau_coding.rpc import RpcServer
@@ -115,13 +115,13 @@ async def test_rpc_steer_sent_while_a_run_is_ending_gets_a_run_of_its_own(
         ]
     )
     session = await _session(tmp_path, provider)
-    apis: list[ExtensionAPI] = []
+    apis: list[LoopAPI] = []
     session.extension_runtime._setup_extension(  # noqa: SLF001 - test seam
         LoadedExtension(
             name="probe",
             path=Path("/virtual/probe.py"),
             source_id="extension:test:probe",
-            setup=apis.append,
+            setup_loop=apis.append,
         )
     )
     ending = asyncio.Event()

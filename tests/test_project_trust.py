@@ -395,7 +395,7 @@ async def test_project_extensions_need_trust_and_additional_opt_in(tmp_path: Pat
     marker = tmp_path / "imported"
     (extension_dir / "project.py").write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported')\n"
-        "def setup(tau):\n    pass\n",
+        "def setup_loop(tau):\n    pass\n",
         encoding="utf-8",
     )
     resources = TauResourcePaths(
@@ -532,11 +532,11 @@ async def test_destination_rebuild_drops_source_project_extensions(tmp_path: Pat
     destination.mkdir()
     (destination / "AGENTS.md").write_text("destination protected", encoding="utf-8")
     (home_extensions / "global.py").write_text(
-        "def setup(tau):\n    tau.add_prompt_guideline('GLOBAL-GUIDELINE')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('GLOBAL-GUIDELINE')\n",
         encoding="utf-8",
     )
     (source_extensions / "source.py").write_text(
-        "def setup(tau):\n    tau.add_prompt_guideline('SOURCE-PROJECT-GUIDELINE')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('SOURCE-PROJECT-GUIDELINE')\n",
         encoding="utf-8",
     )
     resources = TauResourcePaths(root=tmp_path / "home/.tau", agents_root=None)
@@ -893,11 +893,11 @@ async def test_source_bound_plan_uses_destination_resources_for_trust_choice(
     source_extension.parent.mkdir(parents=True)
     destination_extension.parent.mkdir(parents=True)
     source_extension.write_text(
-        "def setup(tau):\n    tau.add_prompt_guideline('SOURCE-EXTENSION')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('SOURCE-EXTENSION')\n",
         encoding="utf-8",
     )
     destination_extension.write_text(
-        "def setup(tau):\n    tau.add_prompt_guideline('DESTINATION-EXTENSION')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('DESTINATION-EXTENSION')\n",
         encoding="utf-8",
     )
     observed: list[Path] = []
@@ -1012,7 +1012,7 @@ async def test_failed_project_extension_reload_re_resolves_trust(
     extension = project / ".tau/extensions/project.py"
     extension.parent.mkdir(parents=True)
     extension.write_text(
-        "def setup(tau):\n    tau.add_prompt_guideline('DESTINATION-EXTENSION')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('DESTINATION-EXTENSION')\n",
         encoding="utf-8",
     )
     from tau_coding.extensions.runtime import ExtensionRuntime

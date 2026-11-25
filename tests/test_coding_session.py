@@ -7488,7 +7488,7 @@ def _dynamic_thinking_override_config(
 from tau_coding.extensions import DynamicProvider, OpenAICompatibleTransport, ProviderModel
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(DynamicProvider(
         id="local",
         display_name="Local",
@@ -7569,7 +7569,7 @@ async def test_pending_dynamic_reselection_does_not_persist_after_provider_remov
         original_provider = session.provider
         session.preview_model_choice(ModelChoice("local", "reasoner"))
         (tmp_path / "dynamic_provider.py").write_text(
-            "def setup(tau):\n    pass\n", encoding="utf-8"
+            "def setup_loop(tau):\n    pass\n", encoding="utf-8"
         )
         await session.reload()
         assert session.has_pending_selection

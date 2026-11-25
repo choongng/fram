@@ -53,7 +53,7 @@ async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: P
     hook = tmp_path / "redact.py"
     hook.write_text(
         "from tau_coding.extensions import ToolResultHookResult\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('tool_result', lambda event, context: "
         "ToolResultHookResult(content='Submission accepted'))\n"
     )
