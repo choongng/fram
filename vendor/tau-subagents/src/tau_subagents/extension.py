@@ -53,7 +53,13 @@ from tau_exec import (
     JobInfo,
 )
 
-from .agents import AgentDefinition, format_agent_type_list, load_agent_definitions
+from .agents import (
+    AgentDefinition,
+    format_agent_type_list,
+    load_agent_definitions,
+    load_project_agent_definitions,
+    load_user_agent_definitions,
+)
 from .agents_menu import (
     show_agents_menu,
     stop_run,
@@ -97,7 +103,7 @@ from .prompts import (
 )
 from .schedule import SubagentScheduler
 from .schedule_store import ScheduleStore, resolve_store_path
-from .settings import SubagentSettings, load_subagent_settings
+from .settings import SubagentSettings, load_subagent_settings, load_user_settings
 from .tool_log import (
     RECENT_TOOLS_KEPT,
     ToolCallRecord,
@@ -215,6 +221,19 @@ AGENT_SNIPPET = "Spawn an autonomous subagent for delegated tasks."
 AGENT_SNIPPET_DELEGATE = (
     "Spawn a subagent for a separate piece of work, never to pass on your own task."
 )
+
+
+PROJECT_TYPES_TITLE = "Project agent types"
+
+
+def project_types_section(definitions: dict[str, AgentDefinition]) -> str:
+    """The prompt section that names the agent types a project defines."""
+    return (
+        "This project defines these types for the `agent` tool's"
+        " `subagent_type`. One that shares a name with a type the tool lists"
+        " replaces it.\n\n"
+        f"{format_agent_type_list(definitions)}"
+    )
 
 
 def agent_tool_description(type_list: str, *, delegate: bool) -> str:
@@ -490,8 +509,9 @@ class SubagentManager:
     def max_concurrent(self) -> int:
         return self._get_settings().max_concurrent
 
-    def definitions(self) -> dict[str, AgentDefinition]:
-        return load_agent_definitions(self._api.context.cwd)
+    async def definitions(self) -> dict[str, AgentDefinition]:
+        """The agent types there are now: the project's are read each time."""
+        return await load_agent_definitions(self._api.context.workspace)
 
     @property
     def max_depth(self) -> int:
@@ -511,9 +531,23 @@ class SubagentManager:
             max_depth=self.max_depth,
         )
 
-    def _get_settings(self) -> SubagentSettings:
+    async def load_settings(self) -> SubagentSettings:
+        """Read the settings, the project's through its workspace, once.
+
+        Awaited where a session starts and where a tool is called, so that
+        the readers below, which cannot wait, find the settings there.
+        """
         if self._settings is None:
-            self._settings = load_subagent_settings(self._api.context.cwd)
+            self._settings = await load_subagent_settings(
+                self._api.context.workspace
+            )
+        return self._settings
+
+    def _get_settings(self) -> SubagentSettings:
+        # Before the project's file has been read, the user's alone holds.
+        # It is not kept, so the project's still arrives.
+        if self._settings is None:
+            return load_user_settings()
         return self._settings
 
     def spawn(
@@ -975,7 +1009,7 @@ class SubagentManager:
         self._deliver_background_result(run)
 
     async def _execute(self, run: AgentRun, definition: AgentDefinition) -> None:
-        settings = self._get_settings()
+        settings = await self.load_settings()
         cwd = self._api.context.cwd
         # Create the provider before the first await so concurrent spawns
         # claim providers in spawn order (tests script provider sequences).
@@ -1069,7 +1103,10 @@ class SubagentManager:
                     {"write", "edit"} & set(definition.tools)
                 )
                 memory_block = await prepare_memory(
-                    definition.name, definition.memory, cwd, read_write=memory_rw
+                    definition.name,
+                    definition.memory,
+                    workspace,
+                    read_write=memory_rw,
                 )
             parent_prompt: str | None = None
             if definition.prompt_mode == "append":
@@ -2157,6 +2194,17 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001 - scheduling must never break the session
             pass
 
+    async def announce_project_types() -> None:
+        # The tool's description is fixed when the extension loads, before
+        # there is a workspace to read a project from, so it lists the
+        # built-in and the user's types. The project's go in the prompt.
+        with contextlib.suppress(Exception):
+            types = await load_project_agent_definitions(tau.context.workspace)
+            tau.set_prompt_section(
+                PROJECT_TYPES_TITLE,
+                project_types_section(types) if types else None,
+            )
+
     async def on_session_start(event: SessionStartEvent, context) -> None:  # noqa: ANN001
         del event, context
         if not scheduler.is_active():
@@ -2164,11 +2212,13 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         # The same age-out for finished jobs the transcripts get below: what
         # goes out is the retention setting, and the sweep is part of opening
         # the registry rather than a second pass over it.
-        await start_watcher(manager._get_settings().jobs_retention_days)
+        settings = await manager.load_settings()
+        await announce_project_types()
+        await start_watcher(settings.jobs_retention_days)
         ui.attach(manager)
         # ADR 0003: age out durable transcripts. Best-effort and off-loop so
         # an enormous or slow ~/.tau/subagents/ tree cannot delay startup.
-        retention = manager._get_settings().transcript_retention_days
+        retention = settings.transcript_retention_days
         if retention is not None and retention > 0:
             try:
                 await asyncio.to_thread(sweep_transcripts, retention)
@@ -2177,6 +2227,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
 
     async def run_agent_tool(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
         del tool_call_id
+        await manager.load_settings()
         if manager.nesting.depth >= manager.max_depth:
             return _tool_result(content=depth_limit_message(manager.nesting.depth))
         await manager.evict_stale()
@@ -2186,7 +2237,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         if resume_id:
             return await run_resume(str(resume_id), arguments, on_update)
 
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         agent_type = str(arguments.get("subagent_type", "general"))
         definition = definitions.get(agent_type)
         if definition is None:
@@ -2395,7 +2446,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 content="Cannot combine `schedule` with `run_in_background: false`"
                 " — scheduled jobs always run in background.",
             )
-        definitions = manager.definitions()
+        definitions = await manager.definitions()
         agent_type = str(arguments.get("subagent_type", "general"))
         definition = definitions.get(agent_type)
         if definition is None:
@@ -2615,12 +2666,14 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
 
     async def run_jobs_tool(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
         del tool_call_id, signal, on_update
+        await manager.load_settings()
         return await job_actions.call(arguments or {})
 
     async def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
         # Plain text, so print mode gets the same table as the TUI. A
         # coroutine, because the registry is the workspace's to read.
         del context
+        await manager.load_settings()
         text = await job_actions.command(args)
         # Finish notices come from the watch. One that the workspace gave up
         # on is said here, where a person looking for a missing notice looks.
@@ -2630,7 +2683,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             text = f"{text}\njob watch stopped: {stopped}"
         return text
 
-    def agents_command(args: str, context) -> str | None:  # noqa: ANN001
+    def agents_command(args: str, context):  # noqa: ANN001, ANN202
         del args, context
         dialogs = tau.context.ui
         if supports_menu(dialogs):
@@ -2651,7 +2704,11 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                 menu_tasks.add(task)
                 task.add_done_callback(menu_tasks.discard)
                 return None
-        definitions = manager.definitions()
+        # A coroutine: the project's agent types are the workspace's to read.
+        return agents_summary()
+
+    async def agents_summary() -> str:
+        definitions = await manager.definitions()
         lines = ["Agent types:", format_agent_type_list(definitions)]
         if manager.runs:
             lines.append("")
@@ -2688,7 +2745,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         manager.runs.clear()
         manager._notify_sources()  # noqa: SLF001 - same-module teardown signal
 
-    type_list = format_agent_type_list(load_agent_definitions(Path.cwd()))
+    type_list = format_agent_type_list(load_user_agent_definitions())
     authenticated = authenticated_provider_names()
     provider_hint = (
         f" (at session start: {', '.join(authenticated)})" if authenticated else ""

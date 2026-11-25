@@ -4,12 +4,14 @@ Fram sets them to `~/.fram` and `.fram`, and a Fram install must not touch
 `~/.tau` or a project `.tau/`.
 """
 
+import asyncio
 from pathlib import Path
 
 import pytest
+from tau_exec import LocalWorkspace
 
 from tau_subagents.agents import load_agent_definitions
-from tau_subagents.memory import resolve_memory_dir
+from tau_subagents.memory import project_memory_path, user_memory_dir
 from tau_subagents.paths import jobs_home, project_tau_dir, tau_home, transcripts_root
 from tau_subagents.prompts import user_resource_paths
 from tau_subagents.schedule_store import resolve_store_path
@@ -46,13 +48,17 @@ def test_user_folders_follow_tau_home(fram: Path) -> None:
 
 def test_project_folders_follow_tau_project_dirname(fram: Path, tmp_path: Path) -> None:
     cwd = tmp_path / "proj"
-    assert resolve_memory_dir("project", "a", cwd) == cwd / ".fram" / "agent-memory" / "a"
-    assert resolve_memory_dir("local", "a", cwd) == cwd / ".fram" / "agent-memory-local" / "a"
-    assert resolve_memory_dir("user", "a", cwd) == fram / "agent-memory" / "a"
+    assert project_memory_path("project", "a") == ".fram/agent-memory/a"
+    assert project_memory_path("local", "a") == ".fram/agent-memory-local/a"
+    assert user_memory_dir("a") == fram / "agent-memory" / "a"
     assert resolve_store_path(cwd, "s") == cwd / ".fram" / "subagent-schedules" / "s.json"
 
 
 def test_agents_and_settings_come_from_fram_folders(fram: Path, tmp_path: Path) -> None:
+    asyncio.run(_agents_and_settings_come_from_fram_folders(fram, tmp_path))
+
+
+async def _agents_and_settings_come_from_fram_folders(fram: Path, tmp_path: Path) -> None:
     cwd = tmp_path / "proj"
     for folder, name in ((fram / "agents", "home"), (cwd / ".fram" / "agents", "project")):
         folder.mkdir(parents=True)
@@ -60,8 +66,9 @@ def test_agents_and_settings_come_from_fram_folders(fram: Path, tmp_path: Path) 
     stale = cwd / ".tau" / "agents"
     stale.mkdir(parents=True)
     (stale / "stale.md").write_text(AGENT.format(name="stale"))
-    assert set(load_agent_definitions(cwd)) >= {"home", "project"}
-    assert "stale" not in load_agent_definitions(cwd)
+    definitions = await load_agent_definitions(LocalWorkspace(cwd))
+    assert set(definitions) >= {"home", "project"}
+    assert "stale" not in definitions
 
     (fram / "subagents.json").write_text('{"maxConcurrent": 3}')
-    assert load_subagent_settings(cwd).max_concurrent == 3
+    assert (await load_subagent_settings(LocalWorkspace(cwd))).max_concurrent == 3

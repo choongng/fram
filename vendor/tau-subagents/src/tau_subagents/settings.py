@@ -3,8 +3,8 @@
 Settings are read from two JSON files and shallow-merged, project overriding
 user:
 
-    ~/.tau/subagents.json          user defaults
-    <cwd>/.tau/subagents.json      project overrides
+    ~/.tau/subagents.json          user defaults, on this machine
+    .tau/subagents.json            project overrides, in the workspace
 
 Keys mirror pi's camelCase (`maxConcurrent`, `defaultMaxTurns`, `graceTurns`,
 `defaultJoinMode`, `transcriptRetentionDays`, `stallNoticeSeconds`,
@@ -15,11 +15,17 @@ wrong-typed values are silently dropped and the field keeps its default.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .paths import project_tau_dir, tau_home
+from tau_exec import Workspace
+
+from .paths import project_tau_dirname, tau_home
+
+# A settings file is a few keys. One longer than this is read as no file.
+SETTINGS_MAX_BYTES = 1_000_000
 
 JOIN_MODES = ("async", "group", "smart")
 JOBS_RETENTION_DAYS_DEFAULT = 30
@@ -60,25 +66,57 @@ class SubagentSettings:
     max_depth: int = MAX_DEPTH_DEFAULT
 
 
-def load_subagent_settings(cwd: Path, home: Path | None = None) -> SubagentSettings:
-    """Load and merge user then project settings into a SubagentSettings."""
-    merged: dict[str, object] = {}
-    for path in (
-        tau_home(home) / "subagents.json",
-        project_tau_dir(cwd) / "subagents.json",
-    ):
-        merged.update(_read_file(path))
+async def load_subagent_settings(
+    workspace: Workspace, home: Path | None = None
+) -> SubagentSettings:
+    """Load and merge user then project settings into a SubagentSettings.
+
+    The user's file is in the Tau home, on this machine. The project's is a
+    file of the project, read through its workspace.
+    """
+    merged = await asyncio.to_thread(_read_file, _user_file(home))
+    merged.update(await _read_project_file(workspace))
     return _from_dict(merged)
+
+
+def load_user_settings(home: Path | None = None) -> SubagentSettings:
+    """The user's settings alone: what holds before the project's are read."""
+    return _from_dict(_read_file(_user_file(home)))
+
+
+def _user_file(home: Path | None) -> Path:
+    return tau_home(home) / "subagents.json"
 
 
 def _read_file(path: Path) -> dict[str, object]:
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        return _parse(path.read_bytes())
+    except OSError:
         return {}
+
+
+async def _read_project_file(workspace: Workspace) -> dict[str, object]:
+    # A project that cannot be read has no settings of its own, as it has no
+    # agent types: the user's settings hold, and the session goes on. A remote
+    # workspace fails in more ways than a file does (a lost connection, an
+    # error on the far side), and each is a project that cannot be read.
     try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+        (chunk,) = await workspace.read_files(
+            [f"{project_tau_dirname()}/subagents.json"],
+            max_bytes_each=SETTINGS_MAX_BYTES,
+        )
+    except Exception:
+        return {}
+    # A file cut short is not JSON, and one that long is not settings.
+    if chunk is None or not chunk.eof:
+        return {}
+    return _parse(chunk.data)
+
+
+def _parse(raw: bytes) -> dict[str, object]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 

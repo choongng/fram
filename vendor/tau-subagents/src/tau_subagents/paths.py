@@ -82,14 +82,19 @@ def tau_home(home: Path | None = None) -> Path:
     return Path.home() / ".tau"
 
 
-def project_tau_dir(cwd: Path) -> Path:
-    """Return the project's Tau folder: `.tau`, or what `TAU_PROJECT_DIRNAME` names.
+def project_tau_dirname() -> str:
+    """Return the name of a project's Tau folder: `.tau`, or `TAU_PROJECT_DIRNAME`.
 
-    Fram sets `TAU_PROJECT_DIRNAME` to `.fram`. Tau releases that predate the
-    variable never set it, so `.tau` remains their folder.
+    Fram sets `TAU_PROJECT_DIRNAME` to `.fram`. The name is all a caller gets:
+    a project is a workspace, and a path in it is the workspace's to resolve,
+    against its own root, wherever that is.
     """
-    name = os.environ.get("TAU_PROJECT_DIRNAME", "").strip() or ".tau"
-    return cwd / name
+    return os.environ.get("TAU_PROJECT_DIRNAME", "").strip() or ".tau"
+
+
+def project_tau_dir(cwd: Path) -> Path:
+    """Return the project's Tau folder under a directory of this machine."""
+    return cwd / project_tau_dirname()
 
 
 def transcripts_root(home: Path | None = None) -> Path:

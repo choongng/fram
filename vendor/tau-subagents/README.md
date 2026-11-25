@@ -137,7 +137,14 @@ Three built-in types ship with the extension:
 
 Add your own as markdown files at `.tau/agents/<name>.md` (project) or
 `~/.tau/agents/<name>.md` (user). The filename is the type name, the body is
-the subagent's system prompt, and frontmatter supports:
+the subagent's system prompt, and frontmatter supports the keys below.
+
+The user's types are files of the machine Tau runs on. The project's are read
+through the session's workspace, so they are found wherever the project is.
+The `agent` tool's description is written when the extension loads, before
+there is a project to read, so it lists the built-in and the user's types; a
+"Project agent types" section of the system prompt lists the project's, and is
+rewritten at each session start.
 
 ```markdown
 ---
@@ -267,16 +274,19 @@ system temp directory. `TAU_SUBAGENTS_DIR` overrides the durable root
 Set `memory: user|project|local` on an agent type to give it a persistent
 memory directory:
 
-    user      ~/.tau/agent-memory/<name>/
-    project   <cwd>/.tau/agent-memory/<name>/
-    local     <cwd>/.tau/agent-memory-local/<name>/
+    user      ~/.tau/agent-memory/<name>/         on the machine Tau runs on
+    project   .tau/agent-memory/<name>/           in the project's workspace
+    local     .tau/agent-memory-local/<name>/     in the project's workspace
 
 At spawn, a memory block is injected into the child's system prompt (before
 any preloaded skills) showing the first 200 lines of `MEMORY.md` and
 instructions to keep it as an index linking to detail files. Agents whose
 toolset can write (has `write` or `edit`) get read-write memory — the
-directory is created and read/write/edit tools are ensured; read-only
-toolsets get a read-only memory block and no directory is created.
+read/write/edit tools are ensured; read-only toolsets get a read-only memory
+block. A user-scope directory is created for an agent that can write. A
+project or local one is not: it is read through the workspace, which makes the
+folders above a file when the agent first writes one there. A memory
+directory that is a symbolic link is refused in every scope.
 
 ## Run records
 
@@ -622,8 +632,8 @@ messages during replay) rather than pi's `[Summary]:` framing.
 Settings are read from two JSON files and shallow-merged, project overriding
 user (missing or malformed files are ignored):
 
-    ~/.tau/subagents.json          user defaults
-    <cwd>/.tau/subagents.json      project overrides
+    ~/.tau/subagents.json          user defaults, on the machine Tau runs on
+    .tau/subagents.json            project overrides, read through the workspace
 
 | key | type | default | meaning |
 |---|---|---|---|

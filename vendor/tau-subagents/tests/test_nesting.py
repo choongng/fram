@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from tau_agent.messages import AssistantMessage, ToolCall
 from tau_ai import AssistantDoneEvent, AssistantStartEvent
+from tau_exec import LocalWorkspace
 from test_extension import (
     EXTENSION_DIR,
     RecordingSession,
@@ -270,13 +271,18 @@ async def test_one_max_depth_holds_for_the_whole_tree(
     runtime = _load_runtime(tmp_path)
     module = _extension_module()
     nesting = _submodule("nesting")
-    api = SimpleNamespace(context=SimpleNamespace(cwd=tmp_path))
+    api = SimpleNamespace(
+        context=SimpleNamespace(cwd=tmp_path, workspace=LocalWorkspace(tmp_path))
+    )
 
     # A session below a top session whose limit is 5 uses 5, whatever the
     # settings it can read itself say.
     with nesting.nested(nesting.Nesting(depth=1, delegate=True, max_depth=5)):  # type: ignore[attr-defined]
         assert module.SubagentManager(api).max_depth == 5  # type: ignore[attr-defined]
     top = module.SubagentManager(api)  # type: ignore[attr-defined]
+    # Until the project's settings are read, the user's hold.
+    assert top.max_depth == 3
+    await top.load_settings()
     assert top.max_depth == 1
     general = SimpleNamespace(fork=False)
     assert top._child_nesting(general) == (1, True, 1)  # noqa: SLF001
@@ -308,10 +314,10 @@ async def test_max_depth_setting_parses(tmp_path: Path) -> None:
     load = _extension_module().load_subagent_settings  # type: ignore[attr-defined]
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
-    assert load(cwd, home=home).max_depth == 3
+    assert (await load(LocalWorkspace(cwd), home=home)).max_depth == 3
 
     _set_max_depth(cwd, 5)
-    assert load(cwd, home=home).max_depth == 5
+    assert (await load(LocalWorkspace(cwd), home=home)).max_depth == 5
     for dropped in (0, -1, 65, "4", True, 2.5):
         _set_max_depth(cwd, dropped)  # type: ignore[arg-type]
-        assert load(cwd, home=home).max_depth == 3
+        assert (await load(LocalWorkspace(cwd), home=home)).max_depth == 3

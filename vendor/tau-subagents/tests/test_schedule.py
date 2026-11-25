@@ -31,6 +31,10 @@ from test_extension import (
 pytestmark = pytest.mark.anyio
 
 
+async def _no_definitions() -> dict[str, object]:
+    return {}
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
@@ -257,11 +261,12 @@ async def test_job_fires_bypassing_full_queue(tmp_path) -> None:  # noqa: ANN001
     _load_runtime(tmp_path)
     module = _extension_module()
     store_module = _store_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(
             max_concurrent=1, default_join_mode="async"
         )
-    )
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
         module,
@@ -279,7 +284,7 @@ async def test_job_fires_bypassing_full_queue(tmp_path) -> None:  # noqa: ANN001
     )
     scheduler.start(store)
 
-    definition = manager.definitions()["general"]
+    definition = (await manager.definitions())["general"]
     # Fill the single concurrency slot with a blocked background run.
     manager.spawn(
         agent_type=definition,
@@ -478,7 +483,7 @@ async def test_menu_lists_and_cancels_scheduled_job(tmp_path) -> None:  # noqa: 
     store_module = _store_module()
     job = _make_job(store_module, id="job-1", name="deploy watch", schedule="5m")
     scheduler = _FakeScheduler([job])
-    manager = SimpleNamespace(runs={}, definitions=dict)
+    manager = SimpleNamespace(runs={}, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: next(o for o in options if o.startswith("Scheduled jobs")),

@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+from tau_exec import LocalWorkspace
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +38,10 @@ pytestmark = pytest.mark.anyio
 JOBS_WATCH_SECONDS = 0.02
 
 EXTENSION_DIR = Path(__file__).resolve().parent.parent / "src" / "tau_subagents"
+
+
+async def _no_definitions() -> dict[str, object]:
+    return {}
 
 
 @pytest.fixture
@@ -324,7 +330,7 @@ async def test_settings_defaults_overrides_and_validation(tmp_path: Path) -> Non
 
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
-    defaults = load(cwd, home=home)
+    defaults = (await load(LocalWorkspace(cwd), home=home))
     assert defaults == Settings()
     assert defaults.max_concurrent == 4
     assert defaults.default_max_turns is None
@@ -335,9 +341,9 @@ async def test_settings_defaults_overrides_and_validation(tmp_path: Path) -> Non
     # transcriptRetentionDays: 0 (opt out) is in range; negatives are dropped.
     (cwd / ".tau").mkdir(parents=True)
     (cwd / ".tau" / "subagents.json").write_text('{"transcriptRetentionDays": 0}')
-    assert load(cwd, home=home).transcript_retention_days == 0
+    assert (await load(LocalWorkspace(cwd), home=home)).transcript_retention_days == 0
     (cwd / ".tau" / "subagents.json").write_text('{"transcriptRetentionDays": -1}')
-    assert load(cwd, home=home).transcript_retention_days is None
+    assert (await load(LocalWorkspace(cwd), home=home)).transcript_retention_days is None
     (cwd / ".tau" / "subagents.json").write_text('{}')
 
     (home / ".tau").mkdir(parents=True)
@@ -345,7 +351,7 @@ async def test_settings_defaults_overrides_and_validation(tmp_path: Path) -> Non
         '{"maxConcurrent": 8, "graceTurns": 9, "defaultJoinMode": "group"}'
     )
     (cwd / ".tau" / "subagents.json").write_text('{"maxConcurrent": 2}')
-    merged = load(cwd, home=home)
+    merged = (await load(LocalWorkspace(cwd), home=home))
     assert merged.max_concurrent == 2  # project overrides global
     assert merged.grace_turns == 9  # inherited from global
     assert merged.default_join_mode == "group"
@@ -354,7 +360,7 @@ async def test_settings_defaults_overrides_and_validation(tmp_path: Path) -> Non
     (cwd / ".tau" / "subagents.json").write_text(
         '{"maxConcurrent": 0, "defaultMaxTurns": 0}'
     )
-    invalid = load(cwd, home=home)
+    invalid = (await load(LocalWorkspace(cwd), home=home))
     assert invalid.max_concurrent == 4  # 0 out of range dropped => default
     assert invalid.grace_turns == 9  # untouched, global value kept
     assert invalid.default_max_turns is None  # 0 => unlimited
@@ -362,16 +368,16 @@ async def test_settings_defaults_overrides_and_validation(tmp_path: Path) -> Non
 
     # A wrong-typed value shadows the global and falls back to the default.
     (cwd / ".tau" / "subagents.json").write_text('{"graceTurns": "x"}')
-    assert load(cwd, home=home).grace_turns == 5
+    assert (await load(LocalWorkspace(cwd), home=home)).grace_turns == 5
 
     # A boolean is not a valid int even though bool subclasses int; the
     # shadowed global is dropped too, so the field falls back to its default.
     (cwd / ".tau" / "subagents.json").write_text('{"maxConcurrent": true}')
-    assert load(cwd, home=home).max_concurrent == 4
+    assert (await load(LocalWorkspace(cwd), home=home)).max_concurrent == 4
 
     # Malformed project JSON is treated as empty, so only the global applies.
     (cwd / ".tau" / "subagents.json").write_text("not json {")
-    assert load(cwd, home=home).max_concurrent == 8
+    assert (await load(LocalWorkspace(cwd), home=home)).max_concurrent == 8
 
 
 async def test_background_queue_limits_concurrency(tmp_path: Path) -> None:
@@ -379,11 +385,12 @@ async def test_background_queue_limits_concurrency(tmp_path: Path) -> None:
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(
             max_concurrent=1, default_join_mode="async"
         )
-    )
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
         module,
@@ -433,11 +440,12 @@ async def test_steer_queued_run_is_delivered_after_drain(tmp_path: Path) -> None
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(
             max_concurrent=1, default_join_mode="async"
         )
-    )
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     queued_provider = FakeProvider([_text_stream("first"), _text_stream("second")])
     _patch_provider_sequence(
@@ -475,11 +483,12 @@ async def test_get_result_reports_queued_and_wait_follows_drain(tmp_path: Path) 
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(
             max_concurrent=1, default_join_mode="async"
         )
-    )
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
         module,
@@ -585,9 +594,10 @@ async def test_max_turns_grace_abort(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(grace_turns=1)
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(grace_turns=1)
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     # More responses than the abort point allows: the run must stop early.
     provider = FakeProvider(
         [_tool_call_stream(f"t{i}", f"c{i}") for i in range(6)]
@@ -739,9 +749,10 @@ async def test_async_mode_sends_individual_notifications(tmp_path: Path) -> None
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(default_join_mode="async")
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(default_join_mode="async")
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     _patch_provider_sequence(
         module,
         [
@@ -1497,17 +1508,18 @@ async def test_memory_dir_layout_and_validation(tmp_path: Path) -> None:
     home = tmp_path / "home"
     cwd = tmp_path / "proj"
 
-    resolve = memory.resolve_memory_dir  # type: ignore[attr-defined]
-    assert resolve("user", "helper", cwd, home) == home / ".tau" / "agent-memory" / "helper"
-    assert resolve("project", "helper", cwd, home) == cwd / ".tau" / "agent-memory" / "helper"
-    assert (
-        resolve("local", "helper", cwd, home)
-        == cwd / ".tau" / "agent-memory-local" / "helper"
-    )
-    assert resolve("global", "helper", cwd, home) is None
-    assert resolve("user", "../evil", cwd, home) is None
-    assert resolve("user", ".hidden", cwd, home) is None
-    assert resolve("user", "a" * 129, cwd, home) is None
+    del cwd
+    user = memory.user_memory_dir  # type: ignore[attr-defined]
+    project = memory.project_memory_path  # type: ignore[attr-defined]
+    assert user("helper", home) == home / ".tau" / "agent-memory" / "helper"
+    # A project's memory is a path of its workspace, from the project's root.
+    assert project("project", "helper") == ".tau/agent-memory/helper"
+    assert project("local", "helper") == ".tau/agent-memory-local/helper"
+    assert project("global", "helper") is None
+    assert project("user", "helper") is None
+    for name in ("../evil", ".hidden", "a" * 129):
+        assert user(name, home) is None
+        assert project("project", name) is None
 
 
 async def test_memory_block_builders(tmp_path: Path) -> None:
@@ -1560,7 +1572,10 @@ async def test_memory_injection_rw_and_ro(tmp_path: Path) -> None:
     rw_system = rw_provider.calls[0][1]
     assert "# Agent Memory\n" in rw_system
     assert "read-only" not in rw_system
-    assert (tmp_path / ".tau" / "agent-memory" / "memo").is_dir()
+    # The agent is told where its memory is. The folder is the workspace's
+    # to make, with the first file the agent writes there.
+    assert f"{tmp_path}/.tau/agent-memory/memo/" in rw_system
+    assert not (tmp_path / ".tau" / "agent-memory" / "memo").exists()
 
     await agent_tool.execute(
         "call-1",
@@ -1601,7 +1616,7 @@ async def test_agent_frontmatter_memory_and_isolation(tmp_path: Path) -> None:
         "---\ndescription: x\nmemory: galactic\nisolation: docker\n---\nBody."
     )
 
-    definitions = module.load_agent_definitions(tmp_path)  # type: ignore[attr-defined]
+    definitions = await module.load_agent_definitions(LocalWorkspace(tmp_path))  # type: ignore[attr-defined]
     assert definitions["iso"].memory == "local"
     assert definitions["iso"].isolation == "worktree"
     assert definitions["bad"].memory is None
@@ -2322,7 +2337,7 @@ async def test_agents_menu_stops_running_agent(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=dict)
+    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],  # top: Running agents (…)
@@ -2344,7 +2359,7 @@ async def test_agents_menu_steers_queued_agent(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="queued")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=dict)
+    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],
@@ -2367,7 +2382,7 @@ async def test_agents_menu_shows_finished_result(tmp_path: Path) -> None:
     run = _menu_run(
         _extension_module(), status="completed", result_text="All done here"
     )
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=dict)
+    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],
@@ -2392,7 +2407,7 @@ async def test_agents_menu_opens_conversation_via_component_seam(tmp_path: Path)
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=dict)
+    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
 
     opened: list[str] = []
 
@@ -2421,7 +2436,7 @@ async def test_agents_menu_degrades_to_actions_without_controller(tmp_path: Path
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=dict)
+    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
 
     ui = ScriptedUi(
         selects=[
@@ -2500,9 +2515,10 @@ async def test_consuming_within_nudge_window_suppresses_notification(
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(default_join_mode="async")
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(default_join_mode="async")
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.3)
     _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
 
@@ -2534,9 +2550,10 @@ async def test_nudge_arrives_when_unconsumed(
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(default_join_mode="async")
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(default_join_mode="async")
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.05)
     _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
 
@@ -2557,9 +2574,10 @@ async def test_shutdown_cancels_pending_nudges(
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     module = _extension_module()
-    module.load_subagent_settings = (  # type: ignore[attr-defined]
-        lambda cwd, home=None: module.SubagentSettings(default_join_mode="async")
-    )
+    async def _load_settings(workspace, home=None):  # noqa: ANN001, ANN202
+        return module.SubagentSettings(default_join_mode="async")
+
+    module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.5)
     _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
 
@@ -3170,7 +3188,7 @@ async def test_fork_resumes_and_cannot_be_scheduled_and_name_is_reserved(
     (home / ".tau" / "agents" / "fork.md").write_text(
         "---\ndescription: not a fork\n---\nplain prompt\n"
     )
-    definitions = agents_mod.load_agent_definitions(tmp_path, home)
+    definitions = await agents_mod.load_agent_definitions(LocalWorkspace(tmp_path), home)
     assert definitions["fork"].fork is True
 
 
