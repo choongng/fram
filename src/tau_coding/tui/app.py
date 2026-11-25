@@ -18,6 +18,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
+from functools import partial
 from inspect import isawaitable
 from io import StringIO
 from pathlib import Path
@@ -562,7 +563,7 @@ class CompletionActionTarget(Protocol):
 
     def action_completion_next(self) -> None: ...
 
-    def action_completion_previous(self) -> None: ...
+    async def action_completion_previous(self) -> None: ...
 
     def action_open_command_palette(self) -> None: ...
 
@@ -584,7 +585,7 @@ class CompletionActionTarget(Protocol):
 
     def action_page_transcript_down(self) -> None: ...
 
-    def action_edit_queued_message(self) -> bool: ...
+    async def action_edit_queued_message(self) -> bool: ...
 
     async def action_submit_prompt(self) -> None: ...
 
@@ -696,11 +697,11 @@ class PromptInput(TextArea):
         else:
             self.action_cursor_down()
 
-    def action_completion_previous(self) -> None:
+    async def action_completion_previous(self) -> None:
         """Select the previous app-level completion or move up in the prompt."""
         if self._has_completion_options():
-            self._completion_target().action_completion_previous()
-        elif self._completion_target().action_edit_queued_message():
+            await self._completion_target().action_completion_previous()
+        elif await self._completion_target().action_edit_queued_message():
             return
         else:
             self.action_cursor_up()
@@ -801,9 +802,11 @@ class PromptInput(TextArea):
         """Use down arrow for completion selection while focused."""
         self.action_completion_next()
 
-    def action_scroll_up(self) -> None:
+    # Textual awaits what an action returns; its own `action_scroll_up` just
+    # has nothing to wait for.
+    async def action_scroll_up(self) -> None:  # type: ignore[override]
         """Use up arrow for completion selection while focused."""
-        self.action_completion_previous()
+        await self.action_completion_previous()
 
     def on_paste(self, event: events.Paste) -> None:
         """Handle file drops and collapse very large pastes to a placeholder.
@@ -957,7 +960,7 @@ class PromptInput(TextArea):
                 self.action_cursor_down()
         elif event.key == keybindings.completion_previous:
             event.stop()
-            self.action_completion_previous()
+            await self.action_completion_previous()
         elif event.key == keybindings.quit:
             event.stop()
             await self.action_quit()
@@ -5060,7 +5063,7 @@ class TauTuiApp(App[None]):
             self.run_worker(self._show_deferred_update_notice(), group="update-check")
         # UI is live and the bridge is installed (__init__) — release the
         # deferred session_start so handlers can notify / open dialogs.
-        await self.session.emit_pending_session_start()
+        await self.client.emit_pending_session_start()
         if self.initial_prompt and self.initial_prompt.strip():
             await self._submit_prompt(self.initial_prompt.strip())
         else:
@@ -5546,16 +5549,17 @@ class TauTuiApp(App[None]):
         """
         try:
             if held.source == "extension":
-                queue_follow_up = getattr(self.session, "queue_follow_up_message", None)
-                if callable(queue_follow_up):
-                    queue_follow_up(held.text, custom_type=held.custom_type, details=held.details)
+                if self.session_state.can("queue_follow_up_message"):
+                    await self.client.queue_follow_up_message(
+                        held.text, custom_type=held.custom_type, details=held.details
+                    )
                 return None
             if held.prepared_text is None:
-                result = await self.session.queue_prompt(
+                result = await self.client.queue_prompt(
                     held.text, streaming_behavior=held.streaming_behavior
                 )
             else:
-                result = await self.session.queue_prompt(
+                result = await self.client.queue_prompt(
                     held.prepared_text, streaming_behavior=held.streaming_behavior, prepared=True
                 )
         except Exception as exc:  # noqa: BLE001 - surface queueing failures in the TUI
@@ -6583,8 +6587,7 @@ class TauTuiApp(App[None]):
             self.query_one("#transcript", TranscriptView).follow_output()
 
     async def _run_terminal_command(self, command: str, *, add_to_context: bool) -> None:
-        run_terminal_command = getattr(self.session, "run_terminal_command", None)
-        if not callable(run_terminal_command):
+        if not self.session_state.can("run_terminal_command"):
             self._notify("Terminal commands are not available.", severity="error")
             return
 
@@ -6606,7 +6609,7 @@ class TauTuiApp(App[None]):
         self._refresh_chrome()
 
         try:
-            result = await run_terminal_command(command, add_to_context=add_to_context)
+            result = await self.client.run_terminal_command(command, add_to_context=add_to_context)
         except Exception as exc:  # noqa: BLE001 - surface command execution failures in the TUI
             if item_index < len(self.state.items):
                 item = self.state.items[item_index]
@@ -6667,66 +6670,21 @@ class TauTuiApp(App[None]):
         """Run one prompt and stream session events into the TUI state."""
         active_run_id = self._prompt_run_id if run_id is None else run_id
         cancelled = False
-        events: AsyncIterator[CodingSessionEvent] | None = None
         self._session_prompt_run_id = active_run_id
         try:
-            if prepared_text is None:
-                events = self.session.prompt(
-                    text, source=source, custom_type=custom_type, details=details
-                )
-            else:
-                # The session's `input` hooks and expansion already ran on it.
-                events = self.session.prompt(
-                    prepared_text,
-                    source=source,
-                    custom_type=custom_type,
-                    details=details,
-                    prepared=True,
-                )
-            async for event in events:
-                if active_run_id != self._prompt_run_id:
-                    return
-                if self._consume_optimistic_user_event(event, run_id=active_run_id):
-                    self._sync_text_selection_state()
-                    self._refresh_chrome()
-                    continue
-                if self._replace_transformed_optimistic_user_message(event, run_id=active_run_id):
-                    self._sync_text_selection_state()
-                    continue
-                if not (_is_user_message_end_event(event) and self.screen_stack):
-                    self.adapter.apply(event)
-                self._sync_text_selection_state()
-                if (
-                    isinstance(event, MessageEndEvent)
-                    and isinstance(event.message, AssistantMessage)
-                    and event.message.stop_reason == "error"
-                ):
-                    _attach_diagnostic_log_path_to_error(
-                        self.state, self.session_state.last_diagnostic_log_path
-                    )
-                    will_auto_retry = getattr(self.session, "will_auto_retry", None)
-                    if not (callable(will_auto_retry) and will_auto_retry(event.message)):
-                        _attach_retry_hint_to_error(self.state, event.message)
-                elif (
-                    isinstance(event, CompactionEndEvent)
-                    and event.reason == "overflow"
-                    and (event.aborted or event.error_message)
-                ):
-                    _attach_diagnostic_log_path_to_error(
-                        self.state, self.session_state.last_diagnostic_log_path
-                    )
-                await self._apply_streaming_transcript_event(event)
-                if isinstance(event, AgentSettledEvent):
-                    self.call_after_refresh(_collect_garbage_while_idle)
-                    if not self._app_has_focus:
-                        self._terminal_notification.notify_turn_finished()
-                if self._held_prompts and getattr(event, "type", None) != "agent_end":
-                    # The agent is running from the run's first event on, and
-                    # again when the run retries after compaction or failover.
-                    # Its last event is too late: it still reports running
-                    # until that event is consumed, but reads its queues no
-                    # more, so a message queued now would be stranded.
-                    await self._queue_held_prompts()
+            # A prepared text has been through the session's `input` hooks
+            # and expansion already.
+            await self.client.prompt(
+                text if prepared_text is None else prepared_text,
+                _PromptRunSink(partial(self._apply_prompt_event, run_id=active_run_id)),
+                source=source,
+                custom_type=custom_type,
+                details=details,
+                prepared=prepared_text is not None,
+            )
+        except _PromptRunSuperseded:
+            # A newer run owns the transcript; this one's events are dropped.
+            pass
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -6746,44 +6704,65 @@ class TauTuiApp(App[None]):
             self._sync_text_selection_state()
             self._refresh()
         finally:
-            try:
-                await self._close_prompt_events(events)
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            finally:
-                self._clear_optimistic_user_messages(run_id=active_run_id)
-                if active_run_id == self._prompt_run_id:
-                    self._prompt_worker = None
-                if self._session_prompt_run_id == active_run_id:
-                    self._session_prompt_run_id = None
-                interrupted = self._interrupted_run_id == active_run_id
-                if interrupted:
-                    self._interrupted_run_id = None
-                # Runs without events (for example an input hook that handled
-                # the prompt) release the session here too. A run cancelled
-                # without an interrupt (the app is exiting) takes the held
-                # prompts with it. An interrupt dropped the prompts held before
-                # it, so any held now were sent after it and start next.
-                self._release_prompt_run(active_run_id, start_held=interrupted or not cancelled)
+            self._clear_optimistic_user_messages(run_id=active_run_id)
+            if active_run_id == self._prompt_run_id:
+                self._prompt_worker = None
+            if self._session_prompt_run_id == active_run_id:
+                self._session_prompt_run_id = None
+            interrupted = self._interrupted_run_id == active_run_id
+            if interrupted:
+                self._interrupted_run_id = None
+            # Runs without events (for example an input hook that handled
+            # the prompt) release the session here too. A run cancelled
+            # without an interrupt (the app is exiting) takes the held
+            # prompts with it. An interrupt dropped the prompts held before
+            # it, so any held now were sent after it and start next.
+            self._release_prompt_run(active_run_id, start_held=interrupted or not cancelled)
 
-    async def _close_prompt_events(self, events: AsyncIterator[CodingSessionEvent] | None) -> None:
-        """Finish the session's side of a run whose events were not read to the end.
-
-        A run that stops reading early, because it was interrupted or because
-        its worker was cancelled while applying an event, leaves the session's
-        run suspended. The session would then finish it only when the event
-        stream is garbage collected: at some later time, in another task,
-        possibly under the next run. Closing the stream here keeps that work
-        inside the run that owns the session.
-        """
-        aclose = getattr(events, "aclose", None)
-        if aclose is None:
+    async def _apply_prompt_event(self, event: CodingSessionEvent, *, run_id: int) -> None:
+        """Show one event of the run `run_id`; the client puts each of them here."""
+        if run_id != self._prompt_run_id:
+            raise _PromptRunSuperseded
+        if self._consume_optimistic_user_event(event, run_id=run_id):
+            self._sync_text_selection_state()
+            self._refresh_chrome()
             return
-        # The run is over either way; what the session could not save or tell
-        # its hooks, it has logged itself.
-        with suppress(Exception):
-            await aclose()
+        if self._replace_transformed_optimistic_user_message(event, run_id=run_id):
+            self._sync_text_selection_state()
+            return
+        if not (_is_user_message_end_event(event) and self.screen_stack):
+            self.adapter.apply(event)
+        self._sync_text_selection_state()
+        if (
+            isinstance(event, MessageEndEvent)
+            and isinstance(event.message, AssistantMessage)
+            and event.message.stop_reason == "error"
+        ):
+            _attach_diagnostic_log_path_to_error(
+                self.state, self.session_state.last_diagnostic_log_path
+            )
+            if not await self.client.will_auto_retry(event.message):
+                _attach_retry_hint_to_error(self.state, event.message)
+        elif (
+            isinstance(event, CompactionEndEvent)
+            and event.reason == "overflow"
+            and (event.aborted or event.error_message)
+        ):
+            _attach_diagnostic_log_path_to_error(
+                self.state, self.session_state.last_diagnostic_log_path
+            )
+        await self._apply_streaming_transcript_event(event)
+        if isinstance(event, AgentSettledEvent):
+            self.call_after_refresh(_collect_garbage_while_idle)
+            if not self._app_has_focus:
+                self._terminal_notification.notify_turn_finished()
+        if self._held_prompts and getattr(event, "type", None) != "agent_end":
+            # The agent is running from the run's first event on, and
+            # again when the run retries after compaction or failover.
+            # Its last event is too late: it still reports running
+            # until that event is consumed, but reads its queues no
+            # more, so a message queued now would be stranded.
+            await self._queue_held_prompts()
 
     async def _apply_streaming_transcript_event(self, event: CodingSessionEvent) -> None:
         """Apply an agent event to mounted transcript widgets without full redraws."""
@@ -6985,9 +6964,7 @@ class TauTuiApp(App[None]):
         # Held prompts go with the run they were waiting on, so none of them
         # reaches the session after an interrupt.
         self._drop_held_prompts()
-        cancel = getattr(self.session, "cancel", None)
-        if callable(cancel):
-            cancel()
+        self.client.cancel()
         run_id = self._active_prompt_run_id
         if run_id is not None and run_id == self._session_prompt_run_id:
             # The worker is inside the session, which finishes the run there
@@ -7005,9 +6982,7 @@ class TauTuiApp(App[None]):
                 # that may be the saving of the run's messages. Only settle
                 # hooks are given up: one that never returns would otherwise
                 # keep the session for good.
-                abandon = getattr(self.session, "abandon_settle_hooks", None)
-                if callable(abandon):
-                    abandon()
+                self.client.abandon_settle_hooks()
         else:
             self._active_prompt_run_id = None
             if worker is not None and not worker.is_cancelled:
@@ -7100,7 +7075,7 @@ class TauTuiApp(App[None]):
         self._completion_state = self._completion_state.select_next()
         self._refresh_completions()
 
-    def action_completion_previous(self) -> None:
+    async def action_completion_previous(self) -> None:
         """Select the previous prompt completion or move up in the active editor."""
         if isinstance(self.focused, TextArea) and self.focused.id == "sidebar-file-editor-input":
             self.focused.action_cursor_up()
@@ -7134,7 +7109,7 @@ class TauTuiApp(App[None]):
             self.screen.action_cursor_up()
             return
         if not self._completion_state.items:
-            if self.action_edit_queued_message():
+            if await self.action_edit_queued_message():
                 return
             if self.action_recall_previous_prompt():
                 return
@@ -7182,7 +7157,7 @@ class TauTuiApp(App[None]):
         self._refresh_completions()
         return True
 
-    def action_edit_queued_message(self) -> bool:
+    async def action_edit_queued_message(self) -> bool:
         """Move the latest queued message back into the prompt for editing."""
         if not self.state.running and not self._has_held_prompts():
             return False
@@ -7190,7 +7165,7 @@ class TauTuiApp(App[None]):
         if prompt.text.strip():
             return False
 
-        message = self._pop_latest_queued_message()
+        message = await self._pop_latest_queued_message()
         if not message:
             return False
         prompt.text = message
@@ -7200,11 +7175,11 @@ class TauTuiApp(App[None]):
         self._refresh()
         return True
 
-    def action_edit_queued_follow_up(self) -> bool:
+    async def action_edit_queued_follow_up(self) -> bool:
         """Move the latest queued message back into the prompt for editing."""
-        return self.action_edit_queued_message()
+        return await self.action_edit_queued_message()
 
-    def _pop_latest_queued_message(self) -> str | None:
+    async def _pop_latest_queued_message(self) -> str | None:
         """Pop the latest held prompt, or queued follow-up or steering message."""
         # Held prompts were submitted after anything the session queued.
         for index in range(len(self._held_prompts) - 1, -1, -1):
@@ -7217,19 +7192,11 @@ class TauTuiApp(App[None]):
             # it back. Taking it now as well would deliver it twice.
             return None
 
-        pop_follow_up = getattr(self.session, "pop_latest_follow_up_message", None)
-        if callable(pop_follow_up):
-            message = pop_follow_up()
-            if isinstance(message, str) and message:
-                return message
-
-        pop_steering = getattr(self.session, "pop_latest_steering_message", None)
-        if callable(pop_steering):
-            message = pop_steering()
-            if isinstance(message, str) and message:
-                return message
-
-        return None
+        return (
+            await self.client.pop_latest_follow_up_message()
+            or await self.client.pop_latest_steering_message()
+            or None
+        )
 
     def action_open_command_palette(self) -> None:
         """Open the slash-command palette in the prompt."""
@@ -9378,6 +9345,23 @@ def _text_end_location(text: str) -> tuple[int, int]:
     """Return the TextArea cursor location at the end of text."""
     line, _, column_text = text.rpartition("\n")
     return (line.count("\n") + 1 if line else 0, len(column_text))
+
+
+class _PromptRunSuperseded(Exception):
+    """Raised to the client to stop a run whose events nothing shows any more."""
+
+
+class _PromptRunSink:
+    """Where the client puts the events of one prompt run."""
+
+    def __init__(self, deliver: Callable[[CodingSessionEvent], Awaitable[None]]) -> None:
+        self._deliver = deliver
+
+    async def put(self, item: CodingSessionEvent) -> None:
+        await self._deliver(item)
+
+    async def end(self, error: str | None = None) -> None:
+        """Nothing to do: `SessionClient.prompt` returning is the end of the run."""
 
 
 def _format_prompt_error(exc: BaseException, log_path: Path | None) -> str:

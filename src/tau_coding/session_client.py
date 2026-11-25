@@ -267,7 +267,13 @@ class SessionClient(Protocol):
         prepared: bool = False,
     ) -> QueuePromptResult: ...
 
-    async def queue_follow_up_message(self, content: str) -> None: ...
+    async def queue_follow_up_message(
+        self,
+        content: str,
+        *,
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
+    ) -> None: ...
 
     async def pop_latest_follow_up_message(self) -> str | None: ...
 

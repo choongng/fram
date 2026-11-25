@@ -5040,7 +5040,7 @@ async def test_held_prompt_being_queued_cannot_also_be_pulled_back() -> None:
         await pilot.pause()
         assert _waiting_rows(app) == ["… waiting · queued: second"]
 
-        assert app.action_edit_queued_message() is False
+        assert await app.action_edit_queued_message() is False
         assert app.query_one("#prompt", PromptInput).text == ""
 
         session.hook_gate.set()
@@ -5063,9 +5063,9 @@ async def test_extension_message_held_behind_a_prompt_is_not_listed_or_pulled_ba
         await pilot.pause()
         assert _waiting_rows(app) == ["… waiting · queued: second"]
 
-        assert app.action_edit_queued_message() is True
+        assert await app.action_edit_queued_message() is True
         assert app.query_one("#prompt", PromptInput).text == "second"
-        assert app.action_edit_queued_message() is False
+        assert await app.action_edit_queued_message() is False
 
         session.gap_gate.set()
         await _pause_until(pilot, lambda: len(session.delivered) == 2 and _is_idle(app, session))

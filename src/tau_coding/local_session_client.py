@@ -343,8 +343,16 @@ class LocalSessionClient:
         await self.publish()
         return cast(QueuePromptResult, result)
 
-    async def queue_follow_up_message(self, content: str) -> None:
-        await _settled(self._session.queue_follow_up_message(content))
+    async def queue_follow_up_message(
+        self,
+        content: str,
+        *,
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
+    ) -> None:
+        await _settled(
+            self._session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+        )
         await self.publish()
 
     async def pop_latest_follow_up_message(self) -> str | None:
