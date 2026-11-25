@@ -243,13 +243,13 @@ from tau_coding.tools import (
     ImageSupportState,
     bash_default_timeout_seconds,
     create_bash_tool,
-    create_edit_tool,
-    create_write_tool,
     model_hints_for,
 )
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
-from tau_exec.builtin_tools import register_read_tool
+from tau_exec.builtin_tools import register_edit_tool, register_read_tool, register_write_tool
+from tau_exec.edit_tool import EDIT_TOOL_SPEC
 from tau_exec.read_tool import READ_TOOL_SPEC
+from tau_exec.write_tool import WRITE_TOOL_SPEC
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -5412,15 +5412,19 @@ def _default_tools(
 ) -> list[AgentTool]:
     """The coding tools plus `history`, which reads this session's own file.
 
-    `read` is a tool the session's executor publishes, so it acts on the
-    session's workspace and is told about the model at each call.
+    `read`, `write` and `edit` are tools the session's executor publishes, so
+    they act on the session's workspace and are told about the model at each
+    call.
     """
     executor = LocalExecutor(workspace)
     register_read_tool(executor)
+    register_write_tool(executor)
+    register_edit_tool(executor)
     return [
-        executor_tool_proxy(executor, READ_TOOL_SPEC, hints=hints),
-        create_write_tool(cwd=cwd),
-        create_edit_tool(cwd=cwd),
+        *(
+            executor_tool_proxy(executor, spec, hints=hints)
+            for spec in (READ_TOOL_SPEC, WRITE_TOOL_SPEC, EDIT_TOOL_SPEC)
+        ),
         create_bash_tool(
             cwd=cwd,
             shell_command_prefix=shell_command_prefix,

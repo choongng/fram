@@ -6,13 +6,14 @@ import shutil
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 from PIL import Image
 
 import tau_coding.tool_proxy
 import tau_coding.tools
+import tau_exec.local
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
 from tau_agent.tools import ToolReportedError
@@ -22,7 +23,6 @@ from tau_coding import (
     create_bash_tool_definition,
     create_coding_tools,
     create_edit_tool,
-    create_edit_tool_definition,
     create_read_tool,
     create_write_tool,
 )
@@ -31,11 +31,13 @@ from tau_coding.tools import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
     ToolInputError,
 )
-from tau_exec import FileChunk, FileStat, LocalWorkspace
+from tau_exec import EditResult, FileChunk, FileStat, LocalWorkspace, TextEdit, ToolSpec
+from tau_exec.edit_tool import EDIT_TOOL_SPEC, prepare_edit_arguments
 from tau_exec.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_exec.line_anchors import anchor_hash
 from tau_exec.read_tool import READ_TOOL_SPEC
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
+from tau_exec.write_tool import WRITE_TOOL_SPEC
 
 
 def image_bytes(format_name: str = "PNG", *, size: tuple[int, int] = (8, 6)) -> bytes:
@@ -84,25 +86,20 @@ def test_bash_tool_schema_offers_optional_display_description(tmp_path: Path) ->
     assert argument_problems(definition.input_schema, {"command": "ls"}) == []
 
 
-def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema(tmp_path: Path) -> None:
-    definition = create_edit_tool_definition(cwd=tmp_path)
-    prepare = definition.prepare_arguments
-    assert prepare is not None
-
+def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema() -> None:
     for arguments in (
         {"path": "a.txt", "oldText": "alpha", "newText": "A"},
         {"path": "a.txt", "edits": '[{"oldText": "alpha", "newText": "A"}]'},
     ):
-        prepared = prepare(arguments)
+        prepared = prepare_edit_arguments(arguments)
         assert prepared["edits"] == [{"oldText": "alpha", "newText": "A"}]
-        assert argument_problems(definition.input_schema, prepared) == []
+        assert argument_problems(EDIT_TOOL_SPEC.parameters, prepared) == []
 
 
-def test_tool_definitions_expose_pi_style_prompt_metadata(tmp_path: Path) -> None:
-    definition = create_edit_tool_definition(cwd=tmp_path)
-
-    assert definition.prompt_snippet.startswith("Make precise file edits")
-    assert len(definition.prompt_guidelines) == 4
+def test_tool_definitions_expose_pi_style_prompt_metadata() -> None:
+    assert EDIT_TOOL_SPEC.prompt_snippet is not None
+    assert EDIT_TOOL_SPEC.prompt_snippet.startswith("Make precise file edits")
+    assert len(EDIT_TOOL_SPEC.prompt_guidelines) == 4
 
 
 def test_read_tool_schema_defines_line_controls_as_integers() -> None:
@@ -724,3 +721,38 @@ async def test_a_read_that_cannot_finish_can_be_cancelled(
         os.close(os.open(tmp_path / "fifo", os.O_WRONLY | os.O_NONBLOCK))
 
     assert READ_TOOL_SPEC.abort_on_cancel is True
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_edit_finishes_and_returns_what_it_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    edit_now = tau_exec.local._edit
+
+    def edit_slowly(path: Path, edits: list[TextEdit]) -> EditResult:
+        sleep(0.3)
+        return edit_now(path, edits)
+
+    monkeypatch.setattr(tau_exec.local, "_edit", edit_slowly)
+    # Long past the point where a tool that may be aborted would have been.
+    monkeypatch.setattr(tau_coding.tool_proxy, "CANCEL_GRACE_SECONDS", 0.02)
+    tool = create_edit_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    running = asyncio.ensure_future(
+        tool.execute(
+            "call", {"path": "a.txt", "edits": [{"oldText": "one", "newText": "two"}]}, token
+        )
+    )
+    await asyncio.sleep(0.05)
+    token.cancel()
+    result = await running
+
+    assert result.text == f"Successfully replaced 1 block(s) in {tmp_path}/a.txt."
+    assert (tmp_path / "a.txt").read_text() == "two\n"
+
+
+@pytest.mark.parametrize("spec", [WRITE_TOOL_SPEC, EDIT_TOOL_SPEC])
+def test_the_tools_that_change_files_are_left_to_finish_when_cancelled(spec: ToolSpec) -> None:
+    assert spec.abort_on_cancel is False

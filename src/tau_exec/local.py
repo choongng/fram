@@ -13,6 +13,7 @@ any other, as it is by the tools.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import stat as stat_module
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -100,12 +102,23 @@ class LocalWorkspace:
 
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
         resolved = self._resolve(path)
-        return await _locked_in_thread(resolved, lambda: _write(resolved, data, create_parents))
+        async with file_lock(resolved):
+            return await _to_thread_to_the_end(_write, resolved, data, create_parents)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         resolved = self._resolve(path)
-        changes = list(edits)
-        return await _locked_in_thread(resolved, lambda: _edit(resolved, changes))
+        if "\0" in str(resolved):
+            # A name no file can have. Said here because the lock looks the
+            # path up, and would fail on it first.
+            raise ToolInputError(f"Could not edit file: {resolved}. File not found.")
+        try:
+            lock = file_lock(resolved)
+        except (OSError, RuntimeError) as error:
+            # A link that leads back to itself: the lock follows links to find
+            # the file, and there is none.
+            raise ToolInputError(f"Could not edit file: {resolved}. File not found.") from error
+        async with lock:
+            return await _to_thread_to_the_end(_edit, resolved, list(edits))
 
     async def list_dir(self, path: str) -> Sequence[FileStat]:
         return await asyncio.to_thread(_list_dir, self._resolve(path))
@@ -194,6 +207,30 @@ class LocalWorkspace:
         return WsPath(str(path)) if runnable else None
 
 
+async def _to_thread_to_the_end[**P, T](
+    work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Run `work` on a worker thread and return only once it has ended.
+
+    A thread cannot be stopped, so cancelling the wait for one leaves it
+    running. A write abandoned that way would still land, after the caller had
+    released the file's lock and let the next write in. So a cancellation is
+    held until the thread is done, and raised then.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(work, *args, **kwargs))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        while not running.done():
+            # Cancelled again while waiting: the thread is no nearer its end.
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({running})
+        if not running.cancelled():
+            # Its failure, if it had one, is lost to the cancellation.
+            running.exception()
+        raise
+
+
 def _home() -> WsPath | None:
     try:
         return WsPath(str(Path.home()))
@@ -250,28 +287,6 @@ def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
     )
 
 
-async def _locked_in_thread[T](path: Path, work: Callable[[], T]) -> T:
-    """Run `work` in a thread, holding the lock for `path` until the thread ends.
-
-    A thread cannot be stopped. Were a cancelled caller to give up the lock at
-    once, the next write or edit of the path would run beside the thread still
-    going, and one of the two would lose the other's change. So a cancellation
-    waits for the thread and is raised after it: the change has landed by then.
-    """
-    async with file_lock(path):
-        running = asyncio.ensure_future(asyncio.to_thread(work))
-        cancelled = False
-        while not running.done():
-            try:
-                await asyncio.wait({running})
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            running.exception()  # retrieved, so a failure is not logged as lost
-            raise asyncio.CancelledError
-        return running.result()
-
-
 def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
     if create_parents:
         try:
@@ -279,6 +294,10 @@ def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
         except FileExistsError as error:
             # A file stands where a parent directory is needed.
             raise NotADirectoryError(str(path.parent)) from error
+    if path.exists() and not path.is_file() and not path.is_dir():
+        # A pipe nobody reads, or a device, can hold a write for ever, and a
+        # write is not abandoned once begun. A directory fails by itself.
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
     path.write_bytes(data)
     return _file_stat(path, path.stat())
 
@@ -288,6 +307,9 @@ def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
         raise ToolInputError(f"Could not edit file: {path}. File not found.")
     if path.is_dir():
         raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
+    if not path.is_file():
+        # A pipe or a device: opening one can wait for ever.
+        raise ToolInputError(f"Could not edit file: {path}. Not a regular file.")
     # Read and written as text, as the `edit` tool does: Python's text mode
     # translates line endings on the way in, so a file with Windows line
     # endings is written back with the platform's own.

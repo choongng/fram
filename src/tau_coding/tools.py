@@ -10,7 +10,6 @@ filesystem/shell behavior outside the reusable `tau_agent` package.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import shutil
 import signal
@@ -33,17 +32,8 @@ from tau_agent.tools import (
 from tau_agent.types import JSONValue
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
-from tau_exec.builtin_tools import register_read_tool
-from tau_exec.edits import (
-    apply_edits_to_normalized_content,
-    detect_line_ending,
-    file_lock,
-    generate_diff_string,
-    generate_unified_patch,
-    normalize_to_lf,
-    restore_line_endings,
-    strip_bom,
-)
+from tau_exec.builtin_tools import register_edit_tool, register_read_tool, register_write_tool
+from tau_exec.edit_tool import EDIT_TOOL_SPEC
 from tau_exec.errors import ToolInputError as ToolInputError
 from tau_exec.read_tool import READ_TOOL_SPEC
 from tau_exec.text_output import (
@@ -65,6 +55,7 @@ from tau_exec.text_output import (
     truncate_anchored_rows as truncate_anchored_rows,
 )
 from tau_exec.tool_args import cut_off_arguments_error, optional_float_arg, str_arg
+from tau_exec.write_tool import WRITE_TOOL_SPEC
 
 #: Seconds a model-issued bash command may run when the call names no timeout.
 #: Long enough for a test suite or a build; short enough that a command that
@@ -218,11 +209,43 @@ def create_read_tool(
     working directory when that is left out too). `image_support` says, at each
     call, whether the model takes images; left out, it is taken to.
     """
-    executor = LocalExecutor(workspace or LocalWorkspace(Path.cwd() if cwd is None else cwd))
+    executor = LocalExecutor(_workspace(cwd, workspace))
     register_read_tool(executor)
     return executor_tool_proxy(
         executor, READ_TOOL_SPEC, hints=lambda: model_hints_for(image_support=image_support)
     )
+
+
+def create_write_tool(
+    *, cwd: str | Path | None = None, workspace: Workspace | None = None
+) -> AgentTool:
+    """Create an `AgentTool` for creating or overwriting UTF-8 text files.
+
+    The tool is `tau_exec.write_tool`, over `workspace` or a local workspace
+    rooted at `cwd`, as `create_read_tool` describes.
+    """
+    executor = LocalExecutor(_workspace(cwd, workspace))
+    register_write_tool(executor)
+    return executor_tool_proxy(executor, WRITE_TOOL_SPEC)
+
+
+def create_edit_tool(
+    *, cwd: str | Path | None = None, workspace: Workspace | None = None
+) -> AgentTool:
+    """Create an `AgentTool` for exact, validated text replacement in one file.
+
+    The tool is `tau_exec.edit_tool`, over `workspace` or a local workspace
+    rooted at `cwd`, as `create_read_tool` describes.
+    """
+    executor = LocalExecutor(_workspace(cwd, workspace))
+    register_edit_tool(executor)
+    return executor_tool_proxy(executor, EDIT_TOOL_SPEC)
+
+
+def _workspace(cwd: str | Path | None, workspace: Workspace | None) -> Workspace:
+    if workspace is not None:
+        return workspace
+    return LocalWorkspace(Path.cwd() if cwd is None else cwd)
 
 
 def model_hints_for(
@@ -241,178 +264,6 @@ def model_hints_for(
         max_image_bytes=None,
         keep_copy_over_bytes=keep_copy_over_bytes,
     )
-
-
-def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinition:
-    """Create a definition for the `write` tool.
-
-    The tool writes the supplied string `content` to `path`, resolving relative
-    paths against `cwd`. Parent directories are created automatically and any
-    existing file is overwritten. Writes use UTF-8 text encoding and are guarded
-    by a per-path async lock so multiple writes/edits to the same resolved file
-    are serialized within this process.
-
-    The executor raises `ToolInputError` when `path` or `content` has the wrong
-    type. Successful results include the resolved path and number of characters
-    written in `data`.
-    """
-    root = Path.cwd() if cwd is None else Path(cwd)
-
-    async def execute(
-        arguments: Mapping[str, JSONValue],
-        signal: ToolCancellationToken | None = None,
-    ) -> AgentToolResult:
-        del signal
-        path = _path_arg(arguments, "path", cwd=root)
-        content = str_arg(arguments, "content")
-
-        async with file_lock(path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-
-        return AgentToolResult(
-            content=[TextContent(text=f"Successfully wrote to {path}.")],
-            details={"path": str(path), "characters": len(content)},
-        )
-
-    return ToolDefinition(
-        name="write",
-        description=(
-            "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
-            "Automatically creates parent directories."
-        ),
-        prompt_snippet="Create or overwrite files",
-        prompt_guidelines=("Use write only for new files or complete rewrites.",),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Path to the file to write"},
-                "content": {"type": "string", "description": "Content to write to the file"},
-            },
-            "required": ["path", "content"],
-        },
-        executor=execute,
-        changes_workspace=True,
-    )
-
-
-def create_write_tool(*, cwd: str | Path | None = None) -> AgentTool:
-    """Create an `AgentTool` for creating or overwriting UTF-8 text files."""
-    return create_write_tool_definition(cwd=cwd).to_agent_tool()
-
-
-def create_edit_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinition:
-    """Create a definition for the `edit` tool.
-
-    The tool applies one or more exact text replacements to a single UTF-8 file
-    resolved relative to `cwd`. Each edit item contains `oldText` and `newText`.
-    Every `oldText` must be non-empty, must occur exactly once in the original
-    file, and must not overlap another edit span. All replacements are validated
-    before writing, so the file is left unchanged if any edit fails.
-
-    File content and edit text are normalized to LF for matching, then the
-    original file's dominant line ending is restored after replacement. UTF-8
-    byte-order marks are preserved. The executor also accepts legacy top-level
-    `oldText`/`newText` arguments and JSON-string `edits` values by normalizing
-    them into the canonical edits list. An `oldText` that does not match but was
-    copied from `read` output with its row prefixes on every line is retried
-    without them (`_without_row_prefixes`).
-
-    Successful results include the resolved path, edit count, an ndiff-style
-    diff, a unified patch, and the first changed line in `data`.
-    """
-    root = Path.cwd() if cwd is None else Path(cwd)
-
-    async def execute(
-        arguments: Mapping[str, JSONValue],
-        signal: ToolCancellationToken | None = None,
-    ) -> AgentToolResult:
-        del signal
-        prepared = _prepare_edit_arguments(arguments)
-        path = _path_arg(prepared, "path", cwd=root)
-        edits = _edits_arg(prepared)
-
-        if not path.exists():
-            raise ToolInputError(f"Could not edit file: {path}. File not found.")
-        if path.is_dir():
-            raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
-
-        async with file_lock(path):
-            raw_content = path.read_text(encoding="utf-8")
-            bom, content = strip_bom(raw_content)
-            original_ending = detect_line_ending(content)
-            normalized = normalize_to_lf(content)
-            base_content, new_content = apply_edits_to_normalized_content(
-                normalized, edits, str(path)
-            )
-            final_content = bom + restore_line_endings(new_content, original_ending)
-            path.write_text(final_content, encoding="utf-8")
-
-        diff_text, first_changed_line = generate_diff_string(base_content, new_content)
-        patch = generate_unified_patch(str(path), base_content, new_content)
-        return AgentToolResult(
-            content=[TextContent(text=f"Successfully replaced {len(edits)} block(s) in {path}.")],
-            details={
-                "path": str(path),
-                "edits": len(edits),
-                "diff": diff_text,
-                "patch": patch,
-                "first_changed_line": first_changed_line,
-            },
-        )
-
-    return ToolDefinition(
-        name="edit",
-        description=(
-            "Edit a single file using exact text replacement. Every edits[].oldText must match "
-            "a unique, non-overlapping region of the original file. If two changes affect the "
-            "same block or nearby lines, merge them into one edit instead of emitting overlapping "
-            "edits. Do not include large unchanged regions just to connect distant changes."
-        ),
-        prompt_snippet=(
-            "Make precise file edits with exact text replacement, including multiple disjoint "
-            "edits in one call"
-        ),
-        prompt_guidelines=(
-            "Use edit for precise changes (edits[].oldText must match exactly)",
-            "When changing multiple separate locations in one file, use one edit call with "
-            "multiple entries in edits[] instead of multiple edit calls",
-            "Each edits[].oldText is matched against the original file, not after earlier "
-            "edits are applied. Do not emit overlapping or nested edits. Merge nearby "
-            "changes into one edit.",
-            "Keep edits[].oldText as small as possible while still being unique in the file. "
-            "Do not pad with large unchanged regions.",
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Path to the file to edit"},
-                "edits": {
-                    "type": "array",
-                    "description": "One or more targeted replacements.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "oldText": {"type": "string"},
-                            "newText": {"type": "string"},
-                        },
-                        "required": ["oldText", "newText"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["path", "edits"],
-            "additionalProperties": False,
-        },
-        executor=execute,
-        changes_workspace=True,
-        prepare_arguments=_prepare_edit_arguments,
-    )
-
-
-def create_edit_tool(*, cwd: str | Path | None = None) -> AgentTool:
-    """Create an `AgentTool` for exact, validated text replacement in one file."""
-    return create_edit_tool_definition(cwd=cwd).to_agent_tool()
 
 
 def create_bash_tool_definition(
@@ -650,131 +501,6 @@ async def _communicate_with_cancellation(
 async def _wait_for_cancel(signal: ToolCancellationToken) -> None:
     while not signal.is_cancelled():
         await asyncio.sleep(0.05)
-
-
-def _path_arg(arguments: Mapping[str, JSONValue], name: str, *, cwd: Path) -> Path:
-    value = str_arg(arguments, name)
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = cwd / path
-    return path
-
-
-def _prepare_edit_arguments(arguments: object) -> Mapping[str, JSONValue]:
-    prepared: dict[str, JSONValue] = dict(arguments) if isinstance(arguments, Mapping) else {}
-    edits_value = prepared.get("edits")
-    if isinstance(edits_value, str):
-        try:
-            parsed = json.loads(edits_value)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, list):
-            prepared["edits"] = parsed
-
-    old_text = prepared.get("oldText")
-    new_text = prepared.get("newText")
-    if isinstance(old_text, str) and isinstance(new_text, str):
-        edits = prepared.get("edits")
-        edit_list = edits if isinstance(edits, list) else []
-        prepared["edits"] = [*edit_list, {"oldText": old_text, "newText": new_text}]
-        prepared.pop("oldText", None)
-        prepared.pop("newText", None)
-    _hoist_shared_edit_path(prepared)
-    # Refused here rather than in the tool: the loop checks prepared arguments
-    # against the schema before the tool runs, and its generic "missing
-    # required" would not show where `path` goes.
-    if "path" not in prepared:
-        raise ToolInputError(_edit_without_path_error(prepared))
-    edits = prepared.get("edits")
-    if isinstance(edits, list):
-        prepared["edits"] = [
-            {key: value for key, value in item.items() if key != "path"}
-            if isinstance(item, dict)
-            else item
-            for item in edits
-        ]
-    return prepared
-
-
-#: The edit call's form, as the refusals of a misplaced `path` spell it out.
-EDIT_FORM_EXAMPLE = '{"path": "%s", "edits": [{"oldText": "...", "newText": "..."}]}'
-
-
-def _hoist_shared_edit_path(prepared: dict[str, JSONValue]) -> None:
-    """Move a `path` every edit object shares to the top level, where it belongs.
-
-    Only a call with no top-level `path`, whose edits are all objects naming the
-    same one file, is changed.
-    """
-    edits = prepared.get("edits")
-    if "path" in prepared or not isinstance(edits, list) or not edits:
-        return
-    if not all(isinstance(item, dict) for item in edits):
-        return
-    paths = {item.get("path") for item in edits if isinstance(item, dict)}
-    if len(paths) != 1:
-        return
-    (shared,) = paths
-    if not isinstance(shared, str) or not shared:
-        return
-    prepared["path"] = shared
-    prepared["edits"] = [
-        {key: value for key, value in item.items() if key != "path"}
-        for item in edits
-        if isinstance(item, dict)
-    ]
-
-
-def _edit_without_path_error(prepared: Mapping[str, JSONValue]) -> str:
-    """Why an edit call has no top-level `path`, and the form that has one.
-
-    A bare "`path` is missing" doesn't show where it goes when the path was sent
-    inside `edits`, so the model tends to resend the same call.
-    """
-    edits = prepared.get("edits")
-    items = edits if isinstance(edits, list) else []
-    strays = [item for item in items if not isinstance(item, dict)]
-    named = [item.get("path") for item in items if isinstance(item, dict) and "path" in item]
-    if strays:
-        shown = ", ".join(f"`{json.dumps(item)}`" for item in strays[:4])
-        problem = (
-            f"`edits` holds {len(strays)} value(s) that are not oldText/newText objects "
-            f"({shown}), and the call has no top-level `path`"
-        )
-    elif len(set(map(str, named))) > 1:
-        problem = "the edits name different files in `path`; one edit call changes one file"
-    else:
-        carried = ", ".join(f"`{key}`" for key in prepared) or "no arguments"
-        problem = f"`path` is missing: the call carried {carried}"
-    guess = next((item for item in strays if isinstance(item, str)), None)
-    if guess is None:
-        guess = next((item for item in named if isinstance(item, str)), "path/to/file")
-    example = EDIT_FORM_EXAMPLE % guess.replace('"', '\\"')
-    return (
-        f"{problem}; nothing was run. Put `path` at the top level, once, beside an "
-        f"`edits` list holding only oldText/newText objects: {example}"
-    )
-
-
-def _edits_arg(arguments: Mapping[str, JSONValue]) -> list[dict[str, str]]:
-    value = arguments.get("edits")
-    if not isinstance(value, list) or not value:
-        raise ToolInputError(
-            "Edit tool input is invalid. edits must contain at least one replacement."
-        )
-
-    edits: list[dict[str, str]] = []
-    for index, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise ToolInputError(f"edits[{index}] must be an object")
-        old_text = item.get("oldText")
-        new_text = item.get("newText")
-        if not isinstance(old_text, str) or not isinstance(new_text, str):
-            raise ToolInputError(
-                f"edits[{index}].oldText and edits[{index}].newText must be strings"
-            )
-        edits.append({"oldText": old_text, "newText": new_text})
-    return edits
 
 
 def _kill_process_tree(process: asyncio.subprocess.Process) -> None:

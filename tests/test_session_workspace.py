@@ -355,3 +355,21 @@ async def test_the_read_tool_is_told_whether_the_active_model_takes_images(
     assert "current model does not support image input" in omitted.text
     assert not any(isinstance(block, ImageContent) for block in omitted.content)
     await session.aclose()
+
+
+async def test_write_and_edit_change_the_sessions_workspace(tmp_path: Path) -> None:
+    workspace = FakeWorkspace()
+    session = await CodingSession.load(_config(tmp_path, workspace=workspace))
+
+    wrote = await _tool(session, "write").execute(
+        "call-1", {"path": "notes.txt", "content": "alpha\n"}
+    )
+    edited = await _tool(session, "edit").execute(
+        "call-2", {"path": "notes.txt", "edits": [{"oldText": "alpha", "newText": "beta"}]}
+    )
+
+    assert wrote.text == f"Successfully wrote to {FAKE_ROOT}/notes.txt."
+    assert edited.text == f"Successfully replaced 1 block(s) in {FAKE_ROOT}/notes.txt."
+    assert (await workspace.read_file("notes.txt")).data == b"beta\n"
+    assert not (tmp_path / "notes.txt").exists()
+    await session.aclose()

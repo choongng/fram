@@ -165,10 +165,8 @@ from tau_coding.tools import (
     create_bash_tool_definition,
     create_coding_tools,
     create_edit_tool,
-    create_edit_tool_definition,
     create_read_tool,
     create_write_tool,
-    create_write_tool_definition,
 )
 from tau_coding.version import current_version
 
@@ -241,12 +239,10 @@ __all__ = [
     "create_bash_tool_definition",
     "create_coding_tools",
     "create_edit_tool",
-    "create_edit_tool_definition",
     "create_default_command_registry",
     "create_event_renderer",
     "create_read_tool",
     "create_write_tool",
-    "create_write_tool_definition",
     "credentials_path",
     "default_session_path",
     "default_session_export_path",
