@@ -89,7 +89,6 @@ from tau_coding.commands import (
     CommandRegistry,
     create_default_command_registry,
     format_reload_summary,
-    resolve_command_message,
 )
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
 from tau_coding.events import (
@@ -5349,7 +5348,7 @@ class TauTuiApp(App[None]):
             )
             return
 
-        command = await resolve_command_message(self.session.handle_command(text))
+        command = await self.client.handle_command(text)
         if command.handled:
             if command.model_picker_requested:
                 self._open_model_picker()
@@ -5361,7 +5360,7 @@ class TauTuiApp(App[None]):
                 self.state.clear()
             if command.reload_requested:
                 try:
-                    summary = await self.session.reload()
+                    summary = await self.client.reload()
                 except ValueError as exc:
                     command = replace(command, message=f"Could not reload: {exc}")
                 else:
@@ -5388,7 +5387,7 @@ class TauTuiApp(App[None]):
                     )
             if command.export_requested:
                 try:
-                    exported_path = await self.session.export(
+                    exported_path = await self.client.export(
                         command.export_destination,
                         format=command.export_format,
                     )
@@ -5444,7 +5443,7 @@ class TauTuiApp(App[None]):
                 self._open_theme_picker()
             if command.session_name is not None:
                 try:
-                    await self.session.set_session_name(command.session_name)
+                    await self.client.set_session_name(command.session_name)
                 except ValueError as exc:
                     self._notify(f"Could not rename session: {exc}", severity="error")
                     self._refresh()
@@ -5670,7 +5669,7 @@ class TauTuiApp(App[None]):
             self.state.clear()
             self.state.add_item("status", "Compacting session…")
             self._refresh()
-            compact_message = await self.session.compact(summary)
+            compact_message = await self.client.compact(summary)
         except asyncio.CancelledError:
             return
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
@@ -7304,9 +7303,7 @@ class TauTuiApp(App[None]):
             return
 
         try:
-            reload_result = self.session.reload()
-            if isawaitable(reload_result):
-                await reload_result
+            await self.client.reload()
         except Exception as exc:  # noqa: BLE001 - saved file remains valid; surface reload errors
             self._notify(
                 f"Saved /{template.name}, but could not reload resources: {exc}",
