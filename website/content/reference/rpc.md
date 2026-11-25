@@ -100,6 +100,116 @@ Pi's other methods (`editor`, `setStatus`, `setWidget`, `setTitle`,
 `set_editor_text`) are not sent: the loop side of a Tau extension has no call
 that would produce them.
 
+## `tau serve`: a session behind a socket
+
+```bash
+tau [--provider NAME] [--model MODEL] [--cwd PATH] [--session ID] serve \
+    [--socket PATH] [--token-file PATH] [--linger SECONDS]
+```
+
+`tau serve` loads one session and listens on a Unix socket. Each connection
+speaks the protocol above, so a client written for `--mode rpc` works against
+the socket unchanged. The difference is the lifetime: the session belongs to the
+server, not to a connection. Closing a connection cancels nothing. A turn in
+progress runs on, and a client that connects later picks it up.
+
+When the socket is ready, the server prints one line on stdout:
+
+```json
+{"type":"serve_ready","socket":"/home/me/.tau/serve/0a1b.sock","tokenFile":null,"sessionId":"0a1b","pid":4242}
+```
+
+It stops at SIGINT or SIGTERM, or with `--linger SECONDS` once that long has
+passed with no client connected and no run in progress. Stopping closes the
+connections, cancels a run in progress, closes the session, and removes the
+socket and the token file.
+
+### Who may connect
+
+- The socket is a Unix socket with mode `0600`. By default it is
+  `serve/<session-id>.sock` under the Tau home, in a directory that Tau creates
+  with mode `0700`, or tightens to it. Tau refuses a `serve` directory that is a
+  symlink or that belongs to another user.
+- The server asks the kernel for the uid of each peer (`SO_PEERCRED` on Linux,
+  `LOCAL_PEERCRED` on macOS and the BSDs) and drops a connection from any other
+  user before it reads a byte from it. Where the platform cannot say who the
+  peer is, the connection is dropped too.
+- With `--token-file PATH`, the server writes a fresh random token to that file,
+  which is created with mode `0600`, and the first command of every connection
+  must carry it as `"token"`. A connection that does not is told so and closed,
+  and is sent no event. The first command is carried out as usual, so it can be
+  the `attach`.
+- There is no TCP listener. For another machine, forward the socket with `ssh`
+  (`ssh -L /local/path.sock:/remote/path.sock host`).
+- With `--socket PATH` the directory is yours: Tau does not change its mode. A
+  stale socket file at the path is replaced; a live one, or a file that is not a
+  socket, is an error.
+
+A client that does not read is not allowed to hold the session up. Each
+connection has a bounded queue of outgoing records, and one that overflows it is
+disconnected. It can connect again and `attach`.
+
+### `seq`
+
+On a socket, every event carries a `seq`: a whole number that starts at 1 and
+goes up by one with each event, with no gaps. A response carries the `seq` of
+the last event sent before it and takes no number of its own. `--mode rpc` on
+stdio does not send `seq`, so its records are exactly Pi's.
+
+### `attach`
+
+`attach` puts a client where the stream stands. Send it first on every
+connection.
+
+```json
+{"id":"a","type":"attach"}
+{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"snapshot","seq":17,"stream":"5d0c2e9a41b7f3aa","state":{},"messages":[],"partialMessage":null,"pendingDialogs":[]}}
+```
+
+A snapshot holds everything at one `seq`:
+
+| Field | Content |
+| --- | --- |
+| `seq` | The events that follow are numbered from `seq + 1` |
+| `stream` | Names this server's numbering; send it back with `seq` |
+| `state` | What `get_state` returns |
+| `messages` | What `get_messages` returns: the messages of the current branch |
+| `partialMessage` | The assistant message being streamed, as far as it has come, or `null` |
+| `pendingDialogs` | The `extension_ui_request` records still waiting for an answer |
+
+A client that was connected before sends the last `seq` it saw and the `stream`
+it came from:
+
+```json
+{"id":"a","type":"attach","seq":17,"stream":"5d0c2e9a41b7f3aa"}
+{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"replay","seq":17,"stream":"5d0c2e9a41b7f3aa"}}
+{"type":"message_update","seq":18}
+```
+
+While the server still holds the events after that `seq` (it keeps the latest
+4096), it answers with `"mode": "replay"` and sends them again, in order, and
+then the live ones. If it no longer holds them, or the `stream` is another
+server's, it answers with a snapshot. A client must therefore handle both
+answers to the same command.
+
+The rules for a client:
+
+1. On a new connection, send `attach` and ignore every record until its
+   response. Events sent before the response are covered by it.
+2. On a snapshot, replace what you hold with it. On a replay, keep what you
+   hold.
+3. From then on, apply each event whose `seq` is one more than the last. Add the
+   `message` of each `message_end` to the transcript. `message_start` and
+   `message_update` carry the message being streamed, which replaces
+   `partialMessage`.
+4. On a `transcript_reset` event, send `attach` without a `seq`. The server
+   sends it after `new_session`, `switch_session`, `fork` and a compaction
+   (`"reason"` says which), because the messages were replaced and not added to.
+
+A client that follows them holds the same transcript as the session, wherever in
+a turn it dropped and came back. `transcript_reset` is not one of Pi's events
+and is not sent on stdio.
+
 ## Framing
 
 Split records only on LF (`\n`). A trailing CR is accepted for CRLF input. Unicode line

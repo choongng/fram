@@ -1773,6 +1773,67 @@ requests to a socket, and a small host process adds the credential and forwards
 them, so the key never enters the sandbox. That proxy is a natural capability on
 the P1 wire and should not be built before it.
 
+### 11.8 Where Track A was built differently
+
+Recorded as each step landed ([Phase
+34](../architecture/phase-34-tau-serve.md)).
+
+**A1.**
+
+- Pi's `editor`, `setStatus`, `setWidget`, `setTitle` and `set_editor_text`
+  methods are not implemented. Tau's `LoopUi` has no call that produces them.
+- Reading and dispatching became two tasks in the connection. A dialog raised
+  while a command is dispatched would otherwise wait for an answer that sits
+  unread behind that command.
+
+**A2.**
+
+- The stdio transport does not put `seq` on the wire. Section 11.2 says every
+  event and response gains one, and a Pi client may ignore it. Leaving it out
+  keeps the records of `--mode rpc` byte for byte what they were, which is what
+  "no behaviour change" asks. Events are numbered all the same; only a socket
+  connection is shown the numbers.
+- A response takes no number of its own. It carries the `seq` of the last event
+  before it. The ring then holds events only, and "contiguous" has one meaning.
+  A response is not replayed: the client that would want it is gone.
+
+**A3.**
+
+- `attach` with a `seq` also takes a `stream`, a random name for one server's
+  numbering that the snapshot gives out. A `seq` kept from an earlier server on
+  the same socket path would otherwise be replayed from as if it were this
+  one's. Without a `stream` the `seq` is taken on trust.
+- A connection receives live events from the moment it is accepted, not from
+  `attach`, because a Pi client never sends `attach`. A client that attaches
+  ignores what precedes the response.
+- The snapshot's messages come from the published events and not from
+  `session.messages`, which during a run is ahead of the events by the user
+  message and behind them by the assistant message.
+- A `transcript_reset` event was added. "Snapshot plus the events after it" does
+  not survive `new_session`, `switch_session`, `fork` or a compaction, which
+  replace the messages. The event is numbered, is sent to socket connections
+  only, and asks the client for a fresh snapshot.
+- The peer's uid is checked always, also with `--token-file`. Section 11.5 has
+  the token for a socket shared with a container, where the peer may well be
+  another uid. Allowing that needs a statement of which uids, and belongs with
+  the container executor (P2b). Until then a token is a second lock and not a
+  replacement for the first.
+- The socket is bound and then set to `0600`. Between the two it has the mode
+  the umask gives. The gate in that moment is the `0700` directory and the peer
+  check. Changing the process umask around the bind would close it, and was
+  rejected because the umask is process-wide and other threads create files.
+  With `--socket PATH` the directory is the user's and is left alone.
+- The default socket is `serve/<session-id>.sock` under the Tau home, named for
+  the session the server started with. It keeps that name after `new_session`.
+- `--linger` is in the commit list and nowhere defined. It was defined as: end
+  once that many seconds have passed with no client connected and no run in
+  progress. The default is to run until stopped.
+- The server prints a `serve_ready` line on stdout, so that whoever started it
+  need not poll for the socket.
+- A connection whose outgoing queue fills is closed. The design does not say
+  what happens to a client that does not read; the alternatives are to block the
+  loop or to grow without bound.
+
 ## 12. Phases
 
 Each phase lists its deliverable, how it is tested, when it is done, and a
