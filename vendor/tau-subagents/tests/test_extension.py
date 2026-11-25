@@ -3373,3 +3373,22 @@ async def test_child_session_gets_runtime_provider_config(
 
     assert len(sessions) == 1, result.text
     assert sessions[0]._runtime_provider_config is selected
+
+
+async def test_agents_opens_the_menu_where_there_is_one(tmp_path: Path) -> None:
+    # With a UI that can show dialogs, `/agents` answers with no text and
+    # drives the menu from a task of its own.
+    runtime = _load_runtime(tmp_path)
+    runtime.bind(RecordingSession(tmp_path))
+    module = _extension_module()
+    opened: list[object] = []
+
+    async def menu(manager, dialogs, scheduler, *, controller) -> None:  # noqa: ANN001
+        opened.append(dialogs)
+
+    module.supports_menu = lambda dialogs: True  # type: ignore[attr-defined]
+    module.show_agents_menu = menu  # type: ignore[attr-defined]
+
+    assert runtime._commands["agents"].handler("", None) is None
+    await asyncio.sleep(0)
+    assert len(opened) == 1

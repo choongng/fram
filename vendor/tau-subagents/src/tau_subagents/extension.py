@@ -2671,6 +2671,10 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
             text = f"{text}\njob watch stopped: {stopped}"
         return text
 
+    # The loop keeps only a weak reference to a task, so the menus that are
+    # open are held here until they finish.
+    menu_tasks: set[asyncio.Task[None]] = set()
+
     def agents_command(args: str, context):  # noqa: ANN001, ANN202
         del args, context
         dialogs = tau.context.ui
