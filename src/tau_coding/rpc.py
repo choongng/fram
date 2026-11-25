@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Literal, Protocol, cast
+from typing import IO, Literal, cast
 from uuid import uuid4
 
 import anyio
@@ -21,29 +21,16 @@ from pydantic import BaseModel
 
 from tau_agent.events import MessageEndEvent, MessageStartEvent, MessageUpdateEvent
 from tau_agent.messages import AssistantMessage, UserMessage
-from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
-from tau_coding.commands import CommandRegistry
 from tau_coding.context_window import parse_auto_compaction_threshold
-from tau_coding.events import CodingSessionEvent, CompactionEndEvent, QueueUpdateEvent
-from tau_coding.provider_config import (
-    AnthropicProviderConfig,
-    OpenAICompatibleProviderConfig,
-    ProviderConfig,
-    provider_thinking_levels,
-)
-from tau_coding.reasoning_guard import ReasoningGuardSetting, parse_reasoning_guard
+from tau_coding.events import CompactionEndEvent
+from tau_coding.local_session_client import local_session_client
+from tau_coding.reasoning_guard import parse_reasoning_guard
 from tau_coding.rpc_ui import RpcUiBridge
-from tau_coding.session import (
-    CodingSession,
-    ManualCompactionResult,
-    ModelChoice,
-    QueuePromptResult,
-    TerminalCommandResult,
-)
-from tau_coding.session_manager import SessionManager
-from tau_coding.session_stats import SessionStats
+from tau_coding.session_client import ModelInfo, SessionAttachment, SessionClient, SessionEvent
+from tau_coding.session_state import SessionState
+from tau_coding.session_types import ModelChoice
 
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
 # How many commands one client may have waiting to be carried out.
@@ -71,132 +58,6 @@ class ClientDropped(Exception):
     The input ended because the server cut the client off (it did not read
     what it was sent), and not because the client closed it.
     """
-
-
-class RpcSession(Protocol):
-    """Public CodingSession surface consumed by RPC mode."""
-
-    @property
-    def model(self) -> str: ...
-
-    @property
-    def provider_name(self) -> str: ...
-
-    @property
-    def thinking_level(self) -> str: ...
-
-    @property
-    def available_thinking_levels(self) -> tuple[str, ...]: ...
-
-    @property
-    def available_model_choices(self) -> tuple[ModelChoice, ...]: ...
-
-    def provider_config(self, provider_name: str) -> ProviderConfig | None: ...
-
-    @property
-    def messages(self) -> tuple[object, ...]: ...
-
-    @property
-    def session_id(self) -> str | None: ...
-
-    @property
-    def session_title(self) -> str | None: ...
-
-    @property
-    def session_manager(self) -> SessionManager | None: ...
-
-    @property
-    def storage(self) -> object: ...
-
-    @property
-    def auto_compact_token_threshold(self) -> int | None: ...
-
-    @property
-    def auto_compaction_enabled(self) -> bool: ...
-
-    @property
-    def context_window_tokens(self) -> int: ...
-
-    @property
-    def declared_context_window_tokens(self) -> int | None: ...
-
-    @property
-    def context_token_estimate(self) -> int: ...
-
-    @property
-    def queued_message_count(self) -> int: ...
-
-    @property
-    def session_stats(self) -> SessionStats: ...
-
-    @property
-    def command_registry(self) -> CommandRegistry: ...
-
-    @property
-    def state(self) -> object: ...
-
-    def prompt(
-        self,
-        content: str,
-        *,
-        streaming_behavior: Literal["steer", "follow_up"] | None = None,
-        prepared: bool = False,
-    ) -> AsyncIterator[CodingSessionEvent]: ...
-
-    async def queue_prompt(
-        self,
-        content: str,
-        *,
-        streaming_behavior: Literal["steer", "follow_up"],
-    ) -> QueuePromptResult: ...
-
-    def queue_update_event(self) -> QueueUpdateEvent: ...
-
-    def cancel(self) -> None: ...
-
-    def set_model_choice(self, choice: ModelChoice) -> None: ...
-
-    async def cycle_thinking_level(self) -> str: ...
-
-    async def set_thinking_level(self, level: str) -> str: ...
-
-    def set_auto_compaction_enabled(self, enabled: bool) -> None: ...
-
-    def set_auto_compact_token_threshold(self, threshold: int) -> None: ...
-
-    @property
-    def reasoning_guard(self) -> ReasoningGuardSetting: ...
-
-    @property
-    def reasoning_budget_chars(self) -> int | None: ...
-
-    def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None: ...
-
-    async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult: ...
-
-    async def new_session(self) -> str: ...
-
-    async def resume(self, session_id: str) -> str: ...
-
-    async def session_entries(self) -> tuple[SessionEntry, ...]: ...
-
-    async def tree_choices(self) -> tuple[object, ...]: ...
-
-    async def branch_to_entry(self, entry_id: str) -> object: ...
-
-    async def export(
-        self, destination: Path | None = None, *, format: str | None = None
-    ) -> Path: ...
-
-    async def run_terminal_command(
-        self, command: str, *, add_to_context: bool
-    ) -> TerminalCommandResult: ...
-
-    async def set_session_name(self, name: str) -> str: ...
-
-    async def emit_pending_session_start(self) -> None: ...
-
-    async def aclose(self) -> None: ...
 
 
 # What a client that is not the controller may send: the commands that read,
@@ -290,6 +151,93 @@ class RpcClient:
         self.send_line(_encode(response))
 
 
+class _StateFeed:
+    """Keep a session's state as its client's events tell it.
+
+    For a client that is not in the session's process, whose state cannot be
+    read where it lives. Events that arrive before the attachment they follow
+    are kept until it is known.
+    """
+
+    def __init__(self) -> None:
+        self._state: SessionState | None = None
+        self._early: list[SessionEvent] = []
+
+    def start(self, attachment: SessionAttachment) -> SessionState:
+        self._state = SessionState(attachment)
+        for event in self._early:
+            self._state.apply(event)
+        self._early.clear()
+        return self._state
+
+    async def put(self, item: SessionEvent) -> None:
+        if self._state is None:
+            self._early.append(item)
+        else:
+            self._state.apply(item)
+
+    async def end(self, error: str | None = None) -> None:
+        del error
+
+
+class _HeldRun:
+    """Where the events of a run go: to every client, with a pause after each.
+
+    The pause is as when writing an event waited for a lock: what was read
+    meanwhile (an abort, the end of input) takes effect between two events,
+    also when the provider never waits.
+    """
+
+    def __init__(self, core: RpcCore, first: _PromptRun | None = None) -> None:
+        self._core = core
+        # The run whose command started the runs this one is among.
+        self._first = first
+
+    async def put(self, item: object) -> None:
+        self._core.publish(item)
+        await anyio.lowlevel.checkpoint()
+
+    async def end(self, error: str | None = None) -> None:
+        # The client may have more to do before its `prompt` returns. The core
+        # is free for the next prompt from the last event on, as its clients
+        # were told, unless what failed is still to be reported.
+        if error is None and self._first is not None:
+            self._core.runs_ended(self._first, if_none_held=True)
+
+
+class _PromptRun(_HeldRun):
+    """The run a `prompt` command starts, which the command answers for.
+
+    Its first event waits until the command has been answered, so that a
+    client reads the response before the events of what it asked for.
+    """
+
+    def __init__(self, core: RpcCore) -> None:
+        super().__init__(core, self)
+        self.started = False
+        # Whether the core counts it among the prompts waiting to start.
+        self.starting = True
+        # Whether the core counts a run in progress on this one's account.
+        self.counted = False
+        self.error: Exception | None = None
+        # Set at the first event, and when the run ends without one.
+        self.settled = anyio.Event()
+        self.answered = anyio.Event()
+        # Around the task that runs it, for a command that is given up before
+        # the first event: nothing else would end a run nobody was told of.
+        self.scope = anyio.CancelScope()
+
+    async def put(self, item: object) -> None:
+        if not self.started:
+            self.started = True
+            self.counted = True
+            self._core.prompt_settled(self)
+            self._core.run_started()
+            self.settled.set()
+            await self.answered.wait()
+        await super().put(item)
+
+
 class RpcCore:
     """The part of RPC that belongs to the session, whatever carries the lines.
 
@@ -332,12 +280,20 @@ class RpcCore:
 
     def __init__(
         self,
-        session: RpcSession,
+        session: object,
         *,
         ring_size: int = DEFAULT_EVENT_RING_SIZE,
         detached_dialogs: DetachedDialogs = "cancel",
     ) -> None:
-        self._session = session
+        # Everything this core asks of the session, it asks through the
+        # client: a session in this process is wrapped in a local one.
+        self._client: SessionClient = local_session_client(session)
+        # What the commands read. A client in the session's process offers a
+        # state that reads the session itself; any other is attached to when
+        # the core starts running, and its state is what its events say.
+        open_state = getattr(self._client, "open_state", None)
+        self._session_state: SessionState | None = open_state() if callable(open_state) else None
+        self._feed: _StateFeed | None = None
         self._dialogs_wait = detached_dialogs == "wait"
         # The client that was the controller when its input ended, until
         # another takes the role: what it had sent is still carried out.
@@ -377,10 +333,7 @@ class RpcCore:
                 {"type": "extension_ui_resolved", "id": request_id}, numbered_only=True
             ),
         )
-        # The fakes some tests pass for a session have no extensions.
-        runtime = getattr(session, "extension_runtime", None)
-        if runtime is not None:
-            runtime.set_ui_bridge(self._ui)
+        self._frontend_attached = False
 
     @asynccontextmanager
     async def running(self) -> AsyncIterator[None]:
@@ -392,7 +345,8 @@ class RpcCore:
         has not wound down after `RUN_STOP_GRACE_SECONDS` is cancelled
         outright.
         """
-        await self._session.emit_pending_session_start()
+        await self.attach_session()
+        await self._client.emit_pending_session_start()
         try:
             async with anyio.create_task_group() as tasks:
                 self._tasks = tasks
@@ -403,11 +357,31 @@ class RpcCore:
                     self._held_prompts.clear()
                     self._ui.cancel_pending()
                     if self._active_prompt_tasks:
-                        self._session.cancel()
+                        self._client.cancel()
                         tasks.cancel_scope.deadline = anyio.current_time() + RUN_STOP_GRACE_SECONDS
         finally:
             with anyio.CancelScope(shield=True):
-                await self._session.aclose()
+                await self._client.aclose()
+
+    async def attach_session(self) -> None:
+        """Put this core's dialogs before the session, and start reading its state.
+
+        `running` does it. A caller that dispatches commands without running
+        the core calls it first if extensions are to reach the clients.
+        """
+        if not self._frontend_attached:
+            self._frontend_attached = True
+            await self._client.attach_frontend(self._ui)
+        if self._session_state is None:
+            self._feed = _StateFeed()
+            self._session_state = self._feed.start(await self._client.attach(self._feed))
+
+    @property
+    def _session(self) -> SessionState:
+        """The session as this core reads it: its state, never the session itself."""
+        if self._session_state is None:
+            raise RuntimeError("RpcCore reads the session only once it is running")
+        return self._session_state
 
     @property
     def seq(self) -> int:
@@ -621,7 +595,7 @@ class RpcCore:
 
     def _state(self) -> dict[str, object]:
         return {
-            "model": _model_wire(self._session),
+            "model": _model_wire(self._session.model_info),
             "thinkingLevel": self._session.thinking_level,
             "isStreaming": self._active_prompt_tasks > 0,
             "isCompacting": False,
@@ -632,7 +606,7 @@ class RpcCore:
             "sessionName": self._session.session_title,
             "autoCompactionEnabled": self._session.auto_compaction_enabled,
             "autoCompactionThreshold": self._session.auto_compact_token_threshold,
-            "reasoningGuardEnabled": self._session.reasoning_guard.enabled,
+            "reasoningGuardEnabled": self._session.reasoning_guard_enabled,
             "reasoningBudgetChars": self._session.reasoning_budget_chars,
             "messageCount": len(self._session.messages),
             "pendingMessageCount": self._session.queued_message_count,
@@ -698,30 +672,38 @@ class RpcCore:
                     queued = await self._queue_or_hold(message, behavior)
                     client.respond(request_id, command_type)
                     if queued:
-                        self.publish(self._session.queue_update_event())
+                        self.publish(self._session.queue)
                     return
                 if self._transcript is None:
                     self._transcript = list(self._session.messages)
+                run = _PromptRun(self)
                 self._prompts_starting += 1
+                self._task_group().start_soon(self._run_prompts, message, behavior, run)
                 try:
-                    stream = self._session.prompt(message, streaming_behavior=behavior)
-                    first_event = await anext(stream)
-                except StopAsyncIteration:
-                    self._prompt_not_started()
+                    await run.settled.wait()
+                except BaseException:
+                    if not run.started:
+                        self._prompt_not_started(run)
+                    # The command was given up before it was answered (the
+                    # server is stopping): the run it asked for goes with it.
+                    # It would otherwise wait for an answer that never comes.
+                    run.scope.cancel()
+                    raise
+                if not run.started:
+                    # It ended before its first event: an `input` hook handled
+                    # it, or it could not start.
+                    self._prompt_not_started(run)
+                    if run.error is not None:
+                        raise run.error
                     client.respond(request_id, command_type)
                     return
-                except BaseException:
-                    self._prompt_not_started()
-                    raise
-                self._prompts_starting -= 1
-                self._active_prompt_tasks += 1
                 client.respond(request_id, command_type)
-                self._task_group().start_soon(self._run_prompt, stream, first_event)
+                run.answered.set()
                 return
             if command_type == "abort":
                 self._held_prompts.clear()
                 self._ui.cancel_pending()
-                self._session.cancel()
+                self._client.cancel()
                 client.respond(request_id, command_type)
                 return
             if command_type == "get_state":
@@ -768,8 +750,10 @@ class RpcCore:
                     command_type,
                     {
                         "models": [
-                            _model_wire(self._session, choice=choice)
-                            for choice in self._session.available_model_choices
+                            _model_wire(info)
+                            for info in await self._client.describe_models(
+                                self._session.available_model_choices
+                            )
                         ]
                     },
                 )
@@ -778,13 +762,14 @@ class RpcCore:
                 provider = command.get("provider", self._session.provider_name)
                 if not isinstance(provider, str):
                     raise ValueError("provider must be a string")
-                self._session.set_model_choice(
+                await self._client.select_model(
                     ModelChoice(
                         provider_name=provider,
                         model=_required_string(command, "modelId"),
-                    )
+                    ),
+                    commit=True,
                 )
-                client.respond(request_id, command_type, _model_wire(self._session))
+                client.respond(request_id, command_type, _model_wire(self._session.model_info))
                 return
             if command_type == "cycle_model":
                 choices = self._session.available_model_choices
@@ -800,39 +785,41 @@ class RpcCore:
                 except ValueError:
                     index = -1
                 choice = choices[(index + 1) % len(choices)]
-                self._session.set_model_choice(choice)
+                await self._client.select_model(choice, commit=True)
                 client.respond(
                     request_id,
                     command_type,
                     {
-                        "model": _model_wire(self._session),
+                        "model": _model_wire(self._session.model_info),
                         "thinkingLevel": self._session.thinking_level,
                         "isScoped": False,
                     },
                 )
                 return
             if command_type == "cycle_thinking_level":
-                levels = self._session.available_thinking_levels
+                levels = self._session.available_thinking_levels or ()
                 if len(levels) <= 1:
                     client.respond(request_id, command_type, None, include_data=True)
                     return
-                level = await self._session.cycle_thinking_level()
-                client.respond(request_id, command_type, {"level": level})
+                await self._client.cycle_thinking_level(commit=True)
+                client.respond(request_id, command_type, {"level": self._session.thinking_level})
                 return
             if command_type == "get_available_thinking_levels":
                 client.respond(
                     request_id,
                     command_type,
-                    {"levels": list(self._session.available_thinking_levels)},
+                    {"levels": list(self._session.available_thinking_levels or ())},
                 )
                 return
             if command_type == "set_thinking_level":
-                await self._session.set_thinking_level(_required_string(command, "level"))
+                await self._client.set_thinking_level(
+                    _required_string(command, "level"), commit=True
+                )
                 client.respond(request_id, command_type)
                 return
             if command_type == "compact":
                 instructions = _optional_string(command, "customInstructions")
-                result = await self._session.compact_detailed(instructions)
+                result = await self._client.compact_detailed(instructions)
                 self._transcript_reset("compaction")
                 client.respond(
                     request_id,
@@ -847,7 +834,7 @@ class RpcCore:
                 )
                 return
             if command_type == "set_auto_compaction":
-                self._session.set_auto_compaction_enabled(_required_bool(command, "enabled"))
+                await self._client.set_auto_compaction_enabled(_required_bool(command, "enabled"))
                 client.respond(request_id, command_type)
                 return
             if command_type == "set_auto_compaction_threshold":
@@ -855,9 +842,9 @@ class RpcCore:
                     _threshold_text(command), self._session.declared_context_window_tokens
                 )
                 if threshold is None:
-                    self._session.set_auto_compaction_enabled(False)
+                    await self._client.set_auto_compaction_enabled(False)
                 else:
-                    self._session.set_auto_compact_token_threshold(threshold)
+                    await self._client.set_auto_compact_token_threshold(threshold)
                 client.respond(
                     request_id,
                     command_type,
@@ -868,18 +855,18 @@ class RpcCore:
                 )
                 return
             if command_type == "set_reasoning_guard":
-                self._session.set_reasoning_guard(parse_reasoning_guard(_guard_text(command)))
+                await self._client.set_reasoning_guard(parse_reasoning_guard(_guard_text(command)))
                 client.respond(
                     request_id,
                     command_type,
                     {
-                        "reasoningGuardEnabled": self._session.reasoning_guard.enabled,
+                        "reasoningGuardEnabled": self._session.reasoning_guard_enabled,
                         "reasoningBudgetChars": self._session.reasoning_budget_chars,
                     },
                 )
                 return
             if command_type == "bash":
-                bash_result = await self._session.run_terminal_command(
+                bash_result = await self._client.run_terminal_command(
                     _required_string(command, "command"),
                     add_to_context=not bool(command.get("excludeFromContext", False)),
                 )
@@ -897,7 +884,7 @@ class RpcCore:
             if command_type == "abort_bash":
                 raise ValueError("abort_bash is not supported by Tau yet")
             if command_type == "new_session":
-                await self._session.new_session()
+                await self._client.new_session()
                 self._transcript_reset("new_session")
                 client.respond(request_id, command_type, {"cancelled": False})
                 return
@@ -905,8 +892,8 @@ class RpcCore:
                 session_ref = command.get("sessionId", command.get("sessionPath"))
                 if not isinstance(session_ref, str):
                     raise ValueError("switch_session requires sessionPath")
-                session_id = _resolve_session_id(self._session, session_ref)
-                await self._session.resume(session_id)
+                session_id = await self._client.find_session(session_ref)
+                await self._client.resume(session_id)
                 self._transcript_reset("switch_session")
                 client.respond(request_id, command_type, {"cancelled": False})
                 return
@@ -919,14 +906,14 @@ class RpcCore:
                 return
             if command_type == "export_html":
                 output_path = _optional_string(command, "outputPath")
-                path = await self._session.export(
+                path = await self._client.export(
                     Path(output_path).expanduser() if output_path is not None else None,
                     format="html",
                 )
                 client.respond(request_id, command_type, {"path": str(path)})
                 return
             if command_type == "get_fork_messages":
-                entries = await self._session.session_entries()
+                entries = await self._client.session_entries()
                 client.respond(
                     request_id,
                     command_type,
@@ -940,7 +927,7 @@ class RpcCore:
                 )
                 return
             if command_type == "get_entries":
-                cursor_entries = list(await self._session.session_entries())
+                cursor_entries = list(await self._client.session_entries())
                 since = _optional_string(command, "since")
                 if since is not None:
                     try:
@@ -960,18 +947,18 @@ class RpcCore:
                             if (projected := _entry_wire(entry, self._session.provider_name))
                             is not None
                         ],
-                        "leafId": _leaf_id(self._session.state),
+                        "leafId": self._session.active_leaf_id,
                     },
                 )
                 return
             if command_type == "get_tree":
-                entries = await self._session.session_entries()
+                entries = await self._client.session_entries()
                 client.respond(
                     request_id,
                     command_type,
                     {
                         "tree": _tree_wire(entries, self._session.provider_name),
-                        "leafId": _leaf_id(self._session.state),
+                        "leafId": self._session.active_leaf_id,
                     },
                 )
                 return
@@ -987,12 +974,12 @@ class RpcCore:
                 client.respond(request_id, command_type, {"text": text})
                 return
             if command_type == "set_session_name":
-                await self._session.set_session_name(_required_string(command, "name"))
+                await self._client.set_session_name(_required_string(command, "name"))
                 client.respond(request_id, command_type)
                 return
             if command_type == "fork":
                 entry_id = _required_string(command, "entryId")
-                entries = await self._session.session_entries()
+                entries = await self._client.session_entries()
                 selected_text = next(
                     (
                         entry.message.text
@@ -1003,7 +990,7 @@ class RpcCore:
                     ),
                     "",
                 )
-                await self._session.branch_to_entry(entry_id)
+                await self._client.branch_to_entry(entry_id)
                 self._transcript_reset("fork")
                 client.respond(
                     request_id,
@@ -1012,7 +999,8 @@ class RpcCore:
                 )
                 return
             if command_type == "get_commands":
-                commands = self._session.command_registry.list_commands()
+                registry = self._session.command_registry
+                commands = [] if registry is None else registry.list_commands()
                 client.respond(
                     request_id,
                     command_type,
@@ -1038,48 +1026,37 @@ class RpcCore:
         except Exception as exc:
             client.fail(request_id, command_type, str(exc))
 
-    def _prompt_not_started(self) -> None:
-        """Forget the transcript of a prompt that got no run, unless another needs it.
-
-        A prompt from another connection may have got the run meanwhile, or
-        be waiting to hear: the transcript is theirs too.
-        """
-        self._prompts_starting -= 1
-        if not self._prompts_starting and not self._active_prompt_tasks:
-            self._transcript = None
-
-    async def _run_prompt(
+    async def _run_prompts(
         self,
-        stream: AsyncIterator[CodingSessionEvent],
-        first_event: CodingSessionEvent,
+        message: str,
+        behavior: Literal["steer", "follow_up"] | None,
+        run: _PromptRun,
     ) -> None:
+        """Run one prompt, and after it each message held for a run of its own."""
         try:
-            while True:
+            with run.scope:
                 try:
-                    # A pause after each event, as when writing one waited for
-                    # a lock: what was read meanwhile (an abort, the end of
-                    # input) takes effect between two events, also when the
-                    # provider never waits.
-                    self.publish(first_event)
-                    await anyio.lowlevel.checkpoint()
-                    async for event in stream:
-                        self.publish(event)
-                        await anyio.lowlevel.checkpoint()
+                    await self._client.prompt(message, run, streaming_behavior=behavior)
                 except Exception as exc:
-                    # Whatever a provider or a tool raised: the run is over,
-                    # and the server and its clients are not.
+                    if not run.started:
+                        # The command that sent it has not been answered: this is
+                        # its answer.
+                        run.error = exc
+                        return
+                    # Whatever a provider or a tool raised: the run is over, and
+                    # the server and its clients are not.
                     self.publish({"type": "rpc_error", "error": _error_text(exc)})
-                held = await self._start_held_prompt()
-                if held is None:
-                    break
-                stream, first_event = held
+                if not run.started:
+                    return
+                while self._held_prompts:
+                    text, prepared = self._held_prompts.popleft()
+                    try:
+                        await self._client.prompt(text, _HeldRun(self, run), prepared=prepared)
+                    except Exception as exc:
+                        self.publish({"type": "rpc_error", "error": _error_text(exc)})
         finally:
-            self._active_prompt_tasks -= 1
-            if not self._prompts_starting:
-                # A prompt still waiting to start goes on from the messages
-                # as they now stand, which is what this transcript holds.
-                self._transcript = None
-            self._partial = None
+            self.runs_ended(run)
+            run.settled.set()
 
     async def _queue_or_hold(self, message: str, behavior: Literal["steer", "follow_up"]) -> bool:
         """Queue a message with the run in progress, or hold it for a run of its own.
@@ -1089,33 +1066,13 @@ class RpcCore:
         for whatever prompt the client sends next. Return whether it was
         queued.
         """
-        result = await self._session.queue_prompt(message, streaming_behavior=behavior)
+        result = await self._client.queue_prompt(message, streaming_behavior=behavior)
         if result.status == "refused":
             if result.prepared_text is None:
                 self._held_prompts.append((message, False))
             else:
                 self._held_prompts.append((result.prepared_text, True))
         return result.status == "queued"
-
-    async def _start_held_prompt(
-        self,
-    ) -> tuple[AsyncIterator[CodingSessionEvent], CodingSessionEvent] | None:
-        """Start a run for the oldest held message that still needs one."""
-        while self._held_prompts:
-            text, prepared = self._held_prompts.popleft()
-            stream = (
-                self._session.prompt(text, prepared=True)
-                if prepared
-                else self._session.prompt(text)
-            )
-            try:
-                return stream, await anext(stream)
-            except StopAsyncIteration:
-                # An `input` hook handled it.
-                continue
-            except Exception as exc:
-                self.publish({"type": "rpc_error", "error": _error_text(exc)})
-        return None
 
     def abort_requested(self, client: RpcClient) -> None:
         """Note, the moment it is read, that a client has sent `abort`.
@@ -1142,7 +1099,42 @@ class RpcCore:
         """Drop the messages held for a run of their own, and cancel a run in progress."""
         self._held_prompts.clear()
         if self._active_prompt_tasks:
-            self._session.cancel()
+            self._client.cancel()
+
+    def run_started(self) -> None:
+        """Count a run from its first event. For the sink the run's events go to."""
+        self._active_prompt_tasks += 1
+
+    def runs_ended(self, first: _PromptRun, *, if_none_held: bool = False) -> None:
+        """Stop counting the runs that `first` started, once.
+
+        With `if_none_held`, only when no message is held for a run to follow.
+        """
+        if not first.counted or (if_none_held and self._held_prompts):
+            return
+        first.counted = False
+        self._active_prompt_tasks -= 1
+        if not self._prompts_starting:
+            # A prompt still waiting to start goes on from the messages as
+            # they now stand, which is what this transcript holds.
+            self._transcript = None
+        self._partial = None
+
+    def prompt_settled(self, run: _PromptRun) -> None:
+        """Stop counting `run` among the prompts starting: it started, or will not."""
+        if run.starting:
+            run.starting = False
+            self._prompts_starting -= 1
+
+    def _prompt_not_started(self, run: _PromptRun) -> None:
+        """Forget the transcript of a prompt that got no run, unless another needs it.
+
+        A prompt from another connection may have got the run meanwhile, or
+        be waiting to hear: the transcript is theirs too.
+        """
+        self.prompt_settled(run)
+        if not self._prompts_starting and not self._active_prompt_tasks:
+            self._transcript = None
 
     def _task_group(self) -> anyio.abc.TaskGroup:
         if self._tasks is None:
@@ -1288,7 +1280,7 @@ class RpcServer:
 
     def __init__(
         self,
-        session: RpcSession,
+        session: object,
         *,
         stdin: IO[str] | None = None,
         stdout: IO[str] | None = None,
@@ -1438,78 +1430,29 @@ def _optional_string(command: Mapping[str, object], key: str) -> str | None:
     return value
 
 
-def _leaf_id(state: object) -> object:
-    return getattr(state, "active_leaf_id", None)
-
-
-def _model_wire(session: RpcSession, *, choice: ModelChoice | None = None) -> dict[str, JSONValue]:
-    selected = choice or ModelChoice(provider_name=session.provider_name, model=session.model)
-    provider = session.provider_config(selected.provider_name)
-    metadata = provider.model_metadata.get(selected.model) if provider is not None else None
-    configured_api = (
-        provider.api
-        if isinstance(provider, OpenAICompatibleProviderConfig | AnthropicProviderConfig)
-        else None
-    )
-    api = (
-        metadata.api
-        if metadata is not None and metadata.api is not None
-        else configured_api
-        if isinstance(configured_api, str)
-        else "openai-responses"
-        if selected.provider_name == "openai-codex"
-        else "openai-completions"
-    )
-    reasoning = (
-        metadata.reasoning
-        if metadata is not None and metadata.reasoning is not None
-        else bool(provider_thinking_levels(provider, model=selected.model))
-        if provider is not None
-        else bool(session.available_thinking_levels)
-    )
-    context_window = (
-        metadata.context_window
-        if metadata is not None and metadata.context_window is not None
-        else provider.context_windows.get(selected.model)
-        if provider is not None
-        else None
-    )
-    cost = metadata.cost if metadata is not None else {}
+def _model_wire(info: ModelInfo | None) -> dict[str, JSONValue]:
+    if info is None:
+        raise ValueError("The session does not describe its model")
     return {
-        "id": selected.model,
-        "name": metadata.name if metadata is not None and metadata.name else selected.model,
-        "api": api,
-        "provider": selected.provider_name,
-        "baseUrl": (
-            metadata.base_url
-            if metadata is not None and metadata.base_url is not None
-            else provider.base_url
-            if provider is not None
-            else ""
-        ),
-        "reasoning": reasoning,
-        "input": list(metadata.input) if metadata is not None and metadata.input else ["text"],
-        "contextWindow": context_window or session.context_window_tokens,
-        "maxTokens": (
-            metadata.max_tokens
-            if metadata is not None and metadata.max_tokens is not None
-            else 16_384
-        ),
-        "cost": {
-            "input": cost.get("input", 0.0),
-            "output": cost.get("output", 0.0),
-            "cacheRead": cost.get("cacheRead", 0.0),
-            "cacheWrite": cost.get("cacheWrite", 0.0),
-        },
+        "id": info.model,
+        "name": info.name,
+        "api": info.api,
+        "provider": info.provider_name,
+        "baseUrl": info.base_url,
+        "reasoning": info.reasoning,
+        "input": list(info.input),
+        "contextWindow": info.context_window,
+        "maxTokens": info.max_tokens,
+        "cost": dict(info.cost),
     }
 
 
-def _session_file(session: RpcSession) -> str | None:
-    storage = session.storage
-    return str(storage.path) if isinstance(storage, JsonlSessionStorage) else None
+def _session_file(session: SessionState) -> str | None:
+    path = session.session_file
+    return None if path is None else str(path)
 
 
-def _session_stats_wire(session: RpcSession) -> dict[str, JSONValue]:
+def _session_stats_wire(session: SessionState) -> dict[str, JSONValue]:
     stats = session.session_stats
     user_messages = sum(isinstance(message, UserMessage) for message in session.messages)
     assistant_messages = sum(isinstance(message, AssistantMessage) for message in session.messages)
@@ -1633,20 +1576,6 @@ def _tree_wire(entries: tuple[SessionEntry, ...], provider_name: str) -> list[JS
     return [build(entry) for entry in children.get(None, [])]
 
 
-def _resolve_session_id(session: RpcSession, reference: str) -> str:
-    manager = session.session_manager
-    if manager is None:
-        raise ValueError("Session manager is not available")
-    direct = manager.get_session(reference)
-    if direct is not None:
-        return direct.id
-    candidate = Path(reference).expanduser().resolve(strict=False)
-    for record in manager.list_sessions():
-        if record.path.resolve(strict=False) == candidate:
-            return record.id
-    raise ValueError(f"Unknown session: {reference}")
-
-
 def _jsonable(value: object) -> JSONValue:
     if isinstance(value, BaseModel):
         return cast(JSONValue, value.model_dump(mode="json", by_alias=True))
@@ -1677,6 +1606,6 @@ def _finite(value: JSONValue) -> JSONValue:
     return value
 
 
-async def run_rpc_session(session: CodingSession) -> None:
+async def run_rpc_session(session: object) -> None:
     """Run RPC mode for an already configured CodingSession."""
     await RpcServer(session).run()

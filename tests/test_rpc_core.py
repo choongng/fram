@@ -13,6 +13,7 @@ from tau_agent import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig
+from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.rpc import RpcConnection, RpcCore, RpcServer
 
 
@@ -169,3 +170,87 @@ async def test_rpc_mode_keeps_no_events(tmp_path: Path) -> None:
 
     assert server._core.seq > 0
     assert server._core.events_after(0) is None
+
+
+class _EventsOnly:
+    """A session's client as one in another process is: no state to look at."""
+
+    def __init__(self, session: CodingSession) -> None:
+        self._inner = LocalSessionClient(session)
+
+    def __getattr__(self, name: str) -> object:
+        if name == "open_state":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+@pytest.mark.anyio
+async def test_the_core_serves_a_client_whose_state_it_only_hears_of(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([_one_reply("one")]))
+    core = RpcCore(_EventsOnly(session))
+    client = WireClient()
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        tasks.start_soon(RpcConnection(core, client.read_line, client.write_line).run)
+        before = await client.request({"type": "get_state"})
+        await client.request({"type": "prompt", "message": "hi"})
+        await client.wait_for(lambda record: record["type"] == "agent_settled")
+        after = await client.request({"type": "get_state"})
+        text = await client.request({"type": "get_last_assistant_text"})
+        client.close()
+
+    assert before["data"]["messageCount"] == 0
+    assert before["data"]["model"]["id"] == "fake"
+    assert after["data"]["messageCount"] == 2
+    assert text["data"] == {"text": "one"}
+
+
+@pytest.mark.anyio
+async def test_a_prompt_given_up_before_its_first_event_does_not_keep_the_core(
+    tmp_path: Path,
+) -> None:
+    """A server told to stop while a prompt is still before its first event."""
+    session = await _session(tmp_path, FakeProvider([_one_reply("never said")]))
+    reached = anyio.Event()
+    prompt = session.prompt
+
+    async def slow(content: str, **options: object):  # type: ignore[no-untyped-def]
+        # As a slow `input` hook, or compaction before the prompt.
+        reached.set()
+        await anyio.sleep_forever()
+        async for event in prompt(content, **options):  # type: ignore[arg-type]
+            yield event
+
+    session.prompt = slow  # type: ignore[method-assign]
+    core = RpcCore(session)
+    client = core.connect(lambda line: None, numbered=True)
+
+    with anyio.fail_after(5):
+        async with core.running():
+            with anyio.CancelScope() as command:
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(core.handle, client, {"type": "prompt", "message": "hi"})
+                    await reached.wait()
+                    command.cancel()
+
+    assert not core.streaming
+
+
+@pytest.mark.anyio
+async def test_cycle_thinking_level_answers_the_bare_level_as_pi_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    levels = ("off", "high")
+    monkeypatch.setattr(type(session), "available_thinking_levels", property(lambda self: levels))
+    core = RpcCore(session)
+    client = WireClient()
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        tasks.start_soon(RpcConnection(core, client.read_line, client.write_line).run)
+        reply = await client.request({"type": "cycle_thinking_level"})
+        client.close()
+
+    # Pi: `{"level": "high"}`, and not a sentence about it.
+    assert reply["data"] == {"level": session.thinking_level}
+    assert reply["data"]["level"] in levels

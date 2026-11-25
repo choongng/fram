@@ -34,6 +34,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import anyio
 from anyio.abc import SocketAttribute, SocketStream, TaskStatus
@@ -48,7 +49,6 @@ from tau_coding.rpc import (
     DetachedDialogs,
     RpcConnection,
     RpcCore,
-    RpcSession,
     encode_record,
     parse_command,
 )
@@ -439,7 +439,7 @@ class _SocketLines:
 
 
 async def serve_session(
-    session: RpcSession,
+    session: Any,
     options: ServeOptions | None = None,
     *,
     stop: anyio.Event | None = None,
@@ -506,9 +506,7 @@ async def serve_session(
         claim.release(options.token_file, token)
 
 
-async def _listen(
-    session: RpcSession, options: ServeOptions
-) -> tuple[_Claim, anyio.abc.SocketListener]:
+async def _listen(session: Any, options: ServeOptions) -> tuple[_Claim, anyio.abc.SocketListener]:
     """Claim the socket path and listen on it, or say why that cannot be done."""
     if options.socket_path is None:
         socket_path = default_socket_path(session.session_id)
@@ -528,7 +526,7 @@ async def _listen(
     return claim, listener
 
 
-async def run_serve(session: RpcSession, options: ServeOptions | None = None) -> None:
+async def run_serve(session: Any, options: ServeOptions | None = None) -> None:
     """Run `tau serve`: serve the session and say on stdout where.
 
     The one line written to stdout is a `serve_ready` record. Whoever started
