@@ -161,10 +161,12 @@ from tau_coding.system_prompt import SystemPromptInspection
 from tau_coding.thinking import ThinkingLevel
 from tau_coding.tui.adapter import TuiEventAdapter
 from tau_coding.tui.autocomplete import (
+    CompletionFiles,
     CompletionItem,
     CompletionKind,
     CompletionOption,
     CompletionState,
+    HostFiles,
     build_completion_state,
 )
 from tau_coding.tui.config import (
@@ -177,6 +179,8 @@ from tau_coding.tui.config import (
     save_tui_settings,
 )
 from tau_coding.tui.file_drop import normalize_dropped_paths
+from tau_coding.tui.file_index import WorkspaceFileIndex
+from tau_coding.tui.git_branch import NO_GIT_BRANCH, WorkspaceGitBranch
 from tau_coding.tui.local_backends import (
     LocalBackendPickerScreen,
     LocalBackendScreen,
@@ -4820,6 +4824,14 @@ class TauTuiApp(App[None]):
         self._prompt_run_id = 0
         self._optimistic_user_messages: list[tuple[int, str]] = []
         self._completion_state = CompletionState()
+        # The workspace's files, for completion. Made on first use, and again
+        # if the session comes to act on another workspace.
+        self._file_index: WorkspaceFileIndex | None = None
+        # The branch checked out in the workspace, for the session chrome.
+        self._git_branch_watch: WorkspaceGitBranch | None = None
+        # Whether the prompt's completion came up empty while the index was
+        # still looking, so that what it finds should open the list.
+        self._completion_awaits_files = False
         # Prompt-row and main-pane regions the completion list was placed for.
         self._completion_anchor: tuple[Region, Region] | None = None
         self._activity_frame = 0
@@ -5026,6 +5038,10 @@ class TauTuiApp(App[None]):
         self._refresh()
         self._sync_text_selection_state()
         self._refresh_completions()
+        files = self._completion_files()
+        if isinstance(files, WorkspaceFileIndex):
+            # Walk the workspace now, so the first `@` finds its files ready.
+            files.refresh()
         if self.startup_message:
             self._notify(self.startup_message, severity="warning")
         if self._deferred_update_notice is not None:
@@ -5104,6 +5120,12 @@ class TauTuiApp(App[None]):
             self._activity_timer = None
         self._terminal_title.restore()
         self._clear_extension_components()
+        if self._file_index is not None:
+            self._file_index.close()
+            self._file_index = None
+        if self._git_branch_watch is not None:
+            self._git_branch_watch.close()
+            self._git_branch_watch = None
         gc.unfreeze()
 
     def on_app_blur(self) -> None:
@@ -5209,6 +5231,30 @@ class TauTuiApp(App[None]):
         text = prompt.text
         self._sync_prompt_shell_mode(text)
         self._completion_state = self._build_completion_state(text, cursor=prompt.cursor_position)
+        self._completion_awaits_files = (
+            not self._completion_state.items
+            and self._file_index is not None
+            and self._file_index.busy
+        )
+        self._refresh_completions()
+
+    def _on_completion_files_changed(self) -> None:
+        """Rebuild the prompt's completion from what the file index now knows."""
+        if not (self._completion_state.items or self._completion_awaits_files):
+            return
+        try:
+            prompt = self.query_one("#prompt", PromptInput)
+        except NoMatches:
+            return
+        selected = self._completion_state.selected
+        state = self._build_completion_state(prompt.text, cursor=prompt.cursor_position)
+        if state.items == self._completion_state.items:
+            return
+        if selected is not None and selected in state.items:
+            # Keep the highlight on the entry the user had reached.
+            state = CompletionState(items=state.items, selected_index=state.items.index(selected))
+        self._completion_state = state
+        self._completion_awaits_files = False
         self._refresh_completions()
 
     def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
@@ -8239,6 +8285,24 @@ class TauTuiApp(App[None]):
         transcript = self.query_one("#transcript", TranscriptView)
         transcript.update_from_state(self.state, theme=theme)
 
+    def _git_branch(self) -> str:
+        """Return the branch last seen in the session's workspace."""
+        workspace = getattr(self.session, "workspace", None)
+        if workspace is None:
+            # A session with no workspace, as a test double may be.
+            return NO_GIT_BRANCH
+        watch = self._git_branch_watch
+        if watch is None or watch.workspace is not workspace:
+            if watch is not None:
+                watch.close()
+            watch = WorkspaceGitBranch(workspace, on_change=self._on_git_branch_changed)
+            self._git_branch_watch = watch
+        return watch.current()
+
+    def _on_git_branch_changed(self) -> None:
+        with suppress(NoMatches):
+            self._refresh_chrome()
+
     def _refresh_chrome(self, *, theme: TuiTheme | None = None) -> None:
         """Refresh non-transcript chrome without remounting transcript blocks."""
         theme = theme or self.tui_settings.resolved_theme
@@ -8250,7 +8314,7 @@ class TauTuiApp(App[None]):
         if self._extension_sidebar_theme != theme:
             self._rebuild_extension_sidebar_sections(theme=theme)
         compact_info = self.query_one("#compact-session-info", CompactSessionInfo)
-        compact_info.update_from_session(self.session, theme=theme)
+        compact_info.update_from_session(self.session, theme=theme, git_branch=self._git_branch())
         queued_messages = self.query_one("#queued-messages", Static)
         held_prompts = self._waiting_prompt_texts()
         queue_render_key = (
@@ -8535,8 +8599,22 @@ class TauTuiApp(App[None]):
             thinking_levels=getattr(self.session, "available_thinking_levels", ()),
             theme_names=available_tui_theme_names(),
             session_options=(_session_options(self.session) if text.startswith("/resume ") else ()),
-            cwd=self.session.cwd,
+            files=self._completion_files(),
         )
+
+    def _completion_files(self) -> CompletionFiles:
+        """Return the files completion offers: those of the session's workspace."""
+        workspace = getattr(self.session, "workspace", None)
+        if workspace is None:
+            # A session with no workspace, as a test double may be.
+            return HostFiles(self.session.cwd)
+        index = self._file_index
+        if index is None or index.workspace is not workspace:
+            if index is not None:
+                index.close()
+            index = WorkspaceFileIndex(workspace, on_change=self._on_completion_files_changed)
+            self._file_index = index
+        return index
 
     def _refresh_footer_bindings(self) -> None:
         prompt = self.query_one("#prompt", PromptInput)

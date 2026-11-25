@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from tau_coding.path_map import PathMap
+from tau_coding.resource_files import HostReader, ResourceDir, run_host
 from tau_coding.resources import (
+    ProjectResources,
     ResourceDiagnostic,
     ResourceError,
     TauResourcePaths,
     derive_description,
+    ordered_resource_dirs,
     parse_markdown_resource,
 )
 
@@ -25,6 +29,17 @@ class Skill:
     content: str
     description: str | None = None
     disable_model_invocation: bool = False
+    workspace_path: Path | None = None
+    """Where the session's executor reads the file, when not at `path`.
+
+    Set for a skill that exists only on the loop's host, by the session's
+    `PathMap`. A skill of the project is already named by its workspace path.
+    """
+
+    @property
+    def model_path(self) -> Path:
+        """The path the model is told to open: the executor's name for the file."""
+        return self.workspace_path or self.path
 
 
 def is_skill_candidate(path: Path) -> bool:
@@ -60,8 +75,18 @@ def load_skills(
     resource_paths = paths or TauResourcePaths()
     skills_by_name: dict[str, Skill] = {}
 
-    for skills_dir in _ordered_skill_dirs(resource_paths, extra_skill_dirs):
-        for skill in _load_skills_from_dir(skills_dir):
+    for skills_dir in _ordered_skill_dirs(
+        resource_paths, resource_paths.host_project(), extra_skill_dirs
+    ):
+        skills, diagnostics = run_host(_load_skills_from_dir_with_diagnostics(skills_dir))
+        for diagnostic in diagnostics:
+            # Bare-.md migration hints are informational — the file is skipped,
+            # but that is not an error. Only fatal problems raise here; the full
+            # diagnostic stream is available through ``load_skills_with_diagnostics``.
+            if diagnostic.severity == "info":
+                continue
+            raise ResourceError(diagnostic.message)
+        for skill in skills:
             skills_by_name[skill.name] = skill
 
     return sorted(skills_by_name.values(), key=lambda skill: skill.name)
@@ -80,11 +105,33 @@ def load_skills_with_diagnostics(
     first (lowest precedence); see :func:`load_skills`.
     """
     resource_paths = paths or TauResourcePaths()
+    return run_host(
+        read_skills(
+            resource_paths, resource_paths.host_project(), extra_skill_dirs=extra_skill_dirs
+        )
+    )
+
+
+async def read_skills(
+    paths: TauResourcePaths,
+    project: ProjectResources | None,
+    *,
+    extra_skill_dirs: Sequence[Path] = (),
+    path_map: PathMap | None = None,
+) -> tuple[list[Skill], list[ResourceDiagnostic]]:
+    """Read the user's skills from the host and a project's through its reader.
+
+    `load_skills_with_diagnostics` is the same for a project on the host. With
+    a `path_map`, each skill read from the host is given the path the executor
+    reads it under.
+    """
     skills_by_name: dict[str, Skill] = {}
     diagnostics: list[ResourceDiagnostic] = []
 
-    for skills_dir in _ordered_skill_dirs(resource_paths, extra_skill_dirs):
-        skills, directory_diagnostics = _load_skills_from_dir_with_diagnostics(skills_dir)
+    for skills_dir in _ordered_skill_dirs(paths, project, extra_skill_dirs):
+        skills, directory_diagnostics = await _load_skills_from_dir_with_diagnostics(skills_dir)
+        if path_map is not None and isinstance(skills_dir.reader, HostReader):
+            skills = [_with_workspace_path(skill, path_map) for skill in skills]
         diagnostics.extend(directory_diagnostics)
         for skill in skills:
             previous = skills_by_name.get(skill.name)
@@ -130,8 +177,8 @@ def format_skill_invocation(
 ) -> str:
     """Format a full skill invocation prompt."""
     skill_block = (
-        f'<skill name="{skill.name}" location="{skill.path}">\n'
-        f"References are relative to {skill.path.parent}.\n\n"
+        f'<skill name="{skill.name}" location="{skill.model_path}">\n'
+        f"References are relative to {skill.model_path.parent}.\n\n"
         f"{skill.content.strip()}\n"
         "</skill>"
     )
@@ -171,46 +218,29 @@ def build_skill_index(skills: Sequence[Skill]) -> str:
 
 def _ordered_skill_dirs(
     resource_paths: TauResourcePaths,
+    project: ProjectResources | None,
     extra_skill_dirs: Sequence[Path],
-) -> list[Path]:
+) -> list[ResourceDir]:
     """Return skill directories in increasing precedence order.
 
     ``extra_skill_dirs`` (for example skills contributed by an extension that
     loads a plugin tree) are placed first so the built-in user and project
-    ``skills_dirs`` override same-named skills from a plugin. Duplicate
+    skill directories override same-named skills from a plugin. Duplicate
     directories collapse to their first occurrence.
     """
-    directories: list[Path] = []
-    seen: set[Path] = set()
-    for path in (*extra_skill_dirs, *resource_paths.skills_dirs):
-        expanded = path.expanduser()
-        try:
-            key = expanded.resolve()
-        except OSError:
-            key = expanded
-        if key in seen:
-            continue
-        seen.add(key)
-        directories.append(expanded)
-    return directories
+    return ordered_resource_dirs(
+        resource_paths.user_skills_dirs,
+        () if project is None else project.skills_dirs,
+        project,
+        first=tuple(extra_skill_dirs),
+    )
 
 
-def _load_skills_from_dir(skills_dir: Path) -> list[Skill]:
-    skills, diagnostics = _load_skills_from_dir_with_diagnostics(skills_dir)
-    for diagnostic in diagnostics:
-        # Bare-.md migration hints are informational — the file is skipped,
-        # but that is not an error. Only fatal problems raise here; the full
-        # diagnostic stream is available through ``load_skills_with_diagnostics``.
-        if diagnostic.severity == "info":
-            continue
-        raise ResourceError(diagnostic.message)
-    return skills
-
-
-def _load_skills_from_dir_with_diagnostics(
-    skills_dir: Path,
+async def _load_skills_from_dir_with_diagnostics(
+    skills_dir: ResourceDir,
 ) -> tuple[list[Skill], list[ResourceDiagnostic]]:
-    if not skills_dir.exists() or not skills_dir.is_dir():
+    entries = await skills_dir.reader.list_dir(skills_dir.path)
+    if entries is None:
         return [], []
 
     # Tau follows the Agent Skills spec everywhere: a skill is a directory
@@ -220,18 +250,28 @@ def _load_skills_from_dir_with_diagnostics(
     # which keeps a permissive "any .md is a skill" path in its own
     # ``.pi/skills/`` and ``~/.pi/agent/skills/`` folders purely for
     # backward compatibility. See ADR 0003.
+    directory = Path(skills_dir.path)
+    candidates = [entry.name for entry in entries if entry.is_dir]
+    texts = dict(
+        zip(
+            candidates,
+            await skills_dir.reader.read_texts(
+                [skills_dir.path / name / "SKILL.md" for name in candidates]
+            ),
+            strict=True,
+        )
+    )
     skills: list[Skill] = []
     diagnostics: list[ResourceDiagnostic] = []
-    seen: set[str] = set()
-    for path in sorted(skills_dir.iterdir(), key=lambda item: item.name):
-        skill_path: Path | None = None
-        name = path.stem
-        if path.is_dir():
+    for entry in entries:
+        path = directory / entry.name
+        if entry.is_dir:
+            name = entry.name
             skill_path = path / "SKILL.md"
-            name = path.name
-            if not skill_path.exists():
+            text = texts[name]
+            if text is None:
                 continue
-        elif path.is_file() and path.suffix.lower() == ".md":
+        elif entry.is_file and path.suffix.lower() == ".md":
             if path.name.upper() == "AGENTS.MD":
                 continue
             diagnostics.append(
@@ -250,34 +290,27 @@ def _load_skills_from_dir_with_diagnostics(
         else:
             continue
 
-        if name in seen:
+        if isinstance(text, Exception):
             diagnostics.append(
                 ResourceDiagnostic(
                     kind="skill",
                     name=name,
                     path=skill_path,
-                    message=f"Duplicate skill name ignored in {skills_dir}",
-                )
-            )
-            continue
-        seen.add(name)
-        try:
-            skills.append(_load_skill(name, skill_path))
-        except (OSError, UnicodeDecodeError) as exc:
-            diagnostics.append(
-                ResourceDiagnostic(
-                    kind="skill",
-                    name=name,
-                    path=skill_path,
-                    message=f"could not read skill: {exc}",
+                    message=f"could not read skill: {text}",
                     severity="error",
                 )
             )
+            continue
+        skills.append(_build_skill(name, skill_path, text))
     return skills, diagnostics
 
 
-def _load_skill(name: str, path: Path) -> Skill:
-    raw = path.read_text(encoding="utf-8")
+def _with_workspace_path(skill: Skill, path_map: PathMap) -> Skill:
+    mapped = Path(path_map.to_workspace(skill.path))
+    return skill if mapped == skill.path else replace(skill, workspace_path=mapped)
+
+
+def _build_skill(name: str, path: Path, raw: str) -> Skill:
     metadata, content = parse_markdown_resource(raw)
     description = metadata.get("description") or derive_description(content)
     disable_model_invocation = (

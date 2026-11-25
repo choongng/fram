@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from tau_agent.types import JSONValue
 from tau_coding.paths import TauPaths
+from tau_coding.resource_files import (
+    HostReader,
+    ResourceDir,
+    ResourceReader,
+    WorkspaceReader,
+    run_host,
+    unique_dirs,
+)
+from tau_exec import Workspace
 
 
 class ResourceError(ValueError):
@@ -47,13 +56,70 @@ class ResourceDiagnostic:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectResources:
+    """Where a project keeps its resources, and the reader that reaches them.
+
+    A session's project is in its workspace, so these are paths of the machine
+    the workspace is on, read through it. `project_resources` builds one.
+    """
+
+    reader: ResourceReader
+    root: PurePath
+    dirname: str
+
+    @property
+    def tau_dir(self) -> PurePath:
+        """Return the project's own resource directory (``.tau`` by default)."""
+        return self.root / self.dirname
+
+    @property
+    def agents_dir(self) -> PurePath:
+        """Return the project's `.agents` directory."""
+        return self.root / ".agents"
+
+    @property
+    def skills_dirs(self) -> tuple[PurePath, ...]:
+        """Return the project's skill directories in increasing precedence."""
+        return (self.tau_dir / "skills", self.agents_dir / "skills")
+
+    @property
+    def prompts_dirs(self) -> tuple[PurePath, ...]:
+        """Return the project's prompt directories in increasing precedence."""
+        return (self.tau_dir / "prompts", self.agents_dir / "prompts")
+
+    @property
+    def themes_dir(self) -> PurePath:
+        """Return the project's TUI theme directory."""
+        return self.tau_dir / "themes"
+
+
+async def project_resources(workspace: Workspace, *, dirname: str) -> ProjectResources:
+    """Return the resource locations of the project at a workspace's root.
+
+    `dirname` is the project's own resource folder (``.tau`` by default). It is
+    the caller's to give, and is the name project trust checked: see
+    `TauResourcePaths.project_dirname`.
+    """
+    info = await workspace.info()
+    reader = WorkspaceReader(workspace, info)
+    # The project is the directory a link at the root leads to: it is the one
+    # project trust looked at, and its parents are where instructions are found.
+    root = reader.path(reader.identity(reader.path(info.root)))
+    return ProjectResources(reader=reader, root=root, dirname=dirname)
+
+
+@dataclass(frozen=True, slots=True)
 class TauResourcePaths:
-    """Filesystem locations for Tau markdown resources.
+    """Host locations for Tau markdown resources.
 
     By default Tau loads Tau-native resources from the configured Tau home and
-    `.agents` resources from the user home directory. When a cwd is provided,
-    project-local `.tau` (or `TAU_PROJECT_DIRNAME`) and `.agents` resources are
-    loaded automatically as well.
+    `.agents` resources from the user home directory. Both are on the machine
+    the loop runs on.
+
+    A session reads its project's resources from its workspace, located by a
+    `ProjectResources`. `cwd` serves the loaders that take no workspace
+    (`load_skills` and its like): given one, they read project-local `.tau` (or
+    `TAU_PROJECT_DIRNAME`) and `.agents` resources from that host directory.
     """
 
     root: Path = field(default_factory=lambda: TauPaths().home)
@@ -139,9 +205,64 @@ class TauResourcePaths:
             return None
         return self._paths().project_tau_dir(self.cwd)
 
+    @property
+    def user_skills_dirs(self) -> tuple[Path, ...]:
+        """Return the user's skill directories in increasing precedence order."""
+        dirs = [self.skills_dir]
+        if self.agents_root is not None:
+            dirs.append(self.agents_root / "skills")
+        return tuple(dirs)
+
+    @property
+    def user_prompts_dirs(self) -> tuple[Path, ...]:
+        """Return the user's prompt directories in increasing precedence order."""
+        dirs = [self.prompts_dir]
+        if self.agents_root is not None:
+            dirs.append(self.agents_root / "prompts")
+        return tuple(dirs)
+
+    def host_project(self) -> ProjectResources | None:
+        """Return the project at `cwd` on this machine, when one is to be read."""
+        if self.cwd is None or not self.project_resources_enabled:
+            return None
+        return ProjectResources(
+            reader=HostReader(),
+            root=self.cwd.expanduser(),
+            dirname=self.project_dirname,
+        )
+
+    @property
+    def project_dirname(self) -> str:
+        """Return the name of a project's own resource folder (``.tau`` by default).
+
+        Project trust checks the folder of this name, so a project is read by
+        this name and no other.
+        """
+        return self._paths().project_dirname
+
     def _paths(self) -> TauPaths:
         agents_home = self.agents_root or Path.home() / ".agents"
         return self.paths or TauPaths(home=self.root, agents_home=agents_home)
+
+
+def ordered_resource_dirs(
+    user_dirs: tuple[Path, ...],
+    project_dirs: tuple[PurePath, ...],
+    project: ProjectResources | None,
+    *,
+    first: tuple[Path, ...] = (),
+) -> list[ResourceDir]:
+    """Return resource directories in increasing precedence, each one once.
+
+    The user's come before the project's, so a project resource overrides a
+    user resource of the same name. `first` holds directories that everything
+    else overrides.
+    """
+    host = HostReader()
+    directories = [ResourceDir(host, host.path(path)) for path in (*first, *user_dirs)]
+    if project is not None:
+        directories.extend(ResourceDir(project.reader, path) for path in project_dirs)
+    return unique_dirs(directories)
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
@@ -163,19 +284,44 @@ def discover_system_prompt_resources(
     enabled: bool = True,
 ) -> SystemPromptResources:
     """Discover a precedence-selected base and cumulative append prompt files."""
+    return run_host(
+        read_system_prompt_resources(
+            paths,
+            paths.host_project(),
+            custom_prompt_explicit=custom_prompt_explicit,
+            enabled=enabled,
+        )
+    )
+
+
+async def read_system_prompt_resources(
+    paths: TauResourcePaths,
+    project: ProjectResources | None,
+    *,
+    custom_prompt_explicit: bool = False,
+    enabled: bool = True,
+) -> SystemPromptResources:
+    """Read the system-prompt files of the user and of a project.
+
+    The user's are read from the host and the project's through its reader.
+    `discover_system_prompt_resources` is the same for a project on the host.
+    """
     if not enabled:
         return SystemPromptResources()
 
+    host = HostReader()
+    user_dir = ResourceDir(host, host.path(paths.root))
+    project_dir = None if project is None else ResourceDir(project.reader, project.tau_dir)
     diagnostics: list[ResourceDiagnostic] = []
-    custom_prompt, custom_path = _discover_system_prompt_file(
-        paths,
+    custom_prompt, custom_path = await _discover_system_prompt_file(
+        [("project", project_dir), ("user", user_dir)],
         filename="SYSTEM.md",
         label="replacement",
         explicit=custom_prompt_explicit,
         diagnostics=diagnostics,
     )
-    append_prompts, append_paths = _discover_append_system_prompt_files(
-        paths,
+    append_prompts, append_paths = await _discover_append_system_prompt_files(
+        [("user", user_dir), ("project", project_dir)],
         diagnostics=diagnostics,
     )
     return SystemPromptResources(
@@ -188,36 +334,56 @@ def discover_system_prompt_resources(
     )
 
 
-def _discover_system_prompt_file(
-    paths: TauResourcePaths,
+async def _existing_files(
+    scoped_dirs: list[tuple[str, ResourceDir | None]],
+    filename: str,
+    *,
+    described_as: str,
+) -> list[tuple[str, ResourceDir]]:
+    """Return `filename` in each directory where it exists, as a `ResourceDir`."""
+    existing: list[tuple[str, ResourceDir]] = []
+    for scope, directory in scoped_dirs:
+        if directory is None:
+            continue
+        candidate = ResourceDir(directory.reader, directory.path / filename)
+        try:
+            (exists,) = await candidate.reader.exists([candidate.path])
+        except OSError as exc:
+            raise ResourceError(
+                f"Could not inspect {described_as} file {candidate.path}: {exc}"
+            ) from exc
+        if exists:
+            existing.append((scope, candidate))
+    return existing
+
+
+async def _read_prompt_file(candidate: ResourceDir, *, described_as: str) -> str:
+    (content,) = await candidate.reader.read_texts([candidate.path])
+    if isinstance(content, str):
+        return content
+    reason = "it is no longer there" if content is None else str(content)
+    raise ResourceError(
+        f"Could not read {described_as} file {candidate.path} as UTF-8: {reason}"
+    ) from (content if isinstance(content, Exception) else None)
+
+
+async def _discover_system_prompt_file(
+    scoped_dirs: list[tuple[str, ResourceDir | None]],
     *,
     filename: str,
     label: str,
     explicit: bool,
     diagnostics: list[ResourceDiagnostic],
 ) -> tuple[str | None, Path | None]:
-    candidates: list[tuple[str, Path]] = []
-    if paths.project_dir is not None and paths.project_resources_enabled:
-        candidates.append(("project", paths.project_dir / filename))
-    candidates.append(("user", paths.root / filename))
-
-    existing: list[tuple[str, Path]] = []
-    for scope, path in candidates:
-        try:
-            if path.exists():
-                existing.append((scope, path))
-        except OSError as exc:
-            raise ResourceError(
-                f"Could not inspect {label} system prompt file {path}: {exc}"
-            ) from exc
+    existing = await _existing_files(scoped_dirs, filename, described_as=f"{label} system prompt")
 
     if explicit:
-        for _scope, path in existing:
+        for _scope, candidate in existing:
             diagnostics.append(
                 ResourceDiagnostic(
                     kind="system-prompt",
                     name=label,
-                    path=path,
+                    path=Path(candidate.path),
                     severity="info",
                     message="ignored because an explicit startup value takes precedence",
                 )
@@ -226,13 +392,9 @@ def _discover_system_prompt_file(
     if not existing:
         return None, None
 
-    selected_scope, selected_path = existing[0]
-    try:
-        content = selected_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise ResourceError(
-            f"Could not read {label} system prompt file {selected_path} as UTF-8: {exc}"
-        ) from exc
+    selected_scope, selected = existing[0]
+    selected_path = Path(selected.path)
+    content = await _read_prompt_file(selected, described_as=f"{label} system prompt")
 
     diagnostics.append(
         ResourceDiagnostic(
@@ -243,51 +405,36 @@ def _discover_system_prompt_file(
             message=f"selected {selected_scope} system prompt file",
         )
     )
-    for _scope, path in existing[1:]:
+    for _scope, candidate in existing[1:]:
         diagnostics.append(
             ResourceDiagnostic(
                 kind="system-prompt",
                 name=label,
-                path=path,
+                path=Path(candidate.path),
                 message=f"shadowed by higher-precedence file {selected_path}",
             )
         )
     return content, selected_path
 
 
-def _discover_append_system_prompt_files(
-    paths: TauResourcePaths,
+async def _discover_append_system_prompt_files(
+    scoped_dirs: list[tuple[str, ResourceDir | None]],
     *,
     diagnostics: list[ResourceDiagnostic],
 ) -> tuple[tuple[str, ...], tuple[Path, ...]]:
     """Read every append file in broad-to-specific order."""
-    candidates: list[tuple[str, Path]] = [("user", paths.root / "APPEND_SYSTEM.md")]
-    if paths.project_dir is not None and paths.project_resources_enabled:
-        candidates.append(("project", paths.project_dir / "APPEND_SYSTEM.md"))
-
     contents: list[str] = []
     selected_paths: list[Path] = []
-    seen_paths: set[Path] = set()
-    for scope, path in candidates:
-        try:
-            resolved_path = path.expanduser().resolve()
-            if resolved_path in seen_paths:
-                continue
-            seen_paths.add(resolved_path)
-            exists = path.exists()
-        except OSError as exc:
-            raise ResourceError(
-                f"Could not inspect append system prompt file {path}: {exc}"
-            ) from exc
-        if not exists:
+    seen: set[tuple[str, str]] = set()
+    existing = await _existing_files(
+        scoped_dirs, "APPEND_SYSTEM.md", described_as="append system prompt"
+    )
+    for scope, candidate in existing:
+        if candidate.key in seen:
             continue
-        try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise ResourceError(
-                f"Could not read append system prompt file {path} as UTF-8: {exc}"
-            ) from exc
-        contents.append(content)
+        seen.add(candidate.key)
+        path = Path(candidate.path)
+        contents.append(await _read_prompt_file(candidate, described_as="append system prompt"))
         selected_paths.append(path)
         diagnostics.append(
             ResourceDiagnostic(

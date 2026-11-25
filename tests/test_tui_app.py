@@ -4,7 +4,7 @@ import re
 import sys
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
@@ -203,6 +203,8 @@ from tau_coding.tui.widgets import (
     render_session_sidebar,
     transcript_item_selection_text,
 )
+from tau_exec import FileStat
+from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
 ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -1173,37 +1175,28 @@ def test_compact_session_info_styles_parent_path_as_metadata() -> None:
     assert str(cwd.spans[2].style) == TAU_DARK_THEME.completion_description
 
 
-def test_git_branch_reruns_git_only_after_head_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from subprocess import CompletedProcess
+def test_compact_session_info_shows_the_branch_it_is_given() -> None:
+    cwd = _styled_cwd(Path("/workspace/project"), theme=TAU_DARK_THEME, git_branch="main")
 
-    from tau_coding.tui import widgets as tui_widgets
+    assert cwd.plain == "/workspace/project (main)"
 
-    head = tmp_path / ".git" / "HEAD"
-    head.parent.mkdir()
-    head.write_text("ref: refs/heads/main\n", encoding="utf-8")
-    nested = tmp_path / "src"
-    nested.mkdir()
-    branches = iter(["main", "feature"])
-    git_calls: list[list[str]] = []
 
-    def fake_run(args: list[str], **kwargs: object) -> CompletedProcess[str]:
-        git_calls.append(args)
-        return CompletedProcess(args, 0, stdout=f"{next(branches)}\n", stderr="")
+@pytest.mark.anyio
+async def test_tui_shows_the_branch_of_the_sessions_workspace() -> None:
+    session = FakeSession()
+    workspace = FakeWorkspace()
+    workspace.script(("git", "branch", "--show-current"), output="feature\n")
+    session.workspace = workspace  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
 
-    monkeypatch.setattr(tui_widgets, "run", fake_run)
-    monkeypatch.setattr(tui_widgets, "_GIT_BRANCH_CACHE", {})
-
-    assert [tui_widgets._git_branch(nested) for _ in range(3)] == ["main"] * 3
-    assert len(git_calls) == 1
-
-    replacement = head.with_name("HEAD.lock")
-    replacement.write_text("ref: refs/heads/feature\n", encoding="utf-8")
-    replacement.replace(head)
-
-    assert tui_widgets._git_branch(nested) == "feature"
-    assert len(git_calls) == 2
+    async with app.run_test() as pilot:
+        assert app._git_branch_watch is not None
+        await app._git_branch_watch.wait()
+        await pilot.pause()
+        info = app.query_one("#compact-session-info", CompactSessionInfo)
+        console = Console(record=True, width=120, file=StringIO())
+        console.print(info.content)
+        assert "(feature)" in console.export_text()
 
 
 @pytest.mark.anyio
@@ -5247,6 +5240,56 @@ async def test_tui_submit_multiple_large_pastes_sends_all_full_content() -> None
         await pilot.pause()
 
     assert session.prompt_texts == [f"{first}\nthen\n{second}"]
+
+
+@pytest.mark.anyio
+async def test_tui_file_completion_comes_from_the_sessions_workspace() -> None:
+    session = FakeSession()
+    workspace = FakeWorkspace({"src/app.py": "print('hi')\n"})
+    session.workspace = workspace  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        assert app._file_index is not None
+        await app._file_index.wait()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.insert("look at @ap")
+        await pilot.pause()
+        assert [item.display for item in app._completion_state.items] == ["@src/app.py"]
+
+    assert not Path(FAKE_ROOT).exists()
+
+
+class _HeldListings(FakeWorkspace):
+    """A workspace whose directory listings wait until the test lets them go."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        super().__init__(files)
+        self.release = asyncio.Event()
+
+    async def list_dir(self, path: str) -> Sequence[FileStat]:
+        await self.release.wait()
+        return await super().list_dir(path)
+
+
+@pytest.mark.anyio
+async def test_tui_file_completion_opens_when_the_index_catches_up() -> None:
+    session = FakeSession()
+    workspace = _HeldListings({"src/app.py": "print('hi')\n"})
+    session.workspace = workspace  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.insert("@ap")
+        await pilot.pause()
+        assert app._completion_state.items == ()
+
+        workspace.release.set()
+        assert app._file_index is not None
+        await app._file_index.wait()
+        await pilot.pause()
+        assert [item.display for item in app._completion_state.items] == ["@src/app.py"]
 
 
 @pytest.mark.anyio

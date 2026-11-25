@@ -22,6 +22,7 @@ from tau_coding import project_trust as project_trust_module
 from tau_coding.cli import app
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import (
+    CanonicalProjectPath,
     ExtensionTrustResult,
     ProjectTrustCoordinator,
     ProjectTrustError,
@@ -108,7 +109,9 @@ def test_detector_covers_protected_matrix_without_reading_contents(tmp_path: Pat
         candidate.parent.mkdir(parents=True, exist_ok=True)
         candidate.write_text("protected content", encoding="utf-8")
 
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
 
     assert summary.categories == (
         "context",
@@ -129,11 +132,11 @@ def test_detector_covers_protected_matrix_without_reading_contents(tmp_path: Pat
     assert len(summary.sample_paths) <= 12
 
 
-def test_detector_follows_tau_project_dirname(
+def test_detector_looks_in_the_project_folder_it_is_given(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Trust is asked for the project folder Tau will load, not `.tau`."""
-    monkeypatch.setenv("TAU_PROJECT_DIRNAME", ".fram")
+    """Trust is asked for the folder the caller names, whatever the environment says."""
+    monkeypatch.setenv("TAU_PROJECT_DIRNAME", ".tau")
     project = tmp_path / "project"
     for candidate in (
         project / ".fram/skills/fram/SKILL.md",
@@ -146,7 +149,9 @@ def test_detector_follows_tau_project_dirname(
         candidate.parent.mkdir(parents=True, exist_ok=True)
         candidate.write_text("protected content", encoding="utf-8")
 
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".fram").detect(
+        canonicalize_project_path(project)
+    )
 
     assert summary.counts == {
         "context": 1,
@@ -211,7 +216,9 @@ def test_detector_ignores_empty_and_unsupported_resources(tmp_path: Path) -> Non
     (project / "CLAUDE.md").write_text("unsupported", encoding="utf-8")
     (project / "pyproject.toml").write_text("[project]", encoding="utf-8")
 
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
 
     assert summary.categories == ()
 
@@ -377,7 +384,9 @@ async def test_tui_trust_modal_shows_boundary_parent_and_keyboard_cancel(
     project = tmp_path / "parent/project"
     project.mkdir(parents=True)
     (project / "AGENTS.md").write_text("rules", encoding="utf-8")
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
     request = ProjectTrustRequest(canonicalize_project_path(project), summary, None)
     results: list[object | None] = []
 
@@ -646,7 +655,9 @@ async def test_tui_trust_modal_all_choices_support_arrow_navigation(
     project = tmp_path / "parent/project"
     project.mkdir(parents=True)
     (project / "AGENTS.md").write_text("rules", encoding="utf-8")
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
     request = ProjectTrustRequest(canonicalize_project_path(project), summary, None)
     results: list[object | None] = []
 
@@ -670,11 +681,41 @@ async def test_tui_trust_modal_all_choices_support_arrow_navigation(
 
 
 @pytest.mark.anyio
+async def test_tui_trust_modal_offers_only_the_requests_choices(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("rules", encoding="utf-8")
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
+    request = ProjectTrustRequest(
+        canonicalize_project_path(project), summary, None, choices=("trust-run", "decline-run")
+    )
+    results: list[object | None] = []
+
+    class Host(App[None]):
+        def on_mount(self) -> None:
+            self.push_screen(ProjectTrustScreen(request), results.append)
+
+    host = Host()
+    async with host.run_test() as pilot:
+        await pilot.pause()
+        choice_list = host.screen.query_one("#project-trust-list", ListView)
+        assert [item.name for item in choice_list.query(ListItem)] == ["trust-run", "decline-run"]
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert results == ["trust-run"]
+
+
+@pytest.mark.anyio
 async def test_standalone_trust_modal_uses_tau_dark_palette(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
     (project / "AGENTS.md").write_text("rules", encoding="utf-8")
-    summary = ProtectedResourceDetector().detect(canonicalize_project_path(project))
+    summary = ProtectedResourceDetector(project_dirname=".tau").detect(
+        canonicalize_project_path(project)
+    )
     request = ProjectTrustRequest(canonicalize_project_path(project), summary, None)
     host = _ProjectTrustApp(request)
 
@@ -1113,7 +1154,7 @@ async def test_cancelled_destination_staging_leaves_source_session_and_cache_unc
     assert active.cwd == source.resolve()
     assert active.system_prompt == source_prompt
     assert active._extension_runtime is source_runtime
-    assert destination.resolve() not in coordinator._cache
+    assert CanonicalProjectPath(destination.resolve()) not in coordinator._cache
 
 
 @pytest.mark.anyio
@@ -1165,8 +1206,8 @@ async def test_new_session_trust_cancellation_preserves_active_session(tmp_path:
     assert session._extension_runtime is old_runtime
     assert session.system_prompt == old_prompt
     assert session.project_trust_resolution == old_resolution
-    assert project.resolve() in coordinator._cache
-    assert coordinator._cache[project.resolve()].source == "empty"
+    assert CanonicalProjectPath(project.resolve()) in coordinator._cache
+    assert coordinator._cache[CanonicalProjectPath(project.resolve())].source == "empty"
 
 
 @pytest.mark.anyio
@@ -1210,7 +1251,7 @@ async def test_reload_cancellation_during_shutdown_preserves_snapshot_and_re_res
     assert prompts == 1
     assert session._extension_runtime is old_runtime
     assert session.system_prompt == old_prompt
-    assert coordinator._cache[project.resolve()].source == "empty"
+    assert coordinator._cache[CanonicalProjectPath(project.resolve())].source == "empty"
 
     monkeypatch.undo()
     await session.reload()
@@ -1267,7 +1308,7 @@ async def test_reload_cancellation_during_staged_start_preserves_snapshot_and_re
     assert prompts == 1
     assert session._extension_runtime is old_runtime
     assert session.system_prompt == old_prompt
-    assert coordinator._cache[project.resolve()].source == "empty"
+    assert coordinator._cache[CanonicalProjectPath(project.resolve())].source == "empty"
 
     await session.reload()
     assert prompts == 2
@@ -1339,7 +1380,7 @@ async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves
     assert active.cwd == source.resolve()
     assert active.system_prompt == source_prompt
     assert active._extension_runtime is source_runtime
-    assert destination.resolve() not in coordinator._cache
+    assert CanonicalProjectPath(destination.resolve()) not in coordinator._cache
 
     monkeypatch.setattr(ExtensionRuntime, "emit_session_start", real_start)
     retry = await CodingSession.load(replacement_config())
@@ -1347,4 +1388,4 @@ async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves
     assert prompts == 2
     assert active.cwd == destination.resolve()
     assert "DESTINATION-CONTEXT" in active.system_prompt
-    assert coordinator._cache[destination.resolve()].source == "ui"
+    assert coordinator._cache[CanonicalProjectPath(destination.resolve())].source == "ui"

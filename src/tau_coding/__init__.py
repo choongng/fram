@@ -48,6 +48,7 @@ from tau_coding.oauth_types import (
     OAuthProvider,
     OAuthRuntimeAuth,
 )
+from tau_coding.path_map import IdentityPathMap, PathMap
 from tau_coding.paths import TauPaths
 from tau_coding.prompt_templates import (
     PromptTemplate,
@@ -185,6 +186,7 @@ __all__ = [
     "EventRenderer",
     "FinalTextRenderer",
     "JsonEventRenderer",
+    "IdentityPathMap",
     "ImageSupportState",
     "ModelChoice",
     "SessionTreeBranchResult",
@@ -199,6 +201,7 @@ __all__ = [
     "OAuthPrompt",
     "OAuthProvider",
     "OAuthRuntimeAuth",
+    "PathMap",
     "PrintOutputMode",
     "ProjectContextFile",
     "PromptTemplate",

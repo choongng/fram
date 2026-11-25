@@ -104,6 +104,8 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
         parent = self.request.cwd.value.parent
         choices = []
         for choice, label in _LABELS:
+            if choice not in self.request.choices:
+                continue
             displayed = f"{label} ({parent})" if choice == "trust-parent" else label
             choices.append(
                 ListItem(

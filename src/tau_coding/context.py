@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PurePath
 
-from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.resource_files import HostReader, ResourceDir, ResourceReader, run_host
+from tau_coding.resources import ProjectResources, ResourceDiagnostic, TauResourcePaths
 from tau_coding.system_prompt import ProjectContextFile
 
 PROJECT_MARKERS = (".git", "pyproject.toml", "uv.lock", "setup.py", "package.json")
@@ -23,53 +25,88 @@ def discover_project_context_with_diagnostics(
 ) -> tuple[tuple[ProjectContextFile, ...], tuple[ResourceDiagnostic, ...]]:
     """Discover project instruction files and return non-fatal diagnostics."""
     resource_paths = paths or TauResourcePaths()
+    project = resource_paths.host_project()
+    if project is not None:
+        project = replace(project, root=Path(project.root).resolve())
+    return run_host(read_project_context(resource_paths, project))
+
+
+async def read_project_context(
+    paths: TauResourcePaths,
+    project: ProjectResources | None,
+) -> tuple[tuple[ProjectContextFile, ...], tuple[ResourceDiagnostic, ...]]:
+    """Read the user's instruction files from the host and a project's through its reader.
+
+    `discover_project_context_with_diagnostics` is the same for a project on
+    the host.
+    """
     context_files: list[ProjectContextFile] = []
     diagnostics: list[ResourceDiagnostic] = []
-    for path in _context_file_candidates(resource_paths):
-        try:
-            content = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            diagnostics.append(
-                ResourceDiagnostic(
-                    kind="context",
-                    path=path,
-                    message=f"could not read context file: {exc}",
+    seen: set[tuple[str, str]] = set()
+    seen_texts: set[str] = set()
+    for reader, candidates in await _context_file_candidates(paths, project):
+        texts = await reader.read_texts(candidates)
+        for path, text in zip(candidates, texts, strict=True):
+            if text is None or isinstance(text, IsADirectoryError):
+                continue
+            candidate = ResourceDir(reader, path)
+            if candidate.key in seen:
+                continue
+            seen.add(candidate.key)
+            shown = Path(reader.identity(path))
+            if isinstance(text, OSError):
+                diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="context",
+                        path=shown,
+                        message=f"could not read context file: {text}",
+                    )
                 )
-            )
-            continue
-        context_files.append(ProjectContextFile(path=str(path), content=content))
+                continue
+            if isinstance(text, Exception):
+                raise text
+            # Two names for one file cannot be told apart by their paths here,
+            # and the same instructions twice help nobody.
+            if not reader.resolves_links and text in seen_texts:
+                continue
+            seen_texts.add(text)
+            context_files.append(ProjectContextFile(path=str(shown), content=text))
     return tuple(context_files), tuple(diagnostics)
 
 
-def _context_file_candidates(paths: TauResourcePaths) -> tuple[Path, ...]:
-    candidates: list[Path] = [paths.root / "AGENTS.md"]
+async def _context_file_candidates(
+    paths: TauResourcePaths,
+    project: ProjectResources | None,
+) -> list[tuple[ResourceReader, list[PurePath]]]:
+    host = HostReader()
+    user: list[PurePath] = [host.path(paths.root) / "AGENTS.md"]
     if paths.agents_root is not None:
-        candidates.append(paths.agents_root / "AGENTS.md")
+        user.append(host.path(paths.agents_root) / "AGENTS.md")
+    candidates: list[tuple[ResourceReader, list[PurePath]]] = [(host, user)]
 
-    if paths.cwd is not None and paths.project_resources_enabled:
-        cwd = paths.cwd.expanduser().resolve()
-        project_root = _find_project_root(cwd)
-        candidates.extend(_ancestor_agents_files(project_root, cwd))
-        tau_paths = paths._paths()
-        candidates.extend(
-            [
-                tau_paths.project_tau_dir(cwd) / "AGENTS.md",
-                tau_paths.project_agents_dir(cwd) / "AGENTS.md",
-            ]
+    if project is not None:
+        project_root = await _find_project_root(project)
+        candidates.append(
+            (
+                project.reader,
+                [
+                    *_ancestor_agents_files(project_root, project.root),
+                    project.tau_dir / "AGENTS.md",
+                    project.agents_dir / "AGENTS.md",
+                ],
+            )
         )
-
-    existing = [path for path in candidates if path.is_file()]
-    return tuple(_dedupe_resolved_paths(existing))
+    return candidates
 
 
-def _find_project_root(cwd: Path) -> Path:
-    for path in (cwd, *cwd.parents):
-        if any((path / marker).exists() for marker in PROJECT_MARKERS):
+async def _find_project_root(project: ProjectResources) -> PurePath:
+    for path in (project.root, *project.root.parents):
+        if any(await project.reader.exists([path / marker for marker in PROJECT_MARKERS])):
             return path
-    return cwd
+    return project.root
 
 
-def _ancestor_agents_files(project_root: Path, cwd: Path) -> list[Path]:
+def _ancestor_agents_files(project_root: PurePath, cwd: PurePath) -> list[PurePath]:
     try:
         relative = cwd.relative_to(project_root)
     except ValueError:
@@ -81,15 +118,3 @@ def _ancestor_agents_files(project_root: Path, cwd: Path) -> list[Path]:
         current = current / part
         paths.append(current / "AGENTS.md")
     return paths
-
-
-def _dedupe_resolved_paths(paths: list[Path]) -> list[Path]:
-    seen: set[Path] = set()
-    deduped: list[Path] = []
-    for path in paths:
-        resolved = path.expanduser().resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        deduped.append(resolved)
-    return deduped

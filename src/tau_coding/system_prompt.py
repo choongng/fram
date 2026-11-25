@@ -381,14 +381,16 @@ def _skill_index_lines(skills: Sequence[Skill]) -> list[tuple[Skill, str]]:
     )
     grouped: dict[Path | None, list[Skill]] = {}
     for skill in visible:
-        standard = skill.path.name == "SKILL.md" and skill.path.parent.name == skill.name
-        grouped.setdefault(skill.path.parent.parent if standard else None, []).append(skill)
+        # The index names each skill as the model must spell it to open it.
+        path = skill.model_path
+        standard = path.name == "SKILL.md" and path.parent.name == skill.name
+        grouped.setdefault(path.parent.parent if standard else None, []).append(skill)
     entries: list[tuple[Skill, str]] = []
     for directory in sorted(grouped, key=lambda key: key is None):
         for index, skill in enumerate(grouped[directory]):
             line = f"- {escape(skill.name)}: {escape(skill_summary(skill.description))}"
             if directory is None:
-                line += f" ({escape(_format_path(skill.path))})"
+                line += f" ({escape(_format_path(skill.model_path))})"
             if index == 0:
                 header = (
                     f"In {escape(_format_path(directory).rstrip('/'))}/, each at <name>/SKILL.md:"

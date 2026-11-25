@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol
 
 from tau_coding.commands import CommandRegistry, SlashCommand
 from tau_coding.paths import project_dirname
@@ -31,9 +32,65 @@ IGNORED_FILE_COMPLETION_DIRS = frozenset(
 MAX_FILE_COMPLETIONS = 50
 
 
-def _ignored_completion_dirs() -> frozenset[str]:
+def ignored_completion_dirs() -> frozenset[str]:
     """The folders file completion skips, with the project resource folder."""
     return IGNORED_FILE_COMPLETION_DIRS | {project_dirname()}
+
+
+@dataclass(frozen=True, slots=True)
+class FileEntry:
+    """One entry of a directory, with a link taken as what it leads to."""
+
+    name: str
+    is_dir: bool
+
+
+class CompletionFiles(Protocol):
+    """The files that completion may offer, named relative to one directory.
+
+    Both methods answer at once from what is already known: completion runs on
+    a keypress and must not wait for a filesystem.
+    """
+
+    def tree(self) -> Sequence[tuple[str, bool]]:
+        """Return every path under the directory, with whether it is a directory.
+
+        Paths are relative, with ``/`` between names, and leave out the folders
+        completion skips. A directory comes before what it holds.
+        """
+        ...
+
+    def children(self, directory: str) -> Sequence[FileEntry] | None:
+        """Return a directory's entries, ordered by name without regard to case.
+
+        `directory` is relative to the same directory as `tree`, empty for that
+        directory itself, and may climb out of it with ``..``. The answer is
+        ``None`` when it is not a directory, or is not known yet.
+        """
+        ...
+
+
+class HostFiles:
+    """The files under a directory of this machine, read as they are asked for."""
+
+    def __init__(self, cwd: Path) -> None:
+        self._cwd = cwd
+
+    def tree(self) -> tuple[tuple[str, bool], ...]:
+        return tuple(
+            (path.relative_to(self._cwd).as_posix(), path.is_dir())
+            for path in _iter_file_reference_paths(self._cwd)
+        )
+
+    def children(self, directory: str) -> tuple[FileEntry, ...] | None:
+        target = self._cwd / directory if directory else self._cwd
+        if not target.is_dir():
+            return None
+        try:
+            entries = sorted(target.iterdir(), key=lambda path: path.name.lower())
+        except OSError:
+            return None
+        return tuple(FileEntry(entry.name, entry.is_dir()) for entry in entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,15 +180,24 @@ def build_completion_state(
     session_ids: Sequence[str] = (),
     session_options: Sequence[CompletionOption] = (),
     cwd: Path | None = None,
+    files: CompletionFiles | None = None,
 ) -> CompletionState:
-    """Build autocomplete suggestions for the current prompt text."""
+    """Build autocomplete suggestions for the current prompt text.
+
+    File and path completions come from `files`. A caller with only a directory
+    of this machine may pass it as `cwd`, and it is read on the spot.
+    """
     cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
+    if files is None and cwd is not None:
+        files = HostFiles(cwd)
     if not text.startswith("/") or text.startswith("//"):
-        if cwd is not None:
-            shell_completions = _shell_path_completions(text=text, cursor=cursor, cwd=cwd)
+        if files is not None:
+            shell_completions = _shell_path_completions(text=text, cursor=cursor, files=files)
             if shell_completions is not None:
                 return CompletionState(shell_completions)
-            return CompletionState(_file_reference_completions(text=text, cursor=cursor, cwd=cwd))
+            return CompletionState(
+                _file_reference_completions(text=text, cursor=cursor, files=files)
+            )
         return CompletionState()
 
     token_end = _first_token_end(text)
@@ -140,9 +206,9 @@ def build_completion_state(
     if token.startswith("/skill:"):
         if has_argument_text and _matches_skill_command(token, skills):
             # Skill arguments are prompt text, so @ file references stay available.
-            if cwd is not None:
+            if files is not None:
                 return CompletionState(
-                    _file_reference_completions(text=text, cursor=cursor, cwd=cwd)
+                    _file_reference_completions(text=text, cursor=cursor, files=files)
                 )
             return CompletionState()
         return CompletionState(_skill_completions(token=token, token_end=token_end, skills=skills))
@@ -164,8 +230,10 @@ def build_completion_state(
         return CompletionState(argument_completions)
 
     if has_argument_text and _matches_prompt_template_command(token, prompt_templates):
-        if cwd is not None:
-            return CompletionState(_file_reference_completions(text=text, cursor=cursor, cwd=cwd))
+        if files is not None:
+            return CompletionState(
+                _file_reference_completions(text=text, cursor=cursor, files=files)
+            )
         return CompletionState()
 
     if has_argument_text and _matches_registered_command(token, command_registry):
@@ -181,7 +249,9 @@ def build_completion_state(
     )
 
 
-def _file_reference_completions(*, text: str, cursor: int, cwd: Path) -> tuple[CompletionItem, ...]:
+def _file_reference_completions(
+    *, text: str, cursor: int, files: CompletionFiles
+) -> tuple[CompletionItem, ...]:
     token = _active_file_reference_token(text, cursor)
     if token is None:
         return ()
@@ -193,17 +263,16 @@ def _file_reference_completions(*, text: str, cursor: int, cwd: Path) -> tuple[C
         existing=existing,
         start=start,
         end=end,
-        cwd=cwd,
+        files=files,
     )
     if external_completions is not None:
         return external_completions
 
     suggestions: list[CompletionItem] = []
-    for path in _iter_file_reference_paths(cwd):
-        relative = path.relative_to(cwd).as_posix()
+    for relative, is_dir in files.tree():
         if prefix.lower() not in relative.lower():
             continue
-        display = f"@{relative}{'/' if path.is_dir() else ''}"
+        display = f"@{relative}{'/' if is_dir else ''}"
         if display == existing:
             continue
         suggestions.append(
@@ -222,11 +291,10 @@ def _file_reference_completions(*, text: str, cursor: int, cwd: Path) -> tuple[C
 
 
 def _external_file_reference_completions(
-    *, prefix: str, existing: str, start: int, end: int, cwd: Path
+    *, prefix: str, existing: str, start: int, end: int, files: CompletionFiles
 ) -> tuple[CompletionItem, ...] | None:
     if prefix == ".." or prefix.endswith("/.."):
-        target = cwd / prefix
-        if not target.is_dir():
+        if files.children(prefix) is None:
             return ()
         display = f"@{prefix}/"
         if display == existing:
@@ -246,24 +314,19 @@ def _external_file_reference_completions(
         return None
 
     parent_text, name_prefix = prefix.rsplit("/", 1)
-    if any(part in _ignored_completion_dirs() for part in Path(parent_text).parts):
+    if any(part in ignored_completion_dirs() for part in Path(parent_text).parts):
         return ()
-    parent_dir = cwd / parent_text
-    if not parent_dir.is_dir():
-        return ()
-
-    try:
-        children = sorted(parent_dir.iterdir(), key=lambda path: path.name.lower())
-    except OSError:
+    children = files.children(parent_text)
+    if children is None:
         return ()
 
     suggestions: list[CompletionItem] = []
     for child in children:
-        if child.name in _ignored_completion_dirs():
+        if child.name in ignored_completion_dirs():
             continue
         if not child.name.lower().startswith(name_prefix.lower()):
             continue
-        display = f"@{parent_text}/{child.name}{'/' if child.is_dir() else ''}"
+        display = f"@{parent_text}/{child.name}{'/' if child.is_dir else ''}"
         if display == existing:
             continue
         suggestions.append(
@@ -317,11 +380,11 @@ def _is_ignored_file_completion_path(path: Path, *, cwd: Path) -> bool:
         relative_parts = path.relative_to(cwd).parts
     except ValueError:
         return True
-    return any(part in _ignored_completion_dirs() for part in relative_parts)
+    return any(part in ignored_completion_dirs() for part in relative_parts)
 
 
 def _shell_path_completions(
-    *, text: str, cursor: int, cwd: Path
+    *, text: str, cursor: int, files: CompletionFiles
 ) -> tuple[CompletionItem, ...] | None:
     prefix_span = _shell_command_prefix_span(text)
     if prefix_span is None:
@@ -339,25 +402,21 @@ def _shell_path_completions(
         return ()
     parent_text, name_prefix, replacement_prefix = shell_path
 
-    parent_dir = cwd / parent_text if parent_text else cwd
-    if not parent_dir.exists() or not parent_dir.is_dir():
+    ignored = ignored_completion_dirs()
+    if any(part in ignored for part in parent_text.split("/")):
         return ()
-    if parent_dir != cwd and _is_ignored_file_completion_path(parent_dir, cwd=cwd):
-        return ()
-
-    try:
-        children = sorted(parent_dir.iterdir(), key=lambda path: path.name.lower())
-    except OSError:
+    children = files.children(parent_text)
+    if children is None:
         return ()
 
     suggestions: list[CompletionItem] = []
     for child in children:
-        if _is_ignored_file_completion_path(child, cwd=cwd):
+        if child.name in ignored:
             continue
         if not child.name.lower().startswith(name_prefix.lower()):
             continue
-        relative = child.relative_to(cwd).as_posix()
-        replacement = f"{replacement_prefix}{relative}{'/' if child.is_dir() else ''}"
+        relative = f"{parent_text}/{child.name}" if parent_text else child.name
+        replacement = f"{replacement_prefix}{relative}{'/' if child.is_dir else ''}"
         if replacement == text[start:end]:
             continue
         suggestions.append(
@@ -367,7 +426,7 @@ def _shell_path_completions(
                 start=start,
                 end=end,
                 kind=CompletionKind.SHELL_PATH,
-                description="Directory" if child.is_dir() else "File",
+                description="Directory" if child.is_dir else "File",
             )
         )
         if len(suggestions) >= MAX_FILE_COMPLETIONS:

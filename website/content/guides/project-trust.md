@@ -8,6 +8,14 @@ directory. The decision is keyed to the canonical, existing cwd—not a guessed
 repository root. Symlink aliases therefore share a decision, and the nearest
 saved parent decision is inherited.
 
+The project in question is the one in the session's workspace: detection lists
+that workspace's files. Every workspace Tau ships today is the working directory
+on this machine, so nothing changes for the command line. A program that embeds
+Tau and gives a session a workspace on another machine gets a decision for that
+run only: such a decision is never saved, and the two "save" choices act as
+"this run only". Project extensions are imported from this machine, so they load
+only when the trusted project is the session's own working directory.
+
 ## Protected inputs
 
 Tau gates project `.tau` and `.agents` skills and prompts, `.tau` themes,
