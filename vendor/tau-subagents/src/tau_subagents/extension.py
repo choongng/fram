@@ -62,7 +62,7 @@ from .agents_menu import (
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
 from .jobs import JobStore
-from .jobs_tool import JobActions, build_jobs_tool, jobs_command_text
+from .jobs_tool import JobActions, build_jobs_tool
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
 from .nesting import SPAWN_TOOLS, Nesting, current_nesting, nested
@@ -2597,14 +2597,12 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             content=f"{header}\n\nStopped.\n\n{run.result_text or '(no output)'}",
         )
 
-    # The job verbs, bound to a store built at call time rather than to the
-    # watcher's closure: `JobStore()` is a root and no state, so the tool and
-    # /jobs read the registry in print mode and before any session_start has
-    # armed a watcher — which is exactly when a job started from a shell needs
-    # to be visible.
+    # The job verbs, bound to the session's workspace as it is at call time
+    # rather than to the watcher's closure, so the tool and /jobs read the
+    # registry in print mode and before any session_start has armed a watcher,
+    # which is exactly when a job started from a shell needs to be visible.
     job_actions = JobActions(
-        JobStore(),
-        cwd=lambda: tau.context.cwd,
+        lambda: tau.context.workspace,
         session_id=lambda: tau.context.session_id,
         log_max_bytes=lambda: manager._get_settings().jobs_log_max_bytes,
     )
@@ -2613,11 +2611,18 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         del tool_call_id, signal, on_update
         return await job_actions.call(arguments or {})
 
-    def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
-        # Plain text, so print mode gets the same table as the TUI; the store
-        # is built here and not captured, for the same reason as above.
+    async def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
+        # Plain text, so print mode gets the same table as the TUI. A
+        # coroutine, because the registry is the workspace's to read.
         del context
-        return jobs_command_text(JobStore(), args)
+        text = await job_actions.command(args)
+        # Finish notices come from the watch. One that the workspace gave up
+        # on is said here, where a person looking for a missing notice looks.
+        watcher = job_registry.get("active")
+        stopped = None if watcher is None else watcher.error
+        if text is not None and stopped is not None:
+            text = f"{text}\njob watch stopped: {stopped}"
+        return text
 
     def agents_command(args: str, context) -> str | None:  # noqa: ANN001
         del args, context

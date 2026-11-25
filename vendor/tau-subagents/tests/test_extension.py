@@ -2593,18 +2593,29 @@ def test_extension_loads(tmp_path: Path) -> None:
     assert not [diag for diag in runtime.diagnostics if diag.severity == "error"]
 
 
-def _command_text(runtime: ExtensionRuntime, tmp_path: Path, text: str) -> str | None:
+async def _command_text_of(
+    runtime: ExtensionRuntime, session: object, text: str
+) -> str | None:
     """Run one slash command through the registry and return its message.
 
     The registry is what tau builds for a session, so this is the handler as
-    the CLI reaches it — including the argument splitting — without needing a
-    session that can render anything.
+    the CLI reaches it, including the argument splitting and the wait for a
+    handler that answers with a coroutine, without needing a session that can
+    render anything.
     """
-    result = runtime.build_command_registry().execute(
-        RecordingSession(tmp_path), text
+    from tau_coding.commands import resolve_command_message
+
+    result = await resolve_command_message(
+        runtime.build_command_registry().execute(session, text)
     )
     assert result.handled, text
     return result.message
+
+
+def _command_text(runtime: ExtensionRuntime, tmp_path: Path, text: str) -> str | None:
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    return asyncio.run(_command_text_of(runtime, session, text))
 
 
 def test_jobs_command_lists_through_the_registry(tmp_path: Path) -> None:
@@ -2626,11 +2637,137 @@ def test_jobs_command_lists_through_the_registry(tmp_path: Path) -> None:
 def test_jobs_command_tails_one_job_and_names_an_unknown_id(
     tmp_path: Path,
 ) -> None:
+    """`/jobs <id>` shows the log of a job the session's tool started."""
+    runtime = _load_runtime(tmp_path)
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    tool = next(tool for tool in runtime.extension_tools if tool.name == "jobs")
+
+    async def scenario() -> None:
+        await tool.execute(
+            "call-1",
+            {
+                "action": "spawn",
+                "argv": ["/bin/sh", "-c", "echo from-the-log"],
+                "label": "logged",
+            },
+        )
+        (listed,) = await session.workspace.list_jobs()
+        await tool.execute(
+            "call-2", {"action": "wait", "id": listed.id, "timeout": 10}
+        )
+
+        one = await _command_text_of(runtime, session, f"/jobs {listed.id}")
+        assert one is not None
+        assert listed.id in one
+        assert "from-the-log" in one
+        assert "tau-job --help" not in one  # a single job is not a table
+
+        unknown = await _command_text_of(runtime, session, "/jobs nosuchid")
+        assert unknown is not None
+        assert "Unknown job id" in unknown
+        assert listed.id in unknown  # and it says what does exist
+
+    asyncio.run(scenario())
+
+
+def test_a_reload_leaves_the_session_its_jobs(tmp_path: Path) -> None:
+    """What the session started before `/reload` it can still read and stop."""
+    from tau_coding.extensions.loader import unload_extension_modules
+
+    session = RecordingSession(tmp_path)
+
+    def jobs_tool() -> object:
+        # As a reload does it: the copies of the extension's modules that
+        # were imported are dropped, and the extension is loaded afresh.
+        unload_extension_modules()
+        runtime = _load_runtime(tmp_path)
+        runtime.bind(session)
+        return next(
+            tool for tool in runtime.extension_tools if tool.name == "jobs"
+        )
+
+    async def scenario() -> None:
+        before = jobs_tool()
+        await before.execute(
+            "call-1",
+            {
+                "action": "spawn",
+                "argv": ["/bin/sh", "-c", "echo before-reload; exec sleep 64"],
+            },
+        )
+        (listed,) = await session.workspace.list_jobs()
+
+        after = jobs_tool()
+        assert after is not before
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                log = await after.execute(
+                    "call-2", {"action": "log", "id": listed.id}
+                )
+                if "before-reload" in log.text:
+                    break
+                assert time.monotonic() < deadline, log.text
+                await asyncio.sleep(0.02)
+            table = await after.execute("call-3", {"action": "list"})
+            assert "(this session)" in table.text
+            waited = await after.execute(
+                "call-4", {"action": "wait", "id": listed.id, "timeout": 0.05}
+            )
+            assert "Still running" in waited.text
+        finally:
+            killed = await after.execute(
+                "call-5", {"action": "kill", "id": listed.id, "how": "kill"}
+            )
+        assert "Sent KILL" in killed.text
+        ended = await after.execute(
+            "call-6", {"action": "wait", "id": listed.id, "timeout": 10}
+        )
+        assert "Outcome: signalled" in ended.text
+
+    asyncio.run(scenario())
+
+
+async def test_jobs_command_says_when_the_watch_of_jobs_has_stopped(
+    tmp_path: Path,
+) -> None:
+    """Finish notices come from the watch, so its end is said where jobs are."""
+
+    class Watched(FakeWorkspace):
+        async def watch_jobs(self, events):  # noqa: ANN001, ANN201
+            sinks.append(events)
+            return await super().watch_jobs(events)
+
+    sinks: list[object] = []
+    runtime = _load_runtime(tmp_path)
+    session = RecordingSession(tmp_path)
+    session.workspace = Watched()  # type: ignore[assignment]
+    runtime.bind(session)
+    await runtime.emit_session_start("startup")
+    (sink,) = sinks
+
+    before = await _command_text_of(runtime, session, "/jobs")
+    assert before is not None
+    assert "job watch stopped" not in before
+
+    await sink.end("the registry went away")  # type: ignore[attr-defined]
+
+    after = await _command_text_of(runtime, session, "/jobs")
+    assert after is not None
+    assert after.startswith(before)
+    assert after.endswith("job watch stopped: the registry went away")
+    await runtime.emit_session_shutdown("quit")
+
+
+def test_jobs_command_shows_the_row_of_a_job_started_elsewhere(
+    tmp_path: Path,
+) -> None:
+    """A job from a shell is listed; its log is not this session's to read."""
     from tau_subagents.jobs import JobStore
 
-    registry = JobStore()
-    job = registry.create(
-        label="logged",
+    job = JobStore().create(
+        label="from a shell",
         argv=("/bin/sh", "-c", "echo from-the-log"),
         cwd=str(tmp_path),
         pid=1,
@@ -2642,14 +2779,9 @@ def test_jobs_command_tails_one_job_and_names_an_unknown_id(
     runtime = _load_runtime(tmp_path)
     one = _command_text(runtime, tmp_path, f"/jobs {job.id}")
     assert one is not None
-    assert job.id in one
-    assert "from-the-log" in one
-    assert "tau-job --help" not in one  # a single job is not a table
-
-    unknown = _command_text(runtime, tmp_path, "/jobs nosuchid")
-    assert unknown is not None
-    assert "Unknown job id" in unknown
-    assert job.id in unknown  # and it says what does exist
+    assert one.startswith(job.id)
+    assert "was not started by this session" in one
+    assert "from-the-log" not in one
 
 
 def test_jobs_tool_is_reachable_and_reports_an_empty_registry(

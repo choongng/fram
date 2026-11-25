@@ -1,62 +1,56 @@
 """The `jobs` tool's five verbs, `/jobs`, and the text both render from.
 
-`TAU_JOBS_DIR` is the seam: `paths.jobs_home` reads it, `tests/conftest.py`
-already points it at a per-test directory, and a `JobStore()` built with no
-root lands there. So a test that spawns through the tool registers a job in
-its own directory and runs a real command, and the only thing faked is the
-session's identity.
-
-Two facts shape the waits here. `job_run.spawn_detached` blocks until the
-job's own supervisor exits, so a test that wants a *running* job starts one
-in a thread and watches the registry rather than the call. And a job is only
-settled when `done.json` says so — the process dying is not the registry's
-evidence — hence `_settle` after every kill.
+The tool speaks to a workspace and nothing else, so most of these run against
+`FakeWorkspace`: a job there is a scripted result, it ends when the test says
+so, and nothing waits on a clock. The cases at the end run real commands
+through a `LocalWorkspace` whose registry is the directory `conftest.py`
+points `TAU_JOBS_DIR` at, because a cap, a working directory and a signal are
+only shown to work by a process.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-import signal
-import subprocess
-import sys
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tau_exec import FileChunk, JobInfo, JobSpec, LocalWorkspace, WsPath
+from tau_exec.testing import FakeWorkspace
 
-from tau_subagents.job_run import spawn_detached, wait_for_finish
-from tau_subagents.jobs import Job, JobStore
 from tau_subagents.jobs_tool import (
     ACTIONS,
     DEFAULT_LIST_LIMIT,
-    LABEL_COLUMN,
     DEFAULT_LOG_TAIL_BYTES,
     DEFAULT_WAIT_SECONDS,
+    LABEL_COLUMN,
     MAX_LOG_TAIL_BYTES,
     MAX_WAIT_SECONDS,
+    OWN_MARK,
     JobActions,
     build_jobs_tool,
     format_job_list,
     format_job_log,
     format_job_row,
-    jobs_command_text,
 )
 
 pytestmark = pytest.mark.anyio
 
-#: A live job long enough that its parent returns while it runs.
+#: A live job long enough that its starter returns while it runs.
 LONG_SLEEP_SECONDS = 25
 
-#: The instant the format fixtures are measured from, taken once at import.
-#: A finished job's elapsed time is `ended_at - started_at`, both stored, so
-#: the row does not move while the test runs — and an integer offset plus a
-#: truncated subtraction is the same integer however long the write takes.
-#: A *running* job's elapsed time is measured to the clock, so its row is
-#: never asserted to the second.
+#: The instant the format fixtures are measured from. A finished job's
+#: elapsed time is `ended_at - started_at`, both given, so its row does not
+#: move while the test runs.
 NOW = time.time()
+
+GREET = ("greet",)
+SERVE = ("serve",)
+FAIL = ("fail",)
+TEN_BYTES = ("ten",)
 
 
 @pytest.fixture
@@ -65,333 +59,164 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture
-def store() -> JobStore:
-    """A store on the directory `conftest.py` pointed `TAU_JOBS_DIR` at."""
-    return JobStore()
+def workspace() -> FakeWorkspace:
+    made = FakeWorkspace()
+    made.script(GREET, output="one\ntwo\n")
+    made.script(SERVE, output="up\n", hangs=True)
+    made.script(FAIL, exit_code=3)
+    made.script(TEN_BYTES, output="abcdefghij")
+    return made
 
 
-@pytest.fixture
-def actions(store: JobStore) -> JobActions:
-    """The verbs, against a session whose cwd is this test's temp directory."""
+def _actions(workspace: object, *, log_max_bytes: int = 0) -> JobActions:
     return JobActions(
-        store,
-        cwd=lambda: Path.cwd(),
+        lambda: workspace,  # type: ignore[arg-type, return-value]
         session_id=lambda: "session-1",
-        log_max_bytes=lambda: 0,
+        log_max_bytes=lambda: log_max_bytes,
     )
 
 
 @pytest.fixture
-def live_job(store: JobStore):  # noqa: ANN201 - yields a Job, reaps after
-    """A real sleep job, started synchronously and reaped when the test ends.
-
-    `spawn_detached` blocks until its supervisor exits, so a fixture that ran
-    it in a coroutine would sit on the loop for the job's whole life. The
-    `cap` is the backstop: a test that forgets to kill the job still leaves
-    the group to die on its own deadline rather than at `sleep 25`'s own.
-    """
-    job = spawn_detached(
-        store,
-        label="sleeper",
-        argv=["/bin/sh", "-c", f"sleep {LONG_SLEEP_SECONDS}"],
-        cwd=Path.cwd(),
-        cap=LONG_SLEEP_SECONDS + 5,
-    )
-    yield job
-    _reap(job)
-
-
-def _reap(job: Job) -> None:
-    """Signal the group until its pid is gone, so no test leaves a sleeper."""
-    for _ in range(100):
-        if _pid_gone(job.pid):
-            return
-        try:
-            os.killpg(job.pgid, signal.SIGKILL)
-        except OSError:
-            return
-        time.sleep(0.02)
-
-
-def _pid_gone(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return True
-    return False
+def actions(workspace: FakeWorkspace) -> JobActions:
+    """The verbs, against a fake workspace."""
+    return _actions(workspace)
 
 
 async def _spawn(
-    actions: JobActions, argv: list[str], **arguments: Any
+    actions: JobActions, argv: tuple[str, ...] | list[str], **arguments: Any
 ) -> tuple[str, str]:
-    """Run the `spawn` action off the loop; return its text and the job id.
-
-    `to_thread` because the spawn under it forks, and its read of the report
-    pipe is not something to sit on in a coroutine.
-    """
-    result = await asyncio.to_thread(
-        lambda: actions.call({"action": "spawn", "argv": argv, **arguments})
-    )
-    text = (await result).text
-    job_id = _find_id(text)
-    assert job_id is not None, text
-    return text, job_id
-
-
-def _find_id(text: str) -> str | None:
-    """The `<yyyymmdd>-<hhmmss>-<4hex>` token in a result's text."""
-    return next((token for token in text.split() if _looks_like_id(token)), None)
-
-
-def _looks_like_id(token: str) -> bool:
-    parts = token.split("-")
-    return len(parts) == 3 and all(part.isdigit() or _is_hex(part) for part in parts)
-
-
-def _is_hex(token: str) -> bool:
-    try:
-        int(token, 16)
-    except ValueError:
-        return False
-    return len(token) == 4
-
-
-async def _settle(store: JobStore, job_id: str, *, timeout: float = 8.0) -> Job:
-    """Wait for the marker: the registry's own evidence that a job is over."""
-    job = await asyncio.wait_for(
-        wait_for_finish(store, job_id, timeout=timeout), timeout + 2.0
-    )
-    assert job is not None, f"job {job_id} never wrote done.json"
-    return job
-
-
-def _manifest(job: Job) -> dict[str, Any]:
-    return json.loads((job.dir / "job.json").read_text(encoding="utf-8"))
+    """Run the `spawn` action; return its text and the id of the job."""
+    before = set(actions.started)
+    result = await actions.call({"action": "spawn", "argv": list(argv), **arguments})
+    (job_id,) = set(actions.started) - before or {None}
+    assert job_id is not None, result.text
+    return result.text, job_id
 
 
 # ---------------------------------------------------------------- spawn
 
 
-async def test_spawn_returns_an_id_whose_directory_exists_and_finishes(
-    store: JobStore, actions: JobActions
+async def test_spawn_starts_a_job_and_names_its_id(
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    text, job_id = await _spawn(
-        actions, ["/bin/sh", "-c", "echo hi"], label="greeter"
-    )
-    assert "Started job" in text
+    text, job_id = await _spawn(actions, GREET, label="greeter")
 
-    job = store.get(job_id)
-    assert job is not None
-    assert job.dir.is_dir()
-    assert job.log_path.is_file()
-    assert job.label == "greeter"
-    assert str(job.log_path) in text
-
-    finished = await _settle(store, job_id)
-    assert finished.status() == "done"
-    assert finished.rc == 0
-    assert finished.log_path.read_text() == "hi\n"
-
-
-async def test_spawn_detaches_and_returns_well_before_the_job_ends(
-    tmp_path: Path,
-) -> None:
-    """A detached spawn of a 25-second job must not wait for it.
-
-    Measured against the spawn's own clock, not against the test's wall clock:
-    the detached supervisor is the job's parent and lives as long as it does,
-    so it outlives the spawner on purpose. Waiting for the script to exit would
-    be waiting for the job — and the spawner's stdout is closed by then, so it
-    is written to a file the test reads back.
-    """
-    script = tmp_path / "timed_spawn.py"
-    out = tmp_path / "elapsed.txt"
-    script.write_text(
-        "import os, time\n"
-        "from tau_subagents.job_run import spawn_detached\n"
-        "from tau_subagents.jobs import JobStore\n"
-        "started = time.time()\n"
-        "spawn_detached(JobStore(), label='slow', cwd=os.getcwd(), cap=30,\n"
-        "               argv=['/bin/sh', '-c', 'sleep 25'])\n"
-        "elapsed = time.time() - started\n"
-        "open(os.environ['ELAPSED_FILE'], 'w').write('%.3f' % elapsed)\n",
-        encoding="utf-8",
-    )
-    env = {**os.environ, "ELAPSED_FILE": str(out)}
-
-    async def scenario() -> float:
-        # A thread, because the call forks and the test process has a loop.
-        return await asyncio.to_thread(
-            lambda: subprocess.run(
-                [sys.executable, str(script)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-        )
-
-    started = time.monotonic()
-    completed = await scenario()
-    elapsed = time.monotonic() - started
-    assert completed.returncode == 0, completed.stderr
-    # The spawn's own reading is the claim; the test's is the sanity check on
-    # the fixture, and both must hold for the regression to be caught.
-    assert float(out.read_text(encoding="utf-8")) < 1.0
-    assert elapsed < 2.0
-
-    registry = JobStore()
-    running = [job for job in registry.list() if job.label == "slow"]
-    assert len(running) == 1
-    assert running[0].status() == "running"
+    assert text.startswith(f"Started job {job_id} (greeter).")
+    # No path crosses the workspace's interface, so none is in the text.
+    assert "Log:" not in text
+    (job,) = workspace.jobs
+    assert job.id == job_id
+    assert job.spec.argv == GREET
 
 
 async def test_spawn_records_the_session_and_the_defaults(
-    store: JobStore, actions: JobActions
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "true"])
-    manifest = _manifest(store.get(job_id))
-    assert manifest["parent_session"] == "session-1"
-    # No cap means no deadline; no label means the command named itself.
-    assert manifest["deadline"] is None
-    # The name `job_run._default_label` gives the same command: basename plus
-    # its first argument, so `-c` is part of it.
-    assert manifest["label"] == "sh -c"
-    assert manifest["cwd"] == str(Path.cwd().resolve())
+    workspace.script(("/bin/sh", "-c", "true"))
+    await _spawn(actions, ["/bin/sh", "-c", "true"])
+
+    spec = workspace.jobs[-1].spec
+    assert spec.owner == "session-1"
+    # No cap means no deadline; no label means the command named itself, as
+    # `job_run._default_label` names it: the basename and the first argument.
+    assert spec.cap_seconds is None
+    assert spec.label == "sh -c"
+    # No directory named: where the job runs is the workspace's to decide.
+    assert spec.cwd is None
+    assert spec.log_max_bytes == 0
 
 
-async def test_spawn_cap_sets_a_deadline_and_zero_is_an_error(
-    store: JobStore, actions: JobActions
+async def test_spawn_passes_the_cap_and_zero_is_an_error(
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    _, job_id = await _spawn(
-        actions, ["/bin/sh", "-c", "true"], cap=30, label="capped"
-    )
-    manifest = _manifest(store.get(job_id))
-    assert manifest["deadline"] == pytest.approx(
-        manifest["started_at"] + 30, abs=2.0
-    )
+    await _spawn(actions, SERVE, cap=30, label="capped")
+    assert workspace.jobs[-1].spec.cap_seconds == 30
 
-    bad = await actions.call({"action": "spawn", "argv": ["/bin/true"], "cap": 0})
+    bad = await actions.call({"action": "spawn", "argv": list(GREET), "cap": 0})
     assert bad.details == {"is_error": True}
     assert "cap must be greater than zero" in bad.text
-    assert len(store.list()) == 1  # the rejected spawn registered nothing
+    assert len(workspace.jobs) == 1  # the rejected spawn started nothing
 
 
-async def test_spawn_applies_the_configured_log_cap(store: JobStore) -> None:
-    """`jobsLogMaxBytes` reaches the supervisor, which enforces it by polling.
-
-    A job that writes its oversized log in one go is `exited` before the first
-    poll, which is correct — so this job keeps writing, and the cap has to
-    catch it while it is still running. The assertion is that the cap is
-    carried at all: without it, the same job runs to its own end.
-    """
-    capped = JobActions(
-        store,
-        cwd=lambda: Path.cwd(),
-        session_id=lambda: None,
-        log_max_bytes=lambda: 4096,
-    )
-    _, job_id = await _spawn(
-        capped,
-        [
-            "/bin/sh",
-            "-c",
-            "i=0; while [ $i -lt 200 ]; do head -c 16384 /dev/zero"
-            " | tr '\\0' 'x'; sleep 0.2; i=$((i+1)); done",
-        ],
-        label="chatty",
-    )
-    finished = await _settle(store, job_id)
-    assert finished.outcome == "log_overflow"
-    assert finished.log_path.stat().st_size < 2_000_000
-
-
-async def test_spawn_honours_cwd_and_a_relative_one_is_anchored(
-    store: JobStore, actions: JobActions, tmp_path: Path
+async def test_spawn_passes_the_configured_log_cap_unless_told_another(
+    workspace: FakeWorkspace,
 ) -> None:
-    _, job_id = await _spawn(
-        actions, ["/bin/sh", "-c", "pwd"], label="where", cwd=str(tmp_path)
-    )
-    finished = await _settle(store, job_id)
-    assert finished.log_path.read_text().strip() == str(tmp_path.resolve())
+    capped = _actions(workspace, log_max_bytes=4096)
 
-    here = Path.cwd().resolve()
-    (here / "relative-cwd-target").mkdir(exist_ok=True)
-    _, relative_id = await _spawn(
-        actions, ["/bin/sh", "-c", "pwd"], cwd="relative-cwd-target", label="sub"
-    )
-    relative = await _settle(store, relative_id)
-    assert relative.log_path.read_text().strip() == str(here / "relative-cwd-target")
+    await _spawn(capped, GREET)
+    await _spawn(capped, GREET, log_max_bytes=16)
+
+    assert [job.spec.log_max_bytes for job in workspace.jobs] == [4096, 16]
+
+
+async def test_spawn_hands_the_directory_to_the_workspace_as_written(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    workspace.add_dir("sub")
+
+    await _spawn(actions, GREET, cwd=" sub ")
+
+    # Anchoring a relative directory is the workspace's business.
+    assert workspace.jobs[-1].spec.cwd == "sub"
+    assert (await workspace.jobs[-1].info()).cwd.endswith("/sub")
 
 
 # ----------------------------------------------------------------- list
 
 
 async def test_list_shows_the_row_with_its_status_and_rc(
-    store: JobStore, actions: JobActions
+    actions: JobActions,
 ) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "true"], label="ok")
-    await _settle(store, job_id)
+    _, job_id = await _spawn(actions, FAIL, label="broken")
     body = (await actions.call({"action": "list"})).text
     assert body.startswith("1 job(s), newest first:")
-    assert job_id in body
-    assert "done" in body
-    assert "rc=0" in body
+    assert f"{job_id}  done  broken" in body
+    assert "rc=3" in body
     assert "log=0B" in body
 
 
 async def test_list_is_newest_first_and_honours_the_limit(
-    store: JobStore, actions: JobActions
+    actions: JobActions,
 ) -> None:
-    for name in ("first", "second"):
-        # A second apart, because ids sort by construction and share a second.
-        await asyncio.sleep(1.05)
-        await asyncio.to_thread(
-            spawn_detached,
-            store,
-            label=name,
-            argv=["/bin/sh", "-c", "true"],
-            cwd=Path.cwd(),
-        )
-    # "first"/"second" would sort against each other by name, so the two rows
-    # are checked by their ids against the rows' own order.
+    _, first = await _spawn(actions, GREET, label="first")
+    _, second = await _spawn(actions, GREET, label="second")
+
     body = (await actions.call({"action": "list"})).text
-    rows = [line for line in body.splitlines() if _looks_like_id(line.split()[0])]
-    assert len(rows) == 2
-    assert rows[0].split()[0] > rows[1].split()[0]
+    rows = body.splitlines()[1:-2]  # between the header and the two hints
+    assert [row.split()[0] for row in rows] == [second, first]
 
     one = (await actions.call({"action": "list", "limit": 1})).text
     assert "1 job(s), newest first:" in one
-    assert len(one.splitlines()) == 3  # header, one row, the hint
+    assert len(one.splitlines()) == 4  # header, one row, the two hints
 
     bad = await actions.call({"action": "list", "limit": 0})
     assert bad.details == {"is_error": True}
     assert "limit must be at least 1" in bad.text
 
 
+async def test_list_shows_a_job_this_session_did_not_start(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    await workspace.start_job(JobSpec(label="from a shell", argv=SERVE))
+
+    body = (await actions.call({"action": "list"})).text
+
+    assert f"{workspace.jobs[0].id}  running  from a shell" in body
+
+
 # ------------------------------------------------------------------ log
 
 
-async def test_log_returns_the_whole_log_when_it_fits(
-    store: JobStore, actions: JobActions
-) -> None:
-    _, job_id = await _spawn(
-        actions, ["/bin/sh", "-c", "echo one; echo two"], label="two lines"
-    )
-    await _settle(store, job_id)
+async def test_log_returns_the_whole_log_when_it_fits(actions: JobActions) -> None:
+    _, job_id = await _spawn(actions, GREET, label="two lines")
     body = (await actions.call({"action": "log", "id": job_id})).text
-    assert body.endswith("one\ntwo")
-    assert "bytes above" not in body
+    assert body == f"Log of job {job_id} (two lines):\none\ntwo"
 
 
 async def test_log_smaller_than_the_file_starts_with_the_skipped_rule(
-    store: JobStore, actions: JobActions
+    actions: JobActions,
 ) -> None:
-    _, job_id = await _spawn(
-        actions, ["/bin/sh", "-c", "printf abcdefghij"], label="ten bytes"
-    )
-    await _settle(store, job_id)
+    _, job_id = await _spawn(actions, TEN_BYTES, label="ten bytes")
     lines = (await actions.call({"action": "log", "id": job_id, "tail": 4})).text
     body = lines.splitlines()
     assert body[1] == "…6 bytes above"
@@ -406,23 +231,14 @@ async def test_log_smaller_than_the_file_starts_with_the_skipped_rule(
     assert clamped.endswith("abcdefghij")
 
 
-async def test_log_treats_a_missing_log_as_a_fact(
-    store: JobStore, actions: JobActions
-) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "echo gone"], label="eraser")
-    await _settle(store, job_id)
-    job = store.get(job_id)
-    job.log_path.unlink()
+async def test_log_of_a_job_that_printed_nothing_says_so(actions: JobActions) -> None:
+    _, job_id = await _spawn(actions, FAIL, label="quiet")
     body = (await actions.call({"action": "log", "id": job_id})).text
-    assert "No log file at" in body
-    assert str(job.log_path) in body
+    assert body.endswith("(the log is empty)")
 
 
-async def test_log_rejects_a_tail_that_is_not_a_count(
-    store: JobStore, actions: JobActions
-) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "true"], label="quiet")
-    await _settle(store, job_id)
+async def test_log_rejects_a_tail_that_is_not_a_count(actions: JobActions) -> None:
+    _, job_id = await _spawn(actions, GREET, label="quiet")
     for bad_tail in (0, -1, "abc", True):
         result = await actions.call({"action": "log", "id": job_id, "tail": bad_tail})
         assert result.details == {"is_error": True}, bad_tail
@@ -431,35 +247,45 @@ async def test_log_rejects_a_tail_that_is_not_a_count(
 # ----------------------------------------------------------------- wait
 
 
-async def test_wait_on_a_finished_job_returns_it(
-    store: JobStore, actions: JobActions
-) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "echo done"], label="final")
+async def test_wait_on_a_finished_job_returns_it(actions: JobActions) -> None:
+    _, job_id = await _spawn(actions, GREET, label="final")
     body = (await actions.call({"action": "wait", "id": job_id, "timeout": 5})).text
-    assert job_id in body
-    assert "done" in body
+    assert body.splitlines()[0].startswith(f"{job_id}  done  final")
+    assert body.splitlines()[1] == "Outcome: exited."
+    assert "Log:" not in body
+
+
+async def test_wait_returns_when_the_job_ends(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    _, job_id = await _spawn(actions, SERVE, label="server")
+    waiting = asyncio.ensure_future(
+        actions.call({"action": "wait", "id": job_id, "timeout": 30})
+    )
+    await asyncio.sleep(0)
+
+    workspace.jobs[0].finish(2)
+
+    body = (await asyncio.wait_for(waiting, 5)).text
+    assert "rc=2" in body
     assert "Outcome: exited." in body
 
 
 async def test_wait_on_a_running_job_times_out_gracefully(
-    store: JobStore, actions: JobActions, live_job: Job
+    actions: JobActions,
 ) -> None:
-    assert live_job.status() == "running"
-    started = time.monotonic()
-    result = await actions.call({"action": "wait", "id": live_job.id, "timeout": 1})
-    elapsed = time.monotonic() - started
+    _, job_id = await _spawn(actions, SERVE, label="server")
+    result = await actions.call({"action": "wait", "id": job_id, "timeout": 0.05})
     assert result.details != {"is_error": True}
-    assert f"{live_job.id}  running" in result.text
-    assert "Still running after 1s." in result.text
-    assert 0.9 < elapsed < 6.0
+    assert f"{job_id}  running" in result.text
+    assert "Still running after 0.05s." in result.text
 
 
 async def test_wait_clamps_the_timeout_and_rejects_a_bad_one(
-    store: JobStore, actions: JobActions
+    actions: JobActions,
 ) -> None:
     assert DEFAULT_WAIT_SECONDS == 60.0 and MAX_WAIT_SECONDS == 300.0
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "true"], label="brief")
-    await _settle(store, job_id)
+    _, job_id = await _spawn(actions, GREET, label="brief")
     # Past the ceiling is the ceiling, and a finished job answers it at once.
     body = (await actions.call({"action": "wait", "id": job_id, "timeout": 10**4})).text
     assert "Outcome: exited." in body
@@ -474,46 +300,37 @@ async def test_wait_clamps_the_timeout_and_rejects_a_bad_one(
 # ----------------------------------------------------------------- kill
 
 
-async def test_kill_stops_a_sleep_job_and_leaves_no_process(
-    store: JobStore, actions: JobActions, live_job: Job
+async def test_kill_signals_a_running_job(
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    body = (await actions.call({"action": "kill", "id": live_job.id})).text
-    assert "Sent TERM to job" in body
-    assert "process group" in body
+    _, job_id = await _spawn(actions, SERVE, label="server")
 
-    finished = await _settle(store, live_job.id)
-    assert finished.status() == "done"
-    await asyncio.sleep(0.2)
-    assert _pid_gone(live_job.pid)
-    assert not _group_exists(live_job.pgid)
+    body = (await actions.call({"action": "kill", "id": job_id})).text
+
+    assert f"Sent TERM to job {job_id}'s process group." in body
+    assert "Status now: done." in body
+    assert (await workspace.jobs[0].info()).outcome == "signalled"
 
 
 async def test_kill_a_job_that_was_already_gone_is_a_reported_no_op(
-    store: JobStore, actions: JobActions
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    _, job_id = await _spawn(actions, ["/bin/sh", "-c", "true"], label="brief")
-    before = await _settle(store, job_id)
+    _, job_id = await _spawn(actions, GREET, label="brief")
+    before = await workspace.jobs[0].info()
     body = (await actions.call({"action": "kill", "id": job_id, "how": "kill"})).text
     assert format_job_row(before) in body
-    assert "the process group is already gone" in body
+    assert "Nothing was signalled: the job is not running." in body
     assert "Status now: done" in body
-    assert before.dir.is_dir()  # a no-op kill removes nothing
 
 
 async def test_kill_rejects_an_unknown_how(
-    actions: JobActions, live_job: Job
+    workspace: FakeWorkspace, actions: JobActions
 ) -> None:
-    bad = await actions.call({"action": "kill", "id": live_job.id, "how": "burn"})
+    _, job_id = await _spawn(actions, SERVE, label="server")
+    bad = await actions.call({"action": "kill", "id": job_id, "how": "burn"})
     assert bad.details == {"is_error": True}
     assert "Pass 'term' or 'kill'" in bad.text
-
-
-def _group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except OSError:
-        return False
-    return True
+    assert (await workspace.jobs[0].info()).status == "running"
 
 
 # ------------------------------------------------------------ bad input
@@ -522,10 +339,85 @@ def _group_exists(pgid: int) -> bool:
 async def test_unknown_id_is_an_error_result_and_not_an_exception(
     actions: JobActions,
 ) -> None:
+    _, known = await _spawn(actions, GREET)
     for action in ("log", "wait", "kill"):
         result = await actions.call({"action": action, "id": "no-such-job"})
         assert result.details == {"is_error": True}, action
         assert "Unknown job id: 'no-such-job'" in result.text
+        # The suggestion names what the action could have been given.
+        assert f"Jobs this session started, newest first: {known}." in result.text
+
+
+async def test_an_unknown_id_is_not_answered_with_jobs_out_of_reach(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
+    theirs = workspace.jobs[0].id
+
+    result = await actions.call({"action": "log", "id": "no-such-job"})
+
+    assert theirs not in result.text
+    assert "This session has started no jobs." in result.text
+    assert "action='list'" in result.text
+
+
+async def test_list_marks_the_jobs_this_session_started(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
+    _, mine = await _spawn(actions, SERVE, label="mine")
+
+    rows = (await actions.call({"action": "list"})).text.splitlines()
+
+    assert rows[1].startswith(f"{mine}  running  mine")
+    assert rows[1].endswith(OWN_MARK)
+    assert "theirs" in rows[2] and OWN_MARK not in rows[2]
+    assert rows[3] == f"log, wait and kill take the ids marked {OWN_MARK}."
+    assert (await actions.command("")).splitlines()[1] == rows[1]
+
+
+async def test_the_jobs_a_session_started_outlive_the_actions_that_started_them(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    _, job_id = await _spawn(actions, SERVE)
+
+    # What a reload leaves: other actions, for the same session.
+    again = _actions(workspace)
+    other = JobActions(lambda: workspace, session_id=lambda: "session-2")
+
+    assert job_id in again.started
+    killed = await again.call({"action": "kill", "id": job_id})
+    assert killed.text.startswith(f"Sent TERM to job {job_id}")
+    refused = await other.call({"action": "kill", "id": job_id})
+    assert "was not started by this session" in refused.text
+
+
+async def test_a_session_with_no_id_keeps_its_jobs_to_itself(
+    workspace: FakeWorkspace,
+) -> None:
+    unnamed = JobActions(lambda: workspace, session_id=lambda: None)
+    _, job_id = await _spawn(unnamed, SERVE)
+
+    assert job_id in unnamed.started
+    another = JobActions(lambda: workspace, session_id=lambda: None)
+    assert job_id not in another.started
+
+
+async def test_a_job_another_session_started_is_listed_and_not_reached(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
+    theirs = workspace.jobs[0]
+
+    for action in ("log", "wait", "kill"):
+        result = await actions.call({"action": action, "id": theirs.id})
+        assert result.details == {"is_error": True}, action
+        assert "was not started by this session" in result.text
+        assert "Unknown job id" not in result.text
+        # And what can be done about it from here.
+        assert "action='list' shows its status" in result.text
+        assert "told when it finishes" in result.text
+    assert (await theirs.info()).status == "running"
 
 
 async def test_unknown_action_and_missing_argv(actions: JobActions) -> None:
@@ -551,19 +443,28 @@ async def test_unknown_action_and_missing_argv(actions: JobActions) -> None:
         assert "Missing id" in (await actions.call({"action": action})).text
 
 
-async def test_spawn_failure_is_a_reported_error_and_not_an_exception(
-    actions: JobActions,
-) -> None:
-    """A command the OS refuses must come back as a result, not a traceback."""
-    missing = await actions.call({"action": "spawn", "argv": ["/no/such/command"]})
-    assert missing.details == {"is_error": True}
-    assert "Could not start job" in missing.text
-    assert len(actions._store.list()) == 0  # noqa: SLF001 - the registry is the claim
+class _Unreachable:
+    """A workspace whose every job call fails, as a dropped link would."""
 
-    no_such_dir = await actions.call(
-        {"action": "spawn", "argv": ["/bin/true"], "cwd": "/no/such/directory"}
-    )
-    assert no_such_dir.details == {"is_error": True}
+    async def start_job(self, spec: JobSpec) -> Any:
+        raise ConnectionError("the link is down")
+
+    async def list_jobs(self, *, limit: int = 50) -> Any:
+        raise ConnectionError("the link is down")
+
+
+async def test_a_workspace_that_cannot_be_asked_is_a_reported_error() -> None:
+    actions = _actions(_Unreachable())
+
+    for arguments in (
+        {"action": "spawn", "argv": list(GREET)},
+        {"action": "list"},
+        {"action": "log", "id": "no-such-job"},
+    ):
+        result = await actions.call(arguments)
+        assert result.details == {"is_error": True}, arguments
+        assert "the link is down" in result.text, arguments
+    assert "the link is down" in await actions.command()
 
 
 async def test_call_is_awaitable_and_never_raises(actions: JobActions) -> None:
@@ -574,6 +475,7 @@ async def test_call_is_awaitable_and_never_raises(actions: JobActions) -> None:
     """
     for arguments in (
         {"action": "spawn", "argv": 3},
+        {"action": "spawn", "argv": ["not", "scripted"]},
         {"action": "list", "limit": "many"},
         {"action": "log", "id": 42},
         {"action": "wait", "id": None},
@@ -611,152 +513,247 @@ def test_the_tool_is_one_jobs_tool_with_an_action_enum() -> None:
 # ------------------------------------------------------- formatting voices
 
 
-def _own_argv() -> tuple[str, ...]:
-    """The command line of this process, as the registry would read it."""
-    try:
-        raw = Path(f"/proc/{os.getpid()}/cmdline").read_bytes()
-    except OSError:
-        return ("sleep", "100")
-    return tuple(part.decode() for part in raw.split(b"\0") if part)
+def _info(job_id: str, label: str, **fields: Any) -> JobInfo:
+    values: dict[str, Any] = {
+        "id": job_id,
+        "label": label,
+        "argv": ("/bin/sh", "-c", "make"),
+        "cwd": WsPath("/workspace"),
+        "status": "running",
+        "started_at": NOW - 900.0,
+        "deadline": None,
+        "exit_code": None,
+        "ended_at": None,
+        "outcome": None,
+        "log_size": 0,
+    }
+    return JobInfo(**{**values, **fields})
 
 
-def _fixture_store(root: Path) -> tuple[Job, Job]:
-    """Two jobs written straight to a registry: one done, one still running.
+#: Ran from NOW-64 to NOW-1: an exact 63 seconds, so the row reads `63s`
+#: whatever the test then takes to run.
+DONE = _info(
+    "20260101-000001-aaaa",
+    "build",
+    status="done",
+    started_at=NOW - 64.0,
+    ended_at=NOW - 1.0,
+    exit_code=0,
+    outcome="exited",
+    log_size=10,
+)
+RUNNING = _info(
+    "20260101-000002-bbbb",
+    "a very long label indeed for a job that is still going",
+)
 
-    Filed an exact number of seconds before `NOW`, which is what makes a
-    finished row's elapsed column assertable: it is `ended_at - started_at`,
-    both stored, so it does not move while the test runs. The snapshot is read
-    back after `finish` because a job's `rc` comes from the marker, and a
-    caller who kept the pre-marker object would be holding a job that has not
-    exited yet.
-    """
-    registry = JobStore(root=root)
-    done = registry.create(
-        label="build",
-        argv=("/bin/sh", "-c", "make"),
-        cwd=str(root),
-        pid=os.getpid(),
-        pgid=os.getpgid(0),
-        # Ran from NOW-64 to NOW-1: an exact 63 seconds, so the row reads
-        # `63s` whatever the test then takes to run.
-        started_at=NOW - 64.0,
-        job_id="20260101-000001-aaaa",
+
+def test_format_job_row_is_one_stable_line() -> None:
+    assert format_job_row(DONE) == (
+        "20260101-000001-aaaa  done  build  63s  rc=0  log=10B"
     )
-    registry.finish(done, rc=0, outcome="exited", ended_at=NOW - 1.0)
-    done = registry.get(done.id)
-    running = registry.create(
-        label="a very long label indeed for a job that is still going",
-        # This process stands in for the job, so the record names its command:
-        # a live pid under another command reads as lost.
-        argv=_own_argv(),
-        cwd=str(root),
-        pid=os.getpid(),
-        pgid=os.getpgid(0),
-        started_at=NOW - 900.0,
-        job_id="20260101-000002-bbbb",
+    # A label is cut at LABEL_COLUMN, never wrapped, and a job that left no
+    # exit code shows no rc.
+    row = format_job_row(RUNNING, now=NOW)
+    assert row == (
+        "20260101-000002-bbbb  running"
+        "  a very long label indeed for a job that…  900s  log=0B"
     )
-    return done, running
-
-
-def _deadline_store(root: Path) -> Job:
-    """One running job whose deadline has passed by a minute at `NOW`."""
-    registry = JobStore(root=root)
-    return registry.create(
-        label="late",
-        argv=_own_argv(),
-        cwd=str(root),
-        pid=os.getpid(),
-        pgid=os.getpgid(0),
-        started_at=NOW - 120.0,
-        deadline=NOW - 60.0,
-        job_id="20260101-000003-cccc",
-    )
-
-
-def test_format_job_row_is_one_stable_line(tmp_path: Path) -> None:
-    done, running = _fixture_store(tmp_path / "registry")
-    assert format_job_row(done) == (
-        "20260101-000001-aaaa  done  build  63s  rc=0  log=0B"
-    )
-    # A label is cut at LABEL_COLUMN, never wrapped, and a job with no marker
-    # shows no rc. Its own elapsed seconds are not asserted — a running job is
-    # measured to the clock — only that the row still ends in one field.
-    row = format_job_row(running)
-    assert row.startswith("20260101-000002-bbbb  running  a very long label")
-    assert "…" in row  # 46 characters of label, cut to 39 plus an ellipsis
-    assert row.endswith("s  log=0B")
     assert len(row.split("  ")[2]) == LABEL_COLUMN
     assert "\n" not in row
-    assert "rc=" not in row
-    # `status` is the seam a caller passes a clock through. Overdue is a
-    # deadline question, and this job was never given one — so a `now` a day
-    # ahead still reads as running, which is the honest answer.
-    assert "overdue" not in row
-    assert "running" in format_job_row(running, now=NOW + 86_400)
-    assert "overdue" in format_job_row(
-        _deadline_store(tmp_path / "late"), now=NOW + 60.0
+    # A running job is measured to the clock it is given.
+    assert "  960s  " in format_job_row(RUNNING, now=NOW + 60.0)
+    # The status is the workspace's word, shown as it came.
+    assert "  overdue  " in format_job_row(_info("x", "late", status="overdue"))
+    assert "  lost  " in format_job_row(_info("x", "gone", status="lost"))
+    # A job that could not be read says why, as the workspace put it.
+    unreadable = _info(
+        "x", "x", status="unreadable", reason="manifest is not JSON"
     )
+    assert format_job_row(unreadable).endswith("  (manifest is not JSON)")
+    assert format_job_row(DONE, own=True).endswith(f"  {OWN_MARK}")
 
 
-def test_format_job_list_is_a_stable_table(tmp_path: Path) -> None:
-    done, running = _fixture_store(tmp_path / "registry")
-    table = format_job_list([running, done])
-    assert table.splitlines()[0] == "2 job(s), newest first:"
-    assert table.splitlines()[-1] == "From a shell: tau-job --help."
+def test_format_job_list_is_a_stable_table() -> None:
+    table = format_job_list([RUNNING, DONE], now=NOW)
     assert table == "\n".join(
         [
             "2 job(s), newest first:",
-            format_job_row(running),
-            format_job_row(done),
+            format_job_row(RUNNING, now=NOW),
+            format_job_row(DONE),
             "From a shell: tau-job --help.",
         ]
     )
-    # Read back off disk, the same registry gives the same rows.
-    read_back = format_job_list(JobStore(root=tmp_path / "registry").list())
-    assert read_back == table
-    assert len(format_job_list([done]).splitlines()) == 3
+    assert len(format_job_list([DONE]).splitlines()) == 3
+    marked = format_job_list([RUNNING, DONE], now=NOW, own={DONE.id})
+    assert marked.splitlines()[1:4] == [
+        format_job_row(RUNNING, now=NOW),
+        format_job_row(DONE, own=True),
+        f"log, wait and kill take the ids marked {OWN_MARK}.",
+    ]
+    assert format_job_list([]).startswith("No jobs in this project's registry.")
     assert DEFAULT_LIST_LIMIT == 50
 
 
-def test_format_job_log_marks_the_bytes_it_skipped(tmp_path: Path) -> None:
-    done, _ = _fixture_store(tmp_path / "registry")
-    done.log_path.write_bytes(b"abcdefghij")
-    assert format_job_log(done, b"ghij", 10) == (
-        f"Log of job {done.id} (build):\n…6 bytes above\nghij"
+def test_format_job_log_marks_the_bytes_it_skipped() -> None:
+    def chunk(data: bytes, offset: int, total: int) -> FileChunk:
+        return FileChunk(data=data, offset=offset, total_size=total, eof=True)
+
+    assert format_job_log(DONE, chunk(b"ghij", 6, 10)) == (
+        f"Log of job {DONE.id} (build):\n…6 bytes above\nghij"
     )
     assert (
-        format_job_log(done, b"abcdefghij", 10)
-        == f"Log of job {done.id} (build):\nabcdefghij"
+        format_job_log(DONE, chunk(b"abcdefghij", 0, 10))
+        == f"Log of job {DONE.id} (build):\nabcdefghij"
     )  # nothing skipped, so no rule line
-    empty = format_job_log(done, b"", 0)
-    assert empty == f"Log of job {done.id} (build):\n(the log is empty)"
-    assert "No log file at" in format_job_log(done, b"", 0, missing=True)
+    empty = format_job_log(DONE, chunk(b"", 0, 0))
+    assert empty == f"Log of job {DONE.id} (build):\n(the log is empty)"
     assert DEFAULT_LOG_TAIL_BYTES == 4096 and MAX_LOG_TAIL_BYTES == 65_536
 
 
 # ------------------------------------------------------------ the command
 
 
-def test_jobs_command_lists_and_tails_without_any_ui(tmp_path: Path) -> None:
-    root = tmp_path / "registry"
-    registry = JobStore(root=root)
-    done, running = _fixture_store(root)
-    done.log_path.write_bytes(b"line one\nline two\n")
-    finished_row = format_job_row(done)
+async def test_jobs_command_lists_and_tails_without_any_ui(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    _, done = await _spawn(actions, GREET, label="build")
+    _, running = await _spawn(actions, SERVE, label="server")
+    finished_row = format_job_row(await workspace.jobs[0].info())
 
-    table = jobs_command_text(registry)
+    table = await actions.command()
     assert table.startswith("2 job(s), newest first:\n")
     assert table.endswith("From a shell: tau-job --help.")
     assert finished_row in table
-    assert running.id in table  # the running row is there, seconds and all
+    assert running in table
     # The table is rows only; a log appears when one job is asked for.
-    assert "line one" not in table
+    assert "two" not in table
 
-    one = jobs_command_text(registry, done.id)
+    one = await actions.command(f" {done} ")
     assert one.splitlines()[0] == finished_row
-    assert "line one" in one and "line two" in one
+    assert one.endswith(f"Log of job {done} (build):\none\ntwo")
     assert "tau-job --help" not in one
 
-    unknown = jobs_command_text(registry, "no-such-job")
+    unknown = await actions.command("no-such-job")
     assert "Unknown job id: 'no-such-job'" in unknown
-    assert done.id in unknown  # the suggestion names what does exist
+    assert done in unknown  # the suggestion names what does exist
+
+
+async def test_jobs_command_shows_the_row_of_a_job_it_cannot_read(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    await workspace.start_job(JobSpec(label="theirs", argv=SERVE))
+    theirs = workspace.jobs[0].id
+
+    text = await actions.command(theirs)
+
+    assert text.splitlines()[0].startswith(f"{theirs}  running  theirs")
+    assert "was not started by this session" in text
+    assert "Log of job" not in text
+
+
+# ------------------------------------------------- against real processes
+
+
+@pytest.fixture
+async def local(tmp_path: Path) -> AsyncIterator[JobActions]:
+    """The verbs over a local workspace; whatever is left running is killed."""
+    workspace = LocalWorkspace(tmp_path, jobs_dir=os.environ["TAU_JOBS_DIR"])
+    if "jobs" not in (await workspace.info()).features:
+        pytest.skip("a local workspace runs jobs on POSIX systems only")
+    actions = _actions(workspace)
+    yield actions
+    for job in actions.started.values():
+        await job.kill(how="kill")
+    await workspace.aclose()
+
+
+async def test_a_real_job_runs_in_the_directory_named_and_is_read_back(
+    local: JobActions, tmp_path: Path
+) -> None:
+    (tmp_path / "sub").mkdir()
+
+    _, job_id = await _spawn(local, ["/bin/sh", "-c", "pwd"], cwd="sub", label="where")
+    waited = (await local.call({"action": "wait", "id": job_id, "timeout": 10})).text
+    log = (await local.call({"action": "log", "id": job_id})).text
+
+    assert "Outcome: exited." in waited
+    # A relative directory is anchored at the workspace, not at this process.
+    assert log.endswith(str((tmp_path / "sub").resolve()))
+    assert job_id in await local.command()
+    assert str((tmp_path / "sub").resolve()) in await local.command(job_id)
+
+
+async def test_a_real_spawn_returns_well_before_the_job_ends(
+    local: JobActions,
+) -> None:
+    started = time.monotonic()
+    _, job_id = await _spawn(
+        local,
+        ["/bin/sh", "-c", f"sleep {LONG_SLEEP_SECONDS}"],
+        cap=LONG_SLEEP_SECONDS + 5,
+        label="slow",
+    )
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0
+    listed = (await local.call({"action": "list"})).text
+    assert f"{job_id}  running  slow" in listed
+
+
+async def test_a_real_kill_ends_the_job(local: JobActions) -> None:
+    _, job_id = await _spawn(
+        local,
+        ["/bin/sh", "-c", f"sleep {LONG_SLEEP_SECONDS}"],
+        cap=LONG_SLEEP_SECONDS + 5,
+        label="sleeper",
+    )
+
+    body = (await local.call({"action": "kill", "id": job_id})).text
+    waited = (await local.call({"action": "wait", "id": job_id, "timeout": 10})).text
+
+    assert "Sent TERM to job" in body
+    assert "Outcome: signalled." in waited
+
+
+async def test_the_configured_log_cap_ends_a_real_job(tmp_path: Path) -> None:
+    """`jobsLogMaxBytes` reaches the supervisor, which enforces it by polling.
+
+    A job that writes its oversized log in one go has exited before the first
+    poll, which is correct, so this job keeps writing and the cap has to catch
+    it while it is still running.
+    """
+    workspace = LocalWorkspace(tmp_path, jobs_dir=os.environ["TAU_JOBS_DIR"])
+    if "jobs" not in (await workspace.info()).features:
+        pytest.skip("a local workspace runs jobs on POSIX systems only")
+    capped = _actions(workspace, log_max_bytes=4096)
+    _, job_id = await _spawn(
+        capped,
+        [
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 200 ]; do head -c 16384 /dev/zero"
+            " | tr '\\0' 'x'; sleep 0.2; i=$((i+1)); done",
+        ],
+        label="chatty",
+    )
+
+    waited = (await capped.call({"action": "wait", "id": job_id, "timeout": 30})).text
+
+    assert "Outcome: log_overflow." in waited
+    await workspace.aclose()
+
+
+async def test_a_command_the_system_refuses_is_a_reported_error(
+    local: JobActions,
+) -> None:
+    """A command the OS refuses must come back as a result, not a traceback."""
+    missing = await local.call({"action": "spawn", "argv": ["/no/such/command"]})
+    assert missing.details == {"is_error": True}
+    assert "Could not start job" in missing.text
+    assert local.started == {}
+
+    no_such_dir = await local.call(
+        {"action": "spawn", "argv": ["/bin/true"], "cwd": "/no/such/directory"}
+    )
+    assert no_such_dir.details == {"is_error": True}

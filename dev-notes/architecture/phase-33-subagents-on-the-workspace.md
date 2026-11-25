@@ -36,6 +36,14 @@ on the way.
   `stop_async` are gone, and a subscriber is handed `JobInfo`. The extension's
   `JOBS_POLL_SECONDS` is gone: how often a local registry is read is the
   workspace's `jobs_watch_seconds`. `format_job_notice` takes a `JobInfo`.
+- `tau_subagents.jobs_tool.JobActions` takes a function that returns the
+  session's workspace where it took a registry and a `cwd` function, and `/jobs`
+  is `JobActions.command`, a coroutine: `jobs_command_text` is gone.
+  `format_job_row`, `format_job_list` and `unknown_job_message` take `JobInfo`,
+  and `format_job_log` takes a `JobInfo` and a `FileChunk`.
+- The `jobs` tool and `/jobs` no longer print a job's log path, and `log`,
+  `wait`, `kill` and `/jobs <id>` reach only the jobs the session itself
+  started. Other jobs are still listed.
 - `tau-job --env NAME=VALUE` adds to the environment the job inherits. It used
   to replace the whole environment, so a job given one variable had no `PATH`.
 
@@ -174,3 +182,26 @@ on the way.
   for a dialog, since the prompt is held until it answers. This is outside the
   design's rows; every later phase that puts a command's data behind the
   workspace needs it.
+- **The jobs tool keeps the handles it was given (rows 8, 9).** The interface
+  gives a `Job` to the caller of `start_job` and to nobody else, and `list_jobs`
+  returns descriptions. So the tool holds the jobs its session started, and
+  `log`, `wait`, `kill` and the log tail of `/jobs <id>` reach those. Any other
+  job in the list gets its row and a sentence saying whose it is. That is less
+  than before, when any job in the registry could be read and killed by id. The
+  seventh commit (part 2 of this phase) restores it through `reclaim_job`, whose
+  token in a local workspace is the job's id.
+- **No log path in the tool's text.** No path crosses the interface, so the tool
+  and `/jobs` print none, and the tool's description no longer promises one. A
+  log that is missing reads as an empty log. `tau-job` still prints the path,
+  since it runs on the machine that holds it.
+- **The workspace anchors a job's directory.** The tool passes `cwd` as the
+  model wrote it, and where a relative one starts is the workspace's rule. The
+  tool's own reading of `context.cwd` is gone (row 16).
+- **`/jobs` is a coroutine handler.** The registry is read through the
+  workspace, which cannot be done from a synchronous handler on the event loop.
+  The command runtime was given the means first, in its own commit.
+- **`tau-job` stays a local client.** It runs a job in the foreground of a shell
+  and supervises it there, which the interface has no call for. It uses
+  `tau_exec.local_jobs` directly, as does the `tau_subagents.jobs` re-export
+  that the sweep at session start and `tau-job` still read. The sweep moves with
+  the seventh commit.
