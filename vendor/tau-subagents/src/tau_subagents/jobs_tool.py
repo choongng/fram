@@ -5,17 +5,30 @@ five verbs: `spawn`, `list`, `log`, `wait`, `kill`. `/jobs` is the same
 information rendered for a human through the plain-text command path, so it
 works in print mode where there are no components to mount.
 
-Both are thin. `jobs.py` owns what a job is, `job_run.py` owns the process,
-and this module only decides what a caller is told about them. The text is
-built by the small pure `format_*` functions below, and the tool and the
-command call the same ones, so the two cannot drift into two vocabularies for
-one registry. `extension.format_job_notice` is the third voice — a notice says
-something happened, a row says what a job is now — and it stays there.
+Both are thin. The session's workspace owns what a job is and the process
+behind it, and this module only decides what a caller is told about them. It
+never sees a pid, a path or a file: it starts a job with `start_job`, asks
+what the jobs are with `list_jobs`, and reads, follows and signals one through
+the `Job` it was handed. The text is built by the small pure `format_*`
+functions below, and the tool and the command call the same ones, so the two
+cannot drift into two vocabularies for one registry.
+`extension.format_job_notice` is the third voice — a notice says something
+happened, a row says what a job is now — and it stays there.
+
+A `Job` is what `start_job` returns, so the tool can read, follow and signal
+the jobs this session started. Every job is listed, whoever started it, and
+the rows of this session's own are marked.
+
+The `Job`s are kept by session id and outside this module's own globals. Tau
+imports an extension loaded from a path afresh on `/reload`, and a session
+that could no longer reach the jobs it had started would have nothing to
+stop them with. So they are kept as `nesting` keeps its variable: on a
+synthetic module in `sys.modules`, which every copy of this one finds by name.
 
 Nothing here imports `extension.py`. That would be a cycle, and it would mean
-the tool could only run inside the extension; taking the store, the session's
-cwd, its id and its settings as arguments keeps this testable against a
-temporary registry.
+the tool could only run inside the extension; taking the workspace, the
+session's id and its settings as arguments keeps this testable against a fake
+workspace.
 
 A tool handler never raises. Every mistake — an unknown id, an unknown action,
 a missing `argv`, a cap of zero — comes back as a result whose text names what
@@ -25,16 +38,22 @@ model as a generic tool failure.
 
 from __future__ import annotations
 
-import asyncio
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from pathlib import Path
+import sys
+import time
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Container,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from types import ModuleType
 from typing import Any
 
 from tau_agent.tools import AgentTool, AgentToolResult
-
-from .job_run import kill_job, spawn_detached, wait_for_finish
-from .jobs import Job, JobStore
+from tau_exec import FileChunk, Job, JobInfo, JobSpec, Workspace
 
 #: Rows `list` shows when the caller does not name a number.
 DEFAULT_LIST_LIMIT = 50
@@ -55,31 +74,69 @@ LABEL_COLUMN = 40
 #: Marks an error result in `details`; the text is what the model reads.
 RESULT_PREFIX = "jobs:"
 
+#: How far back `/jobs <id>` looks for a job this session did not start.
+COMMAND_LOOKUP_LIMIT = 1000
+
+#: What a row of a job this session started ends with.
+OWN_MARK = "(this session)"
+
+_SHARED_MODULE = "_tau_subagents_shared"
+#: Change the suffix whenever what is stored under it changes shape.
+_SHARED_ATTRIBUTE = "job_handles_v1"
+
+
+def session_jobs(session_id: str) -> dict[str, Job]:
+    """The jobs a session started, by id, kept for as long as the process runs.
+
+    The same dictionary for every copy of this module, so one built after a
+    `/reload` holds what the copy before it started.
+    """
+    shared = sys.modules.get(_SHARED_MODULE)
+    if shared is None:
+        shared = ModuleType(_SHARED_MODULE)
+        sys.modules[_SHARED_MODULE] = shared
+    by_session: dict[str, dict[str, Job]] | None
+    by_session = getattr(shared, _SHARED_ATTRIBUTE, None)
+    if by_session is None:
+        by_session = {}
+        setattr(shared, _SHARED_ATTRIBUTE, by_session)
+    return by_session.setdefault(session_id, {})
+
+
 #: The verb list, spelled once for the schema, the dispatch and its errors.
 ACTIONS: tuple[str, ...] = ("spawn", "list", "log", "wait", "kill")
 
 
 class JobActions:
-    """The five verbs, against one registry and one session's identity.
+    """The five verbs, against one workspace and one session's identity.
 
-    The session's cwd, id and log cap arrive as callables rather than values,
-    because a session's id is only what it is some time after `setup()` runs.
-    A getter that raises costs one field of a row, never the whole call: each
-    is read inside a guard at the point where its absence is survivable.
+    The workspace, the session's id and the log cap arrive as callables rather
+    than values, because a session's workspace and id are only what they are
+    some time after `setup()` runs. A getter for the id or the cap that raises
+    costs one field of a job, never the whole call.
+
+    `started` is the jobs this session started, by id: the ones it holds a
+    `Job` for, and so the ones `log`, `wait` and `kill` can reach. It is
+    `session_jobs` of the session's id, and so outlives this object. A session
+    with no id yet keeps them here, for as long as this object lasts.
     """
 
     def __init__(
         self,
-        store: JobStore,
+        workspace: Callable[[], Workspace],
         *,
-        cwd: Callable[[], str],
         session_id: Callable[[], str | None],
         log_max_bytes: Callable[[], int] | None = None,
     ) -> None:
-        self._store = store
-        self._cwd = cwd
+        self._workspace = workspace
         self._session_id = session_id
         self._log_max_bytes = log_max_bytes
+        self._unnamed: dict[str, Job] = {}
+
+    @property
+    def started(self) -> dict[str, Job]:
+        session = self._session()
+        return self._unnamed if not session else session_jobs(session)
 
     async def call(self, arguments: Mapping[str, Any]) -> AgentToolResult:
         """Dispatch one action; anything wrong comes back as error text."""
@@ -98,22 +155,22 @@ class JobActions:
             return failure(
                 f"Unknown action: {action!r}. Pass one of: {', '.join(ACTIONS)}."
             )
-        return await handler(arguments)
+        try:
+            return await handler(arguments)
+        except Exception as exc:  # noqa: BLE001 - a handler never raises
+            # The workspace could not be asked: it runs no jobs, it is closed,
+            # or it is somewhere that cannot be reached just now.
+            return failure(f"The workspace could not {action} a job: {exc}")
 
     async def spawn(self, arguments: Mapping[str, Any]) -> AgentToolResult:
-        """Detach a command into the registry and report where it lives.
+        """Start a detached command and report its id.
 
-        `spawn_detached` forks a supervisor and returns as soon as that
-        supervisor reports the id, so this call costs milliseconds whatever
-        the command then takes; `jobs.py`'s own note on why a foreground spawn
-        is the wrong default applies twice over here. It forks, and a fork
-        inherits its parent's asyncio loop, so the call is taken to a thread
-        with no loop of its own.
+        `start_job` returns as soon as the workspace has the job recorded, so
+        this call costs milliseconds whatever the command then takes.
 
         `log_max_bytes` comes from the `jobsLogMaxBytes` setting unless the
-        caller overrides it. That is where the setting is finally enforced:
-        the value has meant nothing since it was parsed, because nothing
-        carried it to the supervisor that kills the group for outgrowing it.
+        caller overrides it. A relative `cwd` is the workspace's to resolve,
+        against its own root.
         """
         argv, argv_error = _string_list(arguments.get("argv"), "argv")
         if argv_error is not None or argv is None:
@@ -128,25 +185,24 @@ class JobActions:
         )
         if bytes_error is not None:
             return failure(bytes_error)
-        cwd = _session_cwd(self._cwd, arguments.get("cwd"))
-        label = _job_label(arguments.get("label"), argv)
+        cwd = arguments.get("cwd")
+        spec = JobSpec(
+            label=_job_label(arguments.get("label"), argv),
+            argv=tuple(argv),
+            cwd=cwd.strip() if isinstance(cwd, str) and cwd.strip() else None,
+            cap_seconds=cap,
+            log_max_bytes=log_max_bytes,
+            owner=self._session(),
+        )
         try:
-            job = await asyncio.to_thread(
-                spawn_detached,
-                self._store,
-                label=label,
-                argv=argv,
-                cwd=cwd,
-                cap=cap,
-                parent_session=self._session(),
-                log_max_bytes=log_max_bytes,
-            )
-        except (OSError, ValueError) as exc:
+            job = await self._workspace().start_job(spec)
+            info = await job.info()
+        except (OSError, ValueError, RuntimeError) as exc:
             return failure(f"Could not start job: {exc}")
+        self.started[info.id] = job
         return success(
-            f"Started job {job.id} ({job.label}).\n"
-            f"Log: {job.log_path}\n"
-            f"Status: {job.status()}. This session is told when it finishes;"
+            f"Started job {info.id} ({info.label}).\n"
+            f"Status: {info.status}. This session is told when it finishes;"
             " use wait to follow it or log to read its output."
         )
 
@@ -157,12 +213,12 @@ class JobActions:
         )
         if error is not None:
             return failure(error)
-        jobs = await asyncio.to_thread(self._store.list, limit=limit)
-        return success(format_job_list(jobs))
+        jobs = await self._workspace().list_jobs(limit=limit)
+        return success(format_job_list(jobs, own=self.started))
 
     async def log(self, arguments: Mapping[str, Any]) -> AgentToolResult:
         """Return the last bytes of one job's log, and what was skipped."""
-        job, error = self._need_job(arguments.get("id"))
+        job, error = await self._need_job(arguments.get("id"))
         if error is not None or job is None:
             return error or failure("Missing id.")
         tail, tail_error = _bounded_int(
@@ -173,14 +229,13 @@ class JobActions:
         )
         if tail_error is not None:
             return failure(tail_error)
-        chunk, size = await asyncio.to_thread(_tail_of, job, self._store, tail)
         return success(
-            format_job_log(job, chunk, size, missing=not job.log_path.is_file())
+            format_job_log(await job.info(), await job.tail(max_bytes=tail))
         )
 
     async def wait(self, arguments: Mapping[str, Any]) -> AgentToolResult:
         """Follow a job to its end, or report where it is at the deadline."""
-        job_id, id_error = _required_str(arguments.get("id"), "id")
+        _, id_error = _required_str(arguments.get("id"), "id")
         if id_error is not None:
             return failure(id_error)
         timeout, error = _bounded_number(
@@ -191,51 +246,83 @@ class JobActions:
         )
         if error is not None:
             return failure(error)
-        finished = await wait_for_finish(self._store, job_id, timeout=timeout)
+        job, job_error = await self._need_job(arguments.get("id"))
+        if job_error is not None or job is None:
+            return job_error or failure("Missing id.")
+        finished = await job.wait(timeout=timeout)
         if finished is not None:
             return success(format_job_finished(finished))
-        current = self._store.get(job_id)
-        if current is None:
-            return failure(unknown_job_message(job_id, self._store))
+        current = await job.info()
         return success(
             f"{format_job_row(current)}\n"
-            f"Still {current.status()} after {timeout:g}s."
-            f"\nLog: {current.log_path}"
+            f"Still {current.status} after {timeout:g}s."
         )
 
     async def kill(self, arguments: Mapping[str, Any]) -> AgentToolResult:
-        """Signal a job's process group and report what the job reads now."""
-        job, error = self._need_job(arguments.get("id"))
+        """Signal a job and everything it started; report what it reads now."""
+        job, error = await self._need_job(arguments.get("id"))
         if error is not None or job is None:
             return error or failure("Missing id.")
         how = str(arguments.get("how") or "term")
         if how not in ("term", "kill"):
             return failure(f"Unknown how: {how!r}. Pass 'term' or 'kill'.")
-        signalled = kill_job(job, how=how)
-        refreshed = self._store.get(job.id) or job
+        signalled = await job.kill(how=how)  # type: ignore[arg-type]
+        refreshed = await job.info()
         if not signalled:
             return success(
                 f"{format_job_row(refreshed)}\n"
-                "Nothing was signalled: the process group is already gone."
-                f"\nStatus now: {refreshed.status()}."
+                "Nothing was signalled: the job is not running."
+                f"\nStatus now: {refreshed.status}."
             )
         return success(
-            f"Sent {how.upper()} to job {job.id}'s process group."
-            f"\nStatus now: {refreshed.status()}."
+            f"Sent {how.upper()} to job {refreshed.id}'s process group."
+            f"\nStatus now: {refreshed.status}."
             "\nWait for it to report how it ended."
         )
 
-    def _need_job(
+    async def command(self, argument: str = "") -> str:
+        """What `/jobs [id]` prints: the table, or one job and its log's tail.
+
+        Plain text and nothing else, because print mode has no components to
+        render into. The tail is the human-sized one, and there is one only
+        for a job this session started: the others have a row.
+        """
+        try:
+            return await self._command(argument.strip())
+        except Exception as exc:  # noqa: BLE001 - a command answers in text
+            return f"The workspace could not be asked about its jobs: {exc}"
+
+    async def _command(self, argument: str) -> str:
+        workspace = self._workspace()
+        if not argument:
+            jobs = await workspace.list_jobs(limit=DEFAULT_LIST_LIMIT)
+            return format_job_list(jobs, own=self.started)
+        job = self.started.get(argument)
+        if job is not None:
+            info = await job.info()
+            chunk = await job.tail(max_bytes=COMMAND_LOG_TAIL_BYTES)
+            return "\n".join([format_job_row(info), "", format_job_log(info, chunk)])
+        jobs = await workspace.list_jobs(limit=COMMAND_LOOKUP_LIMIT)
+        for info in jobs:
+            if info.id == argument:
+                return "\n".join([format_job_row(info), "", not_this_sessions(info)])
+        return unknown_job_message(argument, self.started)
+
+    async def _need_job(
         self, value: object
     ) -> tuple[Job | None, AgentToolResult | None]:
         """The job an id names, or the error naming what to pass instead."""
         job_id, error = _required_str(value, "id")
         if error is not None:
             return None, failure(error)
-        job = self._store.get(job_id)
-        if job is None:
-            return None, failure(unknown_job_message(job_id, self._store))
-        return job, None
+        job = self.started.get(job_id)
+        if job is not None:
+            return job, None
+        jobs = await self._workspace().list_jobs(limit=COMMAND_LOOKUP_LIMIT)
+        for info in jobs:
+            if info.id == job_id:
+                return None, failure(not_this_sessions(info))
+        return None, failure(unknown_job_message(job_id, self.started))
 
     def _configured_log_cap(self) -> int:
         """`jobsLogMaxBytes`, or no cap when there is no settings reader."""
@@ -271,111 +358,100 @@ def failure(message: str) -> AgentToolResult:
     )
 
 
-def unknown_job_message(job_id: str, store: JobStore) -> str:
-    """An unknown id, plus the ids that would have been recognised."""
-    try:
-        known = ", ".join(job.id for job in store.list(limit=5)) or "none"
-    except Exception:  # noqa: BLE001 - the suggestion is a courtesy
-        known = "unknown"
+def unknown_job_message(job_id: str, started: Iterable[str]) -> str:
+    """An unknown id, plus the ids `log`, `wait` and `kill` would take."""
+    # An id sorts by when its job started, so this is the newest first.
+    own = sorted(started, reverse=True)
+    if own:
+        reachable = f"Jobs this session started, newest first: {', '.join(own[:5])}."
+    else:
+        reachable = "This session has started no jobs."
     return (
-        f"Unknown job id: {job_id!r}. Known jobs, newest first: {known}."
-        " Pass action='list' for the table."
+        f"Unknown job id: {job_id!r}. {reachable}"
+        " Pass action='list' for the table of every job."
     )
 
 
-def format_job_row(job: Job, *, now: float | None = None) -> str:
+def not_this_sessions(info: JobInfo) -> str:
+    """Why a listed job cannot be reached from here, and what can be done."""
+    return (
+        f"Job {info.id} ({info.label}) was not started by this session, so"
+        " its log cannot be read here and it cannot be waited for or"
+        " signalled. action='list' shows its status, and this session is"
+        " told when it finishes."
+    )
+
+
+def format_job_row(
+    job: JobInfo, *, now: float | None = None, own: bool = False
+) -> str:
     """One line for one job: id, status, label, elapsed, rc, log size.
 
-    The vocabulary is the registry's — `running`, `overdue`, `done`, `lost`,
+    The vocabulary is the workspace's — `running`, `overdue`, `done`, `lost`,
     `unreadable` — and a label is cut rather than wrapped, so a row is a row.
-    An `rc` is shown only when a marker recorded one, and an unreadable
-    manifest says so in the row instead of inventing a state.
+    An `rc` is shown only when the job left one, and a job that could not be
+    read says why in the row instead of inventing a state. `own` marks the
+    row of a job this session started.
     """
     label = job.label.strip() or "(unlabelled)"
     if len(label) > LABEL_COLUMN:
         label = f"{label[: LABEL_COLUMN - 1].rstrip()}…"
-    row = f"{job.id}  {job.status()}  {label}  {int(job.elapsed(now=now))}s"
-    if job.rc is not None:
-        row += f"  rc={job.rc}"
-    row += f"  log={_log_size(job)}B"
-    if job.error:
-        row += f"  ({job.error})"
+    row = f"{job.id}  {job.status}  {label}  {int(_elapsed(job, now))}s"
+    if job.exit_code is not None:
+        row += f"  rc={job.exit_code}"
+    row += f"  log={job.log_size}B"
+    if job.reason:
+        row += f"  ({job.reason})"
+    if own:
+        row += f"  {OWN_MARK}"
     return row
 
 
-def format_job_list(jobs: Sequence[Job], *, now: float | None = None) -> str:
-    """The table the `list` action and `/jobs` print: newest first."""
+def format_job_list(
+    jobs: Sequence[JobInfo],
+    *,
+    now: float | None = None,
+    own: Container[str] = (),
+) -> str:
+    """The table the `list` action and `/jobs` print: newest first.
+
+    `own` is the ids of the jobs this session started. Their rows are marked,
+    since those are the ones `log`, `wait` and `kill` take.
+    """
     if not jobs:
         return (
             "No jobs in this project's registry. Start one with the jobs"
             " tool (action='spawn') or from a shell: tau-job --help."
         )
     lines = [f"{len(jobs)} job(s), newest first:"]
-    lines.extend(format_job_row(job, now=now) for job in jobs)
+    lines.extend(format_job_row(job, now=now, own=job.id in own) for job in jobs)
+    if any(job.id in own for job in jobs):
+        lines.append(f"log, wait and kill take the ids marked {OWN_MARK}.")
     lines.append("From a shell: tau-job --help.")
     return "\n".join(lines)
 
 
-def format_job_log(
-    job: Job,
-    chunk: bytes,
-    size: int,
-    *,
-    missing: bool = False,
-) -> str:
+def format_job_log(job: JobInfo, chunk: FileChunk) -> str:
     """Render a log tail with the rule for the bytes above it.
 
-    `chunk` is what `JobStore.tail` read, `size` the file's whole size, so
-    the line saying how much was skipped is arithmetic and not a guess. A
-    missing log is reported as a fact about the filesystem: a job whose
-    directory was swept still has a row, and its log is simply not there.
+    `chunk` is what `Job.tail` read: its `offset` is how many bytes of the log
+    lie above it, so the line saying how much was skipped is arithmetic and
+    not a guess. A job whose log is gone reads as one with an empty log.
     """
     heading = f"Log of job {job.id} ({job.label}):"
-    if missing:
-        return f"{heading}\nNo log file at {job.log_path}."
-    if size == 0:
+    if chunk.total_size == 0:
         return f"{heading}\n(the log is empty)"
-    skipped = max(0, size - len(chunk))
-    body = chunk.decode("utf-8", errors="replace").rstrip("\n")
+    body = chunk.data.decode("utf-8", errors="replace").rstrip("\n")
     lines = [heading]
-    if skipped > 0:
-        lines.append(f"…{skipped} bytes above")
+    if chunk.offset > 0:
+        lines.append(f"…{chunk.offset} bytes above")
     lines.append(body or "(no output in this window)")
     return "\n".join(lines)
 
 
-def format_job_finished(job: Job) -> str:
+def format_job_finished(job: JobInfo) -> str:
     """A finished job as the `wait` action reports it."""
-    return (
-        f"{format_job_row(job)}\n"
-        f"Outcome: {job.outcome or job.status()}."
-        f"\nLog: {job.log_path}"
-    )
-
-
-def jobs_command_text(store: JobStore, argument: str = "") -> str:
-    """What `/jobs [id]` prints: the table, or one job and the tail of its log.
-
-    Plain text and nothing else, because the command path is synchronous end
-    to end and print mode has no components to render into. The tail here is
-    the human-sized one, and the registry is read on the calling thread — the
-    same read the tool does in a thread, and small enough to be a readdir per
-    job directory.
-    """
-    argument = argument.strip()
-    if not argument:
-        return format_job_list(store.list(limit=DEFAULT_LIST_LIMIT))
-    job = store.get(argument)
-    if job is None:
-        return unknown_job_message(argument, store)
-    chunk, size = _tail_of(job, store, COMMAND_LOG_TAIL_BYTES)
-    return "\n".join(
-        [
-            format_job_row(job),
-            "",
-            format_job_log(job, chunk, size, missing=not job.log_path.is_file()),
-        ]
-    )
+    return f"{format_job_row(job)}\nOutcome: {job.outcome or job.status}."
 
 
 def build_jobs_tool(
@@ -392,8 +468,8 @@ def build_jobs_tool(
         label="Jobs",
         description=(
             "Start and follow background jobs: commands that outlive this"
-            " tool call, kept in a registry on disk so they survive the"
-            " session that started them. Pick one action."
+            " tool call, kept in a registry so they survive the session"
+            " that started them. Pick one action."
         ),
         parameters={
             "type": "object",
@@ -403,10 +479,11 @@ def build_jobs_tool(
                     "enum": list(ACTIONS),
                     "description": (
                         "spawn: start a detached command and return its id"
-                        " and log path immediately. list: one row per job,"
-                        " newest first. log: the last bytes of a job's log."
-                        " wait: block until a job finishes or the timeout"
-                        " passes. kill: signal a job's process group."
+                        " immediately. list: one row per job, newest first."
+                        " log: the last bytes of a job's log. wait: block"
+                        " until a job finishes or the timeout passes. kill:"
+                        " signal a job's process group. log, wait and kill"
+                        " reach the jobs this session started."
                     ),
                 },
                 "argv": {
@@ -622,24 +699,6 @@ def _coerce_int(value: object, name: str, *, unit: str) -> tuple[int, str | None
 # ---------------------------------------------------------------- other bits
 
 
-def _session_cwd(getter: Callable[[], Path | str], override: object) -> Path:
-    """Where a job runs: the directory it names, else the session's.
-
-    A relative `cwd` is anchored at the session's directory rather than left
-    for the child to resolve against wherever this process happens to be —
-    `spawn_detached` resolves what it is given, and the two only agree if
-    this does the anchoring.
-    """
-    try:
-        base = Path(getter())
-    except Exception:  # noqa: BLE001 - a session with no readable cwd
-        base = Path.cwd()
-    if isinstance(override, str) and override.strip():
-        candidate = Path(override.strip()).expanduser()
-        return candidate if candidate.is_absolute() else base / candidate
-    return base
-
-
 def _job_label(value: object, argv: Sequence[str]) -> str:
     """The caller's label, or the basename and first argument it stands for.
 
@@ -652,28 +711,10 @@ def _job_label(value: object, argv: Sequence[str]) -> str:
     return f"{os.path.basename(argv[0])}{first}".strip()[:60]
 
 
-def _tail_of(job: Job, store: JobStore, max_bytes: int) -> tuple[bytes, int]:
-    """Read the last `max_bytes` of a log, and report the file's whole size.
-
-    `JobStore.tail` reads forward from a cursor, because the watcher wants
-    what is new; this wants what is last, and a job that has written more than
-    one read's worth is the normal case, not the exception. So the offset is
-    worked out here: back up `max_bytes` from the end, then read forward. A
-    log shorter than the read starts at zero and no bytes are skipped, which
-    is what makes the "bytes above" line say nothing when there is nothing
-    above. Bytes are counted, not lines, so a job that writes one enormous
-    line cannot make this read the whole file.
-    """
-    size = _log_size(job)
-    if size <= 0:
-        return b"", 0
-    start = max(0, size - max_bytes)
-    chunk, reread = store.tail(job, start=start, max_bytes=max_bytes)
-    return chunk, reread or size
-
-
-def _log_size(job: Job) -> int:
-    try:
-        return job.log_path.stat().st_size
-    except OSError:
-        return 0
+def _elapsed(job: JobInfo, now: float | None) -> float:
+    """Seconds a job ran, or has run so far."""
+    if job.ended_at is not None:
+        end = job.ended_at
+    else:
+        end = time.time() if now is None else now
+    return max(0.0, end - job.started_at)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,9 @@ import pytest
 from tau_exec import (
     ExecSpec,
     ExecStatus,
+    ForkDiscardedError,
+    ForkNotSavedError,
+    JobSpec,
     KillHow,
     ListSink,
     OutputStreamError,
@@ -20,6 +24,7 @@ from tau_exec.testing import (
     FAKE_HOME,
     FAKE_ROOT,
     FakeExecResult,
+    FakeFork,
     FakeWorkspace,
     UnscriptedCommandError,
 )
@@ -200,3 +205,66 @@ def test_an_exec_spec_names_exactly_one_thing_to_run() -> None:
         ExecSpec(command="ls", timeout=-1)
     with pytest.raises(ValueError):
         ExecSpec(command="ls", timeout=0)
+
+
+async def test_a_job_is_a_scripted_argv() -> None:
+    workspace = FakeWorkspace()
+    workspace.script(("make", "all"), output="built\n", exit_code=2)
+
+    job = await workspace.start_job(JobSpec(label="build", argv=("make", "all"), owner="s1"))
+
+    done = await job.info()
+    assert (done.status, done.exit_code, done.outcome) == ("done", 2, "exited")
+    assert (await job.tail(start=0, max_bytes=100)).data == b"built\n"
+    assert [started.spec.owner for started in workspace.jobs] == ["s1"]
+    with pytest.raises(UnscriptedCommandError):
+        await workspace.start_job(JobSpec(label="x", argv=("make", "none")))
+
+
+async def test_a_test_ends_a_job_that_hangs() -> None:
+    workspace = FakeWorkspace()
+    workspace.script(("serve",), output="up\n", hangs=True)
+    await workspace.start_job(JobSpec(label="server", argv=("serve",)))
+    (job,) = workspace.jobs
+
+    assert (await job.info()).status == "running"
+    waiting = asyncio.ensure_future(job.wait())
+    await asyncio.sleep(0)
+    job.finish(1, output="down\n")
+
+    done = await waiting
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 1, "exited")
+    assert (await job.tail(start=0, max_bytes=100)).data == b"up\ndown\n"
+    # Over is over: a second ending changes nothing.
+    job.finish(0)
+    assert (await job.info()).exit_code == 1
+
+
+async def test_a_fake_fork_told_not_to_save_fails_as_a_workspace_would() -> None:
+    workspace = FakeWorkspace({"a.txt": "a"}, forkable=True)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    assert isinstance(fork, FakeFork)
+    fork.save_fails = True
+
+    with pytest.raises(ForkNotSavedError) as raised:
+        await fork.conclude(description="my task")
+
+    assert raised.value.kept_at == (await fork.info()).root
+    with pytest.raises(ForkNotSavedError):
+        await fork.conclude(description="again")
+    await fork.discard()
+    assert not fork.discarded
+    assert workspace.fork_refs == {}
+
+
+async def test_a_fake_fork_its_parent_ended_cannot_be_concluded() -> None:
+    workspace = FakeWorkspace({"a.txt": "a"}, forkable=True)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    child = await fork.fork(kind="worktree", label="t2")
+    await child.write_file("b.txt", b"b")
+
+    await fork.conclude(description="parent")
+
+    with pytest.raises(ForkDiscardedError):
+        await child.conclude(description="child")

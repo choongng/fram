@@ -473,6 +473,23 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   commands through it (`read_file`, `write_file`, `edit_file`, `list_dir`,
   `glob`, `exec`) and not through `open` or `subprocess`, so the tool keeps
   working when the workspace is not on the machine the loop runs on.
+  `fork(kind="worktree", label=...)` gives a private copy of the workspace, a
+  git worktree, for work that should not touch the original. End the copy with
+  `conclude(description=...)`, which saves what changed on a `tau-agent-<label>`
+  branch, or with `discard()`. `fork` raises `tau_exec.ForkUnavailableError`
+  where the workspace is not a git repository with a commit, and `ValueError`
+  for a label that is not letters, digits, `.`, `_` and `-`. `conclude` raises
+  `tau_exec.ForkNotSavedError` when the changes could not be saved; the copy is
+  then kept, at the error's `kept_at`. It raises `tau_exec.ForkDiscardedError`
+  for a fork that went when the workspace it was made from was closed or ended.
+  `start_job(tau_exec.JobSpec(label=..., argv=[...]))` starts a command that is
+  not tied to the call that started it, and returns a `Job`. Ask the job for its
+  `info()`, read its log with `tail(start=..., max_bytes=...)`, `wait` for it
+  and `kill` it; `list_jobs()` gives the jobs of the registry, newest first, and
+  `watch_jobs(sink)` puts a `JobInfo` in a sink each time a job appears in the
+  registry or its status changes. A spec may set a working directory, variables
+  added to the environment, a time cap and a limit on the log's size. A
+  workspace that runs jobs lists `"jobs"` in the `features` of its `info()`.
 - `ctx.tool_call_id` identifies the call.
 - `ctx.cancel` is set when the user interrupts; a long tool should stop and
   return what it has.
@@ -490,6 +507,15 @@ There `register_tool` takes a plain `tau_agent.tools.AgentTool` with an async
 `execute_fn(tool_call_id, arguments, signal=None, on_update=None)` that returns
 an `AgentToolResult`. An `execute_fn` that accepts `on_update` receives a
 callback taking an `AgentToolResult` for progress.
+
+A tool that starts a child session gives it a workspace handle and the parent's
+executor:
+`CodingSessionConfig(workspace=handle, executor=api.context.executor, ...)`,
+where `handle` is `api.context.workspace` or a fork of it. The child then offers
+the same workspace tools as its parent, each acting on the child's handle. A
+child that works in a fork reads its project's skills, context files and prompt
+templates from the fork. Pass `resources_workspace=` the parent's handle to have
+it read them from the parent's workspace instead.
 
 Either way, give the tool a `prompt_snippet` to list it in the system prompt's
 "Available tools" section, and `prompt_guidelines` for usage guidance tied to
@@ -651,10 +677,13 @@ retirement drop them. Skills become available to `/skill:<name>` and the
 
 ### Commands
 
-`register_command(name, handler, *, description, usage, aliases)` adds a
-slash command. Handlers are sync, receive `(args: str, context)`, and may
-return a `str` shown to the user. Built-in commands cannot be overridden.
-Extension commands appear in the TUI autocomplete automatically.
+`register_command(name, handler, *, description, usage, aliases)` adds a slash
+command. Handlers receive `(args: str, context)`, and may return a `str` shown
+to the user. A handler that has to wait for its answer, to read a file through
+the workspace for example, is written `async def`: Tau awaits it and then shows
+the text. The prompt takes no further input until the handler has answered, so
+keep it short. Built-in commands cannot be overridden. Extension commands appear
+in the TUI autocomplete automatically.
 
 ### UI dialogs
 
@@ -687,9 +716,9 @@ In RPC mode the client is the frontend: `has_ui` is `True`, and each dialog is
 sent to the client as a request and waits for its answer. See [Extension
 dialogs](/reference/rpc/#extension-dialogs) in the RPC reference.
 
-**Driving a dialog from a slash command.** Command handlers are synchronous,
-so they cannot `await` a dialog directly. Instead, spawn a task on the
-running event loop and return immediately:
+**Driving a dialog from a slash command.** A command handler holds up the prompt
+until it has answered, whether it is `async def` or not, so it cannot wait for a
+dialog. Instead, spawn a task on the running event loop and return immediately:
 
 ```python
 import asyncio

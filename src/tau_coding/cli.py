@@ -25,7 +25,7 @@ from tau_ai.env import (
 )
 from tau_coding.branding import BRANDING
 from tau_coding.catalog_loader import user_catalog_path
-from tau_coding.commands import format_reload_summary
+from tau_coding.commands import format_reload_summary, resolve_command_message
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
@@ -1732,7 +1732,7 @@ async def run_print_mode(
             )
             typer.echo(_format_terminal_command_result(result))
             return result.ok
-        command = session.handle_command(prompt)
+        command = await resolve_command_message(session.handle_command(prompt))
         if command.handled:
             message = command.message
             if command.local_requested:

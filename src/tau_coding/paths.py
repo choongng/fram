@@ -64,6 +64,18 @@ class TauPaths:
         return self.home / "sessions"
 
     @property
+    def jobs_dir(self) -> Path:
+        """Return the registry of background jobs.
+
+        ``TAU_JOBS_DIR`` names another, so that a shell's ``tau-job`` and a
+        session can be pointed at one registry apart from the Tau home.
+        """
+        configured = environ.get("TAU_JOBS_DIR", "").strip()
+        if configured:
+            return Path(configured).expanduser()
+        return self.home / "jobs"
+
+    @property
     def logs_dir(self) -> Path:
         """Return Tau's user-level diagnostic log directory."""
         return self.home / "logs"

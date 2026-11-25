@@ -9,6 +9,15 @@ It is held to the same conformance suite as the real implementations, so a test
 written against it says something about them too. Two things it leaves out: it
 has no symbolic links, and it knows no user but its own, so ``~`` expands and
 ``~name`` is always an unknown user.
+
+It has no processes, so a job is scripted as a command is: `start_job` looks its
+argv up among the scripted commands. A result that hangs is a job that runs
+until it is killed, its cap runs out, or the test ends it with `FakeJob.finish`.
+
+It has no git either. A workspace made with ``forkable=True`` stands for a
+repository whose root is the workspace root and whose last commit is the tree as
+it is when `fork` is called. A fork is a copy of that tree under a root of its
+own, and concluding it compares the copy with what it started from.
 """
 
 from __future__ import annotations
@@ -18,7 +27,8 @@ import contextlib
 import fnmatch
 import io
 import posixpath
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from time import monotonic
@@ -26,6 +36,7 @@ from typing import TYPE_CHECKING
 
 from tau_exec.edits import edit_content
 from tau_exec.errors import ToolInputError
+from tau_exec.job_watch import JobWatch
 from tau_exec.workspace import (
     NO_HOME_DIRECTORY,
     EditResult,
@@ -33,6 +44,15 @@ from tau_exec.workspace import (
     ExecStatus,
     FileChunk,
     FileStat,
+    ForkDiscardedError,
+    ForkedWorkspace,
+    ForkKind,
+    ForkNotSavedError,
+    ForkResult,
+    ForkUnavailableError,
+    Job,
+    JobInfo,
+    JobSpec,
     KillHow,
     Process,
     Sink,
@@ -41,12 +61,14 @@ from tau_exec.workspace import (
     WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
+    check_fork_label,
     split_glob_pattern,
 )
 
 FAKE_ROOT = "/fake-workspace/project"
 FAKE_HOME = "/fake-workspace/home"
 FAKE_STATE_DIR = "/fake-workspace/state"
+FAKE_FORKS_DIR = "/fake-workspace/forks"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +102,13 @@ class FakeWorkspace:
         programs: Mapping[str, str] | None = None,
         shell: str | None = "/bin/bash",
         shell_is_bash: bool = True,
+        forkable: bool = False,
     ) -> None:
         """Make a tree holding `files`, with the root and the home directory.
 
         `programs` maps a program's name to its absolute path, for `which`. The
-        paths need not be files in the tree.
+        paths need not be files in the tree. `forkable` makes the root stand
+        for a git repository, so that `fork` works.
         """
         self._root = posixpath.normpath(root)
         self._home = None if home is None else posixpath.normpath(home)
@@ -103,7 +127,17 @@ class FakeWorkspace:
         self._processes: set[_FakeProcess] = set()
         self.exec_calls: list[ExecSpec] = []
         """Every `ExecSpec` passed to `exec`, in order."""
+        self.jobs: list[FakeJob] = []
+        """Every job started here or in a fork of this workspace, in order."""
+        self._job_feeds: list[asyncio.Queue[JobInfo]] = []
+        self._job_watches: set[JobWatch] = set()
         self.closed = False
+        self._forkable = forkable
+        self._forks: set[FakeFork] = set()
+        self.forks: list[FakeFork] = []
+        """Every fork made of this workspace, in order."""
+        self.fork_refs: dict[str, dict[str, bytes]] = {}
+        """What concluded forks saved: a ref, and the tree under it by relative path."""
         self._make_dirs(self._root)
         if self._home is not None:
             self._make_dirs(self._home)
@@ -168,7 +202,7 @@ class FakeWorkspace:
             shell=self._shell,
             shell_is_bash=self._shell_is_bash,
             placement="in_process",
-            features=frozenset(),
+            features=frozenset({"fork:worktree", "jobs"} if self._forkable else {"jobs"}),
         )
 
     async def stat(self, path: str) -> FileStat | None:
@@ -310,10 +344,68 @@ class FakeWorkspace:
         self._processes.add(process)
         return process
 
+    async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        if kind != "worktree" or not self._forkable:
+            raise ForkUnavailableError(f"this fake workspace has no {kind!r} fork")
+        check_fork_label(label)
+        fork = FakeFork(self, label, f"{FAKE_FORKS_DIR}/{label}-{len(self.forks) + 1}")
+        self._forks.add(fork)
+        self.forks.append(fork)
+        return fork
+
+    async def start_job(self, spec: JobSpec) -> Job:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        cwd = self._root if spec.cwd is None else self._absolute(spec.cwd)
+        cwd_key = self._locate(cwd)
+        if cwd_key in self._files:
+            raise NotADirectoryError(cwd)
+        if cwd_key not in self._dirs:
+            raise FileNotFoundError(cwd)
+        argv = tuple(spec.argv)
+        scripted = self._scripts.get(argv)
+        if scripted is None:
+            raise UnscriptedCommandError(f"FakeWorkspace has no scripted result for {argv!r}")
+        if callable(scripted):
+            scripted = scripted(ExecSpec(argv=argv, cwd=spec.cwd, env=spec.env))
+        job = FakeJob(
+            f"fake-job-{len(self.jobs) + 1:04d}", spec, cwd, scripted, on_change=self._job_changed
+        )
+        self.jobs.append(job)
+        return job
+
+    def _job_changed(self, info: JobInfo) -> None:
+        for feed in self._job_feeds:
+            feed.put_nowait(info)
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        feed: asyncio.Queue[JobInfo] = asyncio.Queue()
+        self._job_feeds.append(feed)
+
+        def ended(watch: JobWatch) -> None:
+            self._job_watches.discard(watch)
+            self._job_feeds.remove(feed)
+
+        watch = JobWatch(_drain(feed), events, on_done=ended)
+        self._job_watches.add(watch)
+        return watch
+
+    async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
+        newest_first = sorted(self.jobs, key=lambda job: job.id, reverse=True)
+        return [await job.info() for job in newest_first[: max(limit, 0)]]
+
     async def aclose(self) -> None:
         self.closed = True
         for process in list(self._processes):
             await process.kill()
+        for watch in list(self._job_watches):
+            await watch.kill()
+        for fork in list(self._forks):
+            await fork._discard(by_parent=True)
 
     # -- internals ----------------------------------------------------------
 
@@ -377,6 +469,13 @@ class FakeWorkspace:
             raise FileNotFoundError(absolute)
         return self._files[key]
 
+    def _tree(self) -> dict[str, bytes]:
+        """Return the files under the root, by their path relative to it."""
+        prefix = self._root.rstrip("/") + "/"
+        return {
+            key[len(prefix) :]: data for key, data in self._files.items() if key.startswith(prefix)
+        }
+
     def _stat(self, key: str, absolute: str) -> FileStat:
         """Describe the entry stored under `key`, by the path the caller used."""
         if key in self._dirs:
@@ -395,6 +494,207 @@ class FakeWorkspace:
         except FileNotFoundError:
             return None
         return WsPath(absolute) if absolute in self._programs.values() else None
+
+
+class FakeFork(FakeWorkspace):
+    """A fork of a `FakeWorkspace`: a copy of its tree, under its own root.
+
+    It runs the commands its parent has scripted, those scripted after the fork
+    was made included. Tests may read `label`, `concluded` and `discarded`.
+
+    A fake workspace has no commits, so the copy is of the parent's tree as it
+    is. A git worktree starts from the last commit instead, without what the
+    parent has changed since.
+
+    Set `save_fails` and `conclude` raises `ForkNotSavedError` as a workspace
+    does whose changes could not be saved: the fork is closed, the error is
+    raised again on later calls, and `discard` then does nothing.
+    """
+
+    def __init__(self, parent: FakeWorkspace, label: str, root: str) -> None:
+        self._base = parent._tree()
+        super().__init__(
+            self._base,
+            root=root,
+            home=parent._home,
+            state_dir=f"{root}.state",
+            programs=parent._programs,
+            shell=parent._shell,
+            shell_is_bash=parent._shell_is_bash,
+            forkable=True,
+        )
+        self._scripts = parent._scripts
+        self.jobs = parent.jobs
+        # One registry, so a watch on either sees the jobs of both.
+        self._job_feeds = parent._job_feeds
+        self._parent = parent
+        self.label = label
+        self.concluded: ForkResult | None = None
+        """What `conclude` returned, once it has been called."""
+        self.discarded = False
+        self.save_fails = False
+        self._not_saved: ForkNotSavedError | None = None
+        self._discarded_by_parent = False
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        if self._not_saved is not None:
+            raise self._not_saved
+        if self.concluded is not None:
+            return self.concluded
+        if self._discarded_by_parent:
+            raise ForkDiscardedError(f"the fake fork at {self._root} was discarded with its parent")
+        if self.discarded:
+            return ForkResult(has_changes=False)
+        await super().aclose()
+        if self.save_fails:
+            self._parent._forks.discard(self)
+            self._not_saved = ForkNotSavedError(
+                f"the fake fork at {self._root} was told not to save",
+                kept_at=WsPath(self._root),
+            )
+            raise self._not_saved
+        tree = self._tree()
+        if tree == self._base:
+            self.concluded = ForkResult(has_changes=False)
+        else:
+            refs = self._parent.fork_refs
+            ref = f"tau-agent-{self.label}"
+            if ref in refs:
+                # The name is taken, by an earlier fork with this label.
+                ref = f"{ref}-{len(refs) + 1}"
+            refs[ref] = tree
+            self.concluded = ForkResult(has_changes=True, ref=ref)
+        self._parent._forks.discard(self)
+        return self.concluded
+
+    async def discard(self) -> None:
+        await self._discard(by_parent=False)
+
+    async def _discard(self, *, by_parent: bool) -> None:
+        if self.concluded is not None or self.discarded or self._not_saved is not None:
+            return
+        self._discarded_by_parent = by_parent
+        await super().aclose()
+        self.discarded = True
+        self._parent._forks.discard(self)
+
+    async def aclose(self) -> None:
+        await self.discard()
+
+
+class FakeJob:
+    """A job of a `FakeWorkspace`: a scripted result, read through the `Job` calls.
+
+    What the command printed is its log from the start. One whose result hangs
+    is running until it is killed, its cap runs out, or a test calls `finish`.
+    Tests may read `id` and `spec`.
+    """
+
+    def __init__(
+        self,
+        job_id: str,
+        spec: JobSpec,
+        cwd: str,
+        result: FakeExecResult,
+        *,
+        on_change: Callable[[JobInfo], object] = lambda info: None,
+    ) -> None:
+        self.id = job_id
+        self.spec = spec
+        self._on_change = on_change
+        self._cwd = cwd
+        self._log = result.output
+        self._started_at = time.time()
+        self._deadline = None if spec.cap_seconds is None else self._started_at + spec.cap_seconds
+        self._over = asyncio.Event()
+        self._exit_code: int | None = None
+        self._ended_at: float | None = None
+        self._outcome: str | None = None
+        # A watcher is told of the start, and then of the end, as two changes.
+        self._on_change(self._info())
+        if 0 < spec.log_max_bytes < len(self._log):
+            self._end(-9, "log_overflow")
+        elif not result.hangs:
+            self._end(result.exit_code, "exited")
+        elif spec.cap_seconds is not None:
+            # Nothing runs the job, so a timer ends it for those who only watch.
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().call_later(spec.cap_seconds + 0.01, self._settle)
+
+    def finish(self, exit_code: int = 0, *, output: bytes | str = b"") -> None:
+        """End a running job as if its command had printed `output` and exited."""
+        self._settle()
+        if self._over.is_set():
+            return
+        self._log += output.encode() if isinstance(output, str) else output
+        self._end(exit_code, "exited")
+
+    async def info(self) -> JobInfo:
+        self._settle()
+        return self._info()
+
+    def _info(self) -> JobInfo:
+        return JobInfo(
+            id=self.id,
+            label=self.spec.label,
+            argv=tuple(self.spec.argv),
+            cwd=WsPath(self._cwd),
+            status="done" if self._over.is_set() else "running",
+            started_at=self._started_at,
+            deadline=self._deadline,
+            exit_code=self._exit_code,
+            ended_at=self._ended_at,
+            outcome=self._outcome,
+            log_size=len(self._log),
+        )
+
+    async def tail(self, *, start: int | None = None, max_bytes: int) -> FileChunk:
+        if max_bytes < 0:
+            raise ValueError("max_bytes must not be negative")
+        if start is not None and start < 0:
+            raise ValueError("start must not be negative")
+        size = len(self._log)
+        offset = max(0, size - max_bytes) if start is None else min(start, size)
+        data = self._log[offset : offset + max_bytes]
+        return FileChunk(data=data, offset=offset, total_size=size, eof=offset + len(data) >= size)
+
+    async def wait(self, *, timeout: float | None = None) -> JobInfo | None:
+        self._settle()
+        limits = [limit for limit in (timeout, self._until_deadline()) if limit is not None]
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._over.wait(), min(limits) if limits else None)
+        self._settle()
+        if not self._over.is_set() and timeout is None:
+            # Woken at the deadline a moment early, by the clock `_settle` reads.
+            return await self.wait()
+        return await self.info() if self._over.is_set() else None
+
+    async def kill(self, *, how: KillHow = "term") -> bool:
+        self._settle()
+        if self._over.is_set():
+            return False
+        self._end(-15 if how == "term" else -9, "signalled")
+        return True
+
+    def _until_deadline(self) -> float | None:
+        return None if self._deadline is None else max(0.0, self._deadline - time.time())
+
+    def _settle(self) -> None:
+        """End the job if its cap has run out. Nothing runs it, so readers ask."""
+        if not self._over.is_set() and self._deadline is not None and time.time() >= self._deadline:
+            self._end(-15, "timeout")
+
+    def _end(self, exit_code: int, outcome: str) -> None:
+        self._exit_code = exit_code
+        self._outcome = outcome
+        self._ended_at = time.time()
+        self._over.set()
+        self._on_change(self._info())
+
+
+async def _drain(feed: asyncio.Queue[JobInfo]) -> AsyncIterator[JobInfo]:
+    while True:
+        yield await feed.get()
 
 
 class _FakeProcess:
@@ -482,14 +782,19 @@ def _segments_match(pattern: Sequence[str], names: Sequence[str], *, is_dir: boo
 if TYPE_CHECKING:
     # The type checker holds the fake to the interface.
     _conforms: type[Workspace] = FakeWorkspace
+    _fork_conforms: type[ForkedWorkspace] = FakeFork
+    _job_conforms: type[Job] = FakeJob
 
 
 __all__ = [
     "FAKE_HOME",
+    "FAKE_FORKS_DIR",
     "FAKE_ROOT",
     "FAKE_STATE_DIR",
     "FakeExecHandler",
     "FakeExecResult",
+    "FakeFork",
+    "FakeJob",
     "FakeWorkspace",
     "UnscriptedCommandError",
 ]

@@ -328,14 +328,17 @@ def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPat
     return trusted == CanonicalProjectPath(cwd)
 
 
-async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bool]:
+async def _session_workspace(
+    config: CodingSessionConfig, *, jobs_dir: Path
+) -> tuple[Workspace, bool]:
     """Return the workspace a session acts on and whether the session owns it.
 
     A handle the caller passed, or one its executor hands out, is the caller's
     to close. With neither, the session makes the local workspace over its
     working directory and closes it when it ends. That workspace keeps its own
     files beside the session file, or in a temporary directory when the session
-    has no file.
+    has no file. Its jobs go in `jobs_dir`, the one registry every session of
+    this Tau home shares.
     """
     if config.workspace is not None:
         return config.workspace, False
@@ -347,6 +350,7 @@ async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bo
     return LocalWorkspace(
         config.cwd,
         state_dir=None if session_path is None else session_executor_state_dir(session_path),
+        jobs_dir=jobs_dir,
     ), True
 
 
@@ -516,6 +520,16 @@ class CodingSessionConfig:
     host gives a session a workspace of its own (a fork, a worktree) on an
     executor it shares with other sessions.
     """
+    resources_workspace: Workspace | None = None
+    """The workspace this session's project resources are read from.
+
+    ``None`` (the default) reads them from the session's own workspace. A
+    child session that works in a fork of its parent's workspace passes the
+    parent's handle here to see the parent's skills, context files and prompt
+    templates as they are now, not as they were committed. Project trust is
+    still decided on the session's own workspace. The handle stays the
+    caller's to close.
+    """
     path_map: PathMap = field(default_factory=IdentityPathMap)
     """Where the executor reads the files that exist only on this machine.
 
@@ -639,8 +653,11 @@ class CodingSession:
         project_trust_path: CanonicalProjectPath | None = None,
         workspace: Workspace | None = None,
         owns_workspace: bool = False,
+        executor: Executor | None = None,
     ) -> None:
         self._config = config
+        # Whose tools this session offers. None when its tools were passed in.
+        self._executor = executor
         # The handle every tool call of this session acts on. `load` resolves
         # it from the config; a session built directly gets the local one.
         self._workspace: Workspace = LocalWorkspace(config.cwd) if workspace is None else workspace
@@ -812,7 +829,9 @@ class CodingSession:
         config = replace(config, cwd=canonical_cwd)
         # The workspace holds the project, so it exists before anything of the
         # project's is looked at: first to decide trust, then to read it.
-        workspace, owns_workspace = await _session_workspace(config)
+        workspace, owns_workspace = await _session_workspace(
+            config, jobs_dir=runtime_paths.jobs_dir
+        )
         if owns_workspace:
             unheld.append(workspace)
         summary, trust_resolution = await coordinator.resolve_workspace(
@@ -850,7 +869,7 @@ class CodingSession:
 
         resources = await _load_session_resources(
             resource_paths,
-            workspace,
+            config.resources_workspace or workspace,
             config.context_files,
             skills_enabled=config.skills_enabled,
             system_prompt_enabled=config.system is None,
@@ -960,17 +979,19 @@ class CodingSession:
         )
         recall_source = LateRecallSource()
         model_hints_source = LateModelHints()
+        # A session given its tools has no executor of its own to publish any.
+        executor = None if config.tools is not None else await _session_executor(config, workspace)
         base_tools = (
             config.tools
-            if config.tools is not None
+            if executor is None
             else await _default_tools(
-                executor=config.executor,
+                executor=executor,
                 workspace=workspace,
-                shell_command_prefix=config.shell_command_prefix,
                 hints=model_hints_source,
                 recall_source=recall_source,
             )
         )
+        assert base_tools is not None
         tools = _filter_tools(
             extension_runtime.compose_tools(base_tools), config.allowed_tool_names
         )
@@ -1039,6 +1060,7 @@ class CodingSession:
             project_trust_path=summary.cwd,
             workspace=workspace,
             owns_workspace=owns_workspace,
+            executor=executor,
         )
         harness.config.after_tool_call = session._after_tool_call
         harness.config.before_tool_call = session._refuse_unproductive_call
@@ -1095,6 +1117,16 @@ class CodingSession:
     def workspace(self) -> Workspace:
         """Return the workspace handle this session's tool calls act on."""
         return self._workspace
+
+    @property
+    def executor(self) -> Executor | None:
+        """Return the executor whose tools this session offers the model.
+
+        A child session given this executor and a workspace handle offers the
+        same tools, bound to that handle. ``None`` for a session whose tools
+        were passed in.
+        """
+        return self._executor
 
     @property
     def path_map(self) -> PathMap:
@@ -3220,7 +3252,7 @@ class CodingSession:
 
         resources = await _load_session_resources(
             staged_paths,
-            self._workspace,
+            self._config.resources_workspace or self._workspace,
             self._config.context_files,
             skills_enabled=self._config.skills_enabled,
             system_prompt_enabled=self._config.system is None,
@@ -3241,17 +3273,17 @@ class CodingSession:
                     ),
                 ),
             )
-        base_tools = (
-            self._config.tools
-            if self._config.tools is not None
-            else await _default_tools(
-                executor=self._config.executor,
+        if self._config.tools is not None:
+            base_tools = self._config.tools
+        else:
+            if self._executor is None:
+                self._executor = await _session_executor(self._config, self._workspace)
+            base_tools = await _default_tools(
+                executor=self._executor,
                 workspace=self._workspace,
-                shell_command_prefix=self._config.shell_command_prefix,
                 hints=self._model_hints_source,
                 recall_source=self._recall_source,
             )
-        )
         staged_tools = _filter_tools(
             staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
         )
@@ -3582,6 +3614,7 @@ class CodingSession:
                 storage=jsonl_session_storage(record.path),
                 executor=self._config.executor,
                 workspace=self._config.workspace,
+                resources_workspace=self._config.resources_workspace,
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
@@ -3877,6 +3910,9 @@ class CodingSession:
         self._workspace = replacement._workspace
         self._owns_workspace = replacement._owns_workspace
         replacement._owns_workspace = False
+        # The executor goes with the workspace it was made over. The old one
+        # holds nothing to close: its workspace is the handle closed below.
+        self._executor = replacement._executor
         self._message_origins = replacement._message_origins
         # The adopted tools read history through the replacement's source;
         # point it at this session, which outlives the replacement object.
@@ -5501,31 +5537,38 @@ class LateModelHints:
         return DEFAULT_MODEL_HINTS if self._read is None else self._read()
 
 
+async def _session_executor(config: CodingSessionConfig, workspace: Workspace) -> Executor:
+    """Return the executor whose tools a session offers the model.
+
+    A session that was given no executor makes one in this process, over its
+    workspace, with `read`, `write`, `edit` and `bash` on it;
+    `shell_command_prefix` is for that `bash`, and an executor the caller
+    built was given its own.
+    """
+    if config.executor is not None:
+        return config.executor
+    local = LocalExecutor(workspace)
+    await register_builtin_tools(
+        local,
+        shell_command_prefix=config.shell_command_prefix,
+        bash_default_timeout=bash_default_timeout_seconds(),
+    )
+    return local
+
+
 async def _default_tools(
     *,
-    executor: Executor | None,
+    executor: Executor,
     workspace: Workspace,
-    shell_command_prefix: str | None,
     hints: Callable[[], ModelHints],
     recall_source: RecallSource,
 ) -> list[AgentTool]:
     """The workspace tools plus `history`, which reads this session's own file.
 
-    The workspace tools are whatever the session's executor publishes. A
-    session that was given no executor makes one in this process, over its
-    workspace, with `read`, `write`, `edit` and `bash` on it;
-    `shell_command_prefix` is for that `bash`, and an executor the caller
-    built was given its own. Either way each call acts on this session's
-    workspace and is told about the model active when it runs.
+    The workspace tools are whatever `executor` publishes. Each call acts on
+    this session's workspace, whichever one the executor was made over, and is
+    told about the model active when it runs.
     """
-    if executor is None:
-        local = LocalExecutor(workspace)
-        await register_builtin_tools(
-            local,
-            shell_command_prefix=shell_command_prefix,
-            bash_default_timeout=bash_default_timeout_seconds(),
-        )
-        executor = local
 
     async def session_workspace() -> Workspace:
         return workspace

@@ -34,10 +34,14 @@ Errors a caller may rely on, raised alike by every implementation:
 
 `stat` is the exception among the path errors: it answers ``None`` for a path
 that is missing or runs through a file.
+
+`fork` raises `ForkUnavailableError` when the workspace cannot make the copy
+asked for.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NewType, Protocol
@@ -48,6 +52,10 @@ WsPath = NewType("WsPath", str)
 Placement = Literal["in_process", "local_process", "container", "vm"]
 FileKind = Literal["file", "dir", "symlink", "other"]
 KillHow = Literal["term", "kill"]
+ForkKind = Literal["worktree", "sandbox"]
+JobStatus = Literal["running", "overdue", "done", "lost", "unreadable"]
+"""``overdue`` is running past its deadline. ``lost`` ended with no record of how.
+``unreadable`` is a job whose record the executor cannot make sense of."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +195,107 @@ class Process(Protocol):
     async def kill(self, *, how: KillHow = "kill") -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ForkResult:
+    """What a fork left behind when it was concluded."""
+
+    has_changes: bool
+    ref: str | None = None
+    """Where the changes were saved in the parent: for a worktree, a branch."""
+    patch: bytes | None = None
+    """The changes themselves, from a kind that can leave no ref in the parent."""
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    """A command to start as a job: one that outlives the call that started it."""
+
+    label: str
+    """What a listing calls the job."""
+    argv: Sequence[str]
+    """Run directly, with no shell."""
+    cwd: WsPath | None = None
+    """Defaults to the workspace root. A relative one is anchored there."""
+    env: Mapping[str, str] | None = None
+    """Additions to the executor's environment."""
+    cap_seconds: float | None = None
+    """Seconds the job may run before the executor ends it. Positive."""
+    log_max_bytes: int = 0
+    """Bytes the log may reach before the executor kills the job. 0 is no limit."""
+    owner: str | None = None
+    """Who started it, such as a session ID. Kept for display only."""
+
+    def __post_init__(self) -> None:
+        if not self.argv:
+            raise ValueError("JobSpec.argv must name a program")
+        if self.cap_seconds is not None and self.cap_seconds <= 0:
+            raise ValueError("JobSpec.cap_seconds must be positive")
+        if self.log_max_bytes < 0:
+            raise ValueError("JobSpec.log_max_bytes must not be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class JobInfo:
+    """What a job is at one moment. It names no process and no file."""
+
+    id: str
+    """Unique in the executor's registry. IDs sort in the order jobs started."""
+    label: str
+    argv: tuple[str, ...]
+    cwd: WsPath
+    status: JobStatus
+    started_at: float
+    """Seconds since the epoch, by the executor's clock, as are the next two."""
+    deadline: float | None
+    exit_code: int | None
+    """The command's return code, which on POSIX is negative for a signal."""
+    ended_at: float | None
+    outcome: str | None
+    """How a finished job ended: ``exited``, ``signalled``, ``timeout`` (its cap
+    ran out) or ``log_overflow`` (its log outgrew `JobSpec.log_max_bytes`)."""
+    log_size: int
+    """Bytes in the log now."""
+    reason: str | None = None
+    """Why the job is ``unreadable``, in the executor's words. None otherwise."""
+
+
+class Job(Protocol):
+    """A job the holder may read, wait for and stop.
+
+    The job's standard output and standard error go to one log, which the
+    executor keeps and `tail` reads. Nothing here depends on the job still
+    running, or on its record still being kept: a job whose record is gone
+    reads ``unreadable``.
+    """
+
+    async def info(self) -> JobInfo: ...
+
+    async def tail(self, *, start: int | None = None, max_bytes: int) -> FileChunk:
+        """Read at most `max_bytes` of the log.
+
+        From byte `start` onward, or the last `max_bytes` of it when `start` is
+        left out. `FileChunk.offset` is where the data begins, so a caller that
+        follows a log passes ``offset + len(data)`` as the next `start`. A
+        `start` at or past the end reads nothing, and is not an error.
+        """
+        ...
+
+    async def wait(self, *, timeout: float | None = None) -> JobInfo | None:
+        """Wait until the job is over and return what it is then.
+
+        None when `timeout` seconds pass first. Cancelling the wait leaves the
+        job running.
+        """
+        ...
+
+    async def kill(self, *, how: KillHow = "term") -> bool:
+        """Signal the job and everything it started. False when nothing was there.
+
+        The job is over some time after this returns; `wait` says when.
+        """
+        ...
+
+
 class Workspace(Protocol):
     """Files and processes on one executor, rooted at one directory."""
 
@@ -281,11 +390,106 @@ class Workspace(Protocol):
         """
         ...
 
+    async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
+        """Make a private copy of this workspace for one piece of work.
+
+        ``"worktree"`` is a detached `git worktree` of the repository that
+        holds the root, at the commit checked out there and rooted at the same
+        subdirectory of it. Changes not yet committed in this workspace are not
+        in the copy, and a root that is not in the commit, because nothing in
+        it has been committed, is made there empty. `label` names the work:
+        the branch its changes are saved on is ``tau-agent-<label>``. It must
+        pass `check_fork_label`, and a label that does not is a `ValueError`,
+        raised before anything is made.
+
+        Raises `ForkUnavailableError` when the copy cannot be made: the kind is
+        not one this workspace offers (`WorkspaceInfo.features` lists
+        ``"fork:<kind>"`` for each it does), the root is not in a git
+        repository, the repository has no commit yet, or git refused.
+
+        The fork belongs to this workspace. Closing this workspace discards
+        every fork of it that has not been concluded.
+        """
+        ...
+
+    async def start_job(self, spec: JobSpec) -> Job:
+        """Start a command that outlives this call, and return a hold on it.
+
+        The job runs in a session of its own with an empty standard input, and
+        the executor keeps its log. Unlike a command from `exec` it is not tied
+        to a wait: nobody need hold the `Job` for it to run to its end.
+
+        Raises `JobsUnavailableError` when this workspace runs no jobs
+        (`WorkspaceInfo.features` lists ``"jobs"`` when it does), and `OSError`
+        when the job could not be started: its working directory is missing,
+        or its program cannot be found.
+        """
+        ...
+
+    async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
+        """Return the jobs in the executor's registry, newest first.
+
+        Every job there, whoever started it, which is how a job started in an
+        earlier session or from a shell is seen.
+        """
+        ...
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        """Feed `events` a `JobInfo` each time a job in the registry changes.
+
+        A job is reported when it is first seen and each time its status
+        changes after that, most of all when it ends. The `JobInfo` is the job
+        as it was just after the change. Jobs already there when this call
+        returns are not reported until they change, so a caller that wants
+        them asks `list_jobs` first; a job started after it returns is.
+
+        A job that both starts and ends between two looks of the executor may
+        be reported once, already over. An executor that keeps only so many
+        jobs in view reports the newest.
+
+        The watch runs until the returned process is killed or the workspace is
+        closed, and the sink is ended then. Raises `JobsUnavailableError` where
+        `start_job` does.
+        """
+        ...
+
     async def aclose(self) -> None:
         """Release the workspace, stopping any command still running.
 
         `exec` raises `RuntimeError` once this has been called.
         """
+        ...
+
+
+class ForkedWorkspace(Workspace, Protocol):
+    """A workspace made by `Workspace.fork`, ended by one of two calls.
+
+    Either call stops the commands from `exec` still running in the fork, and
+    its job watches, and leaves it closed. A job from `start_job` is not
+    stopped: it runs on, though the copy it was started in is gone. Each call
+    may be repeated, and the first one made decides: `conclude` after it
+    returns the same result again, and after `discard` it reports no changes.
+    Closing a fork that was never concluded discards it. So does ending its
+    parent, and `conclude` then raises `ForkDiscardedError`.
+    """
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        """Keep what was changed, and remove the copy.
+
+        A worktree commits whatever is uncommitted, with `description` in the
+        message, and leaves the commits on a ``tau-agent-<label>`` branch of the
+        parent's repository, under a longer name when that one is taken. A fork
+        in which nothing was changed is removed and leaves nothing behind.
+
+        Raises `ForkNotSavedError` when the changes could not be saved. The
+        copy is then kept, the error says where, and the fork is closed: later
+        calls of `conclude` raise the same error, and `discard` leaves the
+        copy alone.
+        """
+        ...
+
+    async def discard(self) -> None:
+        """Remove the copy and whatever was changed in it."""
         ...
 
 
@@ -312,6 +516,53 @@ NO_HOME_DIRECTORY = "Could not determine home directory."
 
 class OutputStreamError(RuntimeError):
     """A command's output stream was ended with an error, so it is incomplete."""
+
+
+class ForkUnavailableError(RuntimeError):
+    """A workspace could not make the fork it was asked for."""
+
+
+class ForkDiscardedError(RuntimeError):
+    """`conclude` was called on a fork that was discarded when its parent ended.
+
+    Closing a workspace, or concluding or discarding a fork, discards the forks
+    of it that were not concluded, and what was changed in them is gone. This
+    says so where a result would say that nothing had been changed.
+    """
+
+
+class ForkNotSavedError(RuntimeError):
+    """`conclude` could not save what a fork changed.
+
+    The copy is left where it was, at `kept_at`, so the work is not lost. The
+    fork is closed all the same, and it is no longer its parent's to discard:
+    removing the copy is up to whoever reads this.
+    """
+
+    def __init__(self, message: str, *, kept_at: WsPath) -> None:
+        super().__init__(message)
+        self.kept_at = kept_at
+
+
+_FORK_LABEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def check_fork_label(label: str) -> None:
+    """Raise `ValueError` unless `label` can name a fork.
+
+    A label becomes part of a directory name and of a branch name, so it is
+    letters, digits, ``.``, ``_`` and ``-``, does not start with ``.`` or
+    ``-``, has no ``..`` in it, and does not end in ``.lock`` or ``.``.
+    """
+    if _FORK_LABEL.fullmatch(label) is None or ".." in label or label.endswith((".lock", ".")):
+        raise ValueError(
+            f"{label!r} cannot label a fork: use letters, digits, '.', '_' and '-',"
+            " starting with a letter, a digit or '_'"
+        )
+
+
+class JobsUnavailableError(RuntimeError):
+    """This workspace runs no jobs."""
 
 
 class WorkspaceClosedError(RuntimeError):
@@ -361,6 +612,17 @@ __all__ = [
     "FileChunk",
     "FileKind",
     "FileStat",
+    "ForkDiscardedError",
+    "ForkKind",
+    "ForkNotSavedError",
+    "ForkResult",
+    "ForkUnavailableError",
+    "ForkedWorkspace",
+    "Job",
+    "JobInfo",
+    "JobSpec",
+    "JobStatus",
+    "JobsUnavailableError",
     "KillHow",
     "ListSink",
     "OutputStreamError",
@@ -372,6 +634,7 @@ __all__ = [
     "Workspace",
     "WorkspaceInfo",
     "WsPath",
+    "check_fork_label",
     "run",
     "split_glob_pattern",
 ]

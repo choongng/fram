@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,11 @@ import pytest
 
 from tau_exec import (
     ExecSpec,
+    ForkDiscardedError,
+    ForkUnavailableError,
+    Job,
+    JobInfo,
+    JobSpec,
     ListSink,
     LocalWorkspace,
     TextEdit,
@@ -42,6 +48,19 @@ PRINT_CWD = "pwd"
 PRINT_ADDED_VARIABLE = 'printf "%s" "$TAU_EXEC_ADDED"'
 COPY_STDIN = ("cat",)
 PRINT_ON_BOTH_STREAMS = "echo out; echo err >&2"
+# What the job cases run. A job is an argv, never a shell's command line.
+JOB_HELLO = ("sh", "-c", PRINT_HELLO)
+JOB_EXIT_THREE = ("sh", "-c", EXIT_THREE)
+JOB_RUN_FOREVER = ("sh", "-c", RUN_FOREVER)
+JOB_PRINT_CWD = ("pwd",)
+JOB_PRINT_ADDED_VARIABLE = ("sh", "-c", PRINT_ADDED_VARIABLE)
+JOB_PRINT_MUCH = ("sh", "-c", "printf 0123456789; sleep 30")
+
+JOB_PRINT_CWD_IN_FORK = ("pwd", "-P")
+
+
+def _prints_cwd(spec: ExecSpec) -> FakeExecResult:
+    return FakeExecResult(f"{spec.cwd or ''}\n".encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +88,26 @@ def fake_subject(tmp_path: Path) -> Subject:
     )
     workspace.script(COPY_STDIN, lambda spec: FakeExecResult(spec.stdin or b""))
     workspace.script(PRINT_ON_BOTH_STREAMS, output="out\nerr\n")
+    workspace.script(JOB_HELLO, output="hello")
+    workspace.script(JOB_EXIT_THREE, output="failing", exit_code=3)
+    workspace.script(JOB_RUN_FOREVER, output="started", hangs=True)
+    workspace.script(
+        JOB_PRINT_CWD,
+        lambda spec: FakeExecResult(f"{PurePosixPath(FAKE_ROOT) / (spec.cwd or '')}\n".encode()),
+    )
+    workspace.script(
+        JOB_PRINT_ADDED_VARIABLE,
+        lambda spec: FakeExecResult((spec.env or {}).get("TAU_EXEC_ADDED", "").encode()),
+    )
+    workspace.script(JOB_PRINT_MUCH, output="0123456789", hangs=True)
     return Subject(workspace, known_program="sh", add_program=workspace.add_program)
 
 
 def local_subject(tmp_path: Path) -> Subject:
     root = tmp_path / "project"
     root.mkdir()
-    workspace = LocalWorkspace(root, state_dir=tmp_path / "state")
+    # A watch that reads the registry often, so the cases need not wait for it.
+    workspace = LocalWorkspace(root, state_dir=tmp_path / "state", jobs_watch_seconds=0.05)
 
     def add_program(path: str) -> None:
         program = root / path
@@ -106,6 +138,42 @@ async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterat
 @pytest.fixture
 def workspace(subject: Subject) -> Workspace:
     return subject.workspace
+
+
+def fake_repository(tmp_path: Path) -> Workspace:
+    workspace = FakeWorkspace({"README.md": "hello\n"}, forkable=True)
+    workspace.script(PRINT_HELLO, output="hello")
+    workspace.script(RUN_FOREVER, output="started", hangs=True)
+    return workspace
+
+
+def local_repository(tmp_path: Path) -> Workspace:
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "README.md").write_text("hello\n", encoding="utf-8")
+    for arguments in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(["git", *arguments], cwd=root, check=True)
+    return LocalWorkspace(root, state_dir=tmp_path / "state")
+
+
+# A workspace whose root is a git repository with one commit, holding README.md.
+REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
+    "fake": fake_repository,
+    "local": local_repository,
+}
+
+
+@pytest.fixture(params=sorted(REPOSITORIES))
+async def repository(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Workspace]:
+    made = REPOSITORIES[request.param](tmp_path)
+    yield made
+    await made.aclose()
 
 
 pytestmark = pytest.mark.anyio
@@ -849,3 +917,477 @@ async def test_a_sink_that_fails_is_ended_once_with_the_error(workspace: Workspa
     await process.kill()
 
     assert sink.ends == ["receiver went away"]
+
+
+# -- fork ------------------------------------------------------------------
+
+
+async def test_a_workspace_says_whether_it_can_fork(
+    workspace: Workspace, repository: Workspace
+) -> None:
+    assert "fork:worktree" in (await repository.info()).features
+    assert "fork:sandbox" not in (await workspace.info()).features
+
+
+async def test_a_fork_that_cannot_be_made_is_refused(
+    workspace: Workspace, repository: Workspace
+) -> None:
+    # The plain subjects are not git repositories.
+    with pytest.raises(ForkUnavailableError):
+        await workspace.fork(kind="worktree", label="t1")
+    with pytest.raises(ForkUnavailableError):
+        await repository.fork(kind="sandbox", label="t1")
+
+
+@pytest.mark.parametrize(
+    "label", ["a b~c", "../esc/x", "a/b", "", ".hidden", "-n", "x.lock", "a..b"]
+)
+async def test_a_label_that_cannot_name_a_fork_is_refused(
+    repository: Workspace, label: str
+) -> None:
+    with pytest.raises(ValueError, match="cannot label a fork"):
+        await repository.fork(kind="worktree", label=label)
+
+
+@pytest.mark.parametrize("ending", ["conclude", "discard"])
+async def test_what_the_parent_has_not_committed_outlives_a_fork(
+    repository: Workspace, ending: str
+) -> None:
+    await repository.write_file("README.md", b"edited, not committed\n")
+    await repository.write_file("wip.txt", b"work in progress\n")
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("README.md", b"the fork's\n")
+    await fork.write_file("new.txt", b"new\n")
+
+    if ending == "conclude":
+        assert (await fork.conclude(description="my task")).has_changes
+    else:
+        await fork.discard()
+
+    assert (await repository.read_file("README.md")).data == b"edited, not committed\n"
+    assert (await repository.read_file("wip.txt")).data == b"work in progress\n"
+    assert await repository.stat("new.txt") is None
+
+
+async def test_a_fork_is_a_copy_under_a_root_of_its_own(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("README.md", b"changed\n")
+    await fork.write_file("new.txt", b"new\n")
+
+    assert (await fork.info()).root != (await repository.info()).root
+    assert (await fork.read_file("README.md")).data == b"changed\n"
+    assert (await repository.read_file("README.md")).data == b"hello\n"
+    assert await repository.stat("new.txt") is None
+
+
+async def test_a_fork_runs_commands_until_it_is_ended(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    output, status = await run(fork, ExecSpec(command=PRINT_HELLO))
+    running = await fork.exec(ExecSpec(command=RUN_FOREVER), ListSink())
+
+    await fork.conclude(description="ran things")
+
+    assert (output, status.exit_code) == (b"hello", 0)
+    assert (await asyncio.wait_for(running.wait(), timeout=5)).killed
+
+
+async def test_concluding_a_clean_fork_reports_no_changes(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+
+    result = await fork.conclude(description="nothing to do")
+
+    assert (result.has_changes, result.ref, result.patch) == (False, None, None)
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+
+
+async def test_concluding_a_dirty_fork_saves_its_changes_under_a_ref(
+    repository: Workspace,
+) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    result = await fork.conclude(description="my task")
+
+    assert (result.has_changes, result.ref) == (True, "tau-agent-t1")
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+    assert await repository.stat("new.txt") is None
+    assert await fork.conclude(description="again") == result
+
+
+async def test_a_second_fork_with_a_label_saves_under_another_ref(
+    repository: Workspace,
+) -> None:
+    refs = []
+    for content in (b"first\n", b"second\n"):
+        fork = await repository.fork(kind="worktree", label="t1")
+        await fork.write_file("new.txt", content)
+        refs.append((await fork.conclude(description="same label")).ref)
+
+    assert refs[0] == "tau-agent-t1"
+    assert refs[1] is not None
+    assert refs[1].startswith("tau-agent-t1-")
+
+
+async def test_discarding_a_fork_leaves_nothing_behind(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    await fork.discard()
+    await fork.discard()
+
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+    assert (await fork.conclude(description="too late")).has_changes is False
+    # The name is free: nothing was saved under it.
+    again = await repository.fork(kind="worktree", label="t1")
+    await again.write_file("new.txt", b"kept\n")
+    assert (await again.conclude(description="kept")).ref == "tau-agent-t1"
+
+
+async def test_closing_a_workspace_discards_its_open_forks(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    await repository.aclose()
+
+    with pytest.raises(ForkDiscardedError):
+        await fork.conclude(description="too late")
+
+
+# -- jobs ------------------------------------------------------------------
+
+
+@pytest.fixture
+async def jobs(workspace: Workspace) -> AsyncIterator[Workspace]:
+    """A workspace that runs jobs. Whatever a case leaves running is killed."""
+    if "jobs" not in (await workspace.info()).features:
+        pytest.skip("this workspace does not run jobs here")
+    started: list[Job] = []
+    start_job = workspace.start_job
+
+    async def recording(spec: JobSpec) -> Job:
+        job = await start_job(spec)
+        started.append(job)
+        return job
+
+    workspace.start_job = recording  # type: ignore[method-assign]
+    try:
+        yield workspace
+    finally:
+        for job in started:
+            await job.kill(how="kill")
+
+
+async def test_a_job_runs_to_its_end_and_says_how_it_went(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 0, "exited")
+    assert (done.label, done.argv) == ("greet", JOB_HELLO)
+    assert done.ended_at is not None and done.ended_at >= done.started_at
+    assert done.deadline is None
+    assert done.log_size == len(b"hello")
+    assert await job.info() == done
+    # Asked again, the answer is the same one.
+    assert await job.wait(timeout=20) == done
+
+
+async def test_a_job_reports_a_failing_exit_code(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="fail", argv=JOB_EXIT_THREE))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 3, "exited")
+
+
+async def test_tail_reads_a_window_of_the_log(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    assert await job.wait(timeout=20) is not None
+
+    whole = await job.tail(start=0, max_bytes=100)
+    assert (whole.data, whole.offset, whole.total_size, whole.eof) == (b"hello", 0, 5, True)
+
+    first = await job.tail(start=0, max_bytes=2)
+    assert (first.data, first.offset, first.eof) == (b"he", 0, False)
+
+    # From where the last read stopped: how a reader follows a log.
+    rest = await job.tail(start=2, max_bytes=100)
+    assert (rest.data, rest.offset, rest.eof) == (b"llo", 2, True)
+
+    # With no start, the last bytes.
+    last = await job.tail(max_bytes=3)
+    assert (last.data, last.offset, last.total_size, last.eof) == (b"llo", 2, 5, True)
+
+    beyond = await job.tail(start=50, max_bytes=10)
+    assert (beyond.data, beyond.offset, beyond.total_size, beyond.eof) == (b"", 5, 5, True)
+
+
+async def test_tail_refuses_a_negative_window(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+
+    with pytest.raises(ValueError):
+        await job.tail(max_bytes=-1)
+    with pytest.raises(ValueError):
+        await job.tail(start=-1, max_bytes=1)
+
+
+async def test_a_running_job_can_be_read_waited_on_and_killed(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+
+    assert (await job.info()).status == "running"
+    assert await job.wait(timeout=0.3) is None
+    for _ in range(100):
+        if (await job.tail(start=0, max_bytes=100)).data == b"started":
+            break
+        await asyncio.sleep(0.05)
+    assert (await job.tail(start=0, max_bytes=100)).data == b"started"
+
+    assert await job.kill() is True
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "signalled")
+    assert done.exit_code is not None and done.exit_code < 0
+    # It is over, so there is nothing to signal.
+    assert await job.kill() is False
+    assert await job.kill(how="kill") is False
+
+
+async def test_killing_a_finished_job_does_nothing(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    done = await job.wait(timeout=20)
+
+    assert await job.kill() is False
+    assert await job.info() == done
+
+
+async def test_a_job_past_its_cap_is_ended(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="capped", argv=JOB_RUN_FOREVER, cap_seconds=0.5))
+
+    running = await job.info()
+    assert running.deadline == pytest.approx(running.started_at + 0.5, abs=0.2)
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "timeout")
+    assert done.exit_code != 0
+
+
+async def test_a_job_whose_log_outgrows_its_limit_is_ended(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="noisy", argv=JOB_PRINT_MUCH, log_max_bytes=4))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "log_overflow")
+
+
+async def test_a_job_runs_in_the_root_unless_told_otherwise(jobs: Workspace) -> None:
+    root = (await jobs.info()).root
+    await jobs.write_file("pkg/a.txt", b"")
+
+    at_root = await jobs.start_job(JobSpec(label="here", argv=JOB_PRINT_CWD))
+    below = await jobs.start_job(JobSpec(label="there", argv=JOB_PRINT_CWD, cwd="pkg"))
+
+    for job, expected in ((at_root, root), (below, f"{root}/pkg")):
+        done = await job.wait(timeout=20)
+        assert done is not None
+        assert done.cwd == expected
+        log = (await job.tail(start=0, max_bytes=4096)).data.decode()
+        assert PurePosixPath(log.strip()) == PurePosixPath(expected)
+
+
+async def test_a_job_cannot_start_in_a_directory_that_is_not_there(jobs: Workspace) -> None:
+    await jobs.write_file("a.txt", b"")
+
+    with pytest.raises(FileNotFoundError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO, cwd="missing"))
+    with pytest.raises(NotADirectoryError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO, cwd="a.txt"))
+    assert await jobs.list_jobs() == []
+
+
+async def test_a_job_gets_its_env_on_top_of_the_executors(jobs: Workspace) -> None:
+    job = await jobs.start_job(
+        JobSpec(label="env", argv=JOB_PRINT_ADDED_VARIABLE, env={"TAU_EXEC_ADDED": "added"})
+    )
+
+    assert await job.wait(timeout=20) is not None
+    assert (await job.tail(start=0, max_bytes=100)).data == b"added"
+
+
+async def test_list_jobs_gives_the_newest_first_up_to_a_limit(jobs: Workspace) -> None:
+    assert await jobs.list_jobs() == []
+    first = await jobs.start_job(JobSpec(label="first", argv=JOB_HELLO))
+    assert await first.wait(timeout=20) is not None
+    await asyncio.sleep(0.01)
+    second = await jobs.start_job(JobSpec(label="second", argv=JOB_RUN_FOREVER))
+
+    listed = await jobs.list_jobs()
+    assert [(info.label, info.status) for info in listed] == [
+        ("second", "running"),
+        ("first", "done"),
+    ]
+    assert [info.id for info in listed] == [(await second.info()).id, (await first.info()).id]
+    assert [info.label for info in await jobs.list_jobs(limit=1)] == ["second"]
+
+
+async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
+    await jobs.aclose()
+
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+
+
+async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> None:
+    if "jobs" not in (await repository.info()).features:
+        pytest.skip("this workspace does not run jobs here")
+    repository.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd) if isinstance(
+        repository, FakeWorkspace
+    ) else None
+    fork = await repository.fork(kind="worktree", label="t1")
+
+    job = await fork.start_job(JobSpec(label="in the fork", argv=JOB_PRINT_CWD_IN_FORK))
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert done.cwd == (await fork.info()).root
+    assert [info.id for info in await repository.list_jobs()] == [done.id]
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never became true")
+
+
+def _reports(sink: ListSink[JobInfo], job_id: str) -> list[str]:
+    return [info.status for info in sink.items if info.id == job_id]
+
+
+async def test_a_watch_reports_a_job_starting_and_ending(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    job_id = (await job.info()).id
+    await _until(lambda: _reports(sink, job_id) == ["running"])
+    await job.kill()
+    await _until(lambda: _reports(sink, job_id) == ["running", "done"])
+
+    ended = sink.items[-1]
+    assert (ended.label, ended.outcome) == ("server", "signalled")
+    assert ended == await job.info()
+    assert sink.ended is False
+    await watch.kill()
+    assert (sink.ended, sink.error) == (True, None)
+
+
+async def test_a_watch_reports_a_job_that_was_there_only_when_it_changes(
+    jobs: Workspace,
+) -> None:
+    before = await jobs.start_job(JobSpec(label="before", argv=JOB_RUN_FOREVER))
+    finished = await jobs.start_job(JobSpec(label="finished", argv=JOB_HELLO))
+    assert await finished.wait(timeout=20) is not None
+    sink: ListSink[JobInfo] = ListSink()
+    await jobs.watch_jobs(sink)
+
+    after = await jobs.start_job(JobSpec(label="after", argv=JOB_HELLO))
+    await before.kill()
+    await _until(lambda: {info.label for info in sink.items} == {"before", "after"})
+    await _until(lambda: sink.items[-1].status == "done")
+
+    assert _reports(sink, (await before.info()).id) == ["done"]
+    # Seen running or not, a job that ran to its end is reported over.
+    assert _reports(sink, (await after.info()).id)[-1] == "done"
+
+
+async def test_a_killed_watch_reports_nothing_more(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    await watch.kill()
+    await watch.kill()
+    status = await watch.wait()
+    job = await jobs.start_job(JobSpec(label="unseen", argv=JOB_HELLO))
+    assert await job.wait(timeout=20) is not None
+    await asyncio.sleep(0.2)
+
+    assert (status.killed, status.exit_code) == (True, None)
+    assert (sink.items, sink.ended, sink.error) == ([], True, None)
+
+
+async def test_cancelling_the_wait_for_a_watch_stops_it(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    waiting = asyncio.ensure_future(watch.wait())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    assert sink.ended is True
+    assert (await watch.wait()).killed is True
+
+
+async def test_closing_a_workspace_ends_its_watches(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    await jobs.aclose()
+
+    assert (sink.ended, sink.error) == (True, None)
+    assert (await watch.wait()).killed is True
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.watch_jobs(ListSink())
+
+
+async def test_a_watch_whose_sink_fails_ends_with_the_error(jobs: Workspace) -> None:
+    class Refusing(ListSink[JobInfo]):
+        async def put(self, item: JobInfo) -> None:
+            raise RuntimeError("no room")
+
+    sink = Refusing()
+    watch = await jobs.watch_jobs(sink)
+
+    await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+    status = await asyncio.wait_for(watch.wait(), timeout=20)
+
+    assert (status.killed, status.exit_code) == (False, 1)
+    assert (sink.ended, sink.error) == (True, "no room")
+
+
+async def test_two_watches_are_each_told(jobs: Workspace) -> None:
+    first: ListSink[JobInfo] = ListSink()
+    second: ListSink[JobInfo] = ListSink()
+    await jobs.watch_jobs(first)
+    await jobs.watch_jobs(second)
+
+    job = await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+    job_id = (await job.info()).id
+
+    for sink in (first, second):
+        await _until(lambda sink=sink: _reports(sink, job_id)[-1:] == ["done"])
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ()},
+        {"argv": JOB_HELLO, "cap_seconds": 0},
+        {"argv": JOB_HELLO, "cap_seconds": -1.0},
+        {"argv": JOB_HELLO, "log_max_bytes": -1},
+    ],
+)
+def test_a_job_spec_refuses_what_no_executor_could_run(fields: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        JobSpec(label="x", **fields)  # type: ignore[arg-type]

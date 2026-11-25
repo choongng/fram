@@ -61,6 +61,7 @@ launching `tau`.
 ├── trust.json          # versioned project-input trust decisions
 ├── tui.json            # TUI theme, keybindings, and layout
 ├── sessions/           # saved sessions, per project
+├── jobs/               # background jobs, per project (TAU_JOBS_DIR names another place)
 ├── skills/             # user-level skills
 ├── prompts/            # user-level prompt templates
 ├── themes/             # user-level TUI themes

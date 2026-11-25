@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from tau_coding.project_trust import ProjectTrustResolution
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
-    from tau_exec.executor import ToolExecute, ToolPrepare, ToolSpec
+    from tau_exec.executor import Executor, ToolExecute, ToolPrepare, ToolSpec
     from tau_exec.workspace import Workspace
 
 AGENT_EVENT_TYPES: frozenset[str] = frozenset(
@@ -518,9 +518,12 @@ class ToolResultHookResult:
 
 
 ExtensionHandler = Callable[[object, "ExtensionContext"], object | Awaitable[object]]
-# Command handlers are sync-only: the slash-command path (CommandRegistry ->
-# CodingSession.handle_command -> TUI submit) is synchronous end to end.
-ExtensionCommandHandler = Callable[["str", "ExtensionCommandContext"], "str | None"]
+# The slash-command path (CommandRegistry -> CodingSession.handle_command) is
+# synchronous. A handler that has to wait for its answer returns an awaitable,
+# and the frontend that shows the result awaits it.
+ExtensionCommandHandler = Callable[
+    ["str", "ExtensionCommandContext"], "str | None | Awaitable[str | None]"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -950,6 +953,21 @@ class ExtensionContext:
         return self._runtime.session_view.workspace
 
     @property
+    def executor(self) -> Executor | None:
+        """Return the executor that publishes the session's workspace tools.
+
+        An extension that starts a child session passes this, with a workspace
+        handle, in the child's `CodingSessionConfig`, so that the child offers
+        the same tools as this session, bound to that handle. ``None`` for a
+        session whose tools were passed in.
+        """
+        self._generation.assert_active()
+        # Read as the runtime reads the workspace: a stand-in for a session
+        # may have neither.
+        executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
+        return executor
+
+    @property
     def paths(self) -> TauPaths:
         """Return the resolved Tau filesystem paths for this session."""
         self._generation.assert_active()
@@ -1080,8 +1098,9 @@ class ExtensionContext:
         """Return the dialog facade (the dialog half of Pi's `ctx.ui`).
 
         Use `await context.ui.select/confirm/input(...)` to drive dialogs.
-        Because command handlers are sync (see the docs), a `/command` that
-        needs a dialog should spawn a loop task that awaits `context.ui`.
+        A command handler holds up the prompt until it has answered (see the
+        docs), so a `/command` that needs a dialog should spawn a loop task
+        that awaits `context.ui`.
         """
         self._generation.assert_active()
         return self._ui

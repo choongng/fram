@@ -34,6 +34,7 @@ from tau_coding import (
     TauResourcePaths,
     load_skills,
 )
+from tau_coding.commands import resolve_command_message
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
@@ -1077,6 +1078,41 @@ def test_extension_commands_layer_onto_default_registry(tmp_path: Path) -> None:
     assert result.message == "echo: hi"
 
 
+async def test_an_extension_command_may_answer_with_a_coroutine(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(
+        _user_extensions_dir(paths),
+        "later_cmd",
+        (
+            "async def _handler(args, context):\n"
+            "    return f'later: {args}'\n\n\n"
+            "async def _broken(args, context):\n"
+            "    raise RuntimeError('bad answer')\n\n\n"
+            "def setup_loop(tau):\n"
+            "    tau.register_command('later', _handler)\n"
+            "    tau.register_command('broken', _broken)\n"
+        ),
+    )
+    runtime = _runtime_with(paths)
+    registry = runtime.build_command_registry()
+    later = registry.get("later")
+    broken = registry.get("broken")
+    assert later is not None and broken is not None
+
+    result = later.handler(_command_context(registry, "/later hi", "later", "hi"))
+
+    # The synchronous path hands the answer on unawaited; a frontend awaits it.
+    assert (result.handled, result.message) == (True, None)
+    resolved = await resolve_command_message(result)
+    assert (resolved.message, resolved.pending_message) == ("later: hi", None)
+    # A failure while awaiting is contained as one raised at once is.
+    failed = await resolve_command_message(
+        broken.handler(_command_context(registry, "/broken", "broken", ""))
+    )
+    assert failed.message is not None and "failed: bad answer" in failed.message
+    assert any("command:/broken" in diag.message for diag in runtime.diagnostics)
+
+
 def test_extension_command_cannot_shadow_builtin(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(
@@ -1667,6 +1703,16 @@ def test_transcript_is_empty_at_session_start(tmp_path: Path) -> None:
     assert api.context.session_name == "Test session"  # type: ignore[attr-defined]
     assert api.context.thinking_level == "medium"  # type: ignore[attr-defined]
     assert api.context.transcript == ()  # type: ignore[attr-defined]
+
+
+def test_a_stand_in_session_without_an_executor_has_none(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "reader")
+    session = RecordingSession(tmp_path)
+    assert not hasattr(session, "executor")
+    runtime.bind(session)
+
+    assert api.context.executor is None  # type: ignore[attr-defined]
 
 
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:

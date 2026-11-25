@@ -41,6 +41,7 @@ from tau_coding.tools import (
     create_write_tool,
 )
 from tau_coding.tui.app import PromptInput, TauTuiApp
+from tau_exec import LocalWorkspace
 from tau_coding.tui.widgets import TranscriptMessageWidget, TranscriptView
 
 from tau_subagents.ui.strip import AgentStripWidget
@@ -82,6 +83,8 @@ class _FakeSession:
     def __init__(self, runtime, cwd: Path) -> None:  # noqa: ANN001
         self._extension_runtime = runtime
         self.cwd = cwd
+        self.workspace = LocalWorkspace(cwd)
+        self.executor = None
         self.session_id = "itest-session"
         self.is_running = False
         self.messages: tuple[object, ...] = ()

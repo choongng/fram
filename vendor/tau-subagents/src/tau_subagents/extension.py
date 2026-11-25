@@ -43,8 +43,15 @@ from tau_coding.extensions import (
     SessionShutdownEvent,
     SessionStartEvent,
 )
+from tau_coding.project_trust import workspace_project_path
 from tau_coding.provider_runtime import create_model_provider
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
+from tau_exec import (
+    ForkedWorkspace,
+    ForkNotSavedError,
+    ForkUnavailableError,
+    JobInfo,
+)
 
 from .agents import AgentDefinition, format_agent_type_list, load_agent_definitions
 from .agents_menu import (
@@ -54,8 +61,8 @@ from .agents_menu import (
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
-from .jobs import Job, JobStore
-from .jobs_tool import JobActions, build_jobs_tool, jobs_command_text
+from .jobs import JobStore
+from .jobs_tool import JobActions, build_jobs_tool
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
 from .nesting import SPAWN_TOOLS, Nesting, current_nesting, nested
@@ -86,7 +93,6 @@ from .prompts import (
     build_child_system_prompt,
     build_parent_context,
     detect_environment,
-    inherited_resource_paths,
     resolve_skill_blocks,
     sub_agent_role,
 )
@@ -100,16 +106,15 @@ from .tool_log import (
     summarize_args,
     tool_log_details,
 )
-from .worktree import (
-    WORKTREE_ERROR_MESSAGE,
-    Worktree,
-    cleanup_worktree,
-    create_worktree,
-    prune_worktrees,
-)
 
 if TYPE_CHECKING:
     from tau_agent.events import AgentEvent
+
+WORKTREE_ERROR_MESSAGE = (
+    'Cannot run with isolation: "worktree" — not a git repo, no commits yet,'
+    " or git worktree add failed. Initialize git and commit at least once, or"
+    " omit isolation."
+)
 
 # Fit-or-fetch caps for the model-visible completion notifications: a result
 # that fits is included whole; a longer one is omitted entirely (with a
@@ -136,9 +141,6 @@ STOP_WAIT_SECONDS = 5.0
 GROUP_TIMEOUT_SECONDS = DEFAULT_TIMEOUT
 STRAGGLER_TIMEOUT_SECONDS = STRAGGLER_TIMEOUT
 STALE_AFTER_SECONDS = 600.0
-#: How often the job watcher reads the registry. Two seconds is a finished
-#: job reported well after the fact, and a readdir nobody notices.
-JOBS_POLL_SECONDS = 2.0
 TERMINAL_STATUSES = (
     "completed",
     "completed_no_report",
@@ -192,21 +194,22 @@ RUN_PUSH_EVENTS = frozenset(
 )
 
 
-def format_job_notice(job: Job) -> str:
+def format_job_notice(job: JobInfo) -> str:
     """One line telling the parent a job is over, in the row's vocabulary.
 
-    A job with no `done.json` and no live pid is `lost`, which is the only
-    answer there is to "how did it end": the process is gone and nothing
-    recorded why, so the notice says `lost` where a finished job names its
-    state, and shows no exit code the registry never got. The wording lives
-    in one function so a future `/jobs`, the strip, and this notice cannot
-    drift apart.
+    A job that left no word of how it ended and is not running is `lost`,
+    which is the only answer there is to "how did it end": the process is
+    gone and nothing recorded why, so the notice says `lost` where a finished
+    job names its state, and shows no exit code the workspace never got. The
+    wording lives in one function so a future `/jobs`, the strip, and this
+    notice cannot drift apart.
     """
-    elapsed = int(job.elapsed())
-    if job.rc is None and job.status() == "lost":
+    ended = time.time() if job.ended_at is None else job.ended_at
+    elapsed = int(max(0.0, ended - job.started_at))
+    if job.exit_code is None and job.status == "lost":
         return f"Job {job.id} ({job.label}) lost after {elapsed}s."
-    rc = "rc=?" if job.rc is None else f"rc={job.rc}"
-    return f"Job {job.id} ({job.label}) {job.status()} after {elapsed}s ({rc})."
+    rc = "rc=?" if job.exit_code is None else f"rc={job.exit_code}"
+    return f"Job {job.id} ({job.label}) {job.status} after {elapsed}s ({rc})."
 
 
 AGENT_SNIPPET = "Spawn an autonomous subagent for delegated tasks."
@@ -397,7 +400,7 @@ class AgentRun:
     # Seeded parent message count for fork runs; None for every other agent
     # type. Sizes the output-file skip so the seeded prefix stays out of it.
     fork_inherited: int | None = None
-    worktree: Worktree | None = None
+    worktree: ForkedWorkspace | None = None
     used_worktree: bool = False
     output_writer: OutputFileWriter | None = None
     output_file: str | None = None
@@ -443,7 +446,6 @@ class SubagentManager:
         self._batch_timer: asyncio.TimerHandle | None = None
         self._batch_counter = 0
         self._group_join: GroupJoinManager | None = None
-        self._worktree_repos: set[str] = set()
         self._nudge_timers: dict[str, asyncio.TimerHandle] = {}
         # Terminal notices held while the parent is mid-run, keyed like the
         # nudge timers; flushed as steering at the parent's next turn_end.
@@ -840,10 +842,6 @@ class SubagentManager:
                 await asyncio.gather(*pending, return_exceptions=True)
             for run in self._runs.values():
                 await self.close_run(run)
-            for repo in self._worktree_repos:
-                with contextlib.suppress(Exception):
-                    await prune_worktrees(Path(repo))
-            self._worktree_repos.clear()
         finally:
             self._shutting_down = False
             self._notify_sources()
@@ -922,18 +920,29 @@ class SubagentManager:
         worktree = run.worktree
         run.worktree = None
         assert worktree is not None
+        annotation = ""
         try:
-            result = await cleanup_worktree(worktree, run.description)
+            result = await worktree.conclude(description=run.description)
+        except ForkNotSavedError as error:
+            # The work is still there, uncommitted. Say where, or it is lost
+            # to everyone but the temporary directory.
+            annotation = (
+                "\n\n---\nChanges could NOT be saved to a branch. They are"
+                f" left uncommitted in the worktree at `{error.kept_at}`."
+                f" Reason: {error}"
+            )
         except Exception:  # noqa: BLE001 - worktree cleanup is best-effort
             return
-        if result.has_changes and result.branch:
-            annotation = (
-                f"\n\n---\nChanges saved to branch `{result.branch}`."
-                f" Merge with: `git merge {result.branch}`"
-            )
+        else:
+            if result.has_changes and result.ref:
+                annotation = (
+                    f"\n\n---\nChanges saved to branch `{result.ref}`."
+                    f" Merge with: `git merge {result.ref}`"
+                )
+        if annotation:
             run.result_text += annotation
             # Error terminals surface run.error, not result_text — annotate
-            # both so committed work is never invisible.
+            # both so the work is never invisible.
             if run.status == "error":
                 run.error = (run.error or "subagent failed") + annotation
 
@@ -1013,15 +1022,25 @@ class SubagentManager:
         # A viewer opened on the queued run painted its header without a
         # model; push so it picks the resolved one up immediately.
         self._notify_run(run)
+        # The child acts on a workspace handle: the parent's, or a fork of
+        # it. Its tools are the ones the parent's executor publishes, bound
+        # to that handle.
+        workspace = self._api.context.workspace
+        child_workspace = workspace
         child_cwd = cwd
         if (definition.isolation or run.requested_isolation) == "worktree":
-            worktree = await create_worktree(cwd, run.agent_id)
-            if worktree is None:
-                raise RuntimeError(WORKTREE_ERROR_MESSAGE)
+            try:
+                worktree = await workspace.fork(kind="worktree", label=run.agent_id)
+            except ForkUnavailableError as error:
+                raise RuntimeError(WORKTREE_ERROR_MESSAGE) from error
             run.worktree = worktree
             run.used_worktree = True
-            self._worktree_repos.add(str(worktree.repo))
-            child_cwd = worktree.work_path
+            child_workspace = worktree
+            # A session is still labelled with a directory of this machine.
+            # A fork made here has one; one made elsewhere keeps the parent's.
+            fork_root = workspace_project_path(await worktree.info())
+            if not fork_root.workspace:
+                child_cwd = fork_root.value
         if run.output_writer is not None:
             await run.output_writer.write_initial(run.prompt)
         storage = _MemoryStorage()
@@ -1036,15 +1055,15 @@ class SubagentManager:
             # parent session continued. Its instruction to do the task itself
             # is in the task message (wrap_fork_task).
             assert capture is not None
-            storage.entries = build_fork_entries(capture, child_cwd)
+            storage.entries = build_fork_entries(capture, str(child_cwd))
             prompt_text: str | None = capture.system_prompt
             append_active = True
             # The snapshot pins a full transcript copy; the seed has it now.
             run.fork_capture = None
         else:
-            skill_blocks = resolve_skill_blocks(
+            skill_blocks = await resolve_skill_blocks(
                 definition.skills if isinstance(definition.skills, tuple) else None,
-                cwd,
+                workspace,
             )
             if definition.memory is not None:
                 memory_rw = definition.tools is None or bool(
@@ -1061,7 +1080,7 @@ class SubagentManager:
                     parent_prompt = None
             environment = ""
             if definition.prompt_mode == "append" and parent_prompt:
-                environment = await detect_environment(child_cwd)
+                environment = await detect_environment(child_workspace)
             can_spawn = (
                 not run.requested_isolated
                 and (definition.tools is None or "agent" in definition.tools)
@@ -1097,6 +1116,8 @@ class SubagentManager:
                 provider=provider,
                 model=selection.model,
                 cwd=child_cwd,
+                executor=self._api.context.executor,
+                workspace=child_workspace,
                 storage=storage,
                 system=prompt_text if append_active else None,
                 custom_system_prompt=None if append_active else prompt_text,
@@ -1104,15 +1125,11 @@ class SubagentManager:
                 # default coding prompt when the agent type has none. An
                 # append-mode prompt is a full override with the role in it.
                 append_system_prompt=None if append_active else role,
-                # Children always discover skills natively (Tau defaults
-                # resource paths from the session cwd). skills: true pins
-                # discovery to the PARENT cwd, which matters under worktree
-                # isolation where the default would use the worktree copy.
-                resource_paths=(
-                    inherited_resource_paths(cwd)
-                    if definition.skills is True
-                    else None
-                ),
+                # Children always discover skills natively, in the workspace
+                # they act on. skills: true pins discovery to the PARENT's
+                # workspace, which matters under worktree isolation where the
+                # default would use the worktree copy.
+                resources_workspace=workspace if definition.skills is True else None,
                 provider_name=selection.provider.name,
                 # Long unattended tasks outgrow any window, so children compact
                 # like the parent: between turns once past the threshold.
@@ -2086,15 +2103,14 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         return {"render_call": render_call, "render_result": render_result}
 
     scheduler = SubagentScheduler(manager)
-    # The registry and its one poller, built at `session_start` rather than
-    # here: the store's root comes from `TAU_JOBS_DIR`, which is only what it
-    # is by then, and a watcher that outlived its session would notify a
-    # parent that had gone. One of each, held by closure like the scheduler.
-    # Named for what it holds and not `jobs`: the tool, the command and this
-    # slot all speak about jobs, and only one of them is the running watcher.
-    job_registry: dict[str, tuple[JobStore, JobWatcher]] = {}
+    # The one watcher of the workspace's jobs, built at `session_start` rather
+    # than here: a watcher that outlived its session would notify a parent
+    # that had gone. Held by closure like the scheduler. Named for what it
+    # holds and not `jobs`: the tool, the command and this slot all speak
+    # about jobs, and only one of them is the running watcher.
+    job_registry: dict[str, JobWatcher] = {}
 
-    def on_job_change(started: list[Job], finished: list[Job]) -> None:
+    def on_job_change(started: list[JobInfo], finished: list[JobInfo]) -> None:
         # A job that appeared is a row to draw, not news: the parent never
         # asked to be told about starts, and the strip shows them anyway.
         del started
@@ -2104,31 +2120,26 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
     async def start_watcher(retention_days: int) -> None:
         # Called from `session_start`, so a start that arrives without a
         # shutdown (a host force-clear) rebuilds rather than doubling up.
-        stop_watcher()
-        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set, so the
-        # watcher reads the registry the job command writes. The sweep and the
-        # seed each read every job directory, so both go off the loop; the
-        # sweep is its own guard, leaving a directory it cannot read alone.
-        store = JobStore()
+        await stop_watcher()
+        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set. The
+        # sweep reads every job directory, so it goes off the loop; it is its
+        # own guard, leaving a directory it cannot read alone.
         if retention_days > 0:
-            await asyncio.to_thread(store.sweep, retention_days=retention_days)
-        watcher = JobWatcher(store, interval=JOBS_POLL_SECONDS)
+            await asyncio.to_thread(JobStore().sweep, retention_days=retention_days)
+        watcher = JobWatcher(tau.context.workspace)
         watcher.subscribe(on_job_change)
-        job_registry["active"] = (store, watcher)
-        # Seeded first, armed last: a tick before the seed would report every
-        # already-running job as one that had just appeared.
+        # A workspace that runs no jobs, or cannot say what they are just
+        # now, has nothing to watch: the session goes on without notices.
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(watcher.poll_once)
-        watcher.start()  # a no-op with no loop: print mode stays quiet
+            await watcher.start()
+            job_registry["active"] = watcher
 
-    def stop_watcher() -> None:
-        entry = job_registry.pop("active", None)
-        if entry is None:
-            return
-        # `stop()` cancels and returns; only `stop_async` awaits, which a sync
-        # handler cannot. Dropping the entry first is what leaves a tick
-        # already in flight with nothing of ours to notify.
-        entry[1].stop()
+    async def stop_watcher() -> None:
+        watcher = job_registry.pop("active", None)
+        if watcher is not None:
+            # A workspace already closed has ended the watch itself.
+            with contextlib.suppress(Exception):
+                await watcher.stop()
 
     def start_scheduler() -> None:
         # Session-scoped: the store is built once the session id is available
@@ -2586,14 +2597,12 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             content=f"{header}\n\nStopped.\n\n{run.result_text or '(no output)'}",
         )
 
-    # The job verbs, bound to a store built at call time rather than to the
-    # watcher's closure: `JobStore()` is a root and no state, so the tool and
-    # /jobs read the registry in print mode and before any session_start has
-    # armed a watcher — which is exactly when a job started from a shell needs
-    # to be visible.
+    # The job verbs, bound to the session's workspace as it is at call time
+    # rather than to the watcher's closure, so the tool and /jobs read the
+    # registry in print mode and before any session_start has armed a watcher,
+    # which is exactly when a job started from a shell needs to be visible.
     job_actions = JobActions(
-        JobStore(),
-        cwd=lambda: tau.context.cwd,
+        lambda: tau.context.workspace,
         session_id=lambda: tau.context.session_id,
         log_max_bytes=lambda: manager._get_settings().jobs_log_max_bytes,
     )
@@ -2602,11 +2611,18 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         del tool_call_id, signal, on_update
         return await job_actions.call(arguments or {})
 
-    def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
-        # Plain text, so print mode gets the same table as the TUI; the store
-        # is built here and not captured, for the same reason as above.
+    async def jobs_command(args: str, context) -> str | None:  # noqa: ANN001
+        # Plain text, so print mode gets the same table as the TUI. A
+        # coroutine, because the registry is the workspace's to read.
         del context
-        return jobs_command_text(JobStore(), args)
+        text = await job_actions.command(args)
+        # Finish notices come from the watch. One that the workspace gave up
+        # on is said here, where a person looking for a missing notice looks.
+        watcher = job_registry.get("active")
+        stopped = None if watcher is None else watcher.error
+        if text is not None and stopped is not None:
+            text = f"{text}\njob watch stopped: {stopped}"
+        return text
 
     def agents_command(args: str, context) -> str | None:  # noqa: ANN001
         del args, context
@@ -2660,7 +2676,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                     "warning",
                 )
         scheduler.stop()
-        stop_watcher()
+        await stop_watcher()
         ui.detach()
         await manager.shutdown()
         manager.runs.clear()

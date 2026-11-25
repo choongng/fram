@@ -1,5 +1,6 @@
 """Shared fixtures for the tau-subagents test suite."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,18 @@ def _isolate_git_repository(monkeypatch: pytest.MonkeyPatch) -> None:
         "GIT_NAMESPACE",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _forget_started_jobs() -> None:
+    """Start each test with no session having started a job.
+
+    The jobs tool keeps what a session started for the life of the process,
+    by session id, and every test's session has the same id.
+    """
+    shared = sys.modules.get("_tau_subagents_shared")
+    if shared is not None:
+        getattr(shared, "job_handles_v1", {}).clear()
 
 
 @pytest.fixture(autouse=True)

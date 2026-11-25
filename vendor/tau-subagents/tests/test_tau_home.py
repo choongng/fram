@@ -11,7 +11,7 @@ import pytest
 from tau_subagents.agents import load_agent_definitions
 from tau_subagents.memory import resolve_memory_dir
 from tau_subagents.paths import jobs_home, project_tau_dir, tau_home, transcripts_root
-from tau_subagents.prompts import inherited_resource_paths
+from tau_subagents.prompts import user_resource_paths
 from tau_subagents.schedule_store import resolve_store_path
 from tau_subagents.settings import load_subagent_settings
 
@@ -41,7 +41,7 @@ def test_user_folders_follow_tau_home(fram: Path) -> None:
     assert tau_home() == fram
     assert transcripts_root() == fram / "subagents"
     assert jobs_home() == fram / "jobs"
-    assert inherited_resource_paths(Path("/p")).root == fram
+    assert user_resource_paths().root == fram
 
 
 def test_project_folders_follow_tau_project_dirname(fram: Path, tmp_path: Path) -> None:
