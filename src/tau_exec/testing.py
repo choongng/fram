@@ -1,0 +1,465 @@
+"""An in-memory `Workspace` for deterministic tests.
+
+`FakeWorkspace` keeps its tree in dictionaries and answers `exec` from a script,
+so a test needs neither a temporary directory nor a shell. Its root is a path
+that does not exist on the test host: code that slips past the interface and
+opens a workspace path with `pathlib` fails loudly instead of quietly working.
+
+It is held to the same conformance suite as the real implementations, so a test
+written against it says something about them too. Two things it leaves out: it
+has no symbolic links, and it knows no user but its own, so ``~`` expands and
+``~name`` is always an unknown user.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fnmatch
+import posixpath
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from tau_exec.workspace import (
+    EditResult,
+    ExecSpec,
+    ExecStatus,
+    FileChunk,
+    FileStat,
+    KillHow,
+    Process,
+    Sink,
+    TextEdit,
+    Workspace,
+    WorkspaceInfo,
+    WsPath,
+    split_glob_pattern,
+)
+
+FAKE_ROOT = "/fake-workspace/project"
+FAKE_HOME = "/fake-workspace/home"
+FAKE_STATE_DIR = "/fake-workspace/state"
+
+
+@dataclass(frozen=True, slots=True)
+class FakeExecResult:
+    """What a scripted command prints and how it ends."""
+
+    output: bytes = b""
+    exit_code: int = 0
+    hangs: bool = False
+    """Print `output`, then run until killed, timed out or cancelled."""
+
+
+type FakeExecHandler = Callable[[ExecSpec], FakeExecResult]
+"""A scripted command that looks at how it was run: its cwd, env and stdin."""
+
+
+class UnscriptedCommandError(AssertionError):
+    """A test ran a command its `FakeWorkspace` has no result for."""
+
+
+class FakeWorkspace:
+    """A `Workspace` whose files live in memory and whose commands are scripted."""
+
+    def __init__(
+        self,
+        files: Mapping[str, bytes | str] | None = None,
+        *,
+        root: str = FAKE_ROOT,
+        home: str | None = FAKE_HOME,
+        state_dir: str = FAKE_STATE_DIR,
+        programs: Mapping[str, str] | None = None,
+        shell: str | None = "/bin/bash",
+        shell_is_bash: bool = True,
+    ) -> None:
+        """Make a tree holding `files`, with the root and the home directory.
+
+        `programs` maps a program's name to its absolute path, for `which`. The
+        paths need not be files in the tree.
+        """
+        self._root = posixpath.normpath(root)
+        self._home = None if home is None else posixpath.normpath(home)
+        self._state_dir = posixpath.normpath(state_dir)
+        self._programs = dict(programs or {})
+        self._shell = shell
+        self._shell_is_bash = shell_is_bash
+        # Both are keyed by a path with no `.` or `..` left in it; `_locate`
+        # turns the path a caller gave into that key.
+        self._files: dict[str, bytes] = {}
+        self._dirs: set[str] = {"/"}
+        self._mtimes: dict[str, int] = {"/": 0}
+        self._clock = 0
+        self._scripts: dict[str | tuple[str, ...], FakeExecResult | FakeExecHandler] = {}
+        self._processes: set[_FakeProcess] = set()
+        self.exec_calls: list[ExecSpec] = []
+        """Every `ExecSpec` passed to `exec`, in order."""
+        self.closed = False
+        self._make_dirs(self._root)
+        if self._home is not None:
+            self._make_dirs(self._home)
+        for path, content in (files or {}).items():
+            self.add_file(path, content)
+
+    # -- test setup ---------------------------------------------------------
+
+    def add_file(self, path: str, content: bytes | str = b"") -> None:
+        """Put a file in the tree, creating its parent directories."""
+        absolute = self._absolute(path)
+        key = self._locate(absolute, create=True)
+        if key in self._dirs:
+            raise IsADirectoryError(absolute)
+        self._store(key, content.encode() if isinstance(content, str) else content)
+
+    def add_dir(self, path: str) -> None:
+        """Put a directory in the tree, creating its parents."""
+        self._make_dirs(self._absolute(path))
+
+    def add_program(self, path: str, *, name: str | None = None) -> None:
+        """Put a runnable file in the tree. With `name`, it is on the ``PATH`` too."""
+        self.add_file(path, b"")
+        absolute = self._absolute(path)
+        self._programs[absolute if name is None else name] = absolute
+
+    def script(
+        self,
+        command: str | Sequence[str],
+        result: FakeExecResult | FakeExecHandler | None = None,
+        *,
+        output: bytes | str = b"",
+        exit_code: int = 0,
+        hangs: bool = False,
+    ) -> None:
+        """Say what a command does: a shell command by its text, an argv by its items.
+
+        Give either a `FakeExecResult`, a function from the `ExecSpec` to one,
+        or the result's fields as keywords. A function sees the spec as the
+        caller wrote it, so it can answer from the working directory, the
+        environment or the standard input the command was given.
+        """
+        key = command if isinstance(command, str) else tuple(command)
+        if result is None:
+            data = output.encode() if isinstance(output, str) else output
+            result = FakeExecResult(output=data, exit_code=exit_code, hangs=hangs)
+        self._scripts[key] = result
+
+    def file_bytes(self, path: str) -> bytes:
+        """Return a file's current contents, for assertions."""
+        return self._file(self._absolute(path))
+
+    # -- Workspace ----------------------------------------------------------
+
+    async def info(self) -> WorkspaceInfo:
+        return WorkspaceInfo(
+            workspace_id="fake",
+            root=WsPath(self._root),
+            home=None if self._home is None else WsPath(self._home),
+            state_dir=WsPath(self._state_dir),
+            platform="linux",
+            shell=self._shell,
+            shell_is_bash=self._shell_is_bash,
+            placement="in_process",
+            features=frozenset(),
+        )
+
+    async def stat(self, path: str) -> FileStat | None:
+        absolute = self._absolute(path)
+        try:
+            key = self._locate(absolute)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if key in self._files or key in self._dirs:
+            return self._stat(key, absolute)
+        return None
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
+        if offset < 0:
+            raise ValueError("offset must not be negative")
+        if limit is not None and limit < 0:
+            raise ValueError("limit must not be negative")
+        data = self._file(self._absolute(path))
+        end = len(data) if limit is None else min(len(data), offset + limit)
+        chunk = data[offset:end]
+        return FileChunk(
+            data=chunk,
+            offset=offset,
+            total_size=len(data),
+            eof=offset + len(chunk) >= len(data),
+        )
+
+    async def read_files(
+        self, paths: Sequence[str], *, max_bytes_each: int
+    ) -> Sequence[FileChunk | None]:
+        if max_bytes_each < 0:
+            raise ValueError("max_bytes_each must not be negative")
+        chunks: list[FileChunk | None] = []
+        for path in paths:
+            try:
+                chunks.append(await self.read_file(path, limit=max_bytes_each))
+            except OSError:
+                chunks.append(None)
+        return chunks
+
+    async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
+        absolute = self._absolute(path)
+        key = self._locate(absolute, create=create_parents)
+        if key in self._dirs:
+            raise IsADirectoryError(absolute)
+        self._store(key, bytes(data))
+        return self._stat(key, absolute)
+
+    async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
+        raise NotImplementedError("edit_file arrives with the edit code")
+
+    async def list_dir(self, path: str) -> Sequence[FileStat]:
+        absolute = self._absolute(path)
+        key = self._locate(absolute)
+        if key in self._files:
+            raise NotADirectoryError(absolute)
+        if key not in self._dirs:
+            raise FileNotFoundError(absolute)
+        children = sorted(
+            entry
+            for entry in (*self._files, *self._dirs)
+            if entry != key and posixpath.dirname(entry) == key
+        )
+        return [
+            self._stat(entry, str(PurePosixPath(absolute) / posixpath.basename(entry)))
+            for entry in children
+        ]
+
+    async def glob(
+        self, pattern: str, *, root: str | None = None, limit: int = 10_000
+    ) -> Sequence[WsPath]:
+        segments, directories_only = split_glob_pattern(pattern)
+        base = self._root if root is None else self._absolute(root)
+        try:
+            key = self._locate(base)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        if key not in self._dirs:
+            return []
+        prefix = "/" if key == "/" else key + "/"
+        matches = []
+        for entry in (*self._files, *self._dirs):
+            if not entry.startswith(prefix) or entry == key:
+                continue
+            is_dir = entry in self._dirs
+            if directories_only and not is_dir:
+                continue
+            names = entry[len(prefix) :].split("/")
+            if _segments_match(segments, names, is_dir=is_dir):
+                matches.append(tuple(names))
+        matches.sort()
+        return [
+            WsPath(str(PurePosixPath(base).joinpath(*names))) for names in matches[: max(limit, 0)]
+        ]
+
+    async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
+        return {name: self._which(name) for name in names}
+
+    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+        self.exec_calls.append(spec)
+        cwd = self._root if spec.cwd is None else self._absolute(spec.cwd)
+        cwd_key = self._locate(cwd)
+        if cwd_key in self._files:
+            raise NotADirectoryError(cwd)
+        if cwd_key not in self._dirs:
+            raise FileNotFoundError(cwd)
+        key: str | tuple[str, ...] = (
+            spec.command if spec.command is not None else tuple(spec.argv or ())
+        )
+        scripted = self._scripts.get(key)
+        if scripted is None:
+            raise UnscriptedCommandError(f"FakeWorkspace has no scripted result for {key!r}")
+        result = scripted(spec) if callable(scripted) else scripted
+        process = _FakeProcess(result, spec.timeout, output, on_done=self._processes.discard)
+        self._processes.add(process)
+        return process
+
+    async def aclose(self) -> None:
+        self.closed = True
+        for process in list(self._processes):
+            await process.kill()
+
+    # -- internals ----------------------------------------------------------
+
+    def _absolute(self, path: str) -> str:
+        """Expand ``~`` and anchor a relative path at the root.
+
+        The path is joined as `pathlib` joins it for `LocalWorkspace`: ``.``
+        segments and doubled or trailing slashes go, and ``..`` segments stay.
+        """
+        if path == "~" or path.startswith("~/"):
+            if self._home is None:
+                raise FileNotFoundError(path)
+            path = self._home + path[1:]
+        elif path.startswith("~"):
+            # `~name`: this workspace has no other users.
+            raise FileNotFoundError(path)
+        return str(PurePosixPath(self._root) / path)
+
+    def _locate(self, absolute: str, *, create: bool = False) -> str:
+        """Follow a path name by name to the key its entry is stored under.
+
+        Every name before the last must be a directory, as it must be for a
+        real file system to follow the path: ``pkg/../a.py`` is found only when
+        ``pkg`` is a directory. A file in the way raises `NotADirectoryError`,
+        and a missing directory raises `FileNotFoundError` unless `create` asks
+        for it to be made. The last name may be anything, or nothing.
+        """
+        current = "/"
+        for name in PurePosixPath(absolute).parts[1:]:
+            if current in self._files:
+                raise NotADirectoryError(absolute)
+            if current not in self._dirs:
+                if not create:
+                    raise FileNotFoundError(absolute)
+                self._dirs.add(current)
+                self._touch(current)
+            current = posixpath.dirname(current) if name == ".." else posixpath.join(current, name)
+        return current
+
+    def _make_dirs(self, absolute: str) -> None:
+        key = self._locate(absolute, create=True)
+        if key in self._files:
+            raise NotADirectoryError(absolute)
+        if key not in self._dirs:
+            self._dirs.add(key)
+            self._touch(key)
+
+    def _store(self, key: str, data: bytes) -> None:
+        self._files[key] = data
+        self._touch(key)
+
+    def _touch(self, key: str) -> None:
+        self._clock += 1
+        self._mtimes[key] = self._clock
+
+    def _file(self, absolute: str) -> bytes:
+        key = self._locate(absolute)
+        if key in self._dirs:
+            raise IsADirectoryError(absolute)
+        if key not in self._files:
+            raise FileNotFoundError(absolute)
+        return self._files[key]
+
+    def _stat(self, key: str, absolute: str) -> FileStat:
+        """Describe the entry stored under `key`, by the path the caller used."""
+        if key in self._dirs:
+            return FileStat(WsPath(absolute), "dir", 0, self._mtimes[key])
+        return FileStat(WsPath(absolute), "file", len(self._files[key]), self._mtimes[key])
+
+    def _which(self, name: str) -> WsPath | None:
+        if "/" not in name:
+            program = self._programs.get(name)
+            return None if program is None else WsPath(program)
+        # A name with a separator is a path, not something to search for. No
+        # file here carries an executable bit, so the paths named as programs
+        # are the ones that count as runnable.
+        try:
+            absolute = self._absolute(name)
+        except FileNotFoundError:
+            return None
+        return WsPath(absolute) if absolute in self._programs.values() else None
+
+
+class _FakeProcess:
+    """A scripted command, delivered to its sink by a task of its own."""
+
+    def __init__(
+        self,
+        result: FakeExecResult,
+        timeout: float | None,
+        output: Sink[bytes],
+        *,
+        on_done: Callable[[_FakeProcess], object],
+    ) -> None:
+        self._result = result
+        self._timeout = timeout
+        self._output = output
+        self._on_done = on_done
+        self._killed = asyncio.Event()
+        self._started = monotonic()
+        self._task = asyncio.create_task(self._play())
+        # A failure is `wait`'s to raise. Looking at it here keeps asyncio from
+        # logging it as never retrieved when nobody waits.
+        self._task.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def wait(self) -> ExecStatus:
+        try:
+            return await asyncio.shield(self._task)
+        except asyncio.CancelledError:
+            if not self._task.done():
+                await self.kill()
+            raise
+
+    async def kill(self, *, how: KillHow = "kill") -> None:
+        self._killed.set()
+        with contextlib.suppress(Exception):
+            await asyncio.shield(self._task)
+
+    async def _play(self) -> ExecStatus:
+        timed_out = False
+        try:
+            if self._result.output:
+                await self._output.put(self._result.output)
+            if self._result.hangs:
+                try:
+                    await asyncio.wait_for(self._killed.wait(), self._timeout)
+                except TimeoutError:
+                    timed_out = True
+        except BaseException as failure:
+            # The stream is ended exactly once whatever went wrong, a `put`
+            # that raised included.
+            with contextlib.suppress(Exception):
+                await self._output.end(error=str(failure) or type(failure).__name__)
+            raise
+        else:
+            await self._output.end()
+        finally:
+            self._on_done(self)
+        stopped = timed_out or (self._result.hangs and self._killed.is_set())
+        return ExecStatus(
+            exit_code=-9 if stopped else self._result.exit_code,
+            timed_out=timed_out,
+            killed=stopped,
+            duration_seconds=monotonic() - self._started,
+        )
+
+
+def _segments_match(pattern: Sequence[str], names: Sequence[str], *, is_dir: bool) -> bool:
+    """Match path components against glob segments, as `pathlib` does.
+
+    A ``**`` segment stands for any number of directories, so a pattern that
+    ends in one matches directories only.
+    """
+    if not pattern:
+        return not names
+    head, rest = pattern[0], pattern[1:]
+    if head == "**":
+        if not rest:
+            return is_dir
+        return any(_segments_match(rest, names[skip:], is_dir=is_dir) for skip in range(len(names)))
+    if not names or not fnmatch.fnmatchcase(names[0], head):
+        return False
+    return _segments_match(rest, names[1:], is_dir=is_dir)
+
+
+if TYPE_CHECKING:
+    # The type checker holds the fake to the interface.
+    _conforms: type[Workspace] = FakeWorkspace
+
+
+__all__ = [
+    "FAKE_HOME",
+    "FAKE_ROOT",
+    "FAKE_STATE_DIR",
+    "FakeExecHandler",
+    "FakeExecResult",
+    "FakeWorkspace",
+    "UnscriptedCommandError",
+]
