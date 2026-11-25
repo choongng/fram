@@ -3,6 +3,31 @@ from pathlib import Path
 
 import pytest
 
+# The variables that point git at a repository other than the one it is run in.
+# Git sets several of them for the commands a rebase or a hook runs.
+GIT_REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_git_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a test's git commands in the repository the test made.
+
+    Run from `git rebase -x` or from a hook, the suite inherits `GIT_DIR` and
+    its kin. A test's `git init` and `git commit` in a temporary directory
+    would then act on the developer's repository.
+    """
+    for name in GIT_REPOSITORY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def prevent_browser_open(monkeypatch: pytest.MonkeyPatch) -> None:

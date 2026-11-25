@@ -6,6 +6,27 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _isolate_git_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a test's git commands in the repository the test made.
+
+    Run from `git rebase -x` or from a hook, the suite inherits `GIT_DIR` and
+    its kin, and a test's `git init` in a temporary directory would then act
+    on the developer's repository.
+    """
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_transcript_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
