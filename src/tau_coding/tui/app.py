@@ -154,7 +154,7 @@ from tau_coding.session import (
     jsonl_session_storage,
     parse_terminal_command,
 )
-from tau_coding.session_client import SessionClient
+from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_manager import CodingSessionRecord, SessionManager
 from tau_coding.session_preparation import prepare_coding_session
 from tau_coding.session_state import SessionState
@@ -4813,7 +4813,7 @@ class TauTuiApp(App[None]):
         self._extension_main_view_lock = asyncio.Lock()
         self._extension_swap_tasks: set[asyncio.Task[None]] = set()
         self._extension_component_failures_reported: set[str] = set()
-        self._connect_extension_runtime(self.session)
+        self._connect_extension_runtime(self.client.frontend_host)
         self._prompt_worker: Worker[None] | None = None
         # The run that owns the session, from its submit call until its worker
         # finishes or is interrupted. The session accepts queued messages only
@@ -4952,9 +4952,9 @@ class TauTuiApp(App[None]):
 
     def _reload_session_themes(self) -> None:
         """Rebind custom themes to the active session's accepted trust snapshot."""
-        theme_dirs = getattr(self.session, "theme_dirs", None)
+        theme_dirs = self.session_state.theme_dirs
         if theme_dirs is None:
-            trust_resolution = getattr(self.session, "project_trust_resolution", None)
+            trust_resolution = self.session_state.project_trust_resolution
             trusted = trust_resolution is None or trust_resolution.trusted
             theme_dirs = TauResourcePaths(
                 cwd=self.session_state.cwd,
@@ -5875,9 +5875,8 @@ class TauTuiApp(App[None]):
             return
         self._refresh()
 
-    def _connect_extension_runtime(self, session: CodingSession) -> None:
+    def _connect_extension_runtime(self, runtime: FrontendHost | None) -> None:
         """Give the extension runtime a UI bridge and an idle-run entry point."""
-        runtime = getattr(session, "extension_runtime", None)
         if runtime is None:
             return
         # Force-clear any extension widgets before installing the new bridge.
@@ -6574,7 +6573,7 @@ class TauTuiApp(App[None]):
             return
         self._extension_component_failures_reported.add(context)
         if extension_name is not None:
-            runtime = getattr(self.session, "extension_runtime", None)
+            runtime = self.client.frontend_host
             if runtime is not None:
                 runtime.record_ui_failure(extension_name, context, error)
         if notify:
@@ -7916,8 +7915,7 @@ class TauTuiApp(App[None]):
 
     def _open_local_backend_picker(self) -> None:
         """Open the generic local-backend chooser and require confirmation."""
-        runtime = getattr(self.session, "extension_runtime", None)
-        registry = getattr(runtime, "local_backend_registry", None)
+        registry = getattr(self.client.frontend_host, "local_backend_registry", None)
         if registry is None:
             self._notify("Local backend controls are unavailable.", severity="warning")
             return
@@ -7936,8 +7934,7 @@ class TauTuiApp(App[None]):
         self._restore_prompt_focus()
         if backend_id is None:
             return
-        runtime = getattr(self.session, "extension_runtime", None)
-        registry = getattr(runtime, "local_backend_registry", None)
+        registry = getattr(self.client.frontend_host, "local_backend_registry", None)
         if registry is None or registry.effective(backend_id) is None:
             self._notify("The selected local backend is no longer available.", severity="warning")
             return
@@ -8192,7 +8189,7 @@ class TauTuiApp(App[None]):
 
     def _git_branch(self) -> str:
         """Return the branch last seen in the session's workspace."""
-        workspace = getattr(self.session, "workspace", None)
+        workspace = self.client.workspace
         if workspace is None:
             # A session with no workspace, as a test double may be.
             return NO_GIT_BRANCH
@@ -8512,7 +8509,7 @@ class TauTuiApp(App[None]):
 
     def _completion_files(self) -> CompletionFiles:
         """Return the files completion offers: those of the session's workspace."""
-        workspace = getattr(self.session, "workspace", None)
+        workspace = self.client.workspace
         if workspace is None:
             # A session with no workspace, as a test double may be.
             return HostFiles(self.session_state.cwd)

@@ -15199,9 +15199,7 @@ async def test_component_rebind_clears_slots_and_interceptors() -> None:
         assert handle.is_open
 
         # Rebinding a session force-clears everything before the new bridge.
-        session = FakeSession()
-        session.extension_runtime = _RenderCallRuntime()  # type: ignore[attr-defined]
-        app._connect_extension_runtime(session)  # type: ignore[arg-type]
+        app._connect_extension_runtime(_RenderCallRuntime())  # type: ignore[arg-type]
         await pilot.pause()
 
         assert app._extension_slot_widgets == {}
