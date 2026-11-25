@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from tau_coding.resource_files import ResourceDir, run_host
+from tau_coding.resource_files import ResourceDir, ResourceOrigin, run_host
 from tau_coding.resources import (
     ProjectResources,
     ResourceDiagnostic,
@@ -39,6 +39,8 @@ class PromptTemplate:
     path: Path
     content: str
     description: str | None = None
+    origin: ResourceOrigin = "host"
+    """Where `path` is: on the loop's host, or in the session's workspace."""
 
 
 def load_prompt_templates(paths: TauResourcePaths | None = None) -> list[PromptTemplate]:
@@ -214,7 +216,7 @@ def expand_prompt_template_command(
     argument_text = " ".join(arguments)
     rendered = substitute_prompt_template_args(template.content, arguments)
     rendered = render_prompt_template(
-        PromptTemplate(template.name, template.path, rendered, template.description),
+        replace(template, content=rendered),
         {"arguments": argument_text, "args": argument_text},
         missing="",
     )
@@ -283,7 +285,7 @@ async def _load_prompt_templates_from_dir_with_diagnostics(
     for path, text in zip(wanted, texts, strict=True):
         name = path.stem
         if isinstance(text, str):
-            templates.append(_build_prompt_template(name, path, text))
+            templates.append(_build_prompt_template(name, path, text, prompts_dir.reader.origin))
             continue
         reason = "it is no longer there" if text is None else str(text)
         diagnostics.append(
@@ -298,7 +300,11 @@ async def _load_prompt_templates_from_dir_with_diagnostics(
     return templates, diagnostics
 
 
-def _build_prompt_template(name: str, path: Path, raw: str) -> PromptTemplate:
+def _build_prompt_template(
+    name: str, path: Path, raw: str, origin: ResourceOrigin = "host"
+) -> PromptTemplate:
     metadata, content = parse_markdown_resource(raw)
     description = metadata.get("description") or derive_description(content)
-    return PromptTemplate(name=name, path=path, content=content, description=description)
+    return PromptTemplate(
+        name=name, path=path, content=content, description=description, origin=origin
+    )

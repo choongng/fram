@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tau_coding.path_map import PathMap
-from tau_coding.resource_files import HostReader, ResourceDir, run_host
+from tau_coding.resource_files import HostReader, ResourceDir, ResourceOrigin, run_host
 from tau_coding.resources import (
     ProjectResources,
     ResourceDiagnostic,
@@ -35,6 +35,8 @@ class Skill:
     Set for a skill that exists only on the loop's host, by the session's
     `PathMap`. A skill of the project is already named by its workspace path.
     """
+    origin: ResourceOrigin = "host"
+    """Where `path` is: on the loop's host, or in the session's workspace."""
 
     @property
     def model_path(self) -> Path:
@@ -301,7 +303,7 @@ async def _load_skills_from_dir_with_diagnostics(
                 )
             )
             continue
-        skills.append(_build_skill(name, skill_path, text))
+        skills.append(_build_skill(name, skill_path, text, skills_dir.reader.origin))
     return skills, diagnostics
 
 
@@ -310,7 +312,7 @@ def _with_workspace_path(skill: Skill, path_map: PathMap) -> Skill:
     return skill if mapped == skill.path else replace(skill, workspace_path=mapped)
 
 
-def _build_skill(name: str, path: Path, raw: str) -> Skill:
+def _build_skill(name: str, path: Path, raw: str, origin: ResourceOrigin = "host") -> Skill:
     metadata, content = parse_markdown_resource(raw)
     description = metadata.get("description") or derive_description(content)
     disable_model_invocation = (
@@ -322,4 +324,5 @@ def _build_skill(name: str, path: Path, raw: str) -> Skill:
         content=content,
         description=description,
         disable_model_invocation=disable_model_invocation,
+        origin=origin,
     )

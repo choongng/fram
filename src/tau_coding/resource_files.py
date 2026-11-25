@@ -16,13 +16,20 @@ import asyncio
 from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from tau_exec import FileStat, Workspace, WorkspaceInfo
 
 #: How much of one resource file a batched read asks a workspace for. A file
 #: longer than this is fetched whole with a read of its own.
 RESOURCE_READ_BYTES = 256 * 1024
+
+type ResourceOrigin = Literal["host", "workspace"]
+"""Where a resource's file is: on the machine the loop runs on, or in the workspace.
+
+It is what tells an editor how to read and save the file. A path alone does
+not: a project's path and one of the host can be spelt the same.
+"""
 
 type ReadText = str | None | Exception
 """A file's text, ``None`` when no file is there, or why it could not be read."""
@@ -44,6 +51,9 @@ class ResourceReader(Protocol):
 
     namespace: str
     """Names the filesystem read: two readers with one name see the same files."""
+
+    origin: ResourceOrigin
+    """What a resource read here is marked with, so that it is saved here too."""
 
     def path(self, path: str | PurePath) -> PurePath:
         """Return `path` as a path of the machine this reader reads."""
@@ -89,6 +99,7 @@ class HostReader:
     """Reads files of the machine the loop runs on. Its methods never wait."""
 
     namespace = "host"
+    origin: ResourceOrigin = "host"
     resolves_links = True
 
     def path(self, path: str | PurePath) -> Path:
@@ -135,6 +146,8 @@ def _read_host_text(path: Path) -> ReadText:
 
 class WorkspaceReader:
     """Reads files of a session's workspace, through the workspace."""
+
+    origin: ResourceOrigin = "workspace"
 
     def __init__(self, workspace: Workspace, info: WorkspaceInfo) -> None:
         self._workspace = workspace

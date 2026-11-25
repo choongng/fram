@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 
 from tau_agent.tools import AgentTool
 from tau_coding.branding import BRANDING
+from tau_coding.resource_files import ResourceOrigin
 from tau_coding.self_docs import tau_docs_path, tau_examples_path, tau_readme_path
 from tau_coding.skills import Skill
 
@@ -26,6 +27,8 @@ class ProjectContextFile:
 
     path: str
     content: str
+    origin: ResourceOrigin = "host"
+    """Where `path` is: on the loop's host, or in the session's workspace."""
 
 
 @dataclass(frozen=True, slots=True)
