@@ -8218,7 +8218,12 @@ async def test_tui_app_escape_cancels_active_compaction() -> None:
 
 
 @pytest.mark.anyio
-async def test_tui_app_shows_working_state_during_manual_compaction() -> None:
+async def test_tui_app_shows_working_state_during_manual_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The test advances the spinner itself. A timer that ticked on its own would
+    # move the title's frame whenever the machine is slow enough to let it.
+    monkeypatch.setattr(tui_app, "ACTIVITY_TICK_SECONDS", 3600.0)
     started = asyncio.Event()
     finish = asyncio.Event()
 
