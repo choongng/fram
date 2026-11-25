@@ -58,8 +58,8 @@ class ValidationError(ProtocolError):
 class Capability:
     """Declares "a capability of any interface", as `Welcome.root` is.
 
-    It decodes to the raw descriptor (`tau_wire.payload.Hosted`), for the
-    receiver to bind to the interface it asked for.
+    It is sent as `Served(obj, spec)` and decodes to a `RemoteRef`, for the
+    receiver to bind to the interface it asked for with `spec.stub(ref)`.
     """
 
 

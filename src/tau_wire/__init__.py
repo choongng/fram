@@ -29,6 +29,7 @@ from tau_wire.frames import (
     pack_frame,
     unpack_header,
 )
+from tau_wire.interface import InterfaceSpec, Served, interface, ref_of
 from tau_wire.links import (
     FramedLink,
     Link,
@@ -62,6 +63,7 @@ __all__ = [
     "FramedLink",
     "Header",
     "InboundCall",
+    "InterfaceSpec",
     "Kind",
     "Limits",
     "Link",
@@ -71,6 +73,7 @@ __all__ = [
     "RemoteCancelled",
     "RemoteError",
     "RemoteRef",
+    "Served",
     "StreamLink",
     "Target",
     "ValidationError",
@@ -79,9 +82,11 @@ __all__ = [
     "decode_payload",
     "encode_payload",
     "from_wire",
+    "interface",
     "memory_link_pair",
     "open_unix_link",
     "pack_frame",
+    "ref_of",
     "socket_link",
     "socketpair_links",
     "to_wire",

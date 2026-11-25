@@ -280,9 +280,7 @@ class Connection:
                 raise ProtocolError("malformed release")
             target = self.exports.release(frame.capability_id, count)
             if target is not None:
-                closer = asyncio.create_task(_close_target(target), name="tau-wire-release")
-                self._closers.add(closer)
-                closer.add_done_callback(self._closers.discard)
+                self._close_soon(target)
         else:
             raise ProtocolError(f"unexpected {kind.name} frame")
 
@@ -344,6 +342,19 @@ class Connection:
             else:
                 self.release_remote(hosted.capability_id)
 
+    def _retract(self, value: object) -> None:
+        """Close the capabilities in a message this side built and could not send."""
+        for hosted in hosted_in(value):
+            with contextlib.suppress(ProtocolError):
+                target = self.exports.release(hosted.capability_id, 1)
+                if target is not None:
+                    self._close_soon(target)
+
+    def _close_soon(self, target: Target) -> None:
+        closer = asyncio.create_task(_close_target(target), name="tau-wire-release")
+        self._closers.add(closer)
+        closer.add_done_callback(self._closers.discard)
+
     # -- calls in -------------------------------------------------------------
 
     def _on_call(self, frame: Frame) -> None:
@@ -390,6 +401,7 @@ class Connection:
                 result = await target.invoke(method, arguments, call)
                 payload = encode_payload(result)
                 if len(payload) > self._max_frame:
+                    self._retract(result)
                     raise RemoteError("failed", "the result is over the frame bound")
             except RemoteError as error:
                 self._send_error(frame, error)
