@@ -683,6 +683,10 @@ returns its cancel default immediately, so extensions can call them
 unconditionally. Check `tau.context.ui.has_ui` (or `tau.context.has_ui`) if
 you want to branch on whether a real UI is attached.
 
+In RPC mode the client is the frontend: `has_ui` is `True`, and each dialog is
+sent to the client as a request and waits for its answer. See [Extension
+dialogs](/reference/rpc/#extension-dialogs) in the RPC reference.
+
 **Driving a dialog from a slash command.** Command handlers are synchronous,
 so they cannot `await` a dialog directly. Instead, spawn a task on the
 running event loop and return immediately:

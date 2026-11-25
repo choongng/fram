@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
@@ -58,6 +58,7 @@ from tau_coding.reasoning_guard import REASONING_GUARD_ENV, parse_reasoning_guar
 from tau_coding.rendering import PrintOutputMode, create_event_renderer
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.rpc import RpcServer
+from tau_coding.rpc_serve import ServeOptions, run_serve
 from tau_coding.session import (
     CodingSession,
     CodingSessionConfig,
@@ -131,7 +132,14 @@ _EPILOG = """Commands:
   {command} probe [--provider P] [--model M] - Measure a model's speed into its profile.
 
   {command} profile show [--provider P] [--model M] [--json] - Print stored model profiles.
+
+  {command} serve [--socket PATH] [--token-file PATH] [--linger SECONDS]
+  [--detached-dialogs wait|cancel] - Serve one session on a Unix socket.
 """
+SERVE_USAGE = (
+    f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH] "
+    "[--linger SECONDS] [--detached-dialogs wait|cancel]"
+)
 PROBE_USAGE = f"Usage: {BRANDING.command_name} probe [--provider P] [--model M]"
 PROFILE_SHOW_USAGE = (
     f"Usage: {BRANDING.command_name} profile show [--provider P] [--model M] [--json]"
@@ -638,6 +646,35 @@ def main(
     )
     resolved_append_system_prompt = _resolve_append_system_prompts(append_system_prompt or ())
 
+    if (
+        not rpc_requested
+        and not print_requested
+        and not export
+        and _serve_requested(positional_args)
+    ):
+        serve_options = _serve_options(positional_args[1:])
+        try:
+            anyio.run(
+                partial(
+                    run_openai_rpc_mode,
+                    thinking_level_override=thinking_level_override,
+                    run=partial(run_serve, options=serve_options),
+                ),
+                model,
+                cwd or Path.cwd(),
+                provider,
+                session,
+                extension_paths,
+                not no_extensions,
+                project_extensions,
+                custom_system_prompt,
+                resolved_append_system_prompt,
+                trust_override,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        raise typer.Exit()
+
     if rpc_requested:
         if initial_prompt is not None:
             raise typer.BadParameter(
@@ -867,6 +904,54 @@ def _model_selection_args(
         else:
             raise typer.BadParameter(usage)
     return provider, model, seen
+
+
+_SERVE_OPTIONS = ("--socket", "--token-file", "--linger", "--detached-dialogs")
+
+
+def _serve_requested(positional_args: Sequence[str]) -> bool:
+    """Whether the words are `serve` and options; `serve the files` stays a prompt."""
+    return (
+        bool(positional_args)
+        and positional_args[0] == "serve"
+        and (len(positional_args) == 1 or positional_args[1].startswith("-"))
+    )
+
+
+def _serve_options(args: Sequence[str]) -> ServeOptions:
+    """Parse the options that follow `serve`."""
+    values: dict[str, str] = {}
+    remaining = list(args)
+    while remaining:
+        name, separator, value = remaining.pop(0).partition("=")
+        if name not in _SERVE_OPTIONS or name in values:
+            raise typer.BadParameter(SERVE_USAGE)
+        if not separator:
+            if not remaining:
+                raise typer.BadParameter(SERVE_USAGE)
+            value = remaining.pop(0)
+        if not value:
+            raise typer.BadParameter(SERVE_USAGE)
+        values[name] = value
+    socket_path = values.get("--socket")
+    token_file = values.get("--token-file")
+    linger: float | None = None
+    if "--linger" in values:
+        try:
+            linger = float(values["--linger"])
+        except ValueError:
+            raise typer.BadParameter(SERVE_USAGE) from None
+        if not 0 < linger < float("inf"):
+            raise typer.BadParameter("--linger takes a positive number of seconds")
+    detached_dialogs = values.get("--detached-dialogs", "wait")
+    if detached_dialogs not in ("wait", "cancel"):
+        raise typer.BadParameter(SERVE_USAGE)
+    return ServeOptions(
+        socket_path=None if socket_path is None else Path(socket_path).expanduser(),
+        token_file=None if token_file is None else Path(token_file).expanduser(),
+        linger=linger,
+        detached_dialogs="cancel" if detached_dialogs == "cancel" else "wait",
+    )
 
 
 def _probe_requested(positional_args: Sequence[str]) -> bool:
@@ -1204,8 +1289,13 @@ async def run_openai_rpc_mode(
     trust_override: TrustOverride | None = None,
     *,
     thinking_level_override: ThinkingLevel | None = None,
+    run: Callable[[CodingSession], Awaitable[None]] | None = None,
 ) -> None:
-    """Run a persistent Pi-compatible JSONL RPC session."""
+    """Run a persistent Pi-compatible JSONL RPC session.
+
+    On stdin and stdout, unless `run` says how else the session is served
+    (`tau serve` passes its socket listener).
+    """
     settings = load_provider_settings()
     shell_settings = load_shell_settings()
     manager = SessionManager()
@@ -1295,9 +1385,11 @@ async def run_openai_rpc_mode(
             trust_default=shell_settings.default_project_trust,
         )
     )
-    session.extension_runtime.set_ui_bridge(StderrUiBridge())
     try:
-        await RpcServer(session).run()
+        if run is None:
+            await RpcServer(session).run()
+        else:
+            await run(session)
     finally:
         await provider.aclose()
 

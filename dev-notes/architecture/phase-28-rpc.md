@@ -24,7 +24,7 @@ the session.
 | abort_bash | deferred; needs a cancellable public session API |
 | HTML export, session naming, entry cursor | supported |
 | auto-compaction toggle | supported |
-| extension UI RPC | deferred; Tau currently uses frontend bridge callbacks |
+| extension UI RPC | supported for `select`, `confirm`, `input` and `notify` ([phase 34](phase-34-tau-serve.md)) |
 | queue/retry controls, clone, image prompts | deferred |
 
 The protocol intentionally maps only public `CodingSession` behavior. It does not read raw session
