@@ -127,6 +127,7 @@ class RecordingSession:
 
     def __init__(self, tmp_path: Path, *, running: bool = False) -> None:
         self.cwd = tmp_path
+        self.workspace_label = str(tmp_path)
         self.model = "fake"
         self.provider_name = "fake"
         self.available_providers = ("fake", "other")
@@ -3435,12 +3436,15 @@ async def test_reset_for_reload_invalidates_prior_context_and_ui(tmp_path: Path)
     context = api.context
     ui = context.ui
     assert context.cwd == tmp_path
+    assert context.workspace_label == str(tmp_path)
     assert ui.has_ui is True
 
     runtime.reset_for_reload()
 
     with pytest.raises(ExtensionError, match="stale after reload"):
         _ = context.cwd
+    with pytest.raises(ExtensionError, match="stale after reload"):
+        _ = context.workspace_label
     with pytest.raises(ExtensionError, match="stale after reload"):
         _ = context.paths
     with pytest.raises(ExtensionError, match="stale after reload"):

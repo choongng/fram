@@ -91,6 +91,11 @@ class TauPaths:
         return self.logs_dir / "tau-exec.log"
 
     @property
+    def executor_token_key_path(self) -> Path:
+        """Return the key every `tau-exec` daemon signs persisted jobs' tokens with."""
+        return self.home / "tau-exec.key"
+
+    @property
     def models_store_path(self) -> Path:
         """Return the persisted remote model-catalog cache path."""
         return self.home / "models-store.json"

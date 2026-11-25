@@ -1669,7 +1669,7 @@ Workspace reads during session setup (10):
 | 18 | `resources.py:191` `_discover_system_prompt_file`, `258` `_discover_append_system_prompt_files` | reads `SYSTEM.md`, `APPEND_SYSTEM.md` | project-level files through the workspace |
 | 19 | `resources.py:50` `TauResourcePaths` | one object listing host and project directories as `Path` | split into host paths and `WsPath`s |
 | 20 | `session.py:6336` `_load_session_resources` | synchronous; the one caller of 15-18 | async; one batched read |
-| 21 | `project_trust.py:143` `canonicalize_project_path`, `172` `ProtectedResourceDetector` (180-287), `500` `ProjectTrustCoordinator.resolve` | resolves and globs the project to count protected inputs | detection through the workspace; the trust store stays host; the key gains the workspace ID |
+| 21 | `project_trust.py:143` `canonicalize_project_path`, `172` `ProtectedResourceDetector` (180-287), `500` `ProjectTrustCoordinator.resolve` | resolves and globs the project to count protected inputs | detection through the workspace; the trust store stays host; the key gains the workspace ID. **P2a**: unchanged, since both placements share the host's files and are keyed by host directory; the lasting key for a workspace that does not comes from the descriptor in P2b |
 | 22 | `extensions/loader.py:79` `extension_dirs`, `275` `_discover_in_dir`, `303` `_manifest_entries`, `367` `_load_extension` | finds and imports project extension code in the loop, and calls its `setup()` | three entry points (P0e, 8.4); for project code only `setup_executor` (8.3) |
 | 23 | `session.py:1615-1651` `_buffer_result`, `outputs_dir`; the `read` exception at `session.py:1584`; `tool_buffers.py:609` `_write_buffer`, `617` `_write_output` | saves outputs beside the session file, except `read` results, and tells the model to `read` them | saved for every tool; the marker names the executor's copy (10.3) |
 | 24 | `session.py:5656` `_resolve_export_destination` | writes an export into `cwd` | host directory by default; into the workspace only on request |
@@ -1689,8 +1689,8 @@ Session identity (2):
 
 | # | Where | What it does today | Becomes |
 | --- | --- | --- | --- |
-| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | **moved to P2a**: a label derived from `WorkspaceInfo`, stored with the workspace descriptor |
-| 32 | `cli.py:329` `--cwd` and its defaults (655, 675, 722) | chooses the directory | joined by `--workspace` in P2 |
+| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | **moved to P2a**: a label derived from `WorkspaceInfo`, stored with the workspace descriptor. **P2a**: the index records a `WorkspaceDescriptor` (placement, root) and keeps `cwd` as its label; `ExtensionContext.workspace_label` replaces the vendored copy's `context.cwd` reads. `CodingSessionConfig.cwd`, `SessionInfoEntry(cwd=...)` and the TUI's uses stay host paths |
+| 32 | `cli.py:329` `--cwd` and its defaults (655, 675, 722) | chooses the directory | joined by `--workspace` in P2. **P2a**: `--workspace in-process\|local-process` and the `workspacePlacement` setting |
 
 Stays host-side and is **not** converted: `updater.py` and
 `extension_installer.py` (they run `uv` and `git` on the host's own

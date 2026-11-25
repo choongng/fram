@@ -122,6 +122,9 @@ class BoundSession(Protocol):
     def cwd(self) -> Path: ...
 
     @property
+    def workspace_label(self) -> str: ...
+
+    @property
     def workspace(self) -> Workspace: ...
 
     @property

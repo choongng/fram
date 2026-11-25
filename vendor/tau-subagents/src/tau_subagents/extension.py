@@ -583,7 +583,7 @@ class SubagentManager:
         )
         run.output_writer = OutputFileWriter(
             output_file_path(
-                self._api.context.cwd,
+                self._api.context.workspace_label,
                 self._api.context.session_id,
                 run.agent_id,
                 # transcriptRetentionDays: 0 opts out of durable storage;
@@ -591,7 +591,7 @@ class SubagentManager:
                 durable=self._get_settings().transcript_retention_days != 0,
             ),
             run.agent_id,
-            self._api.context.cwd,
+            self._api.context.workspace_label,
             # Seeded parent messages stay out of the durable transcript.
             inherited=run.fork_inherited or 0,
         )
@@ -1007,7 +1007,9 @@ class SubagentManager:
 
     async def _execute(self, run: AgentRun, definition: AgentDefinition) -> None:
         settings = await self.load_settings()
-        cwd = self._api.context.cwd
+        # A child session is labelled as its parent is, by its workspace's
+        # root, unless it acts on a fork with a root of its own (below).
+        cwd = Path(self._api.context.workspace_label)
         # Create the provider before the first await so concurrent spawns
         # claim providers in spawn order (tests script provider sequences).
         # See resolve_selection for the precedence rules.

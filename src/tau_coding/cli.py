@@ -89,6 +89,7 @@ from tau_coding.update_check import (
 )
 from tau_coding.updater import installed_direct_url, update_tau
 from tau_coding.version import current_version as _current_version
+from tau_coding.workspace_placement import WorkspacePlacement, parse_workspace_placement
 
 
 def _is_utf8_encoding(encoding: str | None) -> bool:
@@ -338,6 +339,16 @@ def main(
         Path | None,
         typer.Option("--cwd", help="Working directory for built-in coding tools."),
     ] = None,
+    workspace: Annotated[
+        str | None,
+        typer.Option(
+            "--workspace",
+            help=(
+                "Where the workspace and its tools run: in-process, or local-process"
+                " for a process of their own. Defaults to the workspacePlacement setting."
+            ),
+        ),
+    ] = None,
     mode: Annotated[
         PrintOutputMode | None,
         typer.Option(
@@ -528,6 +539,13 @@ def main(
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
 
+    workspace_placement: WorkspacePlacement | None = None
+    if workspace is not None:
+        try:
+            workspace_placement = parse_workspace_placement(workspace)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
     rpc_requested = mode is PrintOutputMode.rpc
     if reasoning_guard is not None:
         try:
@@ -655,10 +673,11 @@ def main(
         serve_options = _serve_options(positional_args[1:])
         try:
             anyio.run(
-                partial(
+                _with_options(
                     run_openai_rpc_mode,
                     thinking_level_override=thinking_level_override,
                     run=partial(run_serve, options=serve_options),
+                    workspace_placement=workspace_placement,
                 ),
                 model,
                 cwd or Path.cwd(),
@@ -682,12 +701,11 @@ def main(
             )
         try:
             anyio.run(
-                partial(
+                _with_options(
                     run_openai_rpc_mode,
                     thinking_level_override=thinking_level_override,
-                )
-                if thinking_level_override is not None
-                else run_openai_rpc_mode,
+                    workspace_placement=workspace_placement,
+                ),
                 model,
                 cwd or Path.cwd(),
                 provider,
@@ -722,10 +740,10 @@ def main(
                 custom_system_prompt,
                 resolved_append_system_prompt,
             )
-            tui_runner = (
-                partial(run_openai_tui, thinking_level_override=thinking_level_override)
-                if thinking_level_override is not None
-                else run_openai_tui
+            tui_runner = _with_options(
+                run_openai_tui,
+                thinking_level_override=thinking_level_override,
+                workspace_placement=workspace_placement,
             )
             resumable_session_id = (
                 anyio.run(tui_runner, *tui_args)
@@ -767,14 +785,11 @@ def main(
             custom_system_prompt,
             resolved_append_system_prompt,
         )
-        print_runner = (
-            partial(
-                run_openai_print_mode,
-                thinking_level_override=thinking_level_override,
-                max_turns=max_turns,
-            )
-            if thinking_level_override is not None or max_turns is not None
-            else run_openai_print_mode
+        print_runner = _with_options(
+            run_openai_print_mode,
+            thinking_level_override=thinking_level_override,
+            max_turns=max_turns,
+            workspace_placement=workspace_placement,
         )
         if session is not None:
             ok = anyio.run(print_runner, *print_args, trust_override, session)
@@ -788,6 +803,16 @@ def main(
         raise typer.BadParameter(str(exc)) from exc
     if not ok:
         raise typer.Exit(1)
+
+
+def _with_options[R](runner: Callable[..., R], **options: object) -> Callable[..., R]:
+    """`runner` with the options that were given, or itself when none were.
+
+    A runner is called with an option only when it was given, so that one
+    replaced in a test need not take every option there is.
+    """
+    given = {name: value for name, value in options.items() if value is not None}
+    return partial(runner, **given) if given else runner
 
 
 def _require_interactive_terminal() -> None:
@@ -823,6 +848,7 @@ async def run_openai_tui(
     trust_override: TrustOverride | None = None,
     *,
     thinking_level_override: ThinkingLevel | None = None,
+    workspace_placement: WorkspacePlacement | None = None,
 ) -> str | None:
     """Run the Textual TUI and return its resumable session id, if any."""
     _require_interactive_terminal()
@@ -847,6 +873,7 @@ async def run_openai_tui(
         append_system_prompt=append_system_prompt,
         trust_override=trust_override,
         thinking_level_override=thinking_level_override,
+        workspace_placement=workspace_placement,
     )
 
 
@@ -1290,6 +1317,7 @@ async def run_openai_rpc_mode(
     *,
     thinking_level_override: ThinkingLevel | None = None,
     run: Callable[[CodingSession], Awaitable[None]] | None = None,
+    workspace_placement: WorkspacePlacement | None = None,
 ) -> None:
     """Run a persistent Pi-compatible JSONL RPC session.
 
@@ -1375,6 +1403,7 @@ async def run_openai_rpc_mode(
             provider_settings=settings,
             runtime_provider_config=selection.provider,
             shell_command_prefix=shell_settings.shell_command_prefix,
+            workspace_placement=workspace_placement or shell_settings.workspace_placement,
             tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
             extension_paths=extension_paths,
             extensions_enabled=extensions_enabled,
@@ -1385,6 +1414,11 @@ async def run_openai_rpc_mode(
             trust_default=shell_settings.default_project_trust,
         )
     )
+    # Standard output is the protocol's; why the workspace is not where the
+    # settings put it goes to standard error, as it does in print mode.
+    for diagnostic in session.resource_diagnostics:
+        if diagnostic.kind == "workspace":
+            typer.echo(diagnostic.format(), err=True)
     try:
         if run is None:
             await RpcServer(session).run()
@@ -1397,14 +1431,15 @@ async def run_openai_rpc_mode(
 def print_mode_diagnostic_lines(diagnostics: Iterable[ResourceDiagnostic]) -> list[str]:
     """Return the startup diagnostics a print-mode run writes to stderr.
 
-    Project-trust notes, and any extension that failed to load: a print run
-    has no UI to show it in, and a run that silently lost an extension looks
-    like a model that ignored its tools.
+    Project-trust notes, any extension that failed to load, and why the
+    workspace is not where the settings put it: a print run has no UI to show
+    them in, and a run that silently lost an extension looks like a model that
+    ignored its tools.
     """
     return [
         diagnostic.format()
         for diagnostic in diagnostics
-        if diagnostic.kind == "project-trust"
+        if diagnostic.kind in {"project-trust", "workspace"}
         or (diagnostic.kind == "extension" and diagnostic.severity == "error")
     ]
 
@@ -1427,8 +1462,13 @@ async def run_openai_print_mode(
     *,
     thinking_level_override: ThinkingLevel | None = None,
     max_turns: int | None = None,
+    workspace_placement: WorkspacePlacement | None = None,
 ) -> bool:
-    """Run a new or resumed print-mode turn using the configured provider."""
+    """Run a new or resumed print-mode turn using the configured provider.
+
+    `workspace_placement` is where the workspace runs; the
+    ``workspacePlacement`` setting says when it is None.
+    """
     settings = load_provider_settings()
     shell_settings = load_shell_settings()
     manager = session_manager or SessionManager()
@@ -1548,6 +1588,7 @@ async def run_openai_print_mode(
             requested_model=model if explicit_selection else None,
             session_provider_name=record.provider_name,
             shell_command_prefix=shell_settings.shell_command_prefix,
+            workspace_placement=workspace_placement or shell_settings.workspace_placement,
             tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
             extension_paths=extension_paths,
             extensions_enabled=extensions_enabled,
@@ -1653,6 +1694,7 @@ async def run_print_mode(
     requested_model: str | None = None,
     session_provider_name: str | None = None,
     shell_command_prefix: str | None = None,
+    workspace_placement: WorkspacePlacement = "in_process",
     tool_result_inline_tokens: int | None = None,
     extension_paths: tuple[Path, ...] = (),
     extensions_enabled: bool = True,
@@ -1690,6 +1732,7 @@ async def run_print_mode(
             requested_model=requested_model,
             session_provider_name=session_provider_name,
             shell_command_prefix=shell_command_prefix,
+            workspace_placement=workspace_placement,
             tool_result_inline_tokens=tool_result_inline_tokens,
             extension_paths=extension_paths,
             extensions_enabled=extensions_enabled,

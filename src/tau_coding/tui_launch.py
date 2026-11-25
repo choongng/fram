@@ -50,6 +50,7 @@ from tau_coding.tui.themes import (
     parse_custom_tui_themes,
     set_custom_tui_themes,
 )
+from tau_coding.workspace_placement import WorkspacePlacement
 
 
 def _explicit_resume_record(
@@ -258,8 +259,13 @@ async def run_tui_app(
     append_system_prompt: str | None = None,
     trust_override: TrustOverride | None = None,
     thinking_level_override: ThinkingLevel | None = None,
+    workspace_placement: WorkspacePlacement | None = None,
 ) -> str | None:
-    """Run the Textual app and return the active id when its session is persisted."""
+    """Run the Textual app and return the active id when its session is persisted.
+
+    `workspace_placement` is where the workspace runs; the
+    ``workspacePlacement`` setting says when it is None.
+    """
     _configure_herdr_textual_mouse()
     if new_session and session_id is not None:
         raise RuntimeError("--session and --new-session cannot be used together")
@@ -397,6 +403,7 @@ async def run_tui_app(
                 index_on_first_persist=index_on_first_persist,
                 long_lived=True,
                 shell_command_prefix=shell_settings.shell_command_prefix,
+                workspace_placement=(workspace_placement or shell_settings.workspace_placement),
                 tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
                 extension_paths=extension_paths,
                 extensions_enabled=extensions_enabled,
@@ -435,8 +442,19 @@ async def run_tui_app(
         legacy_notices = (startup_notice,) if startup_notice else ()
         error_notices = (startup_error_notice,) if startup_error_notice else ()
         theme_notices = tuple(diagnostic.format() for diagnostic in theme_diagnostics)
+        workspace_notices = tuple(
+            diagnostic.format()
+            for diagnostic in getattr(session, "resource_diagnostics", ())
+            if diagnostic.kind == "workspace"
+        )
         all_startup_notices = tuple(
-            (*error_notices, *startup_notices, *legacy_notices, *theme_notices)
+            (
+                *error_notices,
+                *startup_notices,
+                *legacy_notices,
+                *theme_notices,
+                *workspace_notices,
+            )
         )
         resource_conflict_alert = _resource_conflict_alert(
             getattr(session, "resource_diagnostics", ())

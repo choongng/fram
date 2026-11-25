@@ -275,6 +275,7 @@ class _FakeApi:
     def __init__(self, cwd, session_id="session-1") -> None:  # noqa: ANN001
         self.context = SimpleNamespace(
             cwd=cwd,
+            workspace_label=str(cwd),
             workspace=LocalWorkspace(cwd),
             executor=None,
             session_id=session_id,

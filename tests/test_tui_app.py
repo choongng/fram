@@ -13784,6 +13784,10 @@ async def test_run_tui_app_surfaces_startup_provider_error_in_login_message(
                     f"{tmp_path / '.tau' / 'skills' / 'review' / 'SKILL.md'}"
                 ),
             ),
+            ResourceDiagnostic(
+                kind="workspace",
+                message="the workspace runs in this process, not in one of its own, because X",
+            ),
         )
 
     class FakeCodingSession:
@@ -13834,6 +13838,7 @@ async def test_run_tui_app_surfaces_startup_provider_error_in_login_message(
     assert "skill 'review'" in alerts[0]
     notices = captured["startup_notices"]
     assert any("connection to provider backend refused" in n for n in notices)
+    assert any("runs in this process, not in one of its own, because X" in n for n in notices)
 
 
 @pytest.mark.anyio

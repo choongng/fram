@@ -89,6 +89,7 @@ class RecordingSession:
 
     def __init__(self, tmp_path: Path, *, running: bool = False) -> None:
         self.cwd = tmp_path
+        self.workspace_label = str(tmp_path)
         # The parent's workspace: where a child's worktree is forked from.
         # Its jobs are in the registry `conftest.py` gives each test, read
         # often enough that a test waiting on a job is not a slow one.

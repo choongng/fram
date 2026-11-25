@@ -9,6 +9,7 @@ from typing import Any
 
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import TrustDefault
+from tau_coding.workspace_placement import WorkspacePlacement, parse_workspace_placement
 
 
 class ShellConfigError(ValueError):
@@ -23,10 +24,14 @@ class ShellSettings:
     default_project_trust: TrustDefault = "ask"
     tool_result_inline_tokens: int | None = None
     """Tokens of a tool result kept inline before it is buffered to a file."""
+    workspace_placement: WorkspacePlacement = "in_process"
+    """Where a session's workspace runs when ``--workspace`` does not say."""
 
     def to_json(self) -> dict[str, str | int]:
         """Serialize these settings to JSON-compatible data."""
         result: dict[str, str | int] = {}
+        if self.workspace_placement != "in_process":
+            result["workspacePlacement"] = self.workspace_placement.replace("_", "-")
         if self.tool_result_inline_tokens is not None:
             result["toolResultInlineTokens"] = self.tool_result_inline_tokens
         if self.default_project_trust != "ask":
@@ -72,16 +77,20 @@ def shell_settings_from_json(data: dict[str, Any]) -> ShellSettings:
     ):
         raise ShellConfigError("toolResultInlineTokens must be a positive integer")
 
+    raw_placement = data.get("workspacePlacement", "in-process")
+    if not isinstance(raw_placement, str):
+        raise ShellConfigError("workspacePlacement must be in-process or local-process")
+    try:
+        placement = parse_workspace_placement(raw_placement)
+    except ValueError as exc:
+        raise ShellConfigError("workspacePlacement must be in-process or local-process") from exc
+
     raw_prefix = data.get("shellCommandPrefix", data.get("shell_command_prefix"))
-    if raw_prefix is None:
-        return ShellSettings(
-            default_project_trust=raw_default, tool_result_inline_tokens=raw_inline
-        )
-    if not isinstance(raw_prefix, str):
+    if raw_prefix is not None and not isinstance(raw_prefix, str):
         raise ShellConfigError("shellCommandPrefix must be a string")
-    prefix = raw_prefix.strip()
     return ShellSettings(
-        shell_command_prefix=prefix or None,
+        shell_command_prefix=(raw_prefix.strip() or None) if raw_prefix is not None else None,
         default_project_trust=raw_default,
         tool_result_inline_tokens=raw_inline,
+        workspace_placement=placement,
     )

@@ -1052,6 +1052,17 @@ class ExtensionContext:
         return self._runtime.session_view.cwd
 
     @property
+    def workspace_label(self) -> str:
+        """Return the name the session's workspace is known by: its root.
+
+        Use it where a name for the project is all that is needed, such as a
+        record's header or a folder of the extension's own. It is a directory
+        of this machine only when the workspace is one.
+        """
+        self._generation.assert_active()
+        return self._runtime.session_view.workspace_label
+
+    @property
     def workspace(self) -> Workspace:
         """Return the session's workspace: its files and the commands run in it.
 

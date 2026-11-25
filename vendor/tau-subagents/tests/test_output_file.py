@@ -61,7 +61,7 @@ def test_entries_carry_the_message_time_not_the_flush_time(tmp_path: Path) -> No
     from tau_subagents.output_file import OutputFileWriter
 
     path = tmp_path / "root" / "p" / "s" / "tasks" / "agent-1.jsonl"
-    writer = OutputFileWriter(path, "agent-1", tmp_path)
+    writer = OutputFileWriter(path, "agent-1", str(tmp_path))
     created = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     stamp_ms = int(created.timestamp() * 1000)
 

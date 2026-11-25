@@ -83,6 +83,7 @@ class _FakeSession:
     def __init__(self, runtime, cwd: Path) -> None:  # noqa: ANN001
         self._extension_runtime = runtime
         self.cwd = cwd
+        self.workspace_label = str(cwd)
         self.workspace = LocalWorkspace(cwd)
         self.executor = None
         self.session_id = "itest-session"

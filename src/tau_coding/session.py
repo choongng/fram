@@ -286,6 +286,11 @@ from tau_coding.tools import (
     create_bash_tool,
     model_hints_for,
 )
+from tau_coding.workspace_placement import (
+    WorkspaceDescriptor,
+    WorkspacePlacement,
+    executor_token_key,
+)
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace, WsPath
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.daemon import WorkspaceOptions
@@ -363,12 +368,6 @@ def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPat
     return trusted == CanonicalProjectPath(cwd)
 
 
-WorkspacePlacement = Literal["in_process", "local_process"]
-"""Where a session that makes its own workspace puts it and the executor over it."""
-
-WORKSPACE_PLACEMENTS: tuple[WorkspacePlacement, ...] = ("in_process", "local_process")
-
-
 async def _session_workspace(
     config: CodingSessionConfig, *, paths: TauPaths
 ) -> tuple[Workspace, bool, tuple[ResourceDiagnostic, ...]]:
@@ -395,17 +394,24 @@ async def _session_workspace(
     state_dir = None if session_path is None else session_executor_state_dir(session_path)
     notes: tuple[ResourceDiagnostic, ...] = ()
     if config.workspace_placement == "local_process":
+        token_key, key_note = await asyncio.to_thread(
+            executor_token_key, paths.executor_token_key_path
+        )
+        if key_note is not None:
+            notes = (ResourceDiagnostic(kind="workspace", message=key_note),)
         options = WorkspaceOptions(
             root=WsPath(str(config.cwd)),
             state_dir=None if state_dir is None else WsPath(str(state_dir)),
             jobs_dir=WsPath(str(paths.jobs_dir)),
             shell_command_prefix=config.shell_command_prefix,
             bash_default_timeout=bash_default_timeout_seconds(),
+            token_key=token_key,
         )
         try:
             placed = await launch_local_process(options, log_file=paths.executor_log_path)
         except LaunchError as error:
             notes = (
+                *notes,
                 ResourceDiagnostic(
                     kind="workspace",
                     message=(
@@ -415,7 +421,7 @@ async def _session_workspace(
                 ),
             )
         else:
-            return placed, True, ()
+            return placed, True, notes
     return LocalWorkspace(config.cwd, state_dir=state_dir, jobs_dir=paths.jobs_dir), True, notes
 
 
@@ -646,6 +652,8 @@ class CodingSession:
         owns_workspace: bool = False,
         workspace_diagnostics: tuple[ResourceDiagnostic, ...] = (),
         executor: Executor | None = None,
+        workspace_label: str | None = None,
+        workspace_descriptor: WorkspaceDescriptor | None = None,
     ) -> None:
         self._config = config
         # Whose tools this session offers. None when its tools were passed in.
@@ -654,6 +662,8 @@ class CodingSession:
         # it from the config; a session built directly gets the local one.
         self._workspace: Workspace = LocalWorkspace(config.cwd) if workspace is None else workspace
         self._owns_workspace = owns_workspace or workspace is None
+        self._workspace_label = str(config.cwd) if workspace_label is None else workspace_label
+        self._workspace_descriptor = workspace_descriptor
         # What became of the placement asked for; it lasts as the workspace does.
         self._workspace_diagnostics = workspace_diagnostics
         self._state = state
@@ -832,6 +842,20 @@ class CodingSession:
         )
         if owns_workspace:
             unheld.append(workspace)
+        workspace_info = await workspace.info()
+        # Only a workspace the session made is one it can make again.
+        workspace_descriptor = (
+            WorkspaceDescriptor(
+                placement=(
+                    "local_process"
+                    if isinstance(workspace, LocalProcessWorkspace)
+                    else "in_process"
+                ),
+                root=workspace_info.root,
+            )
+            if owns_workspace
+            else None
+        )
         summary, trust_resolution = await coordinator.resolve_workspace(
             workspace,
             override=config.trust_override,
@@ -1064,6 +1088,8 @@ class CodingSession:
             owns_workspace=owns_workspace,
             workspace_diagnostics=workspace_diagnostics,
             executor=executor,
+            workspace_label=workspace_info.root,
+            workspace_descriptor=workspace_descriptor,
         )
         harness.config.after_tool_call = session._after_tool_call
         harness.config.before_tool_call = session._refuse_unproductive_call
@@ -1115,6 +1141,21 @@ class CodingSession:
     def cwd(self) -> Path:
         """Return the session working directory."""
         return self._config.cwd
+
+    @property
+    def workspace_label(self) -> str:
+        """Return the name this session's workspace is known by: its root.
+
+        It names the session's project where a name is all that is needed,
+        such as a transcript's header or a folder under the Tau home. Unlike
+        `cwd` it is not a directory of this machine, unless the workspace is.
+        """
+        return self._workspace_label
+
+    @property
+    def workspace_descriptor(self) -> WorkspaceDescriptor | None:
+        """Return where this session's workspace runs, or None for one it was given."""
+        return self._workspace_descriptor
 
     @property
     def workspace(self) -> Workspace:
@@ -3974,6 +4015,8 @@ class CodingSession:
         outgoing_workspace = self._workspace if self._owns_workspace else None
         self._workspace = replacement._workspace
         self._owns_workspace = replacement._owns_workspace
+        self._workspace_label = replacement._workspace_label
+        self._workspace_descriptor = replacement._workspace_descriptor
         self._workspace_diagnostics = replacement._workspace_diagnostics
         replacement._owns_workspace = False
         # The executor goes with the workspace it was made over. The old one
@@ -4141,6 +4184,7 @@ class CodingSession:
                 inference_provider=self._inference_provider,
                 inference_provider_mode=self._inference_provider_mode,
                 session_id=self._config.session_id,
+                workspace=self._workspace_descriptor,
             )
         self._config = replace(self._config, index_on_first_persist=False)
         self._ensure_session_file_initialized()
@@ -4808,6 +4852,7 @@ class CodingSession:
                 inference_provider_mode=self._inference_provider_mode,
                 preserve_inference_provider=False,
                 cwd=self.cwd,
+                workspace=self._workspace_descriptor,
             )
 
     async def recall_branch(self) -> RecalledBranch:
@@ -4932,6 +4977,7 @@ class CodingSession:
             provider_name=self.provider_name,
             inference_provider=self._inference_provider,
             session_id=self._config.session_id,
+            workspace=self._workspace_descriptor,
         )
 
     async def _try_auto_compact(
