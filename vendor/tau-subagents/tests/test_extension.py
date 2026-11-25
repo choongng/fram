@@ -138,6 +138,11 @@ class RecordingSession:
     async def append_custom_entry(self, namespace: str, data: dict[str, object]) -> None:
         self.custom_entries.append((namespace, data))
 
+    def read_custom_entries(self, namespace: str) -> tuple[dict[str, object], ...]:
+        return tuple(
+            data for name, data in self.custom_entries if name == namespace
+        )
+
 
 def _load_runtime(tmp_path: Path) -> ExtensionRuntime:
     runtime = ExtensionRuntime()
@@ -2760,10 +2765,10 @@ async def test_jobs_command_says_when_the_watch_of_jobs_has_stopped(
     await runtime.emit_session_shutdown("quit")
 
 
-def test_jobs_command_shows_the_row_of_a_job_started_elsewhere(
+def test_jobs_command_shows_the_log_of_a_job_started_elsewhere(
     tmp_path: Path,
 ) -> None:
-    """A job from a shell is listed; its log is not this session's to read."""
+    """A job from a shell is one of the registry's, so its log is read."""
     from tau_subagents.jobs import JobStore
 
     job = JobStore().create(
@@ -2780,8 +2785,8 @@ def test_jobs_command_shows_the_row_of_a_job_started_elsewhere(
     one = _command_text(runtime, tmp_path, f"/jobs {job.id}")
     assert one is not None
     assert one.startswith(job.id)
-    assert "was not started by this session" in one
-    assert "from-the-log" not in one
+    assert "not started by this session" not in one
+    assert one.endswith("from-the-log")
 
 
 def test_jobs_tool_is_reachable_and_reports_an_empty_registry(
@@ -2803,6 +2808,52 @@ def test_jobs_tool_is_reachable_and_reports_an_empty_registry(
         assert "Unknown action" in bad.text
 
     asyncio.run(scenario())
+
+
+async def test_a_later_session_reaches_the_jobs_an_earlier_one_started(
+    tmp_path: Path,
+) -> None:
+    """The token is in the session, so a resume needs nothing else kept."""
+    runtime = _load_runtime(tmp_path)
+    first = RecordingSession(tmp_path)
+    runtime.bind(first)
+    tool = next(tool for tool in runtime.extension_tools if tool.name == "jobs")
+    started = await tool.execute(
+        "call-1",
+        {"action": "spawn", "argv": ["/bin/sh", "-c", "echo up; sleep 30"]},
+    )
+    ((namespace, entry),) = first.custom_entries
+    assert namespace == "subagents:job"
+    assert entry["id"] in started.text
+    # The first session ends, and with it the workspace that started the job.
+    await first.workspace.aclose()
+
+    # A new process would load the extension afresh; so does this.
+    later_runtime = _load_runtime(tmp_path)
+    later = RecordingSession(tmp_path)
+    later.custom_entries = list(first.custom_entries)
+    later_runtime.bind(later)
+    later_tool = next(
+        tool for tool in later_runtime.extension_tools if tool.name == "jobs"
+    )
+    try:
+        listed = await later_tool.execute("call-2", {"action": "list"})
+        assert listed.text.splitlines()[1].endswith("(this session)")
+        assert f"{entry['id']}  running" in listed.text
+        for _ in range(200):
+            log = await later_tool.execute(
+                "call-3", {"action": "log", "id": entry["id"]}
+            )
+            if log.text.endswith("up"):
+                break
+            await asyncio.sleep(0.02)
+        assert log.text.endswith("up")
+    finally:
+        killed = await later_tool.execute(
+            "call-4", {"action": "kill", "id": entry["id"], "how": "kill"}
+        )
+    assert killed.text.startswith(f"Sent KILL to job {entry['id']}")
+    await later.workspace.aclose()
 
 
 async def test_foreground_run_returns_result(tmp_path: Path) -> None:

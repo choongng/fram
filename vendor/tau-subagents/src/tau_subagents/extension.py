@@ -61,7 +61,7 @@ from .agents_menu import (
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
-from .jobs_tool import JobActions, build_jobs_tool
+from .jobs_tool import JOB_ENTRY, JobActions, build_jobs_tool
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
 from .nesting import SPAWN_TOOLS, Nesting, current_nesting, nested
@@ -2607,6 +2607,10 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         lambda: tau.context.workspace,
         session_id=lambda: tau.context.session_id,
         log_max_bytes=lambda: manager._get_settings().jobs_log_max_bytes,
+        # The tokens of the jobs this session started are kept in the session
+        # itself, so a reload and a resume find them where the session is.
+        recorded=lambda: tau.context.entries(JOB_ENTRY),
+        record=lambda entry: tau.append_entry(JOB_ENTRY, entry),
     )
 
     async def run_jobs_tool(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
