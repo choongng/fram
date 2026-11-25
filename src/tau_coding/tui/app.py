@@ -5055,8 +5055,13 @@ class TauTuiApp(App[None]):
             self._notify(self.startup_message, severity="warning")
         if self._deferred_update_notice is not None:
             self.run_worker(self._show_deferred_update_notice(), group="update-check")
-        # UI is live and the bridge is installed (__init__) — release the
-        # deferred session_start so handlers can notify / open dialogs.
+        if self.client.frontend_host is None:
+            # The session's extensions run out of reach. Its questions and
+            # what it shows still come here, as calls that carry only data.
+            await self.client.attach_frontend(_TuiExtensionUiBridge(self))
+        # UI is live and the bridge is installed (__init__, or just above) —
+        # release the deferred session_start so handlers can notify / open
+        # dialogs.
         await self.client.emit_pending_session_start()
         if self.initial_prompt and self.initial_prompt.strip():
             await self._submit_prompt(self.initial_prompt.strip())

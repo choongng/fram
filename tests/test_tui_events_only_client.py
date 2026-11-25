@@ -9,6 +9,7 @@ if the app works from calls, their answers and events alone.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,11 +19,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 from tau_agent import AssistantMessage, MessageEndEvent, MessageStartEvent, UserMessage
+from tau_coding.extensions.runtime import ExtensionRuntime
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.session_client import SessionEvent
+from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_state import SessionState
-from tau_coding.tui.app import TauTuiApp
-from test_tui_app import FakeSession  # noqa: E402 - sibling test module
+from tau_coding.session_types import ModelChoice
+from tau_coding.tui.app import ExtensionInputScreen, PromptInput, TauTuiApp
+from test_tui_app import (  # noqa: E402 - sibling test module
+    FakeSession,
+    _FakeSessionManager,
+)
 
 #: What only a client in the session's process has.
 _IN_PROCESS_ONLY = frozenset({"look", "open_state", "publish", "session", "snapshot"})
@@ -33,6 +40,9 @@ class _EventsOnlyClient:
 
     def __init__(self, session: object) -> None:
         self._inner = LocalSessionClient(session)
+
+    #: The session's extension runtime is out of this client's reach.
+    frontend_host = None
 
     def __getattr__(self, name: str) -> Any:
         if name in _IN_PROCESS_ONLY or name.startswith("_"):
@@ -126,3 +136,101 @@ async def test_the_state_goes_stale_without_events() -> None:
     session.model = "changed-behind-the-client"
 
     assert app.session_state.model == "fake-model"
+
+
+@pytest.mark.anyio
+async def test_the_sessions_extensions_reach_the_app_without_its_runtime() -> None:
+    session = FakeSession()
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    app, _feed = await _attached_app(session)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        ui = runtime.ui
+        assert ui.has_ui is True
+        assert ui.supports_components is False
+
+        ui.set_editor_text("/commit ")
+        assert app.query_one("#prompt", PromptInput).text == "/commit "
+
+        answer = asyncio.ensure_future(ui.input("Name", "hint"))
+        await pilot.pause()
+        assert isinstance(app.screen, ExtensionInputScreen)
+        await pilot.press("h", "i", "enter")
+        assert await answer == "hi"
+
+
+@pytest.mark.anyio
+async def test_a_reload_reaches_the_state() -> None:
+    session = FakeSession()
+    app, _feed = await _attached_app(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/reload"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert session.reload_count == 1
+        assert [skill.name for skill in app.session_state.skills] == ["reloaded"]
+
+
+@pytest.mark.anyio
+async def test_a_model_switch_reaches_the_state() -> None:
+    session = FakeSession()
+    session.scoped_model_choices = (
+        ModelChoice(provider_name="openai", model="fake-model"),
+        ModelChoice(provider_name="openai", model="other-model"),
+    )
+    session.provider_name = "openai"
+    app, _feed = await _attached_app(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+
+    assert session.model == "other-model"
+    assert app.session_state.model == "other-model"
+
+
+@pytest.mark.anyio
+async def test_a_compaction_replaces_the_transcript() -> None:
+    session = FakeSession(messages=[UserMessage(content="Earlier")])
+    app, _feed = await _attached_app(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/compact Summary of earlier work."
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert session.compact_summaries == ["Summary of earlier work."]
+        assert [(item.role, item.text) for item in app.state.items] == [
+            ("compaction_summary", "Compaction summary (Ctrl+O to expand)")
+        ]
+        assert app.session_state.context_token_estimate == 42
+
+
+@pytest.mark.anyio
+async def test_the_session_picker_leaves_its_listing_for_resume_to_complete() -> None:
+    session = FakeSession()
+    record = CodingSessionRecord(
+        id="session-1",
+        path=Path("/tmp/session-1.jsonl"),
+        cwd=Path("/workspace/project"),
+        model="fake-model",
+        title="Refactor auth",
+        created_at=1.0,
+        updated_at=2.0,
+    )
+    session.session_manager = _FakeSessionManager([record])
+    app, _feed = await _attached_app(session)
+    assert app.session_state.sessions == ()
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert [found.id for found in app.session_state.sessions] == ["session-1"]

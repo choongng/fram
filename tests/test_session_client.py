@@ -584,3 +584,98 @@ async def test_a_session_that_reads_no_themes_has_its_directories_read_on_the_ho
 
     assert (file.path, file.text) == (tmp_path / "themes" / "bad.json", None)
     assert file.error is not None and "utf-8" in file.error
+
+
+class _RecordingFrontend:
+    """A frontend that notes what the session asks of it and answers by rote."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def notify(self, message: str, level: str = "info") -> None:
+        self.calls.append(("notify", message, level))
+
+    async def select(self, title: str, options: Any, *, timeout: float | None = None) -> str | None:
+        self.calls.append(("select", title, tuple(options), timeout))
+        return str(options[-1])
+
+    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
+        self.calls.append(("confirm", title, message, timeout))
+        return True
+
+    async def input(
+        self, title: str, placeholder: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        self.calls.append(("input", title, placeholder, timeout))
+        return "typed"
+
+    async def editor(
+        self, title: str, prefill: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        self.calls.append(("editor", title, prefill, timeout))
+        return prefill + "!"
+
+    def set_status(self, key: str, text: str | None) -> None:
+        self.calls.append(("set_status", key, text))
+
+    def set_widget(self, key: str, lines: Any, *, placement: str = "above_prompt") -> None:
+        self.calls.append(("set_widget", key, lines, placement))
+
+    def set_title(self, title: str) -> None:
+        self.calls.append(("set_title", title))
+
+    def set_editor_text(self, text: str) -> None:
+        self.calls.append(("set_editor_text", text))
+
+
+@pytest.mark.anyio
+async def test_an_attached_frontend_is_asked_what_the_sessions_extensions_ask(
+    tmp_path: Path,
+) -> None:
+    from tau_coding.extensions.runtime import ExtensionRuntime
+
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    client = LocalSessionClient(session)
+    frontend = _RecordingFrontend()
+    assert runtime.ui.has_ui is False
+
+    await client.attach_frontend(frontend)
+    ui = runtime.ui
+
+    assert ui.has_ui is True
+    ui.notify("careful", "warning")
+    assert await ui.select("Pick", ["a", "b"], timeout=1.5) == "b"
+    assert await ui.confirm("Sure?", "really") is True
+    assert await ui.input("Name", "hint") == "typed"
+    assert await ui.editor("Message", "draft", timeout=2) == "draft!"
+    ui.set_status("lint", None)
+    ui.set_widget("todo", ["one"], placement="below_prompt")
+    ui.set_title("review")
+    ui.set_editor_text("/commit ")
+    assert frontend.calls == [
+        ("notify", "careful", "warning"),
+        ("select", "Pick", ("a", "b"), 1.5),
+        ("confirm", "Sure?", "really", None),
+        ("input", "Name", "hint", None),
+        ("editor", "Message", "draft", 2),
+        ("set_status", "lint", None),
+        ("set_widget", "todo", ["one"], "below_prompt"),
+        ("set_title", "review"),
+        ("set_editor_text", "/commit "),
+    ]
+    # Only data crosses: nothing of the frontend's toolkit can be mounted.
+    assert ui.supports_components is False
+    assert ui.supports_sidebar is False
+
+    await client.attach_frontend(None)
+    assert runtime.ui.has_ui is False
+    assert await runtime.ui.editor("Message", "draft") is None
+
+
+@pytest.mark.anyio
+async def test_attaching_a_frontend_to_a_session_without_extensions_does_nothing(
+    tmp_path: Path,
+) -> None:
+    await LocalSessionClient(_Session(tmp_path)).attach_frontend(_RecordingFrontend())

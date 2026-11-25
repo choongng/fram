@@ -24,7 +24,7 @@ exists only while frontend extension code runs in the session's process.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -34,7 +34,7 @@ from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry, CommandResult
 from tau_coding.events import QueueUpdateEvent
-from tau_coding.extensions.api import UiBridge
+from tau_coding.extensions.api import NotifyLevel, Placement, UiBridge
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
@@ -170,6 +170,68 @@ SessionScope = Literal["local", "all", "archived"]
 TurnRequestedCallback = Callable[[str, str | None, dict[str, JSONValue] | None], None]
 
 
+class Frontend(Protocol):
+    """What a session asks of the frontend that shows it.
+
+    These are the calls of an extension's `context.ui`, and Pi's extension UI
+    methods: questions the person answers, and things to show them. Every
+    argument and every answer is data, so the session can put each call to a
+    frontend in another process. A frontend gives one of these to
+    `SessionClient.attach_frontend`.
+
+    `timeout` is in seconds. The session stops waiting when it passes; the
+    frontend should then close what it was showing.
+    """
+
+    def notify(self, message: str, level: NotifyLevel = "info") -> None:
+        """Show a notification."""
+        ...
+
+    async def select(
+        self, title: str, options: Sequence[str], *, timeout: float | None = None
+    ) -> str | None:
+        """Have the person pick one option; None when they cancel."""
+        ...
+
+    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
+        """Have the person confirm; True only when they do."""
+        ...
+
+    async def input(
+        self, title: str, placeholder: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        """Have the person enter a line of text; None when they cancel."""
+        ...
+
+    async def editor(
+        self, title: str, prefill: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        """Have the person edit several lines of text; None when they cancel."""
+        ...
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Show `text` as the status entry `key`; None removes the entry."""
+        ...
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Show `lines` beside the prompt as the widget `key`; None removes it."""
+        ...
+
+    def set_title(self, title: str) -> None:
+        """Set the title of the window or terminal tab."""
+        ...
+
+    def set_editor_text(self, text: str) -> None:
+        """Replace the text of the prompt editor."""
+        ...
+
+
 class FrontendHost(Protocol):
     """The session's extension runtime, as a frontend in its process sees it.
 
@@ -228,6 +290,16 @@ class SessionClient(Protocol):
     @property
     def frontend_host(self) -> FrontendHost | None:
         """The extension runtime to bind to, or `None` when it is out of reach."""
+        ...
+
+    async def attach_frontend(self, frontend: Frontend | None) -> None:
+        """Have the session put its questions and what it shows to `frontend`.
+
+        A session has one frontend at a time: attaching replaces the one
+        before, and `None` leaves the session with none, as a headless run is.
+        A frontend that binds to `frontend_host` gives that its UI bridge and
+        does not call this as well.
+        """
         ...
 
     # -- running -------------------------------------------------------------

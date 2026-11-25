@@ -13,7 +13,7 @@ with a handful of members is a session as far as a frontend can tell.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from inspect import isawaitable
@@ -23,11 +23,13 @@ from typing import TYPE_CHECKING, Any, cast
 from tau_agent.messages import AssistantMessage
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandResult, resolve_command_message
+from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resource_files import HostReader, ResourceDir
 from tau_coding.resources import TauResourcePaths, ThemeFile, read_theme_files
 from tau_coding.session_client import (
     SNAPSHOT_FIELDS,
+    Frontend,
     FrontendHost,
     PromptSource,
     SessionAttachment,
@@ -184,6 +186,61 @@ async def _settled(value: Any) -> Any:
     return await value if isawaitable(value) else value
 
 
+class _FrontendUi(NullUiBridge):
+    """The extension runtime's UI bridge over a `Frontend`.
+
+    It passes on the calls that are data. Widgets, the sidebar and key
+    interceptors stay what they are without a UI: such a frontend may be in
+    another process, where the runtime's extension code cannot mount anything.
+    """
+
+    def __init__(self, frontend: Frontend) -> None:
+        self._frontend = frontend
+
+    @property
+    def has_ui(self) -> bool:
+        return True
+
+    def notify(self, message: str, level: NotifyLevel = "info") -> None:
+        self._frontend.notify(message, level)
+
+    async def select(
+        self, title: str, options: Sequence[str], *, timeout: float | None = None
+    ) -> str | None:
+        return await self._frontend.select(title, options, timeout=timeout)
+
+    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
+        return await self._frontend.confirm(title, message, timeout=timeout)
+
+    async def input(
+        self, title: str, placeholder: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        return await self._frontend.input(title, placeholder, timeout=timeout)
+
+    async def editor(
+        self, title: str, prefill: str = "", *, timeout: float | None = None
+    ) -> str | None:
+        return await self._frontend.editor(title, prefill, timeout=timeout)
+
+    def set_status(self, key: str, text: str | None) -> None:
+        self._frontend.set_status(key, text)
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        self._frontend.set_widget(key, lines, placement=placement)
+
+    def set_title(self, title: str) -> None:
+        self._frontend.set_title(title)
+
+    def set_editor_text(self, text: str) -> None:
+        self._frontend.set_editor_text(text)
+
+
 @dataclass(eq=False)
 class _Attached:
     """A sink that attached, and the last snapshot it was sent."""
@@ -278,6 +335,11 @@ class LocalSessionClient:
     @property
     def frontend_host(self) -> FrontendHost | None:
         return cast("FrontendHost | None", getattr(self._session, "extension_runtime", None))
+
+    async def attach_frontend(self, frontend: Frontend | None) -> None:
+        runtime = getattr(self._session, "extension_runtime", None)
+        if runtime is not None:
+            runtime.set_ui_bridge(NullUiBridge() if frontend is None else _FrontendUi(frontend))
 
     # -- running -------------------------------------------------------------
 
