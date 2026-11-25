@@ -21,7 +21,20 @@ on the way.
   `user_resource_paths()`. `tau_subagents.fork.build_fork_entries` takes the
   label as a string.
 - A class that stands in for a session towards the extension runtime
-  (`BoundSession`) needs an `executor` property.
+  (`BoundSession`) may have an `executor` property. Without one,
+  `ExtensionContext.executor` is `None`.
+- `fork` raises `ValueError` for a label that cannot name a fork (see
+  `check_fork_label`), and `ForkedWorkspace.conclude` raises `ForkNotSavedError`
+  where it used to report no changes for work it could not save.
+- `tau_exec.local_job_store.JobRecord.status` checks a live pid against `/proc`
+  when it is given no readers. It used to check the pid alone, so a caller that
+  built a record for a process of its own, under another command line and an old
+  start time, now reads `lost`.
+- A callback of `tau_subagents.jobs_watch.JobWatcher` is given a job it has not
+  heard of and that is already over as both started and finished. It used to be
+  given it as started alone.
+- `tau_subagents.jobs_tool.unknown_job_message` takes the ids the session
+  started where it took the listing.
 - `tau_exec.Workspace` has a further method, `watch_jobs`, to be added in the
   same way.
 - `tau_exec.Workspace` has two more methods, `start_job` and `list_jobs`. A
@@ -55,6 +68,13 @@ on the way.
   `LocalWorkspace(jobs_dir=...)`; `tau_exec.testing.FakeJob` and
   `FakeWorkspace.jobs`.
 - `TauPaths.jobs_dir`, which follows `TAU_JOBS_DIR`.
+- `tau_exec.ForkNotSavedError` (with `kept_at`), `tau_exec.ForkDiscardedError`,
+  `tau_exec.workspace.check_fork_label` and
+  `tau_exec.local_worktree.git_environment`.
+- `JobInfo.reason`; `tau_exec.local_job_store.read_process_start` and
+  `read_process_ticks`, `JobRecord.pid_ticks` and the manifest key `pid_ticks`.
+- `tau_subagents.jobs_tool.session_jobs` and `OWN_MARK`;
+  `tau_subagents.jobs_watch.JobWatcher.error` and `EVERY_JOB`.
 
 ## Decisions made on the way
 
@@ -73,12 +93,43 @@ on the way.
   one: the root may not be a git repository, or the repository may have no
   commit. `fork` raises this error, and `WorkspaceInfo.features` lists
   `"fork:worktree"` where the kind is offered at all.
-- **Ending a fork closes it.** `conclude` and `discard` stop the commands still
-  running in the fork, and closing a fork that was never concluded discards it.
-  Both may be repeated; the first call decides the result.
-- **A failed save is still silent.** `conclude` on a worktree where git fails
-  part way removes the worktree and reports no changes, as `cleanup_worktree`
-  did. It was moved as it was.
+- **Ending a fork closes it.** `conclude` and `discard` stop the commands from
+  `exec` still running in the fork, and closing a fork that was never concluded
+  discards it. A job started in the fork is not stopped, and runs on after its
+  directory has been removed. Both calls may be repeated; the first call decides
+  the result.
+- **A failed save keeps the work.** `conclude` on a worktree where git fails
+  part way used to remove the worktree and report no changes, as
+  `cleanup_worktree` did. It now leaves the worktree as it is and raises
+  `ForkNotSavedError`, whose `kept_at` is the worktree. The fork is closed and
+  no longer its parent's to remove: `discard` after it does nothing, and so does
+  closing the parent. The extension puts the place and git's reason in the
+  sub-agent's result. A `prepare-commit-msg` hook that fails is one way to get
+  there, since `--no-verify` does not skip that hook.
+- **A fork's git does not listen to the caller's git.** Every git command of
+  `local_worktree` runs without the variables that say which repository git
+  works on, so a Tau started from a hook or from `git rebase -x` cannot be sent
+  to another repository by `GIT_DIR`. The variables are the ones
+  `git rev-parse --local-env-vars` lists, asked once and kept, with a copy of
+  the list in the module for when git does not answer. Everything else is kept:
+  `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GIT_CONFIG_GLOBAL` and `GIT_SSH_COMMAND`
+  say who commits and how, not where. One deviation from the list: git names
+  `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` in it, and those two are kept
+  as well, since they are how an identity is configured from the environment
+  (`GIT_CONFIG_KEY_n`, `git -c`). A `core.worktree` passed that way still
+  reaches a fork's git; that is accepted.
+- **A fork's label is checked before anything is made.** Letters, digits, `.`,
+  `_` and `-`, not starting with `.` or `-`, with no `..` and no `.lock` or `.`
+  at the end. That is narrower than `git check-ref-format`, and needs no git to
+  decide, so the fake refuses the same labels.
+- **A cancelled `fork` removes what it made.** The worktree is made in a thread
+  that cannot be interrupted, so the cancellation waits for it and then removes
+  the worktree. There is no branch to remove: a fork's worktree is on a detached
+  HEAD until `conclude` names a branch.
+- **The fake forks the tree as it is.** `FakeWorkspace` has no commits, so its
+  fork is a copy of everything in the parent, and a local fork is of the last
+  commit only. The fake's docstring says so. The conformance suite checks what
+  both do: what the parent has not committed is still there after the fork ends.
 - **A child reuses the built-in specs, not yet an extension's (8.5).** A
   sub-agent's session is given the parent's executor and a workspace handle, so
   `read`, `write`, `edit` and `bash` are published once and bound to each
@@ -153,8 +204,15 @@ on the way.
   keeps the diffing the design leaves with it. `LocalWorkspace` reads the
   registry every two seconds (`jobs_watch_seconds`), as the extension's poller
   did, and at once after a `start_job` of its own. A `lost` reading counts on
-  its second sight, as it does in `wait`. A watch keeps the fifty newest jobs in
-  view, which is the listing the poller read.
+  its second sight, as it does in `wait`. A watch begins by reading every job.
+  After that it reads every job it has not seen, however many began since its
+  last reading, every job that was running at its last reading, so a job is
+  followed to its end however many were started after it, and the fifty newest.
+  The store reads every manifest to put the jobs in order, so the jobs not seen
+  cost no more reading. It keeps what it has seen, so a job that comes back
+  among the newest when later ones are swept is not reported as new. A job that
+  goes from `lost` back to `done` outside the fifty newest is not reported. A
+  reading that fails for any reason is logged and tried again.
 - **A watch is a `Process` with nothing to signal.** `kill` stops it whatever
   `how` says, and `wait` reports `killed`. A sink that raises ends the watch
   with the error and an exit code of 1. `tau_exec.job_watch.JobWatch` is the one
@@ -162,10 +220,21 @@ on the way.
 - **The extension keeps the start and the finish, the workspace the change.**
   `watch_jobs` reports a status. The extension's `JobWatcher` still turns that
   into "started" and "finished", because which changes are news is a decision of
-  the notice and not of the executor. It seeds from `list_jobs` before it
-  subscribes, so a job that was running when the session opened is a finish
-  later and never a start. It remembers 200 jobs and forgets the oldest that are
-  over.
+  the notice and not of the executor. It subscribes and then seeds from
+  `list_jobs`, so a job that ends in between is not left showing as running. It
+  asks for every job and not the fifty newest (`jobs_watch.EVERY_JOB`): a job
+  that has run since before fifty others began would otherwise be unknown, and
+  its end would arrive as a start, which is not news. A report that arrives
+  before the listing is read against it: for a job the listing has, it is a
+  finish if the job is over and nothing otherwise, and any other job is one not
+  known. A job not known that is reported already over is a start and a finish
+  at once, at any time, so its end is told. The listing cannot say whether such
+  a job began before the watch or just after, and a finish told of a job that
+  began and ended in those milliseconds is the cheaper mistake. A watch that the
+  workspace ends with an error is logged and kept in `JobWatcher.error`, and
+  `/jobs` ends its answer with `job watch stopped: <error>` from then on, since
+  that is where someone missing a finish notice looks. It remembers 200 jobs and
+  forgets the oldest that are over.
 - **The sweep of old jobs still reads the directory.** `start_watcher` calls
   `JobStore().sweep`, as before. It moves in design commit 7, with the rule for
   how long a job lives.
@@ -189,7 +258,14 @@ on the way.
   job in the list gets its row and a sentence saying whose it is. That is less
   than before, when any job in the registry could be read and killed by id. The
   seventh commit (part 2 of this phase) restores it through `reclaim_job`, whose
-  token in a local workspace is the job's id.
+  token in a local workspace is the job's id. The list marks the session's own
+  rows, and an unknown id is answered with the ids the session started.
+- **The handles outlive a `/reload`.** Tau imports an extension afresh on a
+  reload, so handles kept by the extension's setup, or in a global of its
+  module, were lost and the session could no longer stop its own jobs. They are
+  kept by session id on the synthetic module in `sys.modules` that `nesting`
+  already uses, for the life of the process. `reclaim_job` makes this
+  unnecessary, and it goes then.
 - **No log path in the tool's text.** No path crosses the interface, so the tool
   and `/jobs` print none, and the tool's description no longer promises one. A
   log that is missing reads as an empty log. `tau-job` still prints the path,
@@ -205,3 +281,60 @@ on the way.
   `tau_exec.local_jobs` directly, as does the `tau_subagents.jobs` re-export
   that the sweep at session start and `tau-job` still read. The sweep moves with
   the seventh commit.
+- **One start does not wait for another's job.** A supervisor forked while
+  another start's pipe was open inherited its write end, and that start then
+  read to the end of a pipe held open for as long as the other job ran. Now the
+  report is one line and the read stops at its newline, and the pipe, the fork
+  and the close of this side's write end are under one lock.
+- **A supervisor is not its starter's child.** The fork is done twice and the
+  process in between is reaped at once, so a supervisor that ends is `init`'s to
+  reap and no zombie is left in a session that runs for days.
+- **A recycled pid is told by when its process began.** The supervisor writes
+  the start of the job's process into the manifest as `pid_ticks`: field 22 of
+  `/proc/<pid>/stat`, in clock ticks since boot. A live pid is the job's if that
+  number is the same, and somebody else's if it is not. Nothing moves it: not a
+  step of the wall clock, and not an `exec`. A manifest without the number, or a
+  host without `/proc`, falls back to what was there before. The registry had a
+  check of `/proc/<pid>/cmdline` against the recorded command that no caller
+  ever turned on. Turned on by itself it calls a running job `lost` whenever the
+  job is a script or has `exec`ed another program, so the fallback, a deviation
+  from "the cmdline check", calls a pid somebody else's only if its command line
+  differs and it also started more than ten seconds after the job did. That pair
+  can call a live job `lost` when the wall clock is stepped forward, which is
+  why it is only the fallback. Without `/proc` only the pid is checked.
+- **A job id is checked before it is a directory name.** `JobStore.get` answers
+  None for anything that is not of the shape `new_job_id` makes.
+- **`JobInfo.reason`** says why a job reads `unreadable`, in the executor's
+  words, and the tool's row shows it as it used to.
+- **Item 7 of the review is in the commit that adds `_executor`.** The adoption
+  after `resume` copies the executor in "give a child session its parent's
+  executor and resources", where the field is introduced, and not in the commit
+  the review named.
+- **Git's warnings are dropped by a shell.** The child's environment block reads
+  `git` through `sh -c 'exec git "$@" 2>/dev/null'`, since `ExecSpec` has no way
+  to discard one stream. On Windows it is `cmd /c ... 2>NUL`, which no test
+  runs.
+- **A job is in the registry whole or not at all.** A spawn builds the job's
+  directory under a hidden name and renames it into place once its manifest is
+  written, and a sweep renames a directory out of the registry before removing
+  it. The registry skips hidden names, and a job whose directory went while it
+  was read is left out. So a watch no longer reports a job being made or removed
+  as `unreadable`. A hidden directory a failed spawn or sweep left is removed by
+  the next sweep once it is old enough.
+- **A supervisor holds none of its starter's descriptors.** It is forked without
+  an `exec`, so it inherited every descriptor the session had open: sockets,
+  locks and pipes, held for as long as the job ran. Each is pointed at
+  `/dev/null`, close-on-exec, rather than closed, so that a number reused later
+  is never closed by a finalizer of the starter's objects.
+- **The report of a start is waited for for thirty seconds.** A supervisor that
+  never reports makes `start_job` raise `TimeoutError` instead of hanging.
+- **A fork's root is there even when nothing in it is committed.** A fork whose
+  root is a directory that holds only untracked files is given that directory
+  empty, as uncommitted changes are not in the copy.
+- **Ending a fork does not stop its jobs.** The docs said that it stopped the
+  commands still running in the fork; that holds for `exec` and job watches, and
+  a job from `start_job` runs on. Stopping it is left to the change that ends
+  the jobs a session did not keep.
+- **A fork ended with its parent cannot be concluded.** `conclude` on it raises
+  `ForkDiscardedError`, so that the work lost with it is not reported as no
+  changes. A fork discarded by its own `discard` still concludes with none.
