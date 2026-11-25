@@ -14,13 +14,13 @@ import json
 import os
 import shutil
 import signal
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from tau_agent.messages import ImageContent, TextContent
+from tau_agent.messages import TextContent
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
@@ -31,6 +31,9 @@ from tau_agent.tools import (
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
+from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec.builtin_tools import register_read_tool
 from tau_exec.edits import (
     apply_edits_to_normalized_content,
     detect_line_ending,
@@ -42,18 +45,27 @@ from tau_exec.edits import (
     strip_bom,
 )
 from tau_exec.errors import ToolInputError as ToolInputError
-from tau_exec.image_processing import (
-    DEFAULT_MAX_SOURCE_IMAGE_BYTES,
-    ImageProcessingFailure,
-    detect_image_family_mime_type,
-    detect_supported_image_mime_type,
-    process_image,
-    unsupported_image_reason,
+from tau_exec.read_tool import READ_TOOL_SPEC
+from tau_exec.text_output import (
+    DEFAULT_MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES,
 )
-from tau_exec.line_anchors import WRAP_WIDTH, line_rows
+from tau_exec.text_output import (
+    DEFAULT_MAX_OUTPUT_LINES as DEFAULT_MAX_OUTPUT_LINES,
+)
+from tau_exec.text_output import (
+    TruncationResult as TruncationResult,
+)
+from tau_exec.text_output import (
+    append_status_block as append_status_block,
+)
+from tau_exec.text_output import (
+    format_size as format_size,
+)
+from tau_exec.text_output import (
+    truncate_anchored_rows as truncate_anchored_rows,
+)
+from tau_exec.tool_args import cut_off_arguments_error, optional_float_arg, str_arg
 
-DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
-DEFAULT_MAX_OUTPUT_LINES = 2_000
 #: Seconds a model-issued bash command may run when the call names no timeout.
 #: Long enough for a test suite or a build; short enough that a command that
 #: never ends hands control back instead of holding the turn forever.
@@ -64,7 +76,6 @@ DEFAULT_BASH_TIMEOUT_SECONDS = 600.0
 BASH_TIMEOUT_ENV_VAR = "TAU_BASH_TIMEOUT_SECONDS"
 #: What `bash` returns for a command that printed nothing.
 NO_OUTPUT = "(no output)"
-IMAGE_SNIFF_BYTES = 64 * 1024
 
 
 def _resolve_posix_shell() -> tuple[str | None, bool]:
@@ -83,164 +94,11 @@ def _resolve_posix_shell() -> tuple[str | None, bool]:
     return None, False
 
 
-def _cut_off_arguments_error(name: str, text: str, required: Sequence[str] = ()) -> str:
-    """Why a call whose arguments are only unparsed text did not run.
-
-    Providers hand a call whose argument text is not valid JSON to the tool as
-    `{"_raw_arguments": text}`. Reporting the first argument the tool looks for
-    as a wrong type sends the model back to repeat the same call, so the error
-    says which arguments arrived, which string never closed and how it ends,
-    which required arguments never came, and how to send less in one call. A
-    call whose strings all closed but hold a bad escape is told that instead.
-    """
-    try:
-        json.loads(text)
-    except ValueError as exc:
-        error = str(exc)
-    else:
-        error = "not an object of named arguments"
-    outcome = f"the {name} tool did not run"
-    if name == "write":
-        outcome += " and nothing was written"
-    if not text.lstrip().startswith("{") or "Extra data" in error:
-        return (
-            f"The {name} call's arguments are not one JSON object of named arguments "
-            f"({error}), so {outcome}. Send the call again with a single JSON object."
-        )
-    closed, unclosed, length = _partial_arguments(text)
-    arrived = ""
-    if unclosed is not None and length == 0:
-        arrived = f" `{unclosed}` has no value."
-    elif unclosed is not None:
-        tail = text[-CUT_OFF_TAIL:].lstrip()
-        arrived = (
-            f' `{unclosed}` opened and never closed: it ran {length} characters, ending "…{tail}".'
-        )
-    missing = [key for key in required if key not in closed and key != unclosed]
-    if unclosed is None and not missing and closed and text.rstrip().endswith("}"):
-        return (
-            f"The {name} call's arguments are not valid JSON ({error}), so {outcome}. "
-            f"Every argument arrived ({_names(closed)}), but a string holds a character "
-            "JSON does not take as written: inside a string, a backslash is written "
-            "`\\\\` (so `\\d` is `\\\\d`), a newline `\\n` and a tab `\\t`. Send the call "
-            "again with those escaped."
-        )
-    if missing:
-        arrived += f" {_names(missing)} never came."
-    first = ""
-    if missing:
-        first = (
-            f"Send {_names(missing)} first, then each string holding only its own text, "
-            "with any reasoning before the call, not inside it. "
-        )
-    return (
-        f"The {name} call's arguments are not valid JSON after {len(text)} characters "
-        f"({error}), so {outcome}.{arrived} This is how a reply cut off at the output "
-        f"limit ends. {first}Send less in one call: write a long file in parts (write "
-        "the first part, then add the rest with edit or by appending through bash, "
-        "since a second write replaces the file), or generate patterned "
-        "data with a short script through bash."
-    )
-
-
-#: Characters of an unclosed argument string `_cut_off_arguments_error` quotes.
-CUT_OFF_TAIL = 80
-
-
-def _names(keys: Sequence[str]) -> str:
-    return " and ".join(f"`{key}`" for key in keys)
-
-
-def _partial_arguments(text: str) -> tuple[list[str], str | None, int]:
-    """The arguments in object text `text` whose values closed, the one whose value
-    did not, and how many characters that value ran."""
-    decoder = json.JSONDecoder()
-    at = len(text) - len(text.lstrip())
-    if not text.startswith("{", at):
-        return [], None, 0
-    at += 1
-    closed: list[str] = []
-    while True:
-        while at < len(text) and text[at] in " \t\r\n,":
-            at += 1
-        if not text.startswith('"', at):
-            return closed, None, 0
-        try:
-            key, at = decoder.raw_decode(text, at)
-        except ValueError:
-            return closed, None, 0
-        while at < len(text) and text[at] in " \t\r\n:":
-            at += 1
-        try:
-            _, at = decoder.raw_decode(text, at)
-        except ValueError:
-            # A string with a bad escape (`\d`) or a raw newline closed, though
-            # it did not parse; only one with no closing quote ran on.
-            end = _string_end(text, at)
-            if end is None:
-                return closed, str(key), len(text) - at
-            at = end
-        closed.append(str(key))
-
-
-def _string_end(text: str, at: int) -> int | None:
-    """Where the JSON string opening at `at` ends, past its closing quote, read
-    leniently (any character after a backslash is skipped); None when it does
-    not close or `at` opens no string."""
-    if not text.startswith('"', at):
-        return None
-    index = at + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-            continue
-        if text[index] == '"':
-            return index + 1
-        index += 1
-    return None
-
-
 @dataclass(slots=True)
 class ImageSupportState:
     """Mutable active-model image capability shared with built-in tools."""
 
     supported: bool | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ReadOperations:
-    """Pluggable filesystem operations used by the read tool."""
-
-    validate_path: Callable[[Path], None]
-    read_bytes: Callable[[Path], bytes]
-    size_bytes: Callable[[Path], int] | None = None
-    read_prefix: Callable[[Path, int], bytes] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TruncationResult:
-    """Metadata describing how a tool output was shortened.
-
-    `content` contains the returned slice. The remaining fields record whether
-    truncation happened, whether the line or byte limit was responsible, the
-    total size of the original output, the size of the returned output, and
-    edge cases such as partial-line output or a first line that is too large to
-    display safely.
-    """
-
-    content: str
-    truncated: bool
-    truncated_by: str | None
-    total_lines: int
-    total_bytes: int
-    output_lines: int
-    output_bytes: int
-    first_line_exceeds_limit: bool
-    max_lines: int
-    max_bytes: int
-
-    def to_json(self) -> dict[str, JSONValue]:
-        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +136,7 @@ class ToolDefinition:
             if set(arguments) == {"_raw_arguments"}:
                 required = self.input_schema.get("required")
                 raise ToolInputError(
-                    _cut_off_arguments_error(
+                    cut_off_arguments_error(
                         self.name,
                         str(arguments["_raw_arguments"]),
                         [key for key in required if isinstance(key, str)]
@@ -300,30 +158,6 @@ class ToolDefinition:
             prepare_arguments=self.prepare_arguments,
             output_window=self.output_window,
         )
-
-
-def _validate_local_read_path(path: Path) -> None:
-    if not path.exists():
-        raise ToolInputError(f"File not found: {path}")
-    if path.is_dir():
-        raise ToolInputError(f"Path is a directory: {path}")
-
-
-def _local_file_size(path: Path) -> int:
-    return path.stat().st_size
-
-
-def _local_read_prefix(path: Path, limit: int) -> bytes:
-    with path.open("rb") as file:
-        return file.read(limit)
-
-
-DEFAULT_READ_OPERATIONS = ReadOperations(
-    validate_path=_validate_local_read_path,
-    read_bytes=Path.read_bytes,
-    size_bytes=_local_file_size,
-    read_prefix=_local_read_prefix,
-)
 
 
 def bash_default_timeout_seconds() -> float:
@@ -371,251 +205,42 @@ def create_coding_tools(
     ]
 
 
-def create_read_tool_definition(
-    *,
-    cwd: str | Path | None = None,
-    operations: ReadOperations | None = None,
-    image_support: ImageSupportState | None = None,
-) -> ToolDefinition:
-    """Create a definition for the `read` tool.
-
-    The tool reads a file resolved relative to `cwd` unless an absolute path is
-    supplied. Text files are decoded as UTF-8 and may be sliced with optional
-    1-indexed `offset` and positive integer `limit` arguments. Each line is
-    returned as anchored rows, `N#hhh| text` with long lines wrapped into
-    `N.k| ` rows (see `tau_exec.line_anchors`). Returned text is
-    truncated to `DEFAULT_MAX_OUTPUT_LINES` lines or `DEFAULT_MAX_OUTPUT_BYTES`
-    bytes, whichever comes first, and continuation hints are appended when more
-    lines remain. Supported images (`jpg`, `png`, `gif`, `webp`, and `bmp`) are
-    detected from file content and returned as provider-neutral image blocks.
-    Images are validated and resized or converted when needed to fit inline limits.
-
-    The executor raises `ToolInputError` for invalid arguments, missing files,
-    directories, and offsets beyond the end of the file. Successful results
-    include the resolved path and truncation metadata in `data`.
-    """
-    root = Path.cwd() if cwd is None else Path(cwd)
-    read_operations = operations or DEFAULT_READ_OPERATIONS
-
-    async def execute(
-        arguments: Mapping[str, JSONValue],
-        signal: ToolCancellationToken | None = None,
-    ) -> AgentToolResult:
-        del signal
-        raw_path = _str_arg(arguments, "path")
-        path = _path_arg(arguments, "path", cwd=root)
-        offset = _optional_int_arg(arguments, "offset")
-        limit = _optional_int_arg(arguments, "limit")
-
-        if offset is not None and offset < 0:
-            raise ToolInputError("offset must be at least 0")
-        if limit is not None and limit < 1:
-            raise ToolInputError("limit must be at least 1")
-        read_operations.validate_path(path)
-        if read_operations.size_bytes is not None and read_operations.read_prefix is not None:
-            source_size = read_operations.size_bytes(path)
-            if source_size > DEFAULT_MAX_SOURCE_IMAGE_BYTES:
-                prefix = read_operations.read_prefix(path, IMAGE_SNIFF_BYTES)
-                image_family = detect_image_family_mime_type(prefix)
-                if image_family is not None:
-                    reason = unsupported_image_reason(prefix) or (
-                        f"source is {format_size(source_size)}, exceeding the "
-                        f"{format_size(DEFAULT_MAX_SOURCE_IMAGE_BYTES)} processing limit"
-                    )
-                    return _omitted_image_result(
-                        path=path,
-                        source_mime_type=image_family,
-                        source_bytes=source_size,
-                        reason=reason,
-                    )
-
-        data = read_operations.read_bytes(path)
-        unsupported_reason = unsupported_image_reason(data)
-        if unsupported_reason is not None:
-            image_family = detect_image_family_mime_type(data)
-            assert image_family is not None
-            return _omitted_image_result(
-                path=path,
-                source_mime_type=image_family,
-                source_bytes=len(data),
-                reason=unsupported_reason,
-            )
-
-        source_mime_type = detect_supported_image_mime_type(data)
-        if source_mime_type is not None:
-            if image_support is not None and image_support.supported is False:
-                return _omitted_image_result(
-                    path=path,
-                    source_mime_type=source_mime_type,
-                    source_bytes=len(data),
-                    reason=(
-                        "current model does not support image input. Image contents are "
-                        "unavailable; do not infer or describe them. Ask the user to switch "
-                        "to a vision-capable model"
-                    ),
-                )
-            processed = await asyncio.to_thread(process_image, data, source_mime_type)
-            image_details: dict[str, JSONValue] = {
-                "path": str(path),
-                "source_mime_type": source_mime_type,
-                "bytes": len(data),
-            }
-            if isinstance(processed, ImageProcessingFailure):
-                return AgentToolResult(
-                    content=[
-                        TextContent(
-                            text=(
-                                f"Read image file [{source_mime_type}]\n"
-                                f"[Image omitted: {processed.message}.]"
-                            )
-                        )
-                    ],
-                    details=image_details,
-                )
-
-            image_details.update(
-                {
-                    "mime_type": processed.mime_type,
-                    "processed_bytes": len(processed.data),
-                    "width": processed.width,
-                    "height": processed.height,
-                }
-            )
-            note_lines = "".join(f"\n[{note}]" for note in processed.notes)
-            return AgentToolResult(
-                content=[
-                    TextContent(text=f"Read image file [{processed.mime_type}]{note_lines}"),
-                    ImageContent(data=_base64_text(processed.data), mime_type=processed.mime_type),
-                ],
-                details=image_details,
-            )
-
-        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        all_lines = text.split("\n")
-        if len(all_lines) > 1 and all_lines[-1] == "":
-            # A final newline ends the last line; it does not start another.
-            all_lines.pop()
-        start_line = 0 if offset is None or offset == 0 else offset - 1
-        if start_line >= len(all_lines):
-            raise ToolInputError(
-                f"Offset {offset} is beyond end of file ({len(all_lines)} lines total)"
-            )
-
-        user_limited_lines: int | None = None
-        if limit is not None:
-            end_line = min(start_line + limit, len(all_lines))
-            user_limited_lines = end_line - start_line
-        else:
-            end_line = len(all_lines)
-
-        start_display = start_line + 1
-        truncation = truncate_anchored_rows(
-            all_lines[start_line:end_line] if text else [], first_line=start_display
-        )
-        details: dict[str, JSONValue] = {"path": str(path), "truncation": truncation.to_json()}
-
-        if truncation.first_line_exceeds_limit:
-            rows = "\n".join(line_rows(start_display, all_lines[start_line]))
-            first_line_size = format_size(len(rows.encode()))
-            output = (
-                f"[Line {start_display} is {first_line_size}, exceeds "
-                f"{format_size(DEFAULT_MAX_OUTPUT_BYTES)} limit. Use bash: sed -n "
-                f"'{start_display}p' {raw_path} | head -c {DEFAULT_MAX_OUTPUT_BYTES}]"
-            )
-        elif truncation.truncated:
-            end_display = start_display + truncation.output_lines - 1
-            next_offset = end_display + 1
-            output = truncation.content
-            if truncation.truncated_by == "lines":
-                output += (
-                    f"\n\n[Showing lines {start_display}-{end_display} of {len(all_lines)}. "
-                    f"Use offset={next_offset} to continue.]"
-                )
-            else:
-                output += (
-                    f"\n\n[Showing lines {start_display}-{end_display} of {len(all_lines)} "
-                    f"({format_size(DEFAULT_MAX_OUTPUT_BYTES)} limit). "
-                    f"Use offset={next_offset} to continue.]"
-                )
-        elif user_limited_lines is not None and start_line + user_limited_lines < len(all_lines):
-            remaining = len(all_lines) - (start_line + user_limited_lines)
-            next_offset = start_line + user_limited_lines + 1
-            output = (
-                f"{truncation.content}\n\n[{remaining} more lines in file. "
-                f"Use offset={next_offset} to continue.]"
-            )
-        else:
-            output = truncation.content
-
-        return AgentToolResult(
-            content=[TextContent(text=output)],
-            details=details,
-        )
-
-    return ToolDefinition(
-        name="read",
-        description=(
-            "Read the contents of a file. Supports text files and images "
-            "(jpg, png, gif, webp, bmp). "
-            "Images are sent to vision-capable models as attachments. For text files, output is "
-            "truncated to "
-            f"{DEFAULT_MAX_OUTPUT_LINES} lines or {DEFAULT_MAX_OUTPUT_BYTES // 1024}KB "
-            "(whichever is hit first). Use offset/limit for large files. When you need the "
-            "full file, continue with offset until complete. Each text line is shown as "
-            "`N#hhh| text`: N is its line number in the file and hhh a short hash of the "
-            "line, so `N#hhh` names the line. A line over "
-            f"{WRAP_WIDTH} characters is wrapped, its further rows numbered `N.2| `, `N.3| ` "
-            "and so on. These prefixes are not file content; offset and limit count file lines."
-        ),
-        prompt_snippet="Read file contents",
-        prompt_guidelines=("Use read to examine files instead of cat or sed.",),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Path to the file to read"},
-                "offset": {"type": "integer", "description": "Line number to start reading from"},
-                "limit": {"type": "integer", "description": "Maximum number of lines to read"},
-            },
-            "required": ["path"],
-        },
-        executor=execute,
-        # A file starts with what a reader needs first, and the cut note sends
-        # the model on from there by offset.
-        output_window="head",
-    )
-
-
-def _omitted_image_result(
-    *,
-    path: Path,
-    source_mime_type: str,
-    source_bytes: int,
-    reason: str,
-) -> AgentToolResult:
-    return AgentToolResult(
-        content=[
-            TextContent(text=f"Read image file [{source_mime_type}]\n[Image omitted: {reason}.]")
-        ],
-        details={
-            "path": str(path),
-            "source_mime_type": source_mime_type,
-            "bytes": source_bytes,
-        },
-    )
-
-
 def create_read_tool(
     *,
     cwd: str | Path | None = None,
-    operations: ReadOperations | None = None,
+    workspace: Workspace | None = None,
     image_support: ImageSupportState | None = None,
 ) -> AgentTool:
-    """Create an `AgentTool` for reading UTF-8 text files and supported images."""
-    return create_read_tool_definition(
-        cwd=cwd,
-        operations=operations,
-        image_support=image_support,
-    ).to_agent_tool()
+    """Create an `AgentTool` for reading UTF-8 text files and supported images.
+
+    The tool is `tau_exec.read_tool`, published on an executor of its own over
+    `workspace`, or over a local workspace rooted at `cwd` (the process's
+    working directory when that is left out too). `image_support` says, at each
+    call, whether the model takes images; left out, it is taken to.
+    """
+    executor = LocalExecutor(workspace or LocalWorkspace(Path.cwd() if cwd is None else cwd))
+    register_read_tool(executor)
+    return executor_tool_proxy(
+        executor, READ_TOOL_SPEC, hints=lambda: model_hints_for(image_support=image_support)
+    )
+
+
+def model_hints_for(
+    *,
+    image_support: ImageSupportState | None = None,
+    keep_copy_over_bytes: int = DEFAULT_MODEL_HINTS.keep_copy_over_bytes,
+) -> ModelHints:
+    """Return what a tool call is told about a model with this image support.
+
+    A model whose image support is unknown is taken to accept images. No
+    provider reports a size limit for one image, so none is passed and the
+    executor's own limit applies.
+    """
+    return ModelHints(
+        accepts_images=image_support is None or image_support.supported is not False,
+        max_image_bytes=None,
+        keep_copy_over_bytes=keep_copy_over_bytes,
+    )
 
 
 def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinition:
@@ -639,7 +264,7 @@ def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefini
     ) -> AgentToolResult:
         del signal
         path = _path_arg(arguments, "path", cwd=root)
-        content = _str_arg(arguments, "content")
+        content = str_arg(arguments, "content")
 
         async with file_lock(path):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -828,9 +453,9 @@ def create_bash_tool_definition(
         arguments: Mapping[str, JSONValue],
         signal: ToolCancellationToken | None = None,
     ) -> AgentToolResult:
-        command = _str_arg(arguments, "command")
+        command = str_arg(arguments, "command")
         shell_command = _prefixed_shell_command(command, prefix)
-        timeout = _optional_float_arg(arguments, "timeout")
+        timeout = optional_float_arg(arguments, "timeout")
         if timeout is not None and timeout <= 0:
             raise ToolInputError("timeout must be greater than 0")
         timeout_defaulted = timeout is None and default_timeout is not None
@@ -979,19 +604,6 @@ def _prefixed_shell_command(command: str, prefix: str | None) -> str:
     return f"{prefix}\n{command}"
 
 
-def format_size(bytes_count: int) -> str:
-    if bytes_count < 1024:
-        return f"{bytes_count}B"
-    if bytes_count < 1024 * 1024:
-        return f"{bytes_count / 1024:.1f}KB"
-    return f"{bytes_count / (1024 * 1024):.1f}MB"
-
-
-def append_status_block(text: str, status: str) -> str:
-    """Append command status text after a blank line when output already exists."""
-    return f"{text}\n\n{status}" if text else status
-
-
 async def _communicate_with_cancellation(
     process: asyncio.subprocess.Process,
     *,
@@ -1040,116 +652,12 @@ async def _wait_for_cancel(signal: ToolCancellationToken) -> None:
         await asyncio.sleep(0.05)
 
 
-def truncate_anchored_rows(
-    lines: list[str],
-    *,
-    first_line: int = 1,
-    max_lines: int = DEFAULT_MAX_OUTPUT_LINES,
-    max_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
-) -> TruncationResult:
-    """`lines` as anchored rows (see `tau_exec.line_anchors`), cut at a limit.
-
-    The cut always falls between file lines, never inside a wrapped one, so
-    `output_lines` and `total_lines` count file lines, not rows; `max_bytes`
-    counts the rows as shown, prefixes included.
-    """
-    rendered = ["\n".join(line_rows(number, line)) for number, line in enumerate(lines, first_line)]
-    total_lines = len(rendered)
-    content = "\n".join(rendered)
-    total_bytes = len(content.encode())
-    if total_lines <= max_lines and total_bytes <= max_bytes:
-        return _truncation_result(
-            content, False, None, total_lines, total_bytes, total_lines, total_bytes
-        )
-    if rendered and len(rendered[0].encode()) > max_bytes:
-        return _truncation_result(
-            "", True, "bytes", total_lines, total_bytes, 0, 0, first_line=True
-        )
-    output_lines: list[str] = []
-    output_bytes = 0
-    truncated_by = "lines"
-    for index, block in enumerate(rendered[:max_lines]):
-        block_bytes = len(block.encode()) + (1 if index > 0 else 0)
-        if output_bytes + block_bytes > max_bytes:
-            truncated_by = "bytes"
-            break
-        output_lines.append(block)
-        output_bytes += block_bytes
-    output = "\n".join(output_lines)
-    return _truncation_result(
-        output,
-        True,
-        truncated_by,
-        total_lines,
-        total_bytes,
-        len(output_lines),
-        len(output.encode()),
-    )
-
-
-def _truncation_result(
-    content: str,
-    truncated: bool,
-    truncated_by: str | None,
-    total_lines: int,
-    total_bytes: int,
-    output_lines: int,
-    output_bytes: int,
-    *,
-    first_line: bool = False,
-) -> TruncationResult:
-    return TruncationResult(
-        content=content,
-        truncated=truncated,
-        truncated_by=truncated_by,
-        total_lines=total_lines,
-        total_bytes=total_bytes,
-        output_lines=output_lines,
-        output_bytes=output_bytes,
-        first_line_exceeds_limit=first_line,
-        max_lines=DEFAULT_MAX_OUTPUT_LINES,
-        max_bytes=DEFAULT_MAX_OUTPUT_BYTES,
-    )
-
-
-def _str_arg(arguments: Mapping[str, JSONValue], name: str) -> str:
-    """`arguments[name]` as a string; an absent one is named as missing."""
-    if name not in arguments:
-        carried = ", ".join(f"`{key}`" for key in arguments) or "no arguments"
-        raise ToolInputError(
-            f"`{name}` is missing: the call carried {carried}, and this tool needs "
-            f"`{name}` too; nothing was run. Send the call again with `{name}`."
-        )
-    value = arguments[name]
-    if not isinstance(value, str):
-        raise ToolInputError(f"{name} must be a string")
-    return value
-
-
 def _path_arg(arguments: Mapping[str, JSONValue], name: str, *, cwd: Path) -> Path:
-    value = _str_arg(arguments, name)
+    value = str_arg(arguments, name)
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = cwd / path
     return path
-
-
-def _optional_int_arg(arguments: Mapping[str, JSONValue], name: str) -> int | None:
-    value = arguments.get(name)
-    if value is None:
-        return None
-    if not isinstance(value, int):
-        raise ToolInputError(f"{name} must be an integer")
-    return value
-
-
-def _optional_float_arg(arguments: Mapping[str, JSONValue], name: str) -> float | None:
-    value = arguments.get(name)
-    if value is None:
-        return None
-    if not isinstance(value, int | float):
-        raise ToolInputError(f"{name} must be a number")
-    return float(value)
 
 
 def _prepare_edit_arguments(arguments: object) -> Mapping[str, JSONValue]:
@@ -1267,12 +775,6 @@ def _edits_arg(arguments: Mapping[str, JSONValue]) -> list[dict[str, str]]:
             )
         edits.append({"oldText": old_text, "newText": new_text})
     return edits
-
-
-def _base64_text(data: bytes) -> str:
-    import base64
-
-    return base64.b64encode(data).decode("ascii")
 
 
 def _kill_process_tree(process: asyncio.subprocess.Process) -> None:

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from tau_exec.edits import edit_content
 from tau_exec.errors import ToolInputError
 from tau_exec.workspace import (
+    NO_HOME_DIRECTORY,
     EditResult,
     ExecSpec,
     ExecStatus,
@@ -324,11 +325,11 @@ class FakeWorkspace:
         """
         if path == "~" or path.startswith("~/"):
             if self._home is None:
-                raise FileNotFoundError(path)
+                raise FileNotFoundError(NO_HOME_DIRECTORY)
             path = self._home + path[1:]
         elif path.startswith("~"):
             # `~name`: this workspace has no other users.
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(NO_HOME_DIRECTORY)
         return str(PurePosixPath(self._root) / path)
 
     def _locate(self, absolute: str, *, create: bool = False) -> str:

@@ -39,7 +39,9 @@ Cancelling the task that awaits `call_tool` cancels the tool: its ``finally``
 blocks run and no outcome comes back. A caller that would rather have what the
 tool managed to do first sets `ToolCallContext.cancel`. A tool that watches the
 signal stops early and returns a partial outcome; one that does not carries on,
-and the caller cancels the task when it has waited long enough.
+and the caller cancels the task when it has waited long enough. A tool whose
+spec says `abort_on_cancel=False` is not cancelled that way: it is left to
+finish, and its outcome is the call's.
 """
 
 from __future__ import annotations
@@ -94,6 +96,14 @@ class ToolSpec:
     """A call can change the files other calls read."""
     has_prepare: bool = False
     """Arguments must pass through `Executor.prepare_arguments` before validation."""
+    abort_on_cancel: bool = True
+    """Whether a call that does not answer its cancel signal may be cut short.
+
+    False for a tool whose work cannot be stopped part way, such as one that
+    changes a file: the caller lets such a call finish and takes its real
+    result. A tool with no effects leaves it true, so that a call that cannot
+    finish, such as a read of a FIFO nobody writes to, can still be cancelled.
+    """
 
 
 @dataclass(frozen=True, slots=True)

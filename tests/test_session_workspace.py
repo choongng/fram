@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
+from tau_agent import ImageContent
 from tau_agent.session import JsonlSessionStorage, ModelChangeEntry, SessionInfoEntry
 from tau_ai import FakeProvider
 from tau_coding import (
@@ -16,6 +19,7 @@ from tau_coding import (
     TauResourcePaths,
 )
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec.line_anchors import anchor_hash
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
 pytestmark = pytest.mark.anyio
@@ -319,4 +323,35 @@ async def test_a_tool_call_is_told_about_the_model_active_when_it_runs(tmp_path:
         ModelHints(accepts_images=True, max_image_bytes=None, keep_copy_over_bytes=400),
         ModelHints(accepts_images=False, max_image_bytes=None, keep_copy_over_bytes=400),
     ]
+    await session.aclose()
+
+
+async def test_the_read_tool_reads_from_the_sessions_workspace(tmp_path: Path) -> None:
+    workspace = FakeWorkspace()
+    await workspace.write_file("notes.txt", b"from the workspace\n")
+    (tmp_path / "notes.txt").write_text("from the directory\n")
+    session = await CodingSession.load(_config(tmp_path, workspace=workspace))
+
+    result = await _tool(session, "read").execute("call-1", {"path": "notes.txt"})
+
+    assert result.text == f"1#{anchor_hash('from the workspace')}| from the workspace"
+    await session.aclose()
+
+
+async def test_the_read_tool_is_told_whether_the_active_model_takes_images(
+    tmp_path: Path,
+) -> None:
+    output = BytesIO()
+    Image.new("RGB", (4, 4), "navy").save(output, format="PNG")
+    (tmp_path / "dot.png").write_bytes(output.getvalue())
+    session = await CodingSession.load(_config(tmp_path))
+    read = _tool(session, "read")
+
+    seen = await read.execute("call-1", {"path": "dot.png"})
+    session._image_support.supported = False  # what a switch to a text-only model does
+    omitted = await read.execute("call-2", {"path": "dot.png"})
+
+    assert any(isinstance(block, ImageContent) for block in seen.content)
+    assert "current model does not support image input" in omitted.text
+    assert not any(isinstance(block, ImageContent) for block in omitted.content)
     await session.aclose()

@@ -27,6 +27,7 @@ from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
 from tau_exec.local_process import LocalProcess, resolve_shell, start_process
 from tau_exec.workspace import (
+    NO_HOME_DIRECTORY,
     EditResult,
     ExecSpec,
     FileChunk,
@@ -160,8 +161,9 @@ class LocalWorkspace:
             expanded = Path(path).expanduser()
         except RuntimeError as error:
             # There is no home directory to expand to: this process has none,
-            # or the path names a user the system does not know.
-            raise FileNotFoundError(path) from error
+            # or the path names a user the system does not know. The message
+            # is the one the tools have always given a model for this.
+            raise FileNotFoundError(NO_HOME_DIRECTORY) from error
         return expanded if expanded.is_absolute() else self._root / expanded
 
     def _read_each(self, paths: Sequence[str], max_bytes_each: int) -> list[FileChunk | None]:
@@ -223,6 +225,9 @@ def _stat(path: Path) -> FileStat | None:
         return _file_stat(path, path.stat())
     except OSError:
         pass
+    except ValueError:
+        # A name no file can have (it holds a NUL), so nothing is there.
+        return None
     # Nothing at the end of the path: it is missing, or its links lead nowhere
     # (a missing target, or a loop). A link is still something, and this is the
     # one case reported as a symlink. Any other failure is raised from here.

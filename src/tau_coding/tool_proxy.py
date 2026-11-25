@@ -15,7 +15,11 @@ Three things are translated on the way:
 - the loop's cancellation token, which can only be asked, sets the call's
   `CancelSignal`, which a tool can wait on. A tool that has not answered
   `CANCEL_GRACE_SECONDS` later has its task cancelled, and one that ignores
-  that for as long again is abandoned: the call ends as aborted without it;
+  that for as long again is abandoned: the call ends as aborted without it. A
+  tool whose spec says `abort_on_cancel=False` (`write`, `edit`) is left to
+  finish instead, and the call returns what it did. That wait is bounded too,
+  by `UNABORTABLE_WAIT_SECONDS`: a call still running then is abandoned with an
+  error that says it may yet complete;
 - partial outcomes put on the call's `updates` sink reach the loop's update
   callback.
 
@@ -68,6 +72,15 @@ _CANCEL_POLL_SECONDS = 0.05
 #: has before its task is cancelled. It is the grace a killed process gets.
 CANCEL_GRACE_SECONDS = KILL_GRACE_SECONDS
 
+#: How long a cancelled call of a tool that is left to finish
+#: (`abort_on_cancel=False`) may run before a warning is logged.
+UNABORTABLE_WARN_SECONDS = 5.0
+
+#: How long such a call may run, from its cancellation, before the proxy stops
+#: waiting for it. Generous: the tool was promised it could finish, and this is
+#: only for one that never will, such as a write to a pipe nobody reads.
+UNABORTABLE_WAIT_SECONDS = 30.0
+
 
 def executor_tool_proxy(
     executor: Executor,
@@ -99,7 +112,9 @@ def executor_tool_proxy(
         )
         call = asyncio.ensure_future(executor.call_tool(spec.name, arguments, ctx))
         watcher = (
-            None if signal is None else asyncio.ensure_future(_relay_cancel(signal, ctx, call))
+            None
+            if signal is None
+            else asyncio.ensure_future(_relay_cancel(signal, ctx, call, spec))
         )
         try:
             # `wait` rather than `await call`: a cancellation raised here is
@@ -118,9 +133,8 @@ def executor_tool_proxy(
                 call.cancel()
                 call.add_done_callback(lambda done: _log_abandoned(spec.name, done))
         if not call.done() or call.cancelled():
-            raise ToolReportedError(
-                AgentToolResult(content=[TextContent(text="Operation aborted")], details={})
-            )
+            text = "Operation aborted" if spec.abort_on_cancel else _still_running_text(spec.name)
+            raise ToolReportedError(AgentToolResult(content=[TextContent(text=text)], details={}))
         outcome = call.result()
         if outcome.is_error:
             raise ToolReportedError(tool_result(outcome))
@@ -176,7 +190,10 @@ class _UpdateSink:
 
 
 async def _relay_cancel(
-    signal: ToolCancellationToken, ctx: ToolCallContext, call: asyncio.Future[ToolOutcome]
+    signal: ToolCancellationToken,
+    ctx: ToolCallContext,
+    call: asyncio.Future[ToolOutcome],
+    spec: ToolSpec,
 ) -> None:
     """Set the call's cancel signal once the loop's token says to stop.
 
@@ -184,13 +201,38 @@ async def _relay_cancel(
     is still running after that is not listening, and its task is cancelled.
     A task can swallow that too, so it gets the same time again to end.
     Returning tells the caller to stop waiting for it.
+
+    A tool whose spec says `abort_on_cancel=False` is one to let finish, and
+    this waits with it, for `UNABORTABLE_WAIT_SECONDS` at most.
     """
     while not signal.is_cancelled():
         await asyncio.sleep(_CANCEL_POLL_SECONDS)
     ctx.cancel.set()
+    if not spec.abort_on_cancel:
+        warn_after = min(UNABORTABLE_WARN_SECONDS, UNABORTABLE_WAIT_SECONDS)
+        _, running = await asyncio.wait({call}, timeout=warn_after)
+        if running:
+            _logger.warning(
+                "tool `%s` was cancelled %g seconds ago and is still running; "
+                "it is left to finish for %g seconds in all",
+                spec.name,
+                warn_after,
+                UNABORTABLE_WAIT_SECONDS,
+            )
+            await asyncio.wait({call}, timeout=UNABORTABLE_WAIT_SECONDS - warn_after)
+        return
     await asyncio.sleep(CANCEL_GRACE_SECONDS)
     call.cancel()
     await asyncio.sleep(CANCEL_GRACE_SECONDS)
+
+
+def _still_running_text(tool_name: str) -> str:
+    """What a call of a tool that is left to finish, and did not, ends as."""
+    return (
+        f"Operation aborted, but `{tool_name}` had not finished "
+        f"{UNABORTABLE_WAIT_SECONDS:g} seconds later. It may still complete: "
+        "check what it changed before relying on it."
+    )
 
 
 def _log_abandoned(tool_name: str, call: asyncio.Future[ToolOutcome]) -> None:
@@ -204,6 +246,8 @@ def _log_abandoned(tool_name: str, call: asyncio.Future[ToolOutcome]) -> None:
 
 __all__ = [
     "CANCEL_GRACE_SECONDS",
+    "UNABORTABLE_WAIT_SECONDS",
+    "UNABORTABLE_WARN_SECONDS",
     "DEFAULT_MODEL_HINTS",
     "ToolReportedError",
     "executor_tool_proxy",

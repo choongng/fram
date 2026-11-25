@@ -3,6 +3,7 @@ import base64
 import os
 import shlex
 import shutil
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from time import monotonic
@@ -10,19 +11,19 @@ from time import monotonic
 import pytest
 from PIL import Image
 
+import tau_coding.tool_proxy
 import tau_coding.tools
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
+from tau_agent.tools import ToolReportedError
 from tau_coding import (
     ImageSupportState,
-    ReadOperations,
     create_bash_tool,
     create_bash_tool_definition,
     create_coding_tools,
     create_edit_tool,
     create_edit_tool_definition,
     create_read_tool,
-    create_read_tool_definition,
     create_write_tool,
 )
 from tau_coding.tools import (
@@ -30,8 +31,11 @@ from tau_coding.tools import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
     ToolInputError,
 )
+from tau_exec import FileChunk, FileStat, LocalWorkspace
 from tau_exec.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_exec.line_anchors import anchor_hash
+from tau_exec.read_tool import READ_TOOL_SPEC
+from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
 
 def image_bytes(format_name: str = "PNG", *, size: tuple[int, int] = (8, 6)) -> bytes:
@@ -101,9 +105,8 @@ def test_tool_definitions_expose_pi_style_prompt_metadata(tmp_path: Path) -> Non
     assert len(definition.prompt_guidelines) == 4
 
 
-def test_read_tool_schema_defines_line_controls_as_integers(tmp_path: Path) -> None:
-    definition = create_read_tool_definition(cwd=tmp_path)
-    properties = definition.input_schema["properties"]
+def test_read_tool_schema_defines_line_controls_as_integers() -> None:
+    properties = READ_TOOL_SPEC.parameters["properties"]
 
     assert isinstance(properties, dict)
     assert properties["offset"]["type"] == "integer"
@@ -249,39 +252,48 @@ async def test_read_tool_reports_known_unsupported_image_variants(
     assert not any(isinstance(block, ImageContent) for block in result.content)
 
 
+class OversizedFileWorkspace(LocalWorkspace):
+    """A local workspace whose every file is reported as over the image size limit."""
+
+    def __init__(self, root: Path, *, content: bytes) -> None:
+        super().__init__(root)
+        self.content = content
+        self.reads: list[tuple[str, int | None]] = []
+
+    async def stat(self, path: str) -> FileStat | None:
+        found = await super().stat(path)
+        assert found is not None
+        return replace(found, size=DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1)
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
+        self.reads.append((path, limit))
+        data = self.content if limit is None else self.content[:limit]
+        return FileChunk(data=data, offset=0, total_size=len(self.content), eof=limit is None)
+
+
 @pytest.mark.anyio
 async def test_read_tool_rejects_oversized_image_from_prefix_before_full_read(
     tmp_path: Path,
 ) -> None:
-    def unexpected_full_read(path: Path) -> bytes:
-        raise AssertionError(f"unexpected full read: {path}")
-
-    source_size = DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=unexpected_full_read,
-        size_bytes=lambda path: source_size,
-        read_prefix=lambda path, limit: image_bytes()[:limit],
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+    (tmp_path / "huge.png").write_bytes(b"")
+    workspace = OversizedFileWorkspace(tmp_path, content=image_bytes())
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "huge.png"})
 
     assert "exceeding the 50.0MB processing limit" in result.text
     assert not any(isinstance(block, ImageContent) for block in result.content)
     assert result.details is not None
-    assert result.details["bytes"] == source_size
+    assert result.details["bytes"] == DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1
+    # Only the start of the file was read, to tell that it is an image.
+    assert workspace.reads == [(str(tmp_path / "huge.png"), 64 * 1024)]
 
 
 @pytest.mark.anyio
 async def test_read_tool_still_reads_large_text_files(tmp_path: Path) -> None:
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=lambda path: b"large text",
-        size_bytes=lambda path: DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1,
-        read_prefix=lambda path, limit: b"large text"[:limit],
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+    (tmp_path / "large.txt").write_bytes(b"")
+    workspace = OversizedFileWorkspace(tmp_path, content=b"large text")
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "large.txt"})
 
@@ -289,18 +301,16 @@ async def test_read_tool_still_reads_large_text_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_read_tool_uses_pluggable_read_operations(tmp_path: Path) -> None:
-    reads: list[Path] = []
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=lambda path: reads.append(path) or b"remote text",
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+async def test_read_tool_reads_through_the_workspace_it_is_given() -> None:
+    workspace = FakeWorkspace()
+    await workspace.write_file("not-local.txt", b"remote text")
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "not-local.txt"})
 
     assert result.text == f"1#{anchor_hash('remote text')}| remote text"
-    assert reads == [tmp_path / "not-local.txt"]
+    assert result.details is not None
+    assert result.details["path"] == f"{FAKE_ROOT}/not-local.txt"
 
 
 @pytest.mark.anyio
@@ -689,3 +699,28 @@ async def test_non_string_path_still_says_must_be_a_string(tmp_path: Path) -> No
         await tool.execute("call-1", {"path": 3, "content": "abc"})
 
     assert "path must be a string" in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_read_that_cannot_finish_can_be_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing writes to the FIFO, so opening it never returns.
+    os.mkfifo(tmp_path / "fifo")
+    monkeypatch.setattr(tau_coding.tool_proxy, "CANCEL_GRACE_SECONDS", 0.02)
+    tool = create_read_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    running = asyncio.ensure_future(tool.execute("call", {"path": "fifo"}, token))
+    try:
+        await asyncio.sleep(0.05)
+        assert not running.done()
+        token.cancel()
+        with pytest.raises(ToolReportedError, match="^Operation aborted$"):
+            await asyncio.wait_for(running, 5)
+    finally:
+        # Let the thread that is opening the FIFO go, or the test run waits for it.
+        os.close(os.open(tmp_path / "fifo", os.O_WRONLY | os.O_NONBLOCK))
+
+    assert READ_TOOL_SPEC.abort_on_cancel is True

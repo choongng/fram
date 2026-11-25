@@ -238,8 +238,18 @@ from tau_coding.tool_buffers import (
     read_source_path,
     session_outputs_dir,
 )
-from tau_coding.tools import ImageSupportState, create_bash_tool, create_coding_tools
-from tau_exec import Executor, LocalWorkspace, ModelHints, Workspace
+from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_coding.tools import (
+    ImageSupportState,
+    bash_default_timeout_seconds,
+    create_bash_tool,
+    create_edit_tool,
+    create_write_tool,
+    model_hints_for,
+)
+from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec.builtin_tools import register_read_tool
+from tau_exec.read_tool import READ_TOOL_SPEC
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -670,6 +680,8 @@ class CodingSession:
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
         self._prompt_cache_misses = PromptCacheMissDetector()
         self._recall_source = LateRecallSource()
+        self._model_hints_source = LateModelHints()
+        self._model_hints_source.bind(self.model_hints)
         self._text_call_nudge: UserMessage | None = None
         self._output_limit_nudges = OutputLimitNudges(
             queued=lambda: self._harness.queued_messages.follow_up
@@ -887,13 +899,15 @@ class CodingSession:
             supported=_configured_model_supports_images(config, active_model)
         )
         recall_source = LateRecallSource()
+        model_hints_source = LateModelHints()
         base_tools = (
             config.tools
             if config.tools is not None
             else _default_tools(
                 cwd=config.cwd,
+                workspace=workspace,
                 shell_command_prefix=config.shell_command_prefix,
-                image_support=image_support,
+                hints=model_hints_source,
                 recall_source=recall_source,
             )
         )
@@ -969,6 +983,8 @@ class CodingSession:
         harness.config.before_tool_call = session._refuse_unproductive_call
         session._recall_source = recall_source
         recall_source.bind(session.recall_branch)
+        session._model_hints_source = model_hints_source
+        model_hints_source.bind(session.model_hints)
         if config.owns_initial_provider:
             # Ownership starts before any repair/discovery work so every
             # failure path has exactly one closer for the candidate.
@@ -1027,9 +1043,8 @@ class CodingSession:
         limit applies. Output over the size this session shows inline is cut
         when it reaches the model, which is what makes a copy worth keeping.
         """
-        return ModelHints(
-            accepts_images=self._image_support.supported is not False,
-            max_image_bytes=None,
+        return model_hints_for(
+            image_support=self._image_support,
             keep_copy_over_bytes=self._buffer_limits().inline_chars,
         )
 
@@ -3134,8 +3149,9 @@ class CodingSession:
             if self._config.tools is not None
             else _default_tools(
                 cwd=self._config.cwd,
+                workspace=self._workspace,
                 shell_command_prefix=self._config.shell_command_prefix,
-                image_support=self._image_support,
+                hints=self._model_hints_source,
                 recall_source=self._recall_source,
             )
         )
@@ -3769,6 +3785,8 @@ class CodingSession:
         # point it at this session, which outlives the replacement object.
         self._recall_source = replacement._recall_source
         self._recall_source.bind(self.recall_branch)
+        self._model_hints_source = replacement._model_hints_source
+        self._model_hints_source.bind(self.model_hints)
         self._project_trust_resolution = replacement._project_trust_resolution
         self._project_trust_commit_pending = False
         self._session_start_pending = False
@@ -5365,19 +5383,48 @@ def _summary_reply_text(text: str, *, stop_reason: str | None) -> str:
     return text
 
 
+class LateModelHints:
+    """The model hints of a session, asked for by tools built before it exists.
+
+    A session's tool list is built before the session object is, so the
+    proxies of its executor's tools hold this and the session binds itself to
+    it once constructed. Each call then carries the hints of the model active
+    when it runs.
+    """
+
+    def __init__(self) -> None:
+        self._read: Callable[[], ModelHints] | None = None
+
+    def bind(self, read: Callable[[], ModelHints]) -> None:
+        self._read = read
+
+    def __call__(self) -> ModelHints:
+        return DEFAULT_MODEL_HINTS if self._read is None else self._read()
+
+
 def _default_tools(
     *,
     cwd: Path,
+    workspace: Workspace,
     shell_command_prefix: str | None,
-    image_support: ImageSupportState | None,
+    hints: Callable[[], ModelHints],
     recall_source: RecallSource,
 ) -> list[AgentTool]:
-    """The coding tools plus `history`, which reads this session's own file."""
+    """The coding tools plus `history`, which reads this session's own file.
+
+    `read` is a tool the session's executor publishes, so it acts on the
+    session's workspace and is told about the model at each call.
+    """
+    executor = LocalExecutor(workspace)
+    register_read_tool(executor)
     return [
-        *create_coding_tools(
+        executor_tool_proxy(executor, READ_TOOL_SPEC, hints=hints),
+        create_write_tool(cwd=cwd),
+        create_edit_tool(cwd=cwd),
+        create_bash_tool(
             cwd=cwd,
             shell_command_prefix=shell_command_prefix,
-            image_support=image_support,
+            default_timeout=bash_default_timeout_seconds(),
         ),
         create_history_tool(recall_source),
     ]

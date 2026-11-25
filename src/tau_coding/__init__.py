@@ -160,7 +160,6 @@ from tau_coding.thinking import (
 )
 from tau_coding.tools import (
     ImageSupportState,
-    ReadOperations,
     ToolDefinition,
     create_bash_tool,
     create_bash_tool_definition,
@@ -168,7 +167,6 @@ from tau_coding.tools import (
     create_edit_tool,
     create_edit_tool_definition,
     create_read_tool,
-    create_read_tool_definition,
     create_write_tool,
     create_write_tool_definition,
 )
@@ -218,7 +216,6 @@ __all__ = [
     "QueuePromptResult",
     "ResourceDiagnostic",
     "ResourceError",
-    "ReadOperations",
     "SessionManager",
     "SessionExportError",
     "ShellConfigError",
@@ -248,7 +245,6 @@ __all__ = [
     "create_default_command_registry",
     "create_event_renderer",
     "create_read_tool",
-    "create_read_tool_definition",
     "create_write_tool",
     "create_write_tool_definition",
     "credentials_path",
