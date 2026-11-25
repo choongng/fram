@@ -34,10 +34,14 @@ Errors a caller may rely on, raised alike by every implementation:
 
 `stat` is the exception among the path errors: it answers ``None`` for a path
 that is missing or runs through a file.
+
+`fork` raises `ForkUnavailableError` when the workspace cannot make the copy
+asked for.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NewType, Protocol
@@ -48,6 +52,7 @@ WsPath = NewType("WsPath", str)
 Placement = Literal["in_process", "local_process", "container", "vm"]
 FileKind = Literal["file", "dir", "symlink", "other"]
 KillHow = Literal["term", "kill"]
+ForkKind = Literal["worktree", "sandbox"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +192,17 @@ class Process(Protocol):
     async def kill(self, *, how: KillHow = "kill") -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ForkResult:
+    """What a fork left behind when it was concluded."""
+
+    has_changes: bool
+    ref: str | None = None
+    """Where the changes were saved in the parent: for a worktree, a branch."""
+    patch: bytes | None = None
+    """The changes themselves, from a kind that can leave no ref in the parent."""
+
+
 class Workspace(Protocol):
     """Files and processes on one executor, rooted at one directory."""
 
@@ -281,11 +297,63 @@ class Workspace(Protocol):
         """
         ...
 
+    async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
+        """Make a private copy of this workspace for one piece of work.
+
+        ``"worktree"`` is a detached `git worktree` of the repository that
+        holds the root, at the commit checked out there and rooted at the same
+        subdirectory of it. Changes not yet committed in this workspace are not
+        in the copy, and a root that is not in the commit, because nothing in
+        it has been committed, is made there empty. `label` names the work:
+        the branch its changes are saved on is ``tau-agent-<label>``. It must
+        pass `check_fork_label`, and a label that does not is a `ValueError`,
+        raised before anything is made.
+
+        Raises `ForkUnavailableError` when the copy cannot be made: the kind is
+        not one this workspace offers (`WorkspaceInfo.features` lists
+        ``"fork:<kind>"`` for each it does), the root is not in a git
+        repository, the repository has no commit yet, or git refused.
+
+        The fork belongs to this workspace. Closing this workspace discards
+        every fork of it that has not been concluded.
+        """
+        ...
+
     async def aclose(self) -> None:
         """Release the workspace, stopping any command still running.
 
         `exec` raises `RuntimeError` once this has been called.
         """
+        ...
+
+
+class ForkedWorkspace(Workspace, Protocol):
+    """A workspace made by `Workspace.fork`, ended by one of two calls.
+
+    Either call stops the commands still running in the fork and leaves it
+    closed. Each may be repeated, and the first one made decides: `conclude`
+    after it returns the same result again, and after `discard` it reports no
+    changes. Closing a fork that was never concluded discards it. So does
+    ending its parent, and `conclude` then raises `ForkDiscardedError`.
+    """
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        """Keep what was changed, and remove the copy.
+
+        A worktree commits whatever is uncommitted, with `description` in the
+        message, and leaves the commits on a ``tau-agent-<label>`` branch of the
+        parent's repository, under a longer name when that one is taken. A fork
+        in which nothing was changed is removed and leaves nothing behind.
+
+        Raises `ForkNotSavedError` when the changes could not be saved. The
+        copy is then kept, the error says where, and the fork is closed: later
+        calls of `conclude` raise the same error, and `discard` leaves the
+        copy alone.
+        """
+        ...
+
+    async def discard(self) -> None:
+        """Remove the copy and whatever was changed in it."""
         ...
 
 
@@ -312,6 +380,49 @@ NO_HOME_DIRECTORY = "Could not determine home directory."
 
 class OutputStreamError(RuntimeError):
     """A command's output stream was ended with an error, so it is incomplete."""
+
+
+class ForkUnavailableError(RuntimeError):
+    """A workspace could not make the fork it was asked for."""
+
+
+class ForkDiscardedError(RuntimeError):
+    """`conclude` was called on a fork that was discarded when its parent ended.
+
+    Closing a workspace, or concluding or discarding a fork, discards the forks
+    of it that were not concluded, and what was changed in them is gone. This
+    says so where a result would say that nothing had been changed.
+    """
+
+
+class ForkNotSavedError(RuntimeError):
+    """`conclude` could not save what a fork changed.
+
+    The copy is left where it was, at `kept_at`, so the work is not lost. The
+    fork is closed all the same, and it is no longer its parent's to discard:
+    removing the copy is up to whoever reads this.
+    """
+
+    def __init__(self, message: str, *, kept_at: WsPath) -> None:
+        super().__init__(message)
+        self.kept_at = kept_at
+
+
+_FORK_LABEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def check_fork_label(label: str) -> None:
+    """Raise `ValueError` unless `label` can name a fork.
+
+    A label becomes part of a directory name and of a branch name, so it is
+    letters, digits, ``.``, ``_`` and ``-``, does not start with ``.`` or
+    ``-``, has no ``..`` in it, and does not end in ``.lock`` or ``.``.
+    """
+    if _FORK_LABEL.fullmatch(label) is None or ".." in label or label.endswith((".lock", ".")):
+        raise ValueError(
+            f"{label!r} cannot label a fork: use letters, digits, '.', '_' and '-',"
+            " starting with a letter, a digit or '_'"
+        )
 
 
 class WorkspaceClosedError(RuntimeError):
@@ -361,6 +472,12 @@ __all__ = [
     "FileChunk",
     "FileKind",
     "FileStat",
+    "ForkDiscardedError",
+    "ForkKind",
+    "ForkNotSavedError",
+    "ForkResult",
+    "ForkUnavailableError",
+    "ForkedWorkspace",
     "KillHow",
     "ListSink",
     "OutputStreamError",
@@ -372,6 +489,7 @@ __all__ = [
     "Workspace",
     "WorkspaceInfo",
     "WsPath",
+    "check_fork_label",
     "run",
     "split_glob_pattern",
 ]

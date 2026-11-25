@@ -473,6 +473,14 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   commands through it (`read_file`, `write_file`, `edit_file`, `list_dir`,
   `glob`, `exec`) and not through `open` or `subprocess`, so the tool keeps
   working when the workspace is not on the machine the loop runs on.
+  `fork(kind="worktree", label=...)` gives a private copy of the workspace, a
+  git worktree, for work that should not touch the original. End the copy with
+  `conclude(description=...)`, which saves what changed on a `tau-agent-<label>`
+  branch, or with `discard()`. `fork` raises `tau_exec.ForkUnavailableError`
+  where the workspace is not a git repository with a commit, and `ValueError`
+  for a label that is not letters, digits, `.`, `_` and `-`. `conclude` raises
+  `tau_exec.ForkNotSavedError` when the changes could not be saved; the copy is
+  then kept, at the error's `kept_at`.
 - `ctx.tool_call_id` identifies the call.
 - `ctx.cancel` is set when the user interrupts; a long tool should stop and
   return what it has.

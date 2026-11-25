@@ -7,6 +7,7 @@ import gc
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -17,11 +18,14 @@ import pytest
 
 import tau_exec.local as local_module
 import tau_exec.local_process
+import tau_exec.local_worktree as worktree_module
 from tau_coding.tools import create_edit_tool
 from tau_exec import (
     EditResult,
     ExecSpec,
     FileStat,
+    ForkNotSavedError,
+    ForkUnavailableError,
     ListSink,
     LocalWorkspace,
     TextEdit,
@@ -31,6 +35,7 @@ from tau_exec import (
     run,
 )
 from tau_exec.local_process import LocalProcess
+from tau_exec.local_worktree import git_environment
 
 pytestmark = pytest.mark.anyio
 
@@ -947,3 +952,315 @@ async def test_a_cancelled_write_has_landed_by_the_time_it_is_reported(
         await writing
 
     assert (tmp_path / "a.txt").read_bytes() == b"written"
+
+
+# -- fork: git worktrees ------------------------------------------------------
+
+
+def _git(arguments: Sequence[str], cwd: Path) -> str:
+    done = subprocess.run(["git", *arguments], cwd=cwd, check=True, capture_output=True, text=True)
+    return done.stdout
+
+
+def _init_repository(root: Path) -> None:
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    for arguments in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+    ):
+        _git(arguments, root)
+
+
+async def test_a_dirty_fork_is_committed_to_a_branch_of_the_repository(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    fork_root = Path((await fork.info()).root)
+    await fork.write_file("new.txt", b"dirty\n")
+
+    result = await fork.conclude(description="my task")
+
+    assert result.ref == "tau-agent-t1"
+    assert not fork_root.exists()
+    assert _git(["log", "-1", "--format=%s", "tau-agent-t1"], repo).strip() == "tau-agent: my task"
+    assert _git(["show", "tau-agent-t1:new.txt"], repo) == "dirty\n"
+    assert "tau-agent" not in _git(["worktree", "list"], repo)
+    await workspace.aclose()
+
+
+async def test_a_clean_or_discarded_fork_leaves_no_branch_and_no_worktree(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+    clean = await workspace.fork(kind="worktree", label="t1")
+    discarded = await workspace.fork(kind="worktree", label="t2")
+    await discarded.write_file("new.txt", b"dirty\n")
+
+    await clean.conclude(description="nothing")
+    await discarded.discard()
+
+    assert _git(["branch", "--list", "tau-agent-*"], repo).strip() == ""
+    assert "tau-agent" not in _git(["worktree", "list"], repo)
+    await workspace.aclose()
+
+
+async def test_a_fork_of_a_subdirectory_is_rooted_at_that_subdirectory(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo / "pkg")
+    fork = await workspace.fork(kind="worktree", label="t1")
+
+    assert Path((await fork.info()).root).name == "pkg"
+    assert (await fork.read_file("a.py")).data == b"a = 1\n"
+    await workspace.aclose()
+
+
+async def test_a_fork_of_a_subdirectory_nothing_in_which_is_committed_has_it_empty(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    (repo / "new").mkdir()
+    (repo / "new" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    workspace = LocalWorkspace(repo / "new")
+    fork = await workspace.fork(kind="worktree", label="t1")
+
+    assert await fork.list_dir(".") == []
+    output, status = await run(fork, ExecSpec(argv=("pwd",), timeout=10))
+    assert status.exit_code == 0
+    assert Path(output.decode().strip()).name == "new"
+    await fork.write_file("c.py", b"c = 1\n")
+    result = await fork.conclude(description="made")
+    assert _git(["show", f"{result.ref}:new/c.py"], repo) == "c = 1\n"
+    await workspace.aclose()
+
+
+async def test_closing_removes_the_worktrees_of_forks_left_open(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    fork_root = Path((await fork.info()).root)
+
+    await workspace.aclose()
+
+    assert not fork_root.exists()
+    assert "tau-agent" not in _git(["worktree", "list"], repo)
+    with pytest.raises(WorkspaceClosedError):
+        await workspace.fork(kind="worktree", label="t2")
+
+
+async def test_a_repository_with_no_commit_cannot_be_forked(tmp_path: Path) -> None:
+    _git(["init", "-q"], tmp_path)
+    workspace = LocalWorkspace(tmp_path)
+
+    with pytest.raises(ForkUnavailableError, match="no commit yet"):
+        await workspace.fork(kind="worktree", label="t1")
+
+
+async def test_a_fork_does_not_have_what_its_parent_has_not_committed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    (repo / "pkg" / "a.py").write_text("a = 2\n", encoding="utf-8")
+    (repo / "wip.txt").write_text("not committed\n", encoding="utf-8")
+    workspace = LocalWorkspace(repo)
+
+    fork = await workspace.fork(kind="worktree", label="t1")
+
+    assert (await fork.read_file("pkg/a.py")).data == b"a = 1\n"
+    assert await fork.stat("wip.txt") is None
+    await workspace.aclose()
+    assert (repo / "pkg" / "a.py").read_text(encoding="utf-8") == "a = 2\n"
+    assert (repo / "wip.txt").exists()
+
+
+async def test_git_variables_of_the_caller_do_not_redirect_a_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process run by a git hook or `git rebase -x` has `GIT_DIR` set.
+
+    Git obeys it before it looks at the directory it runs in, so a worktree
+    command given it would act on the caller's repository and work tree.
+    """
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    (repo / "wip.txt").write_text("not committed\n", encoding="utf-8")
+    branch = _git(["branch", "--show-current"], repo).strip()
+    head = _git(["rev-parse", "HEAD"], repo).strip()
+    workspace = LocalWorkspace(repo)
+
+    with monkeypatch.context() as patched:
+        patched.setenv("GIT_DIR", str(repo / ".git"))
+        patched.setenv("GIT_WORK_TREE", str(repo))
+        patched.setenv("GIT_INDEX_FILE", str(repo / ".git" / "index"))
+        fork = await workspace.fork(kind="worktree", label="t1")
+        await fork.write_file("new.txt", b"from the fork\n")
+        result = await fork.conclude(description="my task")
+        await workspace.aclose()
+
+    assert result.ref == "tau-agent-t1"
+    assert _git(["branch", "--show-current"], repo).strip() == branch
+    assert _git(["rev-parse", "HEAD"], repo).strip() == head
+    assert _git(["status", "--porcelain"], repo).split() == ["??", "wip.txt"]
+    assert (repo / "wip.txt").read_text(encoding="utf-8") == "not committed\n"
+    assert _git(["show", "tau-agent-t1:new.txt"], repo) == "from the fork\n"
+    assert _git(["rev-parse", "tau-agent-t1^"], repo).strip() == head
+
+
+def test_the_environment_of_a_git_command_says_who_commits_and_not_where() -> None:
+    kept = git_environment(
+        {
+            "PATH": "/usr/bin",
+            "GIT_DIR": "/elsewhere/.git",
+            "GIT_WORK_TREE": "/elsewhere",
+            "GIT_INDEX_FILE": "/elsewhere/.git/index",
+            "GIT_COMMON_DIR": "/elsewhere/.git",
+            "GIT_CONFIG_GLOBAL": "/elsewhere/config",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "A",
+            "GIT_SSH_COMMAND": "ssh -i key",
+            "GIT_AUTHOR_NAME": "A",
+            "GIT_COMMITTER_EMAIL": "c@example.com",
+        }
+    )
+
+    assert kept == {
+        "PATH": "/usr/bin",
+        "GIT_CONFIG_GLOBAL": "/elsewhere/config",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "user.name",
+        "GIT_CONFIG_VALUE_0": "A",
+        "GIT_SSH_COMMAND": "ssh -i key",
+        "GIT_AUTHOR_NAME": "A",
+        "GIT_COMMITTER_EMAIL": "c@example.com",
+    }
+
+
+def test_the_variables_dropped_are_known_without_a_git_to_ask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_git(*args: object, **kwargs: object) -> object:
+        raise FileNotFoundError("git")
+
+    worktree_module._variables_of_a_place.cache_clear()
+    monkeypatch.setattr(worktree_module.subprocess, "run", no_git)
+    try:
+        kept = git_environment(
+            {"GIT_DIR": "/elsewhere/.git", "GIT_CONFIG_COUNT": "0", "HOME": "/h"}
+        )
+    finally:
+        worktree_module._variables_of_a_place.cache_clear()
+
+    assert kept == {"GIT_CONFIG_COUNT": "0", "HOME": "/h"}
+
+
+async def test_a_fork_commits_as_the_identity_the_environment_configures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An identity may be given as `GIT_CONFIG_COUNT`, as CI systems do."""
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+
+    with monkeypatch.context() as patched:
+        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME"):
+            patched.delenv(name, raising=False)
+        patched.setenv("GIT_CONFIG_COUNT", "2")
+        patched.setenv("GIT_CONFIG_KEY_0", "user.name")
+        patched.setenv("GIT_CONFIG_VALUE_0", "From The Environment")
+        patched.setenv("GIT_CONFIG_KEY_1", "user.email")
+        patched.setenv("GIT_CONFIG_VALUE_1", "env@example.com")
+        fork = await workspace.fork(kind="worktree", label="t1")
+        await fork.write_file("new.txt", b"from the fork\n")
+        result = await fork.conclude(description="my task")
+        await workspace.aclose()
+
+    assert result.ref == "tau-agent-t1"
+    author = _git(["log", "-1", "--format=%an <%ae>", "tau-agent-t1"], repo).strip()
+    assert author == "From The Environment <env@example.com>"
+
+
+async def test_a_bad_label_is_refused_before_anything_is_made(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+
+    for label in ("a b~c", "../esc/x"):
+        with pytest.raises(ValueError, match="cannot label a fork"):
+            await workspace.fork(kind="worktree", label=label)
+
+    assert _git(["worktree", "list"], repo).count("\n") == 1
+    assert not (tmp_path / "esc").exists()
+    await workspace.aclose()
+
+
+async def test_a_cancelled_fork_leaves_no_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+    started = threading.Event()
+    go_on = threading.Event()
+    made: list[Path] = []
+    create = local_module.create_worktree
+
+    def slow_create(root: Path, label: str) -> object:
+        started.set()
+        go_on.wait(timeout=10)
+        worktree = create(root, label)
+        assert worktree is not None
+        made.append(worktree.path)
+        return worktree
+
+    monkeypatch.setattr(local_module, "create_worktree", slow_create)
+    forking = asyncio.ensure_future(workspace.fork(kind="worktree", label="t1"))
+    await asyncio.to_thread(started.wait, 10)
+
+    forking.cancel()
+    await asyncio.sleep(0)
+    go_on.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await forking
+    assert made and not made[0].exists()
+    assert "tau-agent" not in _git(["worktree", "list"], repo)
+    await workspace.aclose()
+
+
+async def test_a_fork_whose_commit_fails_keeps_its_worktree(tmp_path: Path) -> None:
+    """`--no-verify` skips two hooks. `prepare-commit-msg` is not one of them."""
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    hook = repo / ".git" / "hooks" / "prepare-commit-msg"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho refused by the hook >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    workspace = LocalWorkspace(repo)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    fork_root = Path((await fork.info()).root)
+    await fork.write_file("new.txt", b"work\n")
+
+    with pytest.raises(ForkNotSavedError, match="git commit failed") as raised:
+        await fork.conclude(description="my task")
+
+    assert raised.value.kept_at == str(fork_root)
+    assert "refused by the hook" in str(raised.value)
+    assert (fork_root / "new.txt").read_bytes() == b"work\n"
+    # The fork is closed and the same error is its answer from now on.
+    with pytest.raises(WorkspaceClosedError):
+        await fork.exec(ExecSpec(command="true"), ListSink())
+    with pytest.raises(ForkNotSavedError):
+        await fork.conclude(description="again")
+    # Neither discarding it nor closing its parent removes the work.
+    await fork.discard()
+    await workspace.aclose()
+    assert (fork_root / "new.txt").read_bytes() == b"work\n"
+    assert _git(["branch", "--list", "tau-agent-*"], repo).strip() == ""
+    _git(["worktree", "remove", "--force", str(fork_root)], repo)

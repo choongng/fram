@@ -9,6 +9,8 @@ import pytest
 from tau_exec import (
     ExecSpec,
     ExecStatus,
+    ForkDiscardedError,
+    ForkNotSavedError,
     KillHow,
     ListSink,
     OutputStreamError,
@@ -20,6 +22,7 @@ from tau_exec.testing import (
     FAKE_HOME,
     FAKE_ROOT,
     FakeExecResult,
+    FakeFork,
     FakeWorkspace,
     UnscriptedCommandError,
 )
@@ -200,3 +203,32 @@ def test_an_exec_spec_names_exactly_one_thing_to_run() -> None:
         ExecSpec(command="ls", timeout=-1)
     with pytest.raises(ValueError):
         ExecSpec(command="ls", timeout=0)
+
+
+async def test_a_fake_fork_told_not_to_save_fails_as_a_workspace_would() -> None:
+    workspace = FakeWorkspace({"a.txt": "a"}, forkable=True)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    assert isinstance(fork, FakeFork)
+    fork.save_fails = True
+
+    with pytest.raises(ForkNotSavedError) as raised:
+        await fork.conclude(description="my task")
+
+    assert raised.value.kept_at == (await fork.info()).root
+    with pytest.raises(ForkNotSavedError):
+        await fork.conclude(description="again")
+    await fork.discard()
+    assert not fork.discarded
+    assert workspace.fork_refs == {}
+
+
+async def test_a_fake_fork_its_parent_ended_cannot_be_concluded() -> None:
+    workspace = FakeWorkspace({"a.txt": "a"}, forkable=True)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    child = await fork.fork(kind="worktree", label="t2")
+    await child.write_file("b.txt", b"b")
+
+    await fork.conclude(description="parent")
+
+    with pytest.raises(ForkDiscardedError):
+        await child.conclude(description="child")

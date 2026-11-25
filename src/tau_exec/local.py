@@ -4,7 +4,8 @@ This is what the built-in tools do today, behind the `Workspace` interface:
 `pathlib` and `os` calls, made on a worker thread wherever they can block, so a
 slow disk does not stall the event loop. Writes and edits of one path are
 serialised within this process, as the `write` and `edit` tools serialise them.
-Commands run as subprocesses (see `tau_exec.local_process`).
+Commands run as subprocesses (see `tau_exec.local_process`), and a fork is a
+git worktree (see `tau_exec.local_worktree`).
 
 It enforces no path policy. A path outside the root is read and written like
 any other, as it is by the tools.
@@ -28,6 +29,13 @@ from typing import TYPE_CHECKING
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
 from tau_exec.local_process import LocalProcess, resolve_shell, start_process
+from tau_exec.local_worktree import (
+    Worktree,
+    conclude_worktree,
+    create_worktree,
+    prune_worktrees,
+    remove_worktree,
+)
 from tau_exec.workspace import (
     NO_HOME_DIRECTORY,
     EditResult,
@@ -35,6 +43,12 @@ from tau_exec.workspace import (
     FileChunk,
     FileKind,
     FileStat,
+    ForkDiscardedError,
+    ForkedWorkspace,
+    ForkKind,
+    ForkNotSavedError,
+    ForkResult,
+    ForkUnavailableError,
     Process,
     Sink,
     TextEdit,
@@ -42,6 +56,7 @@ from tau_exec.workspace import (
     WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
+    check_fork_label,
     split_glob_pattern,
 )
 
@@ -69,6 +84,8 @@ class LocalWorkspace:
         )
         self._info: WorkspaceInfo | None = None
         self._processes: set[LocalProcess] = set()
+        self._forks: set[_WorktreeFork] = set()
+        self._forked_repos: set[Path] = set()
         self._closed = False
 
     async def info(self) -> WorkspaceInfo:
@@ -83,7 +100,7 @@ class LocalWorkspace:
                 shell=shell,
                 shell_is_bash=shell_is_bash,
                 placement="in_process",
-                features=frozenset(),
+                features=frozenset({"fork:worktree"}),
             )
         return self._info
 
@@ -160,6 +177,47 @@ class LocalWorkspace:
             self._refuse_when_closed()
         return running
 
+    async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
+        """Make a git worktree of the repository that holds the root.
+
+        The worktree is a directory under the system's temporary directory.
+        """
+        self._refuse_when_closed()
+        if kind != "worktree":
+            raise ForkUnavailableError(f"a local workspace has no {kind!r} fork")
+        check_fork_label(label)
+        creating = asyncio.ensure_future(asyncio.to_thread(create_worktree, self._root, label))
+        try:
+            worktree = await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            # The thread goes on and may yet make the worktree, which nobody
+            # would then hold. Wait for it and take the worktree down again.
+            while not creating.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({creating})
+            if not creating.cancelled() and creating.exception() is None:
+                made = creating.result()
+                if made is not None:
+                    await _to_thread_to_the_end(remove_worktree, made)
+            raise
+        if worktree is None:
+            raise ForkUnavailableError(
+                f"could not make a git worktree of {self._root}: it is not in a git"
+                " repository, the repository has no commit yet, or git worktree add failed"
+            )
+        try:
+            fork = _WorktreeFork(worktree, on_end=self._forks.discard)
+        except BaseException:
+            await _to_thread_to_the_end(remove_worktree, worktree)
+            raise
+        self._forks.add(fork)
+        self._forked_repos.add(worktree.repo)
+        if self._closed:
+            # Closed while the worktree was being made: `aclose` did not see it.
+            await fork.discard()
+            self._refuse_when_closed()
+        return fork
+
     def _refuse_when_closed(self) -> None:
         if self._closed:
             raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
@@ -167,10 +225,15 @@ class LocalWorkspace:
     async def aclose(self) -> None:
         """Stop the commands still running. No command starts here afterwards.
 
-        A state directory this workspace made for itself goes with it.
+        A state directory this workspace made for itself goes with it, and so
+        does every fork that was not concluded.
         """
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
+        await asyncio.gather(*(fork.discard() for fork in list(self._forks)))
+        for repo in self._forked_repos:
+            await asyncio.to_thread(prune_worktrees, repo)
+        self._forked_repos.clear()
         if self._state_dir_is_temporary:
             await asyncio.to_thread(shutil.rmtree, self._state_dir, ignore_errors=True)
 
@@ -216,6 +279,58 @@ class LocalWorkspace:
             return None
         runnable = path.is_file() and os.access(path, os.X_OK)
         return WsPath(str(path)) if runnable else None
+
+
+class _WorktreeFork(LocalWorkspace):
+    """A `ForkedWorkspace` over a git worktree of the parent's repository."""
+
+    def __init__(self, worktree: Worktree, *, on_end: Callable[[_WorktreeFork], object]) -> None:
+        super().__init__(worktree.work_path)
+        self._worktree = worktree
+        self._on_end = on_end
+        self._result: ForkResult | None = None
+        self._not_saved: ForkNotSavedError | None = None
+        self._discarded_by_parent = False
+        self._ending = asyncio.Lock()
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        async with self._ending:
+            if self._not_saved is not None:
+                raise self._not_saved
+            if self._discarded_by_parent:
+                raise ForkDiscardedError(
+                    f"the fork at {self._worktree.path} was discarded when its parent ended,"
+                    " and what was changed in it with it"
+                )
+            if self._result is None:
+                await super().aclose()
+                try:
+                    self._result = await _to_thread_to_the_end(
+                        conclude_worktree, self._worktree, description
+                    )
+                except ForkNotSavedError as error:
+                    # The worktree is kept, so it is out of the parent's hands:
+                    # closing the parent must not remove the work.
+                    self._not_saved = error
+                    raise
+                finally:
+                    self._on_end(self)
+            return self._result
+
+    async def discard(self) -> None:
+        await self._discard(by_parent=False)
+
+    async def _discard(self, *, by_parent: bool) -> None:
+        async with self._ending:
+            if self._result is None and self._not_saved is None:
+                self._discarded_by_parent = by_parent
+                await super().aclose()
+                await _to_thread_to_the_end(remove_worktree, self._worktree)
+                self._result = ForkResult(has_changes=False)
+                self._on_end(self)
+
+    async def aclose(self) -> None:
+        await self.discard()
 
 
 async def _to_thread_to_the_end[**P, T](
@@ -367,6 +482,7 @@ def _glob(base: Path, segments: Sequence[str], directories_only: bool, limit: in
 if TYPE_CHECKING:
     # The type checker holds this implementation to the interface.
     _conforms: type[Workspace] = LocalWorkspace
+    _fork_conforms: type[ForkedWorkspace] = _WorktreeFork
 
 
 __all__ = ["LocalWorkspace"]

@@ -9,6 +9,11 @@ It is held to the same conformance suite as the real implementations, so a test
 written against it says something about them too. Two things it leaves out: it
 has no symbolic links, and it knows no user but its own, so ``~`` expands and
 ``~name`` is always an unknown user.
+
+It has no git either. A workspace made with ``forkable=True`` stands for a
+repository whose root is the workspace root and whose last commit is the tree as
+it is when `fork` is called. A fork is a copy of that tree under a root of its
+own, and concluding it compares the copy with what it started from.
 """
 
 from __future__ import annotations
@@ -33,6 +38,12 @@ from tau_exec.workspace import (
     ExecStatus,
     FileChunk,
     FileStat,
+    ForkDiscardedError,
+    ForkedWorkspace,
+    ForkKind,
+    ForkNotSavedError,
+    ForkResult,
+    ForkUnavailableError,
     KillHow,
     Process,
     Sink,
@@ -41,12 +52,14 @@ from tau_exec.workspace import (
     WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
+    check_fork_label,
     split_glob_pattern,
 )
 
 FAKE_ROOT = "/fake-workspace/project"
 FAKE_HOME = "/fake-workspace/home"
 FAKE_STATE_DIR = "/fake-workspace/state"
+FAKE_FORKS_DIR = "/fake-workspace/forks"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +93,13 @@ class FakeWorkspace:
         programs: Mapping[str, str] | None = None,
         shell: str | None = "/bin/bash",
         shell_is_bash: bool = True,
+        forkable: bool = False,
     ) -> None:
         """Make a tree holding `files`, with the root and the home directory.
 
         `programs` maps a program's name to its absolute path, for `which`. The
-        paths need not be files in the tree.
+        paths need not be files in the tree. `forkable` makes the root stand
+        for a git repository, so that `fork` works.
         """
         self._root = posixpath.normpath(root)
         self._home = None if home is None else posixpath.normpath(home)
@@ -104,6 +119,12 @@ class FakeWorkspace:
         self.exec_calls: list[ExecSpec] = []
         """Every `ExecSpec` passed to `exec`, in order."""
         self.closed = False
+        self._forkable = forkable
+        self._forks: set[FakeFork] = set()
+        self.forks: list[FakeFork] = []
+        """Every fork made of this workspace, in order."""
+        self.fork_refs: dict[str, dict[str, bytes]] = {}
+        """What concluded forks saved: a ref, and the tree under it by relative path."""
         self._make_dirs(self._root)
         if self._home is not None:
             self._make_dirs(self._home)
@@ -168,7 +189,7 @@ class FakeWorkspace:
             shell=self._shell,
             shell_is_bash=self._shell_is_bash,
             placement="in_process",
-            features=frozenset(),
+            features=frozenset({"fork:worktree"}) if self._forkable else frozenset(),
         )
 
     async def stat(self, path: str) -> FileStat | None:
@@ -310,10 +331,23 @@ class FakeWorkspace:
         self._processes.add(process)
         return process
 
+    async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        if kind != "worktree" or not self._forkable:
+            raise ForkUnavailableError(f"this fake workspace has no {kind!r} fork")
+        check_fork_label(label)
+        fork = FakeFork(self, label, f"{FAKE_FORKS_DIR}/{label}-{len(self.forks) + 1}")
+        self._forks.add(fork)
+        self.forks.append(fork)
+        return fork
+
     async def aclose(self) -> None:
         self.closed = True
         for process in list(self._processes):
             await process.kill()
+        for fork in list(self._forks):
+            await fork._discard(by_parent=True)
 
     # -- internals ----------------------------------------------------------
 
@@ -377,6 +411,13 @@ class FakeWorkspace:
             raise FileNotFoundError(absolute)
         return self._files[key]
 
+    def _tree(self) -> dict[str, bytes]:
+        """Return the files under the root, by their path relative to it."""
+        prefix = self._root.rstrip("/") + "/"
+        return {
+            key[len(prefix) :]: data for key, data in self._files.items() if key.startswith(prefix)
+        }
+
     def _stat(self, key: str, absolute: str) -> FileStat:
         """Describe the entry stored under `key`, by the path the caller used."""
         if key in self._dirs:
@@ -395,6 +436,89 @@ class FakeWorkspace:
         except FileNotFoundError:
             return None
         return WsPath(absolute) if absolute in self._programs.values() else None
+
+
+class FakeFork(FakeWorkspace):
+    """A fork of a `FakeWorkspace`: a copy of its tree, under its own root.
+
+    It runs the commands its parent has scripted, those scripted after the fork
+    was made included. Tests may read `label`, `concluded` and `discarded`.
+
+    A fake workspace has no commits, so the copy is of the parent's tree as it
+    is. A git worktree starts from the last commit instead, without what the
+    parent has changed since.
+
+    Set `save_fails` and `conclude` raises `ForkNotSavedError` as a workspace
+    does whose changes could not be saved: the fork is closed, the error is
+    raised again on later calls, and `discard` then does nothing.
+    """
+
+    def __init__(self, parent: FakeWorkspace, label: str, root: str) -> None:
+        self._base = parent._tree()
+        super().__init__(
+            self._base,
+            root=root,
+            home=parent._home,
+            state_dir=f"{root}.state",
+            programs=parent._programs,
+            shell=parent._shell,
+            shell_is_bash=parent._shell_is_bash,
+            forkable=True,
+        )
+        self._scripts = parent._scripts
+        self._parent = parent
+        self.label = label
+        self.concluded: ForkResult | None = None
+        """What `conclude` returned, once it has been called."""
+        self.discarded = False
+        self.save_fails = False
+        self._not_saved: ForkNotSavedError | None = None
+        self._discarded_by_parent = False
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        if self._not_saved is not None:
+            raise self._not_saved
+        if self.concluded is not None:
+            return self.concluded
+        if self._discarded_by_parent:
+            raise ForkDiscardedError(f"the fake fork at {self._root} was discarded with its parent")
+        if self.discarded:
+            return ForkResult(has_changes=False)
+        await super().aclose()
+        if self.save_fails:
+            self._parent._forks.discard(self)
+            self._not_saved = ForkNotSavedError(
+                f"the fake fork at {self._root} was told not to save",
+                kept_at=WsPath(self._root),
+            )
+            raise self._not_saved
+        tree = self._tree()
+        if tree == self._base:
+            self.concluded = ForkResult(has_changes=False)
+        else:
+            refs = self._parent.fork_refs
+            ref = f"tau-agent-{self.label}"
+            if ref in refs:
+                # The name is taken, by an earlier fork with this label.
+                ref = f"{ref}-{len(refs) + 1}"
+            refs[ref] = tree
+            self.concluded = ForkResult(has_changes=True, ref=ref)
+        self._parent._forks.discard(self)
+        return self.concluded
+
+    async def discard(self) -> None:
+        await self._discard(by_parent=False)
+
+    async def _discard(self, *, by_parent: bool) -> None:
+        if self.concluded is not None or self.discarded or self._not_saved is not None:
+            return
+        self._discarded_by_parent = by_parent
+        await super().aclose()
+        self.discarded = True
+        self._parent._forks.discard(self)
+
+    async def aclose(self) -> None:
+        await self.discard()
 
 
 class _FakeProcess:
@@ -482,14 +606,17 @@ def _segments_match(pattern: Sequence[str], names: Sequence[str], *, is_dir: boo
 if TYPE_CHECKING:
     # The type checker holds the fake to the interface.
     _conforms: type[Workspace] = FakeWorkspace
+    _fork_conforms: type[ForkedWorkspace] = FakeFork
 
 
 __all__ = [
     "FAKE_HOME",
+    "FAKE_FORKS_DIR",
     "FAKE_ROOT",
     "FAKE_STATE_DIR",
     "FakeExecHandler",
     "FakeExecResult",
+    "FakeFork",
     "FakeWorkspace",
     "UnscriptedCommandError",
 ]

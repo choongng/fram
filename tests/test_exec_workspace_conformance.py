@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,7 @@ import pytest
 
 from tau_exec import (
     ExecSpec,
+    ForkUnavailableError,
     ListSink,
     LocalWorkspace,
     TextEdit,
@@ -106,6 +108,42 @@ async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterat
 @pytest.fixture
 def workspace(subject: Subject) -> Workspace:
     return subject.workspace
+
+
+def fake_repository(tmp_path: Path) -> Workspace:
+    workspace = FakeWorkspace({"README.md": "hello\n"}, forkable=True)
+    workspace.script(PRINT_HELLO, output="hello")
+    workspace.script(RUN_FOREVER, output="started", hangs=True)
+    return workspace
+
+
+def local_repository(tmp_path: Path) -> Workspace:
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "README.md").write_text("hello\n", encoding="utf-8")
+    for arguments in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(["git", *arguments], cwd=root, check=True)
+    return LocalWorkspace(root, state_dir=tmp_path / "state")
+
+
+# A workspace whose root is a git repository with one commit, holding README.md.
+REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
+    "fake": fake_repository,
+    "local": local_repository,
+}
+
+
+@pytest.fixture(params=sorted(REPOSITORIES))
+async def repository(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Workspace]:
+    made = REPOSITORIES[request.param](tmp_path)
+    yield made
+    await made.aclose()
 
 
 pytestmark = pytest.mark.anyio
@@ -849,3 +887,139 @@ async def test_a_sink_that_fails_is_ended_once_with_the_error(workspace: Workspa
     await process.kill()
 
     assert sink.ends == ["receiver went away"]
+
+
+# -- fork ------------------------------------------------------------------
+
+
+async def test_a_workspace_says_whether_it_can_fork(
+    workspace: Workspace, repository: Workspace
+) -> None:
+    assert "fork:worktree" in (await repository.info()).features
+    assert "fork:sandbox" not in (await workspace.info()).features
+
+
+async def test_a_fork_that_cannot_be_made_is_refused(
+    workspace: Workspace, repository: Workspace
+) -> None:
+    # The plain subjects are not git repositories.
+    with pytest.raises(ForkUnavailableError):
+        await workspace.fork(kind="worktree", label="t1")
+    with pytest.raises(ForkUnavailableError):
+        await repository.fork(kind="sandbox", label="t1")
+
+
+@pytest.mark.parametrize(
+    "label", ["a b~c", "../esc/x", "a/b", "", ".hidden", "-n", "x.lock", "a..b"]
+)
+async def test_a_label_that_cannot_name_a_fork_is_refused(
+    repository: Workspace, label: str
+) -> None:
+    with pytest.raises(ValueError, match="cannot label a fork"):
+        await repository.fork(kind="worktree", label=label)
+
+
+@pytest.mark.parametrize("ending", ["conclude", "discard"])
+async def test_what_the_parent_has_not_committed_outlives_a_fork(
+    repository: Workspace, ending: str
+) -> None:
+    await repository.write_file("README.md", b"edited, not committed\n")
+    await repository.write_file("wip.txt", b"work in progress\n")
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("README.md", b"the fork's\n")
+    await fork.write_file("new.txt", b"new\n")
+
+    if ending == "conclude":
+        assert (await fork.conclude(description="my task")).has_changes
+    else:
+        await fork.discard()
+
+    assert (await repository.read_file("README.md")).data == b"edited, not committed\n"
+    assert (await repository.read_file("wip.txt")).data == b"work in progress\n"
+    assert await repository.stat("new.txt") is None
+
+
+async def test_a_fork_is_a_copy_under_a_root_of_its_own(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("README.md", b"changed\n")
+    await fork.write_file("new.txt", b"new\n")
+
+    assert (await fork.info()).root != (await repository.info()).root
+    assert (await fork.read_file("README.md")).data == b"changed\n"
+    assert (await repository.read_file("README.md")).data == b"hello\n"
+    assert await repository.stat("new.txt") is None
+
+
+async def test_a_fork_runs_commands_until_it_is_ended(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    output, status = await run(fork, ExecSpec(command=PRINT_HELLO))
+    running = await fork.exec(ExecSpec(command=RUN_FOREVER), ListSink())
+
+    await fork.conclude(description="ran things")
+
+    assert (output, status.exit_code) == (b"hello", 0)
+    assert (await asyncio.wait_for(running.wait(), timeout=5)).killed
+
+
+async def test_concluding_a_clean_fork_reports_no_changes(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+
+    result = await fork.conclude(description="nothing to do")
+
+    assert (result.has_changes, result.ref, result.patch) == (False, None, None)
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+
+
+async def test_concluding_a_dirty_fork_saves_its_changes_under_a_ref(
+    repository: Workspace,
+) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    result = await fork.conclude(description="my task")
+
+    assert (result.has_changes, result.ref) == (True, "tau-agent-t1")
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+    assert await repository.stat("new.txt") is None
+    assert await fork.conclude(description="again") == result
+
+
+async def test_a_second_fork_with_a_label_saves_under_another_ref(
+    repository: Workspace,
+) -> None:
+    refs = []
+    for content in (b"first\n", b"second\n"):
+        fork = await repository.fork(kind="worktree", label="t1")
+        await fork.write_file("new.txt", content)
+        refs.append((await fork.conclude(description="same label")).ref)
+
+    assert refs[0] == "tau-agent-t1"
+    assert refs[1] is not None
+    assert refs[1].startswith("tau-agent-t1-")
+
+
+async def test_discarding_a_fork_leaves_nothing_behind(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    await fork.discard()
+    await fork.discard()
+
+    with pytest.raises(WorkspaceClosedError):
+        await fork.fork(kind="worktree", label="t2")
+    assert (await fork.conclude(description="too late")).has_changes is False
+    # The name is free: nothing was saved under it.
+    again = await repository.fork(kind="worktree", label="t1")
+    await again.write_file("new.txt", b"kept\n")
+    assert (await again.conclude(description="kept")).ref == "tau-agent-t1"
+
+
+async def test_closing_a_workspace_discards_its_open_forks(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.write_file("new.txt", b"dirty\n")
+
+    await repository.aclose()
+
+    assert (await fork.conclude(description="too late")).has_changes is False
