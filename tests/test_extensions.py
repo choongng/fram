@@ -1914,6 +1914,34 @@ class RecordingUiBridge:
         self.calls.append(("input", (title, placeholder), {"timeout": timeout}))
         return self._input_result
 
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        self.calls.append(("editor", (title, prefill), {"timeout": timeout}))
+        return self._input_result
+
+    def set_status(self, key: str, text: str | None) -> None:
+        self.calls.append(("set_status", (key, text), {}))
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: str = "above_prompt",
+    ) -> None:
+        self.calls.append(("set_widget", (key, lines), {"placement": placement}))
+
+    def set_title(self, title: str) -> None:
+        self.calls.append(("set_title", (title,), {}))
+
+    def set_editor_text(self, text: str) -> None:
+        self.calls.append(("set_editor_text", (text,), {}))
+
 
 async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
     from typing import cast
@@ -1937,6 +1965,45 @@ async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
         ("input", ("Name", "hint"), {"timeout": None}),
     ]
     assert ui.notifications == [("done", "warning")]
+
+
+async def test_context_ui_tells_the_frontend_what_to_show(tmp_path: Path) -> None:
+    from typing import cast
+
+    from tau_coding.extensions.api import LoopAPI
+
+    ui = RecordingUiBridge(input_result="edited")
+    runtime = ExtensionRuntime(ui=ui)
+    ui_of_loop = cast(LoopAPI, _register_inline_extension(runtime, "shows")).context.ui
+
+    assert await ui_of_loop.editor("Message", "draft", timeout=2) == "edited"
+    ui_of_loop.set_status("lint", "3 problems")
+    ui_of_loop.set_status("lint", None)
+    ui_of_loop.set_widget("todo", ("one", "two"), placement="below_prompt")
+    ui_of_loop.set_widget("todo", None)
+    ui_of_loop.set_title("review")
+    ui_of_loop.set_editor_text("/commit ")
+
+    assert ui.calls == [
+        ("editor", ("Message", "draft"), {"timeout": 2}),
+        ("set_status", ("lint", "3 problems"), {}),
+        ("set_status", ("lint", None), {}),
+        ("set_widget", ("todo", ["one", "two"]), {"placement": "below_prompt"}),
+        ("set_widget", ("todo", None), {"placement": "above_prompt"}),
+        ("set_title", ("review",), {}),
+        ("set_editor_text", ("/commit ",), {}),
+    ]
+
+
+async def test_headless_ui_bridges_show_nothing_and_edit_nothing(tmp_path: Path) -> None:
+    from tau_coding.extensions import NullUiBridge, StderrUiBridge
+
+    for bridge in (NullUiBridge(), StderrUiBridge()):
+        assert await bridge.editor("t", "draft") is None
+        bridge.set_status("k", "v")
+        bridge.set_widget("k", ["line"])
+        bridge.set_title("t")
+        bridge.set_editor_text("t")
 
 
 async def test_context_ui_cancel_returns_pi_defaults(tmp_path: Path) -> None:

@@ -539,9 +539,9 @@ class ExtensionRuntimeDiagnostic:
 class UiBridge(Protocol):
     """Host-provided UI capabilities available to extensions.
 
-    Dialog methods (`select`/`confirm`/`input`) are async and mirror Pi's
-    `ctx.ui`. Without an interactive frontend they return the Pi no-op
-    defaults (`None`/`False`/`None`). `timeout` (seconds) auto-dismisses a
+    Dialog methods (`select`/`confirm`/`input`/`editor`) are async and mirror
+    Pi's `ctx.ui`. Without an interactive frontend they return the Pi no-op
+    defaults (`None`/`False`/`None`/`None`). `timeout` (seconds) auto-dismisses a
     dialog with the no-op default; `None` waits indefinitely.
     """
 
@@ -582,6 +582,38 @@ class UiBridge(Protocol):
         timeout: float | None = None,
     ) -> str | None:
         """Show a text prompt; return the entered text, or None on cancel."""
+        ...
+
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        """Show a multi-line editor; return its text, or None on cancel."""
+        ...
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Show `text` as the status entry `key`; None removes the entry."""
+        ...
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Show `lines` beside the prompt as the widget `key`; None removes it."""
+        ...
+
+    def set_title(self, title: str) -> None:
+        """Set the title of the frontend's window or terminal tab."""
+        ...
+
+    def set_editor_text(self, text: str) -> None:
+        """Replace the text of the prompt editor."""
         ...
 
     # -- component seam -- see ComponentBridge for docs -----------------------
@@ -718,6 +750,34 @@ class NullUiBridge:
         """Return None: no UI to enter text into (Pi no-op default)."""
         return None
 
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        """Return None: no UI to edit text in (Pi no-op default)."""
+        return None
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Do nothing: there is no status line without a UI."""
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Do nothing: there is nowhere to show a widget without a UI."""
+
+    def set_title(self, title: str) -> None:
+        """Do nothing: there is no window to title without a UI."""
+
+    def set_editor_text(self, text: str) -> None:
+        """Do nothing: there is no prompt editor without a UI."""
+
     # -- component seam -------------------------------------------------------
 
     @property
@@ -803,11 +863,13 @@ _FRONTEND_ONLY_UI = frozenset({"sidebar", "components"})
 class LoopUi:
     """What the loop may ask of the person: `context.ui` in `setup_loop` code.
 
-    Mirrors the dialog half of Pi's `ctx.ui`: async `select`/`confirm`/`input`
-    plus a synchronous `notify`. A dialog is a question with a plain answer, so
-    it can be put to a frontend that runs somewhere else. Widgets, the sidebar
-    and key interceptors cannot, and belong to `setup_frontend` (see
-    :class:`ExtensionUi`). Every call delegates to the host UI bridge, which
+    Mirrors the half of Pi's `ctx.ui` that is made of plain data: the async
+    dialogs `select`/`confirm`/`input`/`editor`, a synchronous `notify`, and
+    `set_status`/`set_widget`/`set_title`/`set_editor_text`, which change what
+    the frontend shows. Each is a question with a plain answer or a plain
+    value to show, so it can be put to a frontend that runs somewhere else.
+    Widget objects, the sidebar and key interceptors cannot, and belong to
+    `setup_frontend` (see :class:`ExtensionUi`). Every call delegates to the host UI bridge, which
     returns the Pi no-op defaults when no interactive frontend is attached.
     Every member (trivial reads included, matching Pi) asserts the owning
     load generation is still active and raises :class:`ExtensionError` when
@@ -876,6 +938,53 @@ class LoopUi:
         """Show a notification in the UI, if one is attached."""
         self._generation.assert_active()
         self._runtime.ui.notify(message, level)
+
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        """Let the user edit several lines of text; None on cancel/no UI."""
+        self._generation.assert_active()
+        return await self._runtime.ui.editor(title, prefill, timeout=timeout)
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Show `text` as the status entry `key` (Pi's `setStatus`).
+
+        Each key names one entry, so a later call with the same key replaces
+        what the earlier one showed. `None` removes the entry.
+        """
+        self._generation.assert_active()
+        self._runtime.ui.set_status(key, text)
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Show lines of text beside the prompt (Pi's `setWidget`, string form).
+
+        `None` removes the widget `key`. The loop can show text only: a widget
+        built by a factory is an object of the frontend's toolkit, and is
+        mounted from `setup_frontend` with `api.ui.components.set_slot_widget`.
+        """
+        self._generation.assert_active()
+        shown = None if lines is None else [str(line) for line in lines]
+        self._runtime.ui.set_widget(key, shown, placement=placement)
+
+    def set_title(self, title: str) -> None:
+        """Set the title of the frontend's window or terminal tab."""
+        self._generation.assert_active()
+        self._runtime.ui.set_title(title)
+
+    def set_editor_text(self, text: str) -> None:
+        """Replace the text of the prompt editor."""
+        self._generation.assert_active()
+        self._runtime.ui.set_editor_text(text)
 
 
 class ExtensionUi(LoopUi):

@@ -293,6 +293,11 @@ class _SidebarContribution:
     content: SidebarContent
 
 
+# The slot key of the status line. An extension's own widget keys are its own
+# words; this one cannot be typed by accident.
+_EXTENSION_STATUS_SLOT = "\x00tau-status"
+
+
 class _TuiExtensionUiBridge:
     """Route extension UI requests to the running Textual app."""
 
@@ -349,6 +354,42 @@ class _TuiExtensionUiBridge:
         theme = self._app.tui_settings.resolved_theme
         screen: ModalScreen[str | None] = ExtensionInputScreen(title, placeholder, theme=theme)
         return await self._run_dialog(screen, default=None, timeout=timeout)
+
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        """Show a modal multi-line editor; return its text, or None on cancel/timeout."""
+        theme = self._app.tui_settings.resolved_theme
+        screen: ModalScreen[str | None] = ExtensionEditorScreen(title, prefill, theme=theme)
+        return await self._run_dialog(screen, default=None, timeout=timeout)
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Show or remove one entry of the status line under the prompt."""
+        self._app._set_extension_status(key, text)
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Show or remove lines of text beside the prompt."""
+        self._app._set_extension_slot_widget(
+            key, None if lines is None else _plain_slot_widget(list(lines)), placement
+        )
+
+    def set_title(self, title: str) -> None:
+        """Name the terminal tab; an empty title gives it back to the session."""
+        self._app._set_extension_title(title)
+
+    def set_editor_text(self, text: str) -> None:
+        """Replace the text of the prompt editor."""
+        self._app._set_prompt_text(text)
 
     # -- component seam -- pass-through to the app ----------------------------
 
@@ -1148,6 +1189,40 @@ class ExtensionInputScreen(ModalScreen[str | None]):
             return
         event.stop()
         self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        """Close without submitting text."""
+        self.dismiss(None)
+
+
+class ExtensionEditorScreen(ModalScreen[str | None]):
+    """Modal multi-line editor backing `context.ui.editor`."""
+
+    BINDINGS: ClassVar[list[BindingEntry]] = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("ctrl+s", "submit", "Submit", show=False, priority=True),
+    ]
+
+    def __init__(self, title: str, prefill: str = "", *, theme: TuiTheme) -> None:
+        super().__init__()
+        self.title_text = title
+        self.prefill = prefill
+        self.theme = theme
+
+    def compose(self) -> ComposeResult:
+        """Compose the editor."""
+        with Vertical(id="extension-editor"):
+            yield Static(self.title_text, id="extension-editor-title", markup=False)
+            yield EditorTextArea(self.prefill, id="extension-editor-field")
+            yield Static("Ctrl+S submits - Escape cancels", id="extension-editor-help")
+
+    def on_mount(self) -> None:
+        """Focus the text."""
+        self.query_one("#extension-editor-field", TextArea).focus()
+
+    def action_submit(self) -> None:
+        """Dismiss with the edited text."""
+        self.dismiss(self.query_one("#extension-editor-field", TextArea).text)
 
     def action_cancel(self) -> None:
         """Close without submitting text."""
@@ -4212,6 +4287,7 @@ class TauTuiApp(App[None]):
     ExtensionSelectScreen,
     ExtensionConfirmScreen,
     ExtensionInputScreen,
+    ExtensionEditorScreen,
     LocalBackendPickerScreen,
     LocalBackendScreen,
     LocalChoiceConfirmScreen,
@@ -4231,7 +4307,8 @@ class TauTuiApp(App[None]):
 
     #extension-select,
     #extension-confirm,
-    #extension-input {
+    #extension-input,
+    #extension-editor {
         width: 76;
         max-width: 90%;
         height: auto;
@@ -4243,7 +4320,8 @@ class TauTuiApp(App[None]):
 
     #extension-select-title,
     #extension-confirm-title,
-    #extension-input-title {
+    #extension-input-title,
+    #extension-editor-title {
         height: auto;
         color: $tau-chrome-text;
         text-style: bold;
@@ -4269,9 +4347,16 @@ class TauTuiApp(App[None]):
         border: solid $tau-border;
     }
 
+    #extension-editor-field {
+        height: 12;
+        background: $tau-transcript-background;
+        border: solid $tau-border;
+    }
+
     #extension-select-help,
     #extension-confirm-help,
-    #extension-input-help {
+    #extension-input-help,
+    #extension-editor-help {
         height: 1;
         margin-top: 1;
         color: $tau-muted-text;
@@ -4708,6 +4793,9 @@ class TauTuiApp(App[None]):
         self._extension_slot_slot_ids: dict[str, str] = {}
         self._extension_slot_locks: dict[str, asyncio.Lock] = {}
         self._extension_key_interceptors: list[KeyInterceptor] = []
+        # What the loop's `ui.set_status` and `ui.set_title` last asked for.
+        self._extension_statuses: dict[str, str] = {}
+        self._extension_title: str | None = None
         self._extension_sidebar_contributions: dict[tuple[str, str], _SidebarContribution] = {}
         self._extension_sidebar_widgets: dict[tuple[str, str], Widget] = {}
         self._extension_sidebar_mounted: dict[tuple[str, str], Widget] = {}
@@ -4816,7 +4904,7 @@ class TauTuiApp(App[None]):
         # Spinner ticks call this several times per second; the session title
         # is re-read only by `_sync_session_title`, which hits the index.
         self._terminal_title.update(
-            self._terminal_session_title,
+            self._extension_title or self._terminal_session_title,
             running=self._is_working(),
             frame=self._activity_frame,
         )
@@ -5842,6 +5930,39 @@ class TauTuiApp(App[None]):
         except NoMatches:
             return ""
 
+    def _set_prompt_text(self, text: str) -> None:
+        """Replace the prompt-editor text, leaving the cursor after it."""
+        try:
+            prompt = self.query_one("#prompt", PromptInput)
+        except NoMatches:
+            return
+        prompt.text = text
+        prompt.move_cursor(prompt.document.end)
+
+    def _set_extension_status(self, key: str, text: str | None) -> None:
+        """Show the loop's status entries as one line under the prompt.
+
+        The entries are shown in the order of their keys, so the line does not
+        reshuffle when one of them changes.
+        """
+        if text is None:
+            self._extension_statuses.pop(key, None)
+        else:
+            self._extension_statuses[key] = text
+        line = "  ".join(
+            self._extension_statuses[name] for name in sorted(self._extension_statuses)
+        )
+        self._set_extension_slot_widget(
+            _EXTENSION_STATUS_SLOT,
+            _plain_slot_widget([line]) if self._extension_statuses else None,
+            "below_prompt",
+        )
+
+    def _set_extension_title(self, title: str) -> None:
+        """Name the terminal tab as the loop asked; "" returns to the session's title."""
+        self._extension_title = title or None
+        self._sync_terminal_title()
+
     def _register_extension_key_interceptor(self, handler: KeyInterceptor) -> Callable[[], None]:
         """Register a pre-dispatch key interceptor; return an unsubscribe fn."""
         self._extension_key_interceptors.append(handler)
@@ -6301,6 +6422,10 @@ class TauTuiApp(App[None]):
         (``DuplicateIds``).
         """
         slot_keys = {*self._extension_slot_widgets, *self._extension_slot_mounted}
+        self._extension_statuses.clear()
+        if self._extension_title is not None:
+            self._extension_title = None
+            self._sync_terminal_title()
         self._extension_slot_widgets.clear()
         self._extension_slot_slot_ids.clear()
         for key in slot_keys:
@@ -8662,6 +8787,16 @@ def _completion_item_extra_wrapped_lines(
     )
     line_count = len(output.getvalue().splitlines())
     return max(line_count - 1, 0)
+
+
+def _plain_slot_widget(lines: Sequence[str]) -> SlotWidgetFactory:
+    """Return a slot factory that shows `lines` as they are written.
+
+    What a loop hands `set_status` and `set_widget` is text, not Rich markup:
+    `git [main]` keeps its brackets.
+    """
+    content = "\n".join(lines)
+    return lambda _theme: Static(Text(content))
 
 
 def _session_command_registry(session: SessionState) -> CommandRegistry:

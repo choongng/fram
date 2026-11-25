@@ -177,3 +177,79 @@ def test_notify_is_a_request_without_an_answer() -> None:
         }
     ]
     assert bridge.pending_requests() == []
+
+
+@pytest.mark.anyio
+async def test_editor_is_a_dialog_that_carries_its_prefill() -> None:
+    client = _Client()
+    bridge = RpcUiBridge(client.emit)
+    answers: list[str | None] = []
+
+    async def ask() -> None:
+        answers.append(await bridge.editor("Commit message", "fix: ", timeout=2))
+        answers.append(await bridge.editor("Notes"))
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(ask)
+        first = await client.next_request()
+        assert first == {
+            "type": "extension_ui_request",
+            "id": first["id"],
+            "method": "editor",
+            "title": "Commit message",
+            "prefill": "fix: ",
+            "timeout": 2000,
+        }
+        assert bridge.resolve({"id": first["id"], "value": 3}) is False
+        assert bridge.resolve({"id": first["id"], "value": "fix: a\nb"}) is True
+        second = await client.next_request()
+        assert second == {
+            "type": "extension_ui_request",
+            "id": second["id"],
+            "method": "editor",
+            "title": "Notes",
+        }
+        assert bridge.resolve({"id": second["id"], "cancelled": True}) is True
+
+    assert answers == ["fix: a\nb", None]
+
+
+def test_what_the_frontend_should_show_is_sent_in_pi_s_records() -> None:
+    client = _Client()
+    bridge = RpcUiBridge(client.emit)
+
+    bridge.set_status("lint", "3 problems")
+    bridge.set_status("lint", None)
+    bridge.set_widget("todo", ["one", "two"])
+    bridge.set_widget("todo", None, placement="below_prompt")
+    bridge.set_title("review")
+    bridge.set_editor_text("/commit ")
+
+    assert [
+        {key: value for key, value in record.items() if key != "id"} for record in client.records
+    ] == [
+        {
+            "type": "extension_ui_request",
+            "method": "setStatus",
+            "statusKey": "lint",
+            "statusText": "3 problems",
+        },
+        {"type": "extension_ui_request", "method": "setStatus", "statusKey": "lint"},
+        {
+            "type": "extension_ui_request",
+            "method": "setWidget",
+            "widgetKey": "todo",
+            "widgetLines": ["one", "two"],
+            "widgetPlacement": "aboveEditor",
+        },
+        {
+            "type": "extension_ui_request",
+            "method": "setWidget",
+            "widgetKey": "todo",
+            "widgetPlacement": "belowEditor",
+        },
+        {"type": "extension_ui_request", "method": "setTitle", "title": "review"},
+        {"type": "extension_ui_request", "method": "set_editor_text", "text": "/commit "},
+    ]
+    assert len({record["id"] for record in client.records}) == 6
+    assert bridge.pending_requests() == []

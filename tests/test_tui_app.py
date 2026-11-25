@@ -128,6 +128,7 @@ from tau_coding.tui.app import (
     CustomProviderLoginResult,
     CustomProviderLoginScreen,
     ExtensionConfirmScreen,
+    ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
     LoginMethodPickerScreen,
@@ -7612,6 +7613,90 @@ async def test_extension_input_dialog_returns_text() -> None:
         result = await task
 
     assert result == "hi"
+
+
+@pytest.mark.anyio
+async def test_extension_editor_dialog_returns_the_edited_text_and_none_on_escape() -> None:
+    app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        bridge = _TuiExtensionUiBridge(app)
+        task = asyncio.ensure_future(bridge.editor("Message", "fix: "))
+        await pilot.pause()
+
+        assert isinstance(app.screen, ExtensionEditorScreen)
+        field = app.screen.query_one("#extension-editor-field", TextArea)
+        assert field.text == "fix: "
+        field.insert("a\nb", field.document.end)
+        await pilot.press("ctrl+s")
+        assert await task == "fix: a\nb"
+
+        task = asyncio.ensure_future(bridge.editor("Message", "draft"))
+        await pilot.pause()
+        await pilot.press("escape")
+        assert await task is None
+
+
+@pytest.mark.anyio
+async def test_loop_ui_calls_change_what_the_tui_shows() -> None:
+    app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
+    titles: list[str] = []
+    app._terminal_title = TerminalTitleController(enabled=True, writer=titles.append)
+
+    def below_prompt() -> list[str]:
+        slot = app.query_one("#below-prompt-slot", Container)
+        return [str(widget.render()) for widget in slot.query(Static)]
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        bridge = _TuiExtensionUiBridge(app)
+
+        bridge.set_status("b-tests", "2 failed")
+        bridge.set_status("a-lint", "3 problems")
+        await pilot.pause()
+        assert below_prompt() == ["3 problems  2 failed"]
+        bridge.set_status("a-lint", None)
+        await pilot.pause()
+        assert below_prompt() == ["2 failed"]
+        bridge.set_status("b-tests", None)
+        await pilot.pause()
+        assert below_prompt() == []
+
+        # Text, not Rich markup: brackets are shown, not read as a style.
+        bridge.set_status("git", "git [main] [/]")
+        await pilot.pause()
+        assert below_prompt() == ["git [main] [/]"]
+        bridge.set_status("git", None)
+        bridge.set_widget(
+            "branch", ["on [main]", "[bold]not bold[/bold]"], placement="below_prompt"
+        )
+        await pilot.pause()
+        assert below_prompt() == ["on [main]\n[bold]not bold[/bold]"]
+        bridge.set_widget("branch", None)
+        await pilot.pause()
+        assert below_prompt() == []
+
+        bridge.set_widget("todo", ["one", "two"])
+        await pilot.pause()
+        above = app.query_one("#above-prompt-slot", Container)
+        assert [str(widget.render()) for widget in above.query(Static)] == ["one\ntwo"]
+        bridge.set_widget("todo", None)
+        await pilot.pause()
+        assert list(above.query(Static)) == []
+
+        bridge.set_editor_text("/commit ")
+        prompt = app.query_one("#prompt", PromptInput)
+        assert prompt.text == "/commit "
+        assert prompt.cursor_location == (0, 8)
+
+        bridge.set_title("review")
+        assert "review" in titles[-1]
+        bridge.set_status("k", "shown")
+        bridge.clear_components()
+        await pilot.pause()
+        assert "review" not in titles[-1]
+        assert below_prompt() == []
 
 
 @pytest.mark.anyio
