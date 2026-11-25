@@ -2652,8 +2652,45 @@ regression the default stays in-process.
 6. Suite parametrised over placements; executor-death tests.
 7. Measurements; dev-note; user docs.
 
-**Where P2a was built differently.**
+**Where P2a was built differently.** Commits 1 to 7 are built. The [phase 36
+note](../architecture/phase-36-local-process-executor.md) describes what exists
+and gives the measurements. The exit criterion, a week of daily use with
+`local_process` as the default, is still to be met, so the default stays
+`in_process`.
 
+- The trust key (10.1 row 21). `local_process` shares the host's files, so both
+  placements stay keyed by host directory; a lasting key for a workspace that
+  does not share them waits for P2b, which has one.
+- The label (10.1 row 31). The session index records a `WorkspaceDescriptor`
+  (placement and root) on create and touch, and the record's `cwd` is the
+  descriptor's root. The vendored subagents read `workspace_label`, no longer
+  `context.cwd`. `CodingSessionConfig.cwd`, `SessionInfoEntry`, the TUI's uses
+  and the vendored child session's `Path(label)` still take the label for a host
+  path. Resuming a session uses the current placement, not the recorded one. The
+  descriptor's placement comes from the workspace's type: the daemon's
+  `LocalWorkspace` reports `in_process` in its `WorkspaceInfo`, and is left so.
+- The token key. A daemon signs persisted jobs' tokens with a key of its own, so
+  a job persisted under one daemon could not be reclaimed under the next. Each
+  daemon is given the same key instead, kept in the Tau home as `tau-exec.key`
+  (mode 0600). This closes the key part of the reclaim gap for `local_process`
+  only. A key file that is a symbolic link, that others can read, or that is the
+  wrong length is not used: the run signs with a key of its own, and the session
+  says why.
+- A dead daemon is not restarted. Every call after it has gone raises
+  `ExecutorProcessGone`, which the loop reports as a tool error, until a new
+  session starts. A daemon that cannot start leaves the workspace in process,
+  with a warning.
+- A shipped extension's module-level code runs in both processes: the loop
+  imports it for `setup_loop` and `setup_frontend`, the daemon for
+  `setup_executor`. Its `setup_loop` runs before its executor tools exist in the
+  daemon; they are attached once the daemon has loaded it.
+- A project's extensions are named to the daemon by an absolute host path, which
+  holds only while the daemon shares the host's files. Loaded there, they lose
+  the loop's message for an entry point Tau removed. Two project extensions of
+  one name are reported as a duplicate only after the daemon has run the
+  `setup_executor` of each.
+- After a reload that fails once the staged runtime has opened its generation in
+  the daemon, that generation is not closed until the session ends.
 - Dependencies of executor-placed extensions (14, item 2). An extension loaded
   in the daemon imports from the daemon's environment and nothing else; a failed
   import says so. Per-extension environments are future work.
