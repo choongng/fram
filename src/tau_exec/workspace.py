@@ -281,7 +281,10 @@ class Workspace(Protocol):
         ...
 
     async def aclose(self) -> None:
-        """Release the workspace, stopping any command still running."""
+        """Release the workspace, stopping any command still running.
+
+        `exec` raises `RuntimeError` once this has been called.
+        """
         ...
 
 

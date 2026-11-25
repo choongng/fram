@@ -4,6 +4,7 @@ This is what the built-in tools do today, behind the `Workspace` interface:
 `pathlib` and `os` calls, made on a worker thread wherever they can block, so a
 slow disk does not stall the event loop. Writes and edits of one path are
 serialised within this process, as the `write` and `edit` tools serialise them.
+Commands run as subprocesses (see `tau_exec.local_process`).
 
 It enforces no path policy. A path outside the root is read and written like
 any other, as it is by the tools.
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
+from tau_exec.local_process import LocalProcess, resolve_shell, start_process
 from tau_exec.workspace import (
     EditResult,
     ExecSpec,
@@ -58,17 +60,20 @@ class LocalWorkspace:
             else Path(state_dir).expanduser().absolute()
         )
         self._info: WorkspaceInfo | None = None
+        self._processes: set[LocalProcess] = set()
+        self._closed = False
 
     async def info(self) -> WorkspaceInfo:
         if self._info is None:
+            shell, shell_is_bash = await asyncio.to_thread(resolve_shell)
             self._info = WorkspaceInfo(
                 workspace_id=self._workspace_id,
                 root=WsPath(str(self._root)),
                 home=_home(),
                 state_dir=WsPath(str(self._state_dir)),
                 platform=sys.platform,
-                shell=None,
-                shell_is_bash=False,
+                shell=shell,
+                shell_is_bash=shell_is_bash,
                 placement="in_process",
                 features=frozenset(),
             )
@@ -116,10 +121,29 @@ class LocalWorkspace:
         return await asyncio.to_thread(self._which, list(names))
 
     async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
-        raise NotImplementedError("exec arrives with process support")
+        """Start a command in a subprocess.
+
+        A working directory that does not exist, or an argv whose program
+        cannot be found, raises here, before anything has run. So does a
+        workspace that has been closed, or is closing.
+        """
+        if self._closed:
+            raise RuntimeError("the workspace is closed")
+        info = await self.info()
+        cwd = self._root if spec.cwd is None else self._resolve(spec.cwd)
+        process = await start_process(spec, cwd=cwd, shell=info.shell)
+        if self._closed:
+            # Closed while the process was starting: nothing would stop it later.
+            running = LocalProcess(process, spec, output, on_done=lambda _: None)
+            await running.stop()
+            raise RuntimeError("the workspace is closed")
+        running = LocalProcess(process, spec, output, on_done=self._processes.discard)
+        self._processes.add(running)
+        return running
 
     async def aclose(self) -> None:
-        return None
+        self._closed = True
+        await asyncio.gather(*(process.stop() for process in list(self._processes)))
 
     def _resolve(self, path: str) -> Path:
         """Expand ``~`` and anchor a relative path at the root, as the tools do.
