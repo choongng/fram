@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tau_agent.tools import AgentTool
@@ -56,6 +57,14 @@ from tau_exec.write_tool import WRITE_TOOL_SPEC
 BASH_TIMEOUT_ENV_VAR = "TAU_BASH_TIMEOUT_SECONDS"
 
 
+#: What a tool built by a `create_*_tool` function is told about the model
+#: unless its caller says otherwise. No output is large enough for the executor
+#: to keep a copy of: nothing here cuts the result, so the caller has it whole,
+#: and nothing closes the workspace the tool made, so the copy would be left
+#: behind in the temporary directory.
+STANDALONE_MODEL_HINTS = replace(DEFAULT_MODEL_HINTS, keep_copy_over_bytes=sys.maxsize)
+
+
 @dataclass(slots=True)
 class ImageSupportState:
     """Mutable active-model image capability shared with built-in tools."""
@@ -95,7 +104,12 @@ def create_read_tool(
     executor = LocalExecutor(_workspace(cwd, workspace))
     register_read_tool(executor)
     return executor_tool_proxy(
-        executor, READ_TOOL_SPEC, hints=lambda: model_hints_for(image_support=image_support)
+        executor,
+        READ_TOOL_SPEC,
+        hints=lambda: model_hints_for(
+            image_support=image_support,
+            keep_copy_over_bytes=STANDALONE_MODEL_HINTS.keep_copy_over_bytes,
+        ),
     )
 
 
@@ -109,7 +123,7 @@ def create_write_tool(
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
     register_write_tool(executor)
-    return executor_tool_proxy(executor, WRITE_TOOL_SPEC)
+    return executor_tool_proxy(executor, WRITE_TOOL_SPEC, hints=lambda: STANDALONE_MODEL_HINTS)
 
 
 def create_edit_tool(
@@ -122,7 +136,7 @@ def create_edit_tool(
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
     register_edit_tool(executor)
-    return executor_tool_proxy(executor, EDIT_TOOL_SPEC)
+    return executor_tool_proxy(executor, EDIT_TOOL_SPEC, hints=lambda: STANDALONE_MODEL_HINTS)
 
 
 def _workspace(cwd: str | Path | None, workspace: Workspace | None) -> Workspace:
@@ -155,6 +169,7 @@ def create_bash_tool(
     workspace: Workspace | None = None,
     shell_command_prefix: str | None = None,
     default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
+    hints: Callable[[], ModelHints] = lambda: STANDALONE_MODEL_HINTS,
 ) -> AgentTool:
     """Create an `AgentTool` for executing shell commands with captured output.
 
@@ -162,7 +177,9 @@ def create_bash_tool(
     rooted at `cwd`, as `create_read_tool` describes. It is worded for the
     shell this machine runs commands under, so a `workspace` passed in should
     be one on this machine. `tau_exec.builtin_tools.register_bash_tool` asks
-    the workspace instead.
+    the workspace instead. `hints` says, at each call, what the tool is told
+    about the model. Left out, the executor keeps no copy of a large output
+    (see `STANDALONE_MODEL_HINTS`); a session passes its own.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
     _shell, is_bash = resolve_shell()
@@ -171,4 +188,4 @@ def create_bash_tool(
     )
     execute = bash_tool(shell_command_prefix=shell_command_prefix, default_timeout=default_timeout)
     executor.register_tool(spec, refusing_cut_off_arguments(spec, execute))
-    return executor_tool_proxy(executor, spec)
+    return executor_tool_proxy(executor, spec, hints=hints)

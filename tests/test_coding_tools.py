@@ -3,6 +3,8 @@ import base64
 import os
 import shlex
 import shutil
+import sys
+import tempfile
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -618,6 +620,42 @@ async def test_bash_tool_cancellation_kills_shell_children(tmp_path: Path) -> No
     assert result.details["cancelled"] is True
     assert "cancelled" in result.text
     assert duration < 0.5
+
+
+@pytest.mark.anyio
+async def test_bash_tool_returns_long_output_whole_for_the_session_to_buffer(
+    tmp_path: Path,
+) -> None:
+    # Output this long is kept by the workspace, so its state is put here.
+    workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
+    tool = create_bash_tool(workspace=workspace)
+
+    result = await tool.execute("test-call", {"command": "seq 1 100000"})
+
+    assert result.text.splitlines() == [str(n) for n in range(1, 100_001)]
+
+
+@pytest.mark.anyio
+async def test_a_bash_tool_built_on_its_own_leaves_no_copy_of_a_large_output_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = create_bash_tool(cwd=project)
+
+    result = await tool.execute(
+        "test-call", {"command": f"{shlex.quote(sys.executable)} -c \"print('x' * 200000)\""}
+    )
+
+    # Nothing closes the workspace such a tool makes, so it must write nothing
+    # of its own.
+    assert len(result.text) > 200_000
+    assert result.kept_at is None
+    assert list(temporary.iterdir()) == []
+    assert list(project.iterdir()) == []
 
 
 @pytest.mark.anyio

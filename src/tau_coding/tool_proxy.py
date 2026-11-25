@@ -179,6 +179,7 @@ def tool_result(outcome: ToolOutcome) -> AgentToolResult:
         details=outcome.details,
         added_tool_names=list(outcome.added_tool_names) or None,
         terminate=True if outcome.terminate else None,
+        kept_at=outcome.kept_at,
     )
 
 

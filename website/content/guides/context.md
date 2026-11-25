@@ -115,11 +115,15 @@ at the selected model's own limit while that model is active.
 ## Large tool results
 
 A tool result larger than the inline limit does not go into context whole. Tau
-saves the full text to a file beside the session
-(`<session>.outputs/<tool>-<call-id>.txt`) and the model sees a window of it
-plus the file's path, which it can page through with `read` or search with
-`grep`. The window is half the limit. It starts with a line saying the result
-was cut, such as `[Output cut: 145 lines, middle omitted, see marker below.]`.
+saves the full text of every result to a file beside the session
+(`<session>.outputs/<tool>-<call-id>.txt`), and the model sees a window of an
+oversized one plus the path of a file that holds all of it, which it can page
+through with `read` or search with `grep`. For `bash` and the other tools that
+run in the workspace, that path is a copy the workspace keeps for itself
+(`<session>.exec/outputs/<tool>-<call-id>.txt`), so it still works when the
+workspace is on another machine. The window is half the limit. It starts with a
+line saying the result was cut, such as
+`[Output cut: 145 lines, middle omitted, see marker below.]`.
 
 By default the window keeps both ends of the result: about 40% from the start
 and 60% from the end, each cut between lines. A marker where the middle was

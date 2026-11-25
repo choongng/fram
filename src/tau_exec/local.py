@@ -54,10 +54,14 @@ class LocalWorkspace:
 
         `state_dir` is where the executor keeps files of its own. Left out, it
         is a directory under the system's temporary directory, named after this
-        workspace and not created until something is written there.
+        workspace and not created until something is written there. Either
+        way it is created for this user alone to read. The temporary one is
+        removed when the workspace is closed; one the caller named is the
+        caller's to keep.
         """
         self._root = Path(root).expanduser().absolute()
         self._workspace_id = uuid.uuid4().hex
+        self._state_dir_is_temporary = state_dir is None
         self._state_dir = (
             Path(tempfile.gettempdir()) / f"tau-exec-{self._workspace_id}"
             if state_dir is None
@@ -103,6 +107,8 @@ class LocalWorkspace:
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
         resolved = self._resolve(path)
         async with file_lock(resolved):
+            if create_parents and resolved.is_relative_to(self._state_dir):
+                await asyncio.to_thread(_make_private_dir, self._state_dir)
             return await _to_thread_to_the_end(_write, resolved, data, create_parents)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
@@ -159,9 +165,14 @@ class LocalWorkspace:
             raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
 
     async def aclose(self) -> None:
-        """Stop the commands still running. No command starts here afterwards."""
+        """Stop the commands still running. No command starts here afterwards.
+
+        A state directory this workspace made for itself goes with it.
+        """
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
+        if self._state_dir_is_temporary:
+            await asyncio.to_thread(shutil.rmtree, self._state_dir, ignore_errors=True)
 
     def _resolve(self, path: str) -> Path:
         """Expand ``~`` and anchor a relative path at the root, as the tools do.
@@ -285,6 +296,16 @@ def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
         total_size=total_size,
         eof=offset + len(data) >= total_size,
     )
+
+
+def _make_private_dir(directory: Path) -> None:
+    """Make the state directory, readable by this user only.
+
+    What is kept there can hold secrets a command printed, and the default
+    place for it is in the temporary directory every user shares. One that
+    already exists is left as its owner made it.
+    """
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:

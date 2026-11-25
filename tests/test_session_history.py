@@ -163,6 +163,22 @@ def test_a_tool_result_names_its_output_file(tmp_path: Path) -> None:
     assert f"output: {tmp_path / 'bash-c1.txt'}" in text
 
 
+def test_a_read_result_does_not_name_its_saved_output(tmp_path: Path) -> None:
+    # A read's result is saved like any other, but the file it read is the
+    # place to look again, so history does not point at the copy.
+    (tmp_path / "read-c1.txt").write_text("1#abc| text")
+    call = ToolCall(id="c1", name="read", arguments={"path": "a.py"})
+    entries = [
+        MessageEntry(message=AssistantMessage(content=assistant_content("Reading.", [call]))),
+        MessageEntry(
+            message=ToolResultMessage(tool_call_id="c1", tool_name="read", content="1#abc| text")
+        ),
+    ]
+    branch = [NumberedEntry(i + 1, entry) for i, entry in enumerate(entries)]
+
+    assert "output:" not in history_text(branch, outputs_dir=tmp_path, refs="#1-#2")
+
+
 def test_compaction_summaries_are_searchable() -> None:
     compaction = CompactionEntry(summary="Decided to keep 1h TTL", first_kept_entry_id="x")
     text = history_text([NumberedEntry(7, compaction)], outputs_dir=None, query="1h ttl")

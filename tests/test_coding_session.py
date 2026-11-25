@@ -7766,12 +7766,16 @@ async def test_terminal_command_output_is_buffered_like_a_tool_result(tmp_path: 
 
     result = await session.run_terminal_command("seq 1 100000", add_to_context=True)
 
+    # The loop's record of the output, and the copy the workspace kept, which
+    # is the one the marker sends the model to.
     [buffer] = list((tmp_path / "session.outputs").iterdir())
     assert buffer.read_text().splitlines()[-1] == "100000"
+    kept = tmp_path / "session.exec" / "outputs" / "bash-terminal-command.txt"
+    assert kept.read_text() == buffer.read_text()
     assert result.output.startswith(
         "[Output cut: 100,000 lines, middle omitted, see marker below.]\n1\n2\n"
     )
-    assert f"full output: {buffer}. Page it with read offset/limit or grep it.]" in result.output
+    assert f"full output: {kept}. Page it with read offset/limit or grep it.]" in result.output
     assert result.output.endswith("\n99999\n100000\n") and "\n5000\n" not in result.output
     assert len((tmp_path / "session.jsonl").read_text()) < 100_000
 

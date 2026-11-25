@@ -167,3 +167,102 @@ def test_a_tail_cut_inside_a_line_does_not_count_the_fragment(tmp_path: Path) ->
     )
 
     assert "the last 1 of 1,000 lines" in shown.content[0].text  # type: ignore[union-attr]
+
+
+def _session_config(tmp_path: Path, provider: FakeProvider) -> CodingSessionConfig:
+    return CodingSessionConfig(
+        provider=provider,
+        model="fake",
+        system="s",
+        storage=JsonlSessionStorage(tmp_path / "s.jsonl"),
+        cwd=tmp_path,
+    )
+
+
+def _tool_result_text(provider: FakeProvider) -> str:
+    [result] = [m for m in provider.calls[1][2] if m.role == "toolResult"]
+    return str(result.text)
+
+
+def test_the_marker_names_the_copy_the_executor_kept(tmp_path: Path) -> None:
+    text = "\n".join(f"line {i}" for i in range(50_000))
+    result = AgentToolResult(content=[TextContent(text=text)], kept_at="/remote/state/bash-c1.txt")
+
+    shown = buffer_tool_result(
+        result,
+        buffer_dir=tmp_path,
+        limits=BufferLimits.for_context_window(200_000),
+        output_name="bash-c1.txt",
+        kept_at=result.kept_at,
+    )
+
+    # The loop's own record is still written; the marker names the other one.
+    assert (tmp_path / "bash-c1.txt").read_text() == text
+    assert (
+        "full output: /remote/state/bash-c1.txt. Page it with read offset/limit or grep it.]"
+        in shown.text
+    )
+    assert str(tmp_path) not in shown.text
+
+
+def test_where_the_executor_kept_a_copy_is_not_written_to_the_transcript() -> None:
+    result = AgentToolResult(content=[TextContent(text="x")], kept_at="/remote/state/x.txt")
+
+    assert "kept" not in result.model_dump_json().lower()
+
+
+@pytest.mark.anyio
+async def test_an_oversized_bash_output_is_kept_by_the_workspace_and_saved_by_the_loop(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall(id="call-9", name="bash", arguments={"command": "seq 1 100000"})
+    provider = FakeProvider([_turn_calling(call), _done()])
+    session = await CodingSession.load(_session_config(tmp_path, provider))
+
+    await _run(session, "go")
+
+    kept = tmp_path / "s.exec" / "outputs" / "bash-call-9.txt"
+    saved = tmp_path / "s.outputs" / "bash-call-9.txt"
+    assert kept.read_text() == saved.read_text()
+    assert kept.read_text().splitlines()[-1] == "100000"
+    assert stat.S_IMODE(kept.parent.parent.stat().st_mode) == 0o700
+    shown = _tool_result_text(provider)
+    assert shown.startswith("[Output cut: 100,000 lines, middle omitted, see marker below.]\n1\n")
+    assert f"full output: {kept}. Page it with read offset/limit or grep it.]" in shown
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_small_bash_output_is_saved_by_the_loop_alone(tmp_path: Path) -> None:
+    call = ToolCall(id="call-9", name="bash", arguments={"command": "printf hello"})
+    provider = FakeProvider([_turn_calling(call), _done()])
+    session = await CodingSession.load(_session_config(tmp_path, provider))
+
+    await _run(session, "go")
+
+    assert (tmp_path / "s.outputs" / "bash-call-9.txt").read_text() == "hello"
+    assert not (tmp_path / "s.exec").exists()
+    assert _tool_result_text(provider) == "hello"
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_read_is_saved_beside_the_session_and_its_marker_names_the_file_read(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "big.txt"
+    source.write_text("".join(f"row {i}\n" for i in range(1, 1_500)))
+    call = ToolCall(id="call-3", name="read", arguments={"path": "big.txt"})
+    provider = FakeProvider([_turn_calling(call), _done()])
+    session = await CodingSession.load(_session_config(tmp_path, provider))
+
+    await _run(session, "go")
+
+    saved = (tmp_path / "s.outputs" / "read-call-3.txt").read_text()
+    assert saved.count("\n") >= 1_498 and "| row 1499" in saved
+    assert not (tmp_path / "s.exec").exists()
+    shown = _tool_result_text(provider)
+    assert "[Read cut: lines 1-" in shown
+    assert f" on {source}." in shown
+    assert "s.outputs" not in shown
+    await session.aclose()

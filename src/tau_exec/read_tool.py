@@ -48,6 +48,7 @@ from tau_exec.text_output import (
     truncate_anchored_rows,
 )
 from tau_exec.tool_args import optional_int_arg, resolve_path, str_arg
+from tau_exec.workspace import WsPath
 
 #: How much of a file over the image size limit is read to tell whether it is
 #: an image, before any of the rest is.
@@ -252,7 +253,8 @@ def _text(
     else:
         output = truncation.content
 
-    return ToolOutcome(content=[TextPart(output)], details=details)
+    # The file is where the rest of it is, so no copy of this output is kept.
+    return ToolOutcome(content=[TextPart(output)], details=details, kept_at=WsPath(path))
 
 
 __all__ = ["IMAGE_SNIFF_BYTES", "READ_TOOL_SPEC", "read"]

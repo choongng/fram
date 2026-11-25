@@ -6,11 +6,16 @@
 transcript. Every result passes through `buffer_tool_result` from the session's
 `after_tool_call` hook:
 
-- A session with a file saves each result but a successful `read`, small ones
-  too, as `<session>.outputs/<tool>-<call-id>.txt`.
+- A session with a file saves each result, small ones too, as
+  `<session>.outputs/<tool>-<call-id>.txt`. That file is the loop's record.
 - A result over the inline limit is replaced by a window of it and a marker
-  naming the saved file. The tool declares which part the window keeps; see
-  [Which part is kept](#which-part-is-kept).
+  naming a file that holds all of it. The tool declares which part the window
+  keeps; see [Which part is kept](#which-part-is-kept).
+- The file the marker names is the one the model's tools can open. A tool that
+  runs on an executor has its large output kept there, under the workspace's
+  state directory (`<session>.exec/outputs/<tool>-<call-id>.txt` for the
+  workspace a session makes for itself), and the marker names that copy. For any
+  other tool the marker names the loop's file.
 - A session with no file saves only oversized results, under a content hash in a
   per-user temp directory.
 
@@ -135,11 +140,13 @@ An oversized `read` is windowed by size, because a line can be a few characters
 of code or a few thousand of converted prose. The cut falls between file lines
 and the `[Read cut: ...]` note names the lines shown and the offset to continue
 from in the source file. Like any cut result it starts with the
-`[Output cut: ...]` line, here saying the end was omitted. A read is not saved:
-its file is already on disk, and a copy would carry a second set of row
-prefixes. An outline of the file's definitions and headings follows, with line
-numbers a read offset can use, so a model can jump to a section it would
-otherwise page towards and may never reach.
+`[Output cut: ...]` line, here saying the end was omitted. The marker sends the
+model back to the file that was read, not to a saved copy, which would carry a
+second set of row prefixes. The loop still saves what the read returned beside
+the session file, as it does for every tool, because the file itself may change
+or live on another machine. An outline of the file's definitions and headings
+follows, with line numbers a read offset can use, so a model can jump to a
+section it would otherwise page towards and may never reach.
 
 Pi's read tool pages with `offset` and `limit` too. The row format, cut note and
 outline are Tau additions, and they stay in the coding layer.

@@ -113,7 +113,12 @@ class ModelHints:
     accepts_images: bool
     max_image_bytes: int | None
     keep_copy_over_bytes: int
-    """Output larger than this is worth the executor keeping a copy of."""
+    """Output larger than this is worth the executor keeping a copy of.
+
+    It is a size in UTF-8 bytes, and need not be exact. A loop that measures
+    what it shows in characters can pass that number: text is at least as many
+    bytes as characters, so a copy is kept of everything the loop will cut.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +132,12 @@ class ToolOutcome:
     is_error: bool = False
     """The tool ran and is reporting a failure (see the module docstring)."""
     kept_at: WsPath | None = None
-    """The executor's own copy of the output, if it kept one."""
+    """Where on the executor the whole output can be read again, if anywhere.
+
+    A tool sets it when it knows of such a place, as `read` does with the file
+    it read. Left unset, `LocalExecutor` keeps a copy of a large output and
+    names that (see `tau_exec.kept_output`).
+    """
     terminate: bool = False
     """The tool asks that the turn end here, with no follow-up from the model."""
     added_tool_names: tuple[str, ...] = ()
@@ -287,7 +297,11 @@ class LocalExecutor:
     async def call_tool(
         self, tool: str, arguments: Mapping[str, object], ctx: ToolCallContext
     ) -> ToolOutcome:
-        return await self._tool(tool).execute(arguments, ctx)
+        # Imported here because that module is written in terms of this one.
+        from tau_exec.kept_output import keeping_large_output
+
+        outcome = await self._tool(tool).execute(arguments, ctx)
+        return await keeping_large_output(tool, outcome, ctx)
 
     def _tool(self, name: str) -> _RegisteredTool:
         try:

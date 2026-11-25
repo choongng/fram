@@ -237,6 +237,7 @@ from tau_coding.tool_buffers import (
     output_file_name,
     read_first_line,
     read_source_path,
+    session_executor_state_dir,
     session_outputs_dir,
 )
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxies
@@ -318,13 +319,21 @@ async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bo
 
     A handle the caller passed, or one its executor hands out, is the caller's
     to close. With neither, the session makes the local workspace over its
-    working directory and closes it when it ends.
+    working directory and closes it when it ends. That workspace keeps its own
+    files beside the session file, or in a temporary directory when the session
+    has no file.
     """
     if config.workspace is not None:
         return config.workspace, False
     if config.executor is not None:
         return await config.executor.workspace(), False
-    return LocalWorkspace(config.cwd), True
+    # Beside the session file, so the outputs it keeps, which the transcript's
+    # markers name, last as long as the transcript does.
+    session_path = _storage_path(config.storage)
+    return LocalWorkspace(
+        config.cwd,
+        state_dir=None if session_path is None else session_executor_state_dir(session_path),
+    ), True
 
 
 async def _finish_aborted_session_close(session: CodingSession) -> None:
@@ -1044,6 +1053,11 @@ class CodingSession:
         size limit for one image, so none is passed and the executor's own
         limit applies. Output over the size this session shows inline is cut
         when it reaches the model, which is what makes a copy worth keeping.
+
+        The session's limit counts characters and the hint counts bytes. The
+        number is passed as it is: text is never fewer bytes than characters,
+        so every output the session cuts has a copy, and some text short of the
+        limit in characters but past it in bytes gets one it did not need.
         """
         return model_hints_for(
             image_support=self._image_support,
@@ -1708,6 +1722,9 @@ class CodingSession:
             first_line=first_line,
             source_path=source_path,
             output_name=output_name if buffer_dir is not None else None,
+            # A read's result names the file it read, which is the source
+            # path above and not a copy of this output.
+            kept_at=None if source_path is not None else result.kept_at,
         )
 
     def _output_window(self, tool_name: str) -> ToolOutputWindow:
@@ -3986,6 +4003,7 @@ class CodingSession:
             # The user typed this and can interrupt it; only the model's calls
             # need a bound to get control back.
             default_timeout=None,
+            hints=self.model_hints,
         )
         result = self._buffer_result(
             await bash_tool.execute("terminal-command", {"command": normalized_command}),
