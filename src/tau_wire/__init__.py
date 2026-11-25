@@ -5,7 +5,7 @@ nothing else of Tau's. Its one dependency outside the standard library is
 `cbor2`. See section 7 of dev-notes/design/disaggregation.md.
 """
 
-from tau_wire.connection import BOOTSTRAP_ID, Connection, InboundCall, Target
+from tau_wire.connection import Connection, InboundCall, Target
 from tau_wire.errors import (
     CANCELLED,
     ERROR_CODES,
@@ -16,6 +16,7 @@ from tau_wire.errors import (
     RemoteError,
     WireError,
 )
+from tau_wire.exports import BOOTSTRAP_ID, ExportTable, RemoteRef
 from tau_wire.frames import (
     DEFAULT_MAX_FRAME,
     HEADER_SIZE,
@@ -55,6 +56,7 @@ __all__ = [
     "Connection",
     "Disconnected",
     "EncodeError",
+    "ExportTable",
     "Frame",
     "FrameDecoder",
     "FramedLink",
@@ -68,6 +70,7 @@ __all__ = [
     "ProtocolError",
     "RemoteCancelled",
     "RemoteError",
+    "RemoteRef",
     "StreamLink",
     "Target",
     "ValidationError",

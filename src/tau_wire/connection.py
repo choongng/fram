@@ -30,13 +30,18 @@ from tau_wire.errors import (
     RemoteCancelled,
     RemoteError,
 )
+from tau_wire.exports import BOOTSTRAP_ID, DEFAULT_MAX_EXPORTS, ExportTable, RemoteRef
 from tau_wire.frames import DEFAULT_MAX_FRAME, Frame, Kind, pack_frame
 from tau_wire.links import FramedLink, Link, LinkLost
-from tau_wire.payload import DEFAULT_LIMITS, Limits, decode_payload, encode_payload
+from tau_wire.payload import (
+    DEFAULT_LIMITS,
+    Hosted,
+    Limits,
+    decode_payload,
+    encode_payload,
+    hosted_in,
+)
 from tau_wire.schema import ValidationError
-
-BOOTSTRAP_ID = 0
-"""The capability each side exports from the start."""
 
 DEFAULT_SEND_BUFFER = 4 * DEFAULT_MAX_FRAME
 DEFAULT_MAX_INBOUND_CALLS = 1024
@@ -85,6 +90,7 @@ class Connection:
         limits: Limits = DEFAULT_LIMITS,
         send_buffer: int = DEFAULT_SEND_BUFFER,
         max_inbound_calls: int = DEFAULT_MAX_INBOUND_CALLS,
+        max_exports: int = DEFAULT_MAX_EXPORTS,
     ) -> None:
         self._opened = asyncio.Event()
         if isinstance(link, FramedLink):
@@ -95,9 +101,11 @@ class Connection:
         self._send_buffer = send_buffer
         self._max_inbound_calls = max_inbound_calls
 
-        self._targets: dict[int, Target] = {}
+        self.exports = ExportTable(max_exports=max_exports)
         if bootstrap is not None:
-            self._targets[BOOTSTRAP_ID] = bootstrap
+            self.exports.set_bootstrap(bootstrap)
+        self._closers: set[asyncio.Task[None]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         self._next_call_id = 1
         self._calls: dict[int, asyncio.Future[object]] = {}
@@ -120,6 +128,7 @@ class Connection:
         """Begin reading and writing. Call it once, inside the event loop."""
         if self._reader is not None:
             raise RuntimeError("the connection was already started")
+        self._loop = asyncio.get_running_loop()
         self._reader = asyncio.create_task(self._read_frames(), name="tau-wire-read")
         self._writer = asyncio.create_task(self._write_frames(), name="tau-wire-write")
 
@@ -176,12 +185,10 @@ class Connection:
                 task.cancel()
             if handlers:
                 await asyncio.wait(handlers)
-            targets = list(self._targets.values())
-            self._targets.clear()
-            for target in targets:
-                # One target that fails to close must not keep the rest open.
-                with contextlib.suppress(Exception):
-                    await target.aclose()
+            if self._closers:
+                await asyncio.wait(self._closers)
+            for target in self.exports.clear():
+                await _close_target(target)
             await self._io.close()
             workers = [task for task in (self._reader, self._writer) if task is not None]
             for task in workers:
@@ -254,13 +261,28 @@ class Connection:
         elif kind is Kind.RETURN:
             result = decode_payload(frame.payload, self.limits)
             future = self._reply(frame)
-            if not future.done():
+            if future.done():
+                # Nobody will take the capabilities in it, so hand them back.
+                self.discard(result)
+            else:
                 future.set_result(result)
         elif kind is Kind.ERROR:
             error = _read_error(frame.payload, self.limits)
+            if isinstance(error, RemoteError):
+                # An error carries data, not capabilities.
+                self.discard(error.data)
             future = self._reply(frame)
             if not future.done():
                 future.set_exception(error)
+        elif kind is Kind.RELEASE:
+            count = decode_payload(frame.payload, self.limits)
+            if type(count) is not int:
+                raise ProtocolError("malformed release")
+            target = self.exports.release(frame.capability_id, count)
+            if target is not None:
+                closer = asyncio.create_task(_close_target(target), name="tau-wire-release")
+                self._closers.add(closer)
+                closer.add_done_callback(self._closers.discard)
         else:
             raise ProtocolError(f"unexpected {kind.name} frame")
 
@@ -294,6 +316,34 @@ class Connection:
         self._send(Frame(Kind.CALL, capability_id, correlation_id, payload))
         return await future
 
+    # -- capabilities -------------------------------------------------------
+
+    def release_remote(self, capability_id: int, count: int = 1) -> None:
+        """Give back references to a capability the peer hosts."""
+        if capability_id != BOOTSTRAP_ID:
+            self._send(Frame(Kind.RELEASE, capability_id, 0, encode_payload(count)))
+
+    def release_remote_from_anywhere(self, capability_id: int) -> None:
+        """`release_remote` for a finalizer, which may run on any thread or after the loop."""
+        loop = self._loop
+        if loop is None or self._ended is not None:
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self.release_remote, capability_id)
+
+    def adopt(self, hosted: Hosted) -> RemoteRef:
+        """Take the reference a received capability tag carries."""
+        return RemoteRef(self, hosted.capability_id, hosted.interface)
+
+    def discard(self, value: object, *, adopted: tuple[RemoteRef, ...] = ()) -> None:
+        """Give back every reference in a decoded payload that nobody adopted."""
+        taken = [ref.capability_id for ref in adopted]
+        for hosted in hosted_in(value):
+            if hosted.capability_id in taken:
+                taken.remove(hosted.capability_id)
+            else:
+                self.release_remote(hosted.capability_id)
+
     # -- calls in -------------------------------------------------------------
 
     def _on_call(self, frame: Frame) -> None:
@@ -301,21 +351,26 @@ class Connection:
         if correlation_id in self._handlers:
             raise ProtocolError("call ID is already in flight")
         decoded = decode_payload(frame.payload, self.limits)
+        refusal: RemoteError | None = None
+        export = self.exports.get(frame.capability_id)
         if len(self._handlers) >= self._max_inbound_calls:
-            self._send_error(frame, RemoteError("overloaded", "too many calls in flight"))
-            return
-        target = self._targets.get(frame.capability_id)
-        if target is None:
-            self._send_error(frame, RemoteError("no_such_capability"))
-            return
-        if (
+            refusal = RemoteError("overloaded", "too many calls in flight")
+        elif export is None:
+            refusal = RemoteError("no_such_capability")
+        elif (
             type(decoded) is not list
             or len(decoded) != 2
             or type(decoded[0]) is not str
             or type(decoded[1]) is not dict
         ):
-            self._send_error(frame, RemoteError("bad_arguments", "a call is [method, arguments]"))
+            refusal = RemoteError("bad_arguments", "a call is [method, arguments]")
+        if refusal is not None or export is None:
+            assert refusal is not None
+            self.discard(decoded)
+            self._send_error(frame, refusal)
             return
+        assert type(decoded) is list
+        target = export.target
         call = InboundCall(self, frame.capability_id, correlation_id)
         task = asyncio.create_task(
             self._answer(frame, target, decoded[0], decoded[1], call), name="tau-wire-call"
@@ -367,6 +422,12 @@ class Connection:
         if not payload or len(payload) > self._max_frame:
             payload = encode_payload({"code": error.code, "message": "(error too large to send)"})
         self._send(Frame(Kind.ERROR, frame.capability_id, frame.correlation_id, payload))
+
+
+async def _close_target(target: Target) -> None:
+    # One target that fails to close must not keep the rest open.
+    with contextlib.suppress(Exception):
+        await target.aclose()
 
 
 _CANCELLED = encode_payload({"code": CANCELLED, "message": ""})
