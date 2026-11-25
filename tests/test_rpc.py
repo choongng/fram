@@ -560,6 +560,98 @@ async def test_rpc_reports_bad_records_and_continues(tmp_path: Path) -> None:
     assert records[1]["data"]["model"]["provider"] == "openai"
 
 
+class _HeldProvider:
+    """Answers with one message, waiting after its start until it is let go."""
+
+    def __init__(self) -> None:
+        self.held = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def stream_response(self, **kwargs: object) -> AsyncIterator[object]:
+        del kwargs
+        yield assistant_start(model="fake")
+        self.held.set()
+        await self.go.wait()
+        yield text_delta("late")
+        yield assistant_done(AssistantMessage(content="late", model="fake"))
+
+
+@pytest.mark.anyio
+async def test_rpc_writes_a_run_to_its_end_when_stdin_closes_under_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _HeldProvider()
+    session = await _session(tmp_path, provider)  # type: ignore[arg-type]
+    cancel = session.cancel
+
+    def cancel_then_let_go() -> None:
+        cancel()
+        provider.go.set()
+
+    monkeypatch.setattr(session, "cancel", cancel_then_let_go)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "s", "type": "get_state"})
+        for bad in ("not json", [1], {"id": "x"}):
+            stdin.send(bad)  # type: ignore[arg-type]
+        stdin.send({"id": "p", "type": "prompt", "message": "hi"})
+        await asyncio.wait_for(provider.held.wait(), timeout=5)
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    records = [json.loads(line) for line in stdout.getvalue().split("\n") if line]
+    # What the server wrote for this script before its reader and its
+    # dispatcher were two tasks: the end of input cancels the run, and the run
+    # is written out to its last event.
+    assert [
+        record["type"]
+        if record["type"] != "response"
+        else f"{record['command']}:{record['success']}"
+        for record in records
+    ] == [
+        "get_state:True",
+        "parse:False",
+        "parse:False",
+        "parse:False",
+        "prompt:True",
+        "agent_start",
+        "turn_start",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_update",
+        "message_end",
+        "turn_end",
+        "agent_end",
+        "agent_settled",
+    ]
+
+
+@pytest.mark.anyio
+async def test_rpc_echoes_no_id_that_is_not_strict_json_or_utf8(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    stdin = StringIO(
+        '{"id":1e999,"type":"get_state"}\n'
+        '{"id":"half \\ud800 pair","type":"get_state"}\n'
+        '{"id":[1e999,{"deep":-1e999}],"type":"nope"}\n'
+    )
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    def refuse(constant: str) -> object:
+        raise AssertionError(f"{constant} is not JSON")
+
+    lines = stdout.getvalue().encode("utf-8").decode("utf-8").splitlines()
+    records = [json.loads(line, parse_constant=refuse) for line in lines]
+    assert [record["id"] for record in records] == [None, "half ? pair", [None, {"deep": None}]]
+    assert [record["success"] for record in records] == [True, True, False]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("command", ["providers", "sessions", "setup", "export", "update"])
 def test_rpc_mode_never_dispatches_utility_commands(

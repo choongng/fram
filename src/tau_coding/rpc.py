@@ -6,7 +6,8 @@ import json
 import math
 import sys
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -170,92 +171,130 @@ class RpcSession(Protocol):
     async def aclose(self) -> None: ...
 
 
-class RpcServer:
-    """Read Pi-style commands and stream responses/events as strict JSONL."""
+class RpcClient:
+    """One connection, as the core sees it: where the records for it go."""
 
-    def __init__(
+    def __init__(self, write_line: Callable[[str], None]) -> None:
+        self._write_line = write_line
+
+    def send_line(self, line: str) -> None:
+        """Send one encoded record."""
+        self._write_line(line)
+
+    def respond(
         self,
-        session: RpcSession,
+        request_id: object,
+        command: str,
+        data: object | None = None,
         *,
-        stdin: IO[str] | None = None,
-        stdout: IO[str] | None = None,
+        include_data: bool = False,
     ) -> None:
+        """Answer a command that succeeded."""
+        response: dict[str, object] = {
+            "type": "response",
+            "command": command,
+            "success": True,
+        }
+        if request_id is not None:
+            response["id"] = request_id
+        if data is not None or include_data:
+            response["data"] = data
+        self.send_line(_encode(response))
+
+    def fail(self, request_id: object, command: str, error: str) -> None:
+        """Answer a command that failed, or a line that was not a command."""
+        response: dict[str, object] = {
+            "type": "response",
+            "command": command,
+            "success": False,
+            "error": error,
+        }
+        if request_id is not None:
+            response["id"] = request_id
+        self.send_line(_encode(response))
+
+
+class RpcCore:
+    """The part of RPC that belongs to the session, whatever carries the lines.
+
+    It dispatches commands, owns the tasks that run prompts and the messages
+    held for a run of their own, and sends every event to every connected
+    client. It reads and writes no stream: an `RpcConnection` does that, one
+    per client. `--mode rpc` is this core with one connection on stdio.
+    """
+
+    def __init__(self, session: RpcSession) -> None:
         self._session = session
-        self._stdin = stdin or sys.stdin
-        self._stdout = stdout or sys.stdout
-        self._write_lock = anyio.Lock()
+        self._clients: list[RpcClient] = []
+        self._tasks: anyio.abc.TaskGroup | None = None
         self._active_prompt_tasks = 0
         # Messages no run would deliver, each waiting for a run of its own:
         # the text, and whether the session has already prepared it.
         self._held_prompts: deque[tuple[str, bool]] = deque()
-        # A dialog can only be answered while the client can still be read.
-        self._input_open = True
-        self._ui = RpcUiBridge(self._write_nowait, can_ask=lambda: self._input_open)
+        # A dialog can only be answered while a client can still be read.
+        self._readable_clients = 0
+        self._ui = RpcUiBridge(self.publish, can_ask=lambda: self._readable_clients > 0)
         # The fakes some tests pass for a session have no extensions.
         runtime = getattr(session, "extension_runtime", None)
         if runtime is not None:
             runtime.set_ui_bridge(self._ui)
 
-    async def run(self) -> None:
-        """Serve commands until stdin reaches EOF."""
+    @asynccontextmanager
+    async def running(self) -> AsyncIterator[None]:
+        """Run the session's prompt tasks for as long as the block lasts.
+
+        Leaving the block drops held messages, cancels a run in progress,
+        waits for it to wind down, and closes the session.
+        """
         await self._session.emit_pending_session_start()
-        send, receive = anyio.create_memory_object_stream[dict[str, object] | str](math.inf)
         async with anyio.create_task_group() as tasks:
-            tasks.start_soon(self._read_commands, send)
-            async with receive:
-                async for item in receive:
-                    if isinstance(item, str):
-                        await self._error(None, "parse", item)
-                    else:
-                        await self._dispatch(item, tasks)
+            self._tasks = tasks
+            yield
             self._held_prompts.clear()
             if self._active_prompt_tasks:
                 self._session.cancel()
         await self._session.aclose()
 
-    async def _read_commands(
-        self, commands: MemoryObjectSendStream[dict[str, object] | str]
-    ) -> None:
-        """Read stdin to EOF, queueing each command, or the parse error it was.
+    def connect(self, write_line: Callable[[str], None]) -> RpcClient:
+        """Add a client: it receives every event from now on."""
+        client = RpcClient(write_line)
+        self._clients.append(client)
+        self._readable_clients += 1
+        return client
 
-        Commands are dispatched one at a time, in order, by `run`. An answer
-        to an extension dialog is not queued behind them: the command being
-        dispatched may be the one that is waiting for it.
+    def input_closed(self, client: RpcClient) -> None:
+        """Note that nothing more will be read from this client.
+
+        Commands it sent earlier may still be waiting to be dispatched, and it
+        may still be reading, so it stays connected. With nobody left to answer
+        them, waiting dialogs resolve as cancelled.
         """
-        async with commands:
-            while True:
-                line = await anyio.to_thread.run_sync(self._stdin.readline)
-                if line == "":
-                    break
-                if line.endswith("\n"):
-                    line = line[:-1]
-                if line.endswith("\r"):
-                    line = line[:-1]
-                if not line:
-                    continue
-                if len(line.encode("utf-8")) > _MAX_RECORD_BYTES:
-                    await commands.send("RPC record exceeds 16 MiB")
-                    continue
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    await commands.send(f"Failed to parse command: {exc.msg}")
-                    continue
-                if not isinstance(value, dict):
-                    await commands.send("Command must be a JSON object")
-                    continue
-                if value.get("type") == "extension_ui_response":
-                    self._ui.resolve(value)
-                    continue
-                await commands.send(cast(dict[str, object], value))
-            self._input_open = False
+        del client
+        self._readable_clients -= 1
+        if self._readable_clients == 0:
             self._ui.cancel_pending()
 
-    async def _dispatch(self, command: dict[str, object], tasks: anyio.abc.TaskGroup) -> None:
+    def disconnect(self, client: RpcClient) -> None:
+        """Remove a client. Nothing the session is doing is cancelled."""
+        self._clients.remove(client)
+
+    def answer_dialog(self, client: RpcClient, response: Mapping[str, object]) -> None:
+        """Take a client's answer to an extension dialog."""
+        del client
+        self._ui.resolve(response)
+
+    def publish(self, value: object) -> None:
+        """Send one event to every connected client."""
+        line = _encode(value)
+        for client in tuple(self._clients):
+            client.send_line(line)
+
+    async def handle(self, client: RpcClient, command: dict[str, object]) -> None:
+        """Carry out one command and answer the client that sent it."""
         request_id = command.get("id")
         command_type = command.get("type")
         if not isinstance(command_type, str):
-            await self._error(request_id, "parse", "Command requires a string 'type'")
+            client.fail(request_id, "parse", "Command requires a string 'type'")
             return
         try:
             if command_type in {"prompt", "steer", "follow_up"}:
@@ -276,27 +315,27 @@ class RpcServer:
                     )
                 if self._active_prompt_tasks and behavior is not None:
                     queued = await self._queue_or_hold(message, behavior)
-                    await self._response(request_id, command_type)
+                    client.respond(request_id, command_type)
                     if queued:
-                        await self._write(self._session.queue_update_event())
+                        self.publish(self._session.queue_update_event())
                     return
                 stream = self._session.prompt(message, streaming_behavior=behavior)
                 try:
                     first_event = await anext(stream)
                 except StopAsyncIteration:
-                    await self._response(request_id, command_type)
+                    client.respond(request_id, command_type)
                     return
                 self._active_prompt_tasks += 1
-                await self._response(request_id, command_type)
-                tasks.start_soon(self._run_prompt, stream, first_event)
+                client.respond(request_id, command_type)
+                self._task_group().start_soon(self._run_prompt, stream, first_event)
                 return
             if command_type == "abort":
                 self._held_prompts.clear()
                 self._session.cancel()
-                await self._response(request_id, command_type)
+                client.respond(request_id, command_type)
                 return
             if command_type == "get_state":
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -319,12 +358,10 @@ class RpcServer:
                 )
                 return
             if command_type == "get_messages":
-                await self._response(
-                    request_id, command_type, {"messages": list(self._session.messages)}
-                )
+                client.respond(request_id, command_type, {"messages": list(self._session.messages)})
                 return
             if command_type == "get_available_models":
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -345,12 +382,12 @@ class RpcServer:
                         model=_required_string(command, "modelId"),
                     )
                 )
-                await self._response(request_id, command_type, _model_wire(self._session))
+                client.respond(request_id, command_type, _model_wire(self._session))
                 return
             if command_type == "cycle_model":
                 choices = self._session.available_model_choices
                 if len(choices) <= 1:
-                    await self._response(request_id, command_type, None, include_data=True)
+                    client.respond(request_id, command_type, None, include_data=True)
                     return
                 current = ModelChoice(
                     provider_name=self._session.provider_name,
@@ -362,7 +399,7 @@ class RpcServer:
                     index = -1
                 choice = choices[(index + 1) % len(choices)]
                 self._session.set_model_choice(choice)
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -375,13 +412,13 @@ class RpcServer:
             if command_type == "cycle_thinking_level":
                 levels = self._session.available_thinking_levels
                 if len(levels) <= 1:
-                    await self._response(request_id, command_type, None, include_data=True)
+                    client.respond(request_id, command_type, None, include_data=True)
                     return
                 level = await self._session.cycle_thinking_level()
-                await self._response(request_id, command_type, {"level": level})
+                client.respond(request_id, command_type, {"level": level})
                 return
             if command_type == "get_available_thinking_levels":
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {"levels": list(self._session.available_thinking_levels)},
@@ -389,12 +426,12 @@ class RpcServer:
                 return
             if command_type == "set_thinking_level":
                 await self._session.set_thinking_level(_required_string(command, "level"))
-                await self._response(request_id, command_type)
+                client.respond(request_id, command_type)
                 return
             if command_type == "compact":
                 instructions = _optional_string(command, "customInstructions")
                 result = await self._session.compact_detailed(instructions)
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -408,7 +445,7 @@ class RpcServer:
                 return
             if command_type == "set_auto_compaction":
                 self._session.set_auto_compaction_enabled(_required_bool(command, "enabled"))
-                await self._response(request_id, command_type)
+                client.respond(request_id, command_type)
                 return
             if command_type == "set_auto_compaction_threshold":
                 threshold = parse_auto_compaction_threshold(
@@ -418,7 +455,7 @@ class RpcServer:
                     self._session.set_auto_compaction_enabled(False)
                 else:
                     self._session.set_auto_compact_token_threshold(threshold)
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -429,7 +466,7 @@ class RpcServer:
                 return
             if command_type == "set_reasoning_guard":
                 self._session.set_reasoning_guard(parse_reasoning_guard(_guard_text(command)))
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -443,7 +480,7 @@ class RpcServer:
                     _required_string(command, "command"),
                     add_to_context=not bool(command.get("excludeFromContext", False)),
                 )
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -458,7 +495,7 @@ class RpcServer:
                 raise ValueError("abort_bash is not supported by Tau yet")
             if command_type == "new_session":
                 await self._session.new_session()
-                await self._response(request_id, command_type, {"cancelled": False})
+                client.respond(request_id, command_type, {"cancelled": False})
                 return
             if command_type == "switch_session":
                 session_ref = command.get("sessionId", command.get("sessionPath"))
@@ -466,10 +503,10 @@ class RpcServer:
                     raise ValueError("switch_session requires sessionPath")
                 session_id = _resolve_session_id(self._session, session_ref)
                 await self._session.resume(session_id)
-                await self._response(request_id, command_type, {"cancelled": False})
+                client.respond(request_id, command_type, {"cancelled": False})
                 return
             if command_type == "get_session_stats":
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     _session_stats_wire(self._session),
@@ -481,11 +518,11 @@ class RpcServer:
                     Path(output_path).expanduser() if output_path is not None else None,
                     format="html",
                 )
-                await self._response(request_id, command_type, {"path": str(path)})
+                client.respond(request_id, command_type, {"path": str(path)})
                 return
             if command_type == "get_fork_messages":
                 entries = await self._session.session_entries()
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -508,7 +545,7 @@ class RpcServer:
                     except StopIteration as exc:
                         raise ValueError(f"Entry not found: {since}") from exc
                     cursor_entries = cursor_entries[index + 1 :]
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -524,7 +561,7 @@ class RpcServer:
                 return
             if command_type == "get_tree":
                 entries = await self._session.session_entries()
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -542,11 +579,11 @@ class RpcServer:
                     ),
                     None,
                 )
-                await self._response(request_id, command_type, {"text": text})
+                client.respond(request_id, command_type, {"text": text})
                 return
             if command_type == "set_session_name":
                 await self._session.set_session_name(_required_string(command, "name"))
-                await self._response(request_id, command_type)
+                client.respond(request_id, command_type)
                 return
             if command_type == "fork":
                 entry_id = _required_string(command, "entryId")
@@ -562,7 +599,7 @@ class RpcServer:
                     "",
                 )
                 await self._session.branch_to_entry(entry_id)
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {"text": selected_text, "cancelled": False},
@@ -570,7 +607,7 @@ class RpcServer:
                 return
             if command_type == "get_commands":
                 commands = self._session.command_registry.list_commands()
-                await self._response(
+                client.respond(
                     request_id,
                     command_type,
                     {
@@ -593,7 +630,7 @@ class RpcServer:
                 return
             raise ValueError(f"Unknown command: {command_type}")
         except Exception as exc:
-            await self._error(request_id, command_type, str(exc))
+            client.fail(request_id, command_type, str(exc))
 
     async def _run_prompt(
         self,
@@ -603,11 +640,17 @@ class RpcServer:
         try:
             while True:
                 try:
-                    await self._write(first_event)
+                    # A pause after each event, as when writing one waited for
+                    # a lock: what was read meanwhile (an abort, the end of
+                    # input) takes effect between two events, also when the
+                    # provider never waits.
+                    self.publish(first_event)
+                    await anyio.lowlevel.checkpoint()
                     async for event in stream:
-                        await self._write(event)
+                        self.publish(event)
+                        await anyio.lowlevel.checkpoint()
                 except (RuntimeError, ValueError) as exc:
-                    await self._write({"type": "rpc_error", "error": str(exc)})
+                    self.publish({"type": "rpc_error", "error": str(exc)})
                 held = await self._start_held_prompt()
                 if held is None:
                     break
@@ -648,48 +691,185 @@ class RpcServer:
                 # An `input` hook handled it.
                 continue
             except (RuntimeError, ValueError) as exc:
-                await self._write({"type": "rpc_error", "error": str(exc)})
+                self.publish({"type": "rpc_error", "error": str(exc)})
         return None
 
-    async def _response(
+    def end_run(self) -> None:
+        """Drop the messages held for a run of their own, and cancel a run in progress."""
+        self._held_prompts.clear()
+        if self._active_prompt_tasks:
+            self._session.cancel()
+
+    def _task_group(self) -> anyio.abc.TaskGroup:
+        if self._tasks is None:
+            raise RuntimeError("RpcCore.handle needs the core to be running")
+        return self._tasks
+
+
+class RpcConnection:
+    """One client's transport: lines in, parsed to commands; records out, as lines.
+
+    `read_line` returns the next line without its LF, or None at the end of
+    input. `write_line` takes one encoded record and must not block.
+    """
+
+    def __init__(
         self,
-        request_id: object,
-        command: str,
-        data: object | None = None,
-        *,
-        include_data: bool = False,
+        core: RpcCore,
+        read_line: Callable[[], Awaitable[str | None]],
+        write_line: Callable[[str], None],
     ) -> None:
-        response: dict[str, object] = {
-            "type": "response",
-            "command": command,
-            "success": True,
-        }
-        if request_id is not None:
-            response["id"] = request_id
-        if data is not None or include_data:
-            response["data"] = data
-        await self._write(response)
+        self._core = core
+        self._read_line = read_line
+        self._write_line = write_line
 
-    async def _error(self, request_id: object, command: str, error: str) -> None:
-        response: dict[str, object] = {
-            "type": "response",
-            "command": command,
-            "success": False,
-            "error": error,
-        }
-        if request_id is not None:
-            response["id"] = request_id
-        await self._write(response)
+    async def run(self) -> None:
+        """Serve the client until its input ends and its commands are done."""
+        client = self._core.connect(self._write_line)
+        try:
+            await self.serve(client)
+        finally:
+            self._core.disconnect(client)
 
-    async def _write(self, value: object) -> None:
-        async with self._write_lock:
-            self._write_nowait(value)
+    async def serve(
+        self, client: RpcClient, *, when_done: Callable[[], None] | None = None
+    ) -> None:
+        """Read and carry out the commands of a connected client, to their end.
 
-    def _write_nowait(self, value: object) -> None:
-        """Write one record. A whole line goes out before anything else runs."""
-        payload = json.dumps(_jsonable(value), ensure_ascii=False, separators=(",", ":"))
-        self._stdout.write(payload + "\n")
+        The client stays connected. `run` disconnects it there and then. A
+        caller with more to send it, as `--mode rpc` has while a run winds
+        down, disconnects it when that is done.
+
+        `when_done` is called once, at the moment the input has ended and
+        every command read from it has been carried out: no later than a
+        server that reads and carries out one line at a time would notice the
+        end of its input.
+        """
+        send, receive = anyio.create_memory_object_stream[dict[str, object] | str](math.inf)
+        busy = False
+        told = False
+
+        def done() -> None:
+            nonlocal told
+            if when_done is not None and not told:
+                told = True
+                when_done()
+
+        async def read() -> None:
+            await self._read_commands(client, send)
+            if not busy and receive.statistics().current_buffer_used == 0:
+                # Nothing is queued and nothing is being carried out.
+                done()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(read)
+            async with receive:
+                async for item in receive:
+                    busy = True
+                    if isinstance(item, str):
+                        client.fail(None, "parse", item)
+                    else:
+                        await self._core.handle(client, item)
+                    busy = False
+            done()
+
+    async def _read_commands(
+        self,
+        client: RpcClient,
+        commands: MemoryObjectSendStream[dict[str, object] | str],
+    ) -> None:
+        """Read input to its end, queueing each command, or the parse error it was.
+
+        Commands are dispatched one at a time, in order, by `run`. An answer
+        to an extension dialog is not queued behind them: the command being
+        dispatched may be the one that is waiting for it.
+        """
+        async with commands:
+            while True:
+                line = await self._read_line()
+                if line is None:
+                    break
+                if line.endswith("\r"):
+                    line = line[:-1]
+                if not line:
+                    continue
+                if len(line.encode("utf-8")) > _MAX_RECORD_BYTES:
+                    await commands.send("RPC record exceeds 16 MiB")
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    await commands.send(f"Failed to parse command: {exc.msg}")
+                    continue
+                if not isinstance(value, dict):
+                    await commands.send("Command must be a JSON object")
+                    continue
+                if value.get("type") == "extension_ui_response":
+                    self._core.answer_dialog(client, value)
+                    continue
+                await commands.send(cast(dict[str, object], value))
+            self._core.input_closed(client)
+
+
+class RpcServer:
+    """`--mode rpc`: one session, one client on stdio, closed when stdin ends."""
+
+    def __init__(
+        self,
+        session: RpcSession,
+        *,
+        stdin: IO[str] | None = None,
+        stdout: IO[str] | None = None,
+    ) -> None:
+        self._core = RpcCore(session)
+        self._stdin = stdin or sys.stdin
+        self._stdout = stdout or sys.stdout
+
+    async def run(self) -> None:
+        """Serve commands until stdin reaches EOF."""
+        client = self._core.connect(self._write_line)
+        try:
+            async with self._core.running():
+                await RpcConnection(self._core, self._read_line, self._write_line).serve(
+                    client, when_done=self._core.end_run
+                )
+        finally:
+            # Not before: leaving `running` cancels a run in progress, and the
+            # events it ends with are the client's to read.
+            self._core.disconnect(client)
+
+    async def _read_line(self) -> str | None:
+        line: str = await anyio.to_thread.run_sync(self._stdin.readline)
+        if line == "":
+            return None
+        return line[:-1] if line.endswith("\n") else line
+
+    def _write_line(self, line: str) -> None:
+        # A whole line goes out before anything else runs.
+        self._stdout.write(line + "\n")
         self._stdout.flush()
+
+
+def _encode(value: object) -> str:
+    """Encode one record as a line of compact JSON, without its LF.
+
+    The line is JSON a strict parser accepts, and text UTF-8 can carry,
+    whatever the record holds: a float that is not a number becomes `null`,
+    and half of a surrogate pair becomes `?`. A client can put either into a
+    record, in the `id` its response echoes.
+    """
+    plain = _jsonable(value)
+    try:
+        line = json.dumps(plain, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except ValueError:
+        line = json.dumps(
+            _finite(plain), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError:
+        line = line.encode("utf-8", errors="replace").decode("utf-8")
+    return line
 
 
 def _required_string(command: Mapping[str, object], key: str) -> str:
@@ -959,6 +1139,17 @@ def _jsonable(value: object) -> JSONValue:
     if hasattr(value, "model_dump"):
         return cast(JSONValue, value.model_dump(mode="json", by_alias=True))
     return str(value)
+
+
+def _finite(value: JSONValue) -> JSONValue:
+    """Return `value` with each float that is not a number replaced by None."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
 
 
 async def run_rpc_session(session: CodingSession) -> None:
