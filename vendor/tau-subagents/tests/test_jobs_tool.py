@@ -611,6 +611,15 @@ def test_the_tool_is_one_jobs_tool_with_an_action_enum() -> None:
 # ------------------------------------------------------- formatting voices
 
 
+def _own_argv() -> tuple[str, ...]:
+    """The command line of this process, as the registry would read it."""
+    try:
+        raw = Path(f"/proc/{os.getpid()}/cmdline").read_bytes()
+    except OSError:
+        return ("sleep", "100")
+    return tuple(part.decode() for part in raw.split(b"\0") if part)
+
+
 def _fixture_store(root: Path) -> tuple[Job, Job]:
     """Two jobs written straight to a registry: one done, one still running.
 
@@ -637,7 +646,9 @@ def _fixture_store(root: Path) -> tuple[Job, Job]:
     done = registry.get(done.id)
     running = registry.create(
         label="a very long label indeed for a job that is still going",
-        argv=("sleep", "100"),
+        # This process stands in for the job, so the record names its command:
+        # a live pid under another command reads as lost.
+        argv=_own_argv(),
         cwd=str(root),
         pid=os.getpid(),
         pgid=os.getpgid(0),
@@ -652,7 +663,7 @@ def _deadline_store(root: Path) -> Job:
     registry = JobStore(root=root)
     return registry.create(
         label="late",
-        argv=("sleep", "100"),
+        argv=_own_argv(),
         cwd=str(root),
         pid=os.getpid(),
         pgid=os.getpgid(0),
