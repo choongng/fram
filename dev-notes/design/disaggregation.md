@@ -1681,9 +1681,9 @@ Frontend code that reads the workspace (6):
 | 25 | `tui/autocomplete.py:184`, `224`, `295` `_iter_file_reference_paths`, `323` `_shell_path_completions` | walks the tree synchronously on a keypress | an index refreshed in the background through `list_dir` and `glob` |
 | 26 | `tui/file_drop.py:64` `_token_to_path` | tests that a dropped path exists on the host | host check kept; a split placement must copy the file in or refuse |
 | 27 | `tui/widgets.py:3348` `_git_branch`, `3370` `_git_head_stamp`, `3392` `_read_git_branch` | stats `.git/HEAD` and runs `git` with a 0.5 s timeout | `exec`, refreshed off the render path |
-| 28 | `tui/app.py:1564` `_read_sidebar_file` and its atomic write (1612) | edits context files in place | **moved to P2b**: through the workspace for project files |
-| 29 | `tui/app.py:7247`, `7271` | reads and writes a prompt template's source | **moved to P2b**: same |
-| 30 | `tui/app.py:4919` `_reload_session_themes`, `9730` | loads project theme files | **moved to P2b**: through the workspace |
+| 28 | `tui/app.py:1564` `_read_sidebar_file` and its atomic write (1612) | edits context files in place | **done in P3**: through the session's client, which uses the workspace for project files |
+| 29 | `tui/app.py:7247`, `7271` | reads and writes a prompt template's source | **done in P3**: same |
+| 30 | `tui/app.py:4919` `_reload_session_themes`, `9730` | loads project theme files | **done in P3**: through the session's client |
 
 Session identity (2):
 
@@ -1704,20 +1704,22 @@ git status in the system prompt. The only git status in a prompt is the
 sub-agent environment block (10.2, row 13), and the only other git call is the
 sidebar branch label (row 27).
 
-**Rows moved to P2.** Four rows were not converted in P0a. Until P2 every
+**Rows moved out of P0a.** Four rows were not converted in P0a. Until P2 every
 workspace is local and shares the host's files, so routing these through it
-would change no behaviour, and each needs something that P2 brings.
+would change no behaviour, and each needs something a later phase brings. Rows
+28 to 30 were first assigned to P2b and are built in P3, whose in-process half
+needed the TUI's last host file access gone.
 
 - Row 28, the sidebar editor. A resource (`Skill`, `PromptTemplate`,
   `ProjectContextFile`) carries a path and nothing that says whether the file is
   the host's or the workspace's, so the conversion needs an origin marker on
   each. The editor's save is an atomic compare-and-replace that keeps the file's
   mode and its link; `Workspace.write_file` is a plain write, so the workspace
-  needs an equal of that save first. P2b.
-- Row 29, the template editor. The same origin marker, and the same save. P2b.
+  needs an equal of that save first. P3.
+- Row 29, the template editor. The same origin marker, and the same save. P3.
 - Row 30, themes. Theme loading is synchronous and fills a registry shared by
   the whole process; reading a project's themes from a workspace makes it
-  asynchronous at each of its call sites. P2b.
+  asynchronous at each of its call sites. P3.
 - Row 31, `cwd` as a label. The label is to be stored with the workspace
   descriptor, which P2a adds to the session index. Until then `cwd` stays the
   host `Path` it is. P2a.
@@ -1976,7 +1978,10 @@ Recorded as each step landed ([Phase
   They are assigned to P3, as frontend methods over `SessionClient`: each of
   them changes what a frontend shows, which is what `setup_frontend` code does
   in the frontend's own process, and `SessionClient` is what will carry such a
-  call from the loop to a frontend that is somewhere else.
+  call from the loop to a frontend that is somewhere else. Built in [Phase
+  37](../architecture/phase-37-session-client.md): `context.ui` has the five
+  calls, RPC mode sends Pi's records, and `SessionClient.attach_frontend` takes
+  a `Frontend` that receives them.
 - Reading and dispatching became two tasks in the connection. A dialog raised
   while a command is dispatched would otherwise wait for an answer that sits
   unread behind that command.
@@ -2210,7 +2215,7 @@ tool's body; and the TUI latency checks in
 25. `PathMap`, identity-mapped, for skills and sub-agent transcripts.
 26. TUI: autocomplete index (row 25).
 27. TUI: git branch and file drop (rows 26, 27). The sidebar editor, the
-    template editor and themes (rows 28-30) moved to P2b.
+    template editor and themes (rows 28-30) moved to P3.
 28. Moved to P2a: `cwd` as a label; session index and extension context (row
     31). Row 32, `--cwd`, needed nothing in P0a.
 29. Source-lint test; dev-note; user docs for anything visible.
@@ -2684,13 +2689,8 @@ workspace layer.
 3. Docker attach: locate the socket, handshake, token.
 4. Incus attach.
 5. `PathMap` for non-identity placements: skill and transcript copy-in.
-6. An origin marker on skills, prompt templates and context files; an atomic,
-   mode-keeping replace in the workspace; the sidebar and template editors
-   through it for project files (10.1, rows 28, 29).
-7. Project themes read from the workspace, with theme loading made asynchronous
-   (10.1, row 30).
-8. Unprivileged operation of the daemon.
-9. Container CI job; dev-note; user docs including the trust table of section 5.
+6. Unprivileged operation of the daemon.
+7. Container CI job; dev-note; user docs including the trust table of section 5.
 
 After P2b: evaluate `fork(kind="sandbox")` against the questions in 6.5, and
 record the result here.
@@ -2721,7 +2721,11 @@ Independent of P0-P2; can start at any time.
 **Deliverable.** A `SessionClient` capability whose methods are the `RpcSession`
 surface and whose events are a stream to a sink. The JSONL protocol becomes one
 adapter over it, so `tau serve` and `--mode rpc` share one implementation with
-the binary wire. Last, a TUI that runs against a `SessionClient`.
+the binary wire. Last, a TUI that runs against a `SessionClient`, and that
+reaches no file but through it: the sidebar editor, the template editor and
+project themes (10.1, rows 28 to 30) read and save through the client, with an
+atomic, mode-keeping, compare-and-replace save in the workspace for project
+files.
 
 **Why the TUI is last.** It is about 17,700 lines; a `grep` finds 34 distinct
 `session.<member>` names in four of its files and more through helpers, nearly
@@ -2737,12 +2741,90 @@ against an in-process `SessionClient` first, then a remote one.
 **Exit criterion.** JSONL adapter: contract suite green and the old dispatch
 code deleted. TUI: every `session.` access in `tui/` goes through a client-side
 state object fed by events, verified by removing the import of
-`tau_coding.session` from the TUI package.
+`tau_coding.session` from the TUI package. Rows 28 to 30 of 10.1: the TUI
+package opens no resource or theme file itself, and a save of a file that
+changed after the editor opened is refused.
 
 **Commits (outline).** Interface declaration; server over `CodingSession`; JSONL
 adapter; delete duplicated dispatch; client-side session state for the TUI, one
-group of members at a time; frontend extension loading in the client process;
-remote TUI entry point.
+group of members at a time; the atomic replace in the workspace, and the sidebar
+editor, the template editor and themes through the client (10.1, rows 28 to 30);
+frontend extension loading in the client process; remote TUI entry point.
+
+**Where the in-process half was built differently.** Recorded with [Phase
+37](../architecture/phase-37-session-client.md), which built the client-side
+state, the five UI methods of 11.8 and rows 28 to 30 of 10.1, and left the wire
+interface, the server, the JSONL adapter and the remote entry point.
+
+- The interface came before the wire, as a Python `Protocol` with one
+  implementation in the session's process. The outline has the declaration on
+  the wire first.
+- `cancel` and `abandon_settle_hooks` are synchronous. An interrupt must take
+  effect from a key handler without a turn of the event loop. On a wire they are
+  one-way messages.
+- The in-process client offers `open_state()`, a state that reads the session
+  directly. The TUI uses it for a session in its process, so its behaviour is
+  what it was. A second set of pilot tests runs the app on a client without it.
+- The snapshot holds tools, the command registry, skills, templates and context
+  files by reference. The wire needs a data form of each.
+- A whole snapshot is compared and sent after each event of a run. The wire
+  should send differences, or coalesce.
+- A change made to the session by anything but a client call or a run reaches
+  the state only with the next of those.
+- The list of saved sessions is a call (`list_sessions`), not part of the
+  snapshot.
+- `frontend_host` hands the TUI the session's extension runtime, for renderers,
+  widgets and key interceptors. It is `None` for a client elsewhere. Loading
+  `setup_frontend` code in the client's process was not built: it needs a second
+  runtime that is sent the loop's bus events, which has no meaning before there
+  is a second process.
+- `set_label` answers a timestamp as a float; `queue_follow_up_message` takes
+  `custom_type` and `details`; `branch_to_entry` may answer a plain string. They
+  are what the TUI needed of the session and were kept as they were.
+- `run_tui_app` moved to `tau_coding.tui_launch`, since it builds a session.
+  Code that imported it from `tau_coding.tui.app` must change.
+- Several TUI key handlers became coroutines. Cycling the model or the thinking
+  level now awaits the client inside the handler.
+- The login screens still write the credential store of the frontend's own
+  process. With a session elsewhere that is the wrong store.
+- Rows 28 to 30 go through `SessionClient` calls and not through
+  `client.workspace`, because a user-level skill or template is a file of the
+  session's host, which is neither the workspace nor the frontend. The calls
+  accept only paths of resources the session loaded.
+- The save compares the file's contents with what the editor was shown and
+  resolves its link again. The TUI keeps no separate record of the link's
+  target. A file without a write bit is refused.
+- The template editor's save was a plain write. It is now refused when the file
+  changed after the editor opened, as the sidebar editor's always was. This is
+  the one change a user can see.
+- User themes are read on the session's host, not in the frontend's Tau home.
+  For a frontend elsewhere the frontend's own themes would be the better answer;
+  left open. `theme_dirs` is gone from the client's state, and
+  `load_custom_tui_themes` remains for callers that read host directories.
+- `Workspace` gained `replace_file`, so an implementer outside this tree must
+  add it.
+- The TUI's status line orders its entries by key. Its title call replaces the
+  session's name within Tau's title, which keeps its mark and spinner, and an
+  empty title returns to the session's name. A `/reload` or a session switch
+  clears statuses, widgets and title.
+- Statuses, widgets and the title are not kept by the session, so a client that
+  attaches later is not sent them.
+- Commands from several clients are not serialised by the client. `RpcSession`
+  does that for JSONL clients today, and the wire half decides where it lives.
+- `open_state()` hides a change made in place. The command registry and
+  `extension_tool_sources` are mutated where they stand, the snapshot compares
+  equal, and no event is sent. The data forms the wire needs will show it.
+- `LocalSessionClient.session` is public, and `tui_launch.py` hands the session
+  `app.prompt_project_trust` directly. Both go when the session is in another
+  process.
+- The attached frontend is never detached. Its `clear_components` does nothing,
+  and the app does not call `attach_frontend(None)` when it unmounts.
+- A resource's file is found by its path string alone, not by its origin, so two
+  resources of one path in different places are not told apart.
+- `FakeWorkspace.replace_file` models neither links nor modes.
+- A theme file that is a dangling symbolic link is skipped without a diagnostic.
+- `tui_launch` imports the private `_configure_herdr_textual_mouse` from the TUI
+  package.
 
 ### P4: VMs, supervisor, backbone
 
