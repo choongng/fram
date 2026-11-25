@@ -159,6 +159,14 @@ known metadata and generated directories such as `.git`, `.venv`, `node_modules`
 press **Enter** to submit exactly what you typed without inserting it. The same
 rule applies to `@` suggestions in skill and custom-prompt argument text.
 
+Suggestions come from an index of the session's workspace that Tau builds in the
+background, so typing never waits for the filesystem. The first `@` after
+startup may show nothing for a moment in a very large tree. A file created while
+Tau is running appears within a few seconds of the next time you use completion.
+The index holds up to 50,000 paths; a larger tree is completed from the levels
+nearest its root. A symbolic link to a directory is offered, but `@` does not
+suggest what is inside it.
+
 ## Dropping files into the prompt
 
 Drag one or more files from your file manager onto the terminal window and Tau
@@ -352,6 +360,11 @@ and active messages Tau expects to send on the next request. It can decrease
 after compaction while cumulative usage continues to increase. The
 working-directory name and model are emphasized while the parent path, Git
 branch, and provider use the quieter metadata color.
+
+Tau asks Git for the branch in the background, in the session's workspace, and
+asks again every five seconds. The line shows `--` until the first answer
+arrives, outside a repository, and on a detached `HEAD`. A branch you switch in
+another terminal shows within about five seconds, even while Tau is idle.
 
 The sidebar starts hidden. Use `/sidebar`, or press `Ctrl+B`, to show or hide it
 during a session. This is temporary: it preserves a configured left/right
