@@ -437,7 +437,9 @@ travel as section 3 says; their fields are part of what `version` stands for.
 | `exec` | `spec: ExecSpec`, `output: Sink[bytes]` | a `Process` |
 | `fork` | `kind: "worktree" \| "sandbox"`, `label: str` | a `Workspace` that is a fork |
 | `start_job` | `spec: JobSpec` | a `Job` |
+| `reclaim_job` | `token: bytes` | a `Job` |
 | `list_jobs` | `limit: int` | `Sequence[JobInfo]` |
+| `sweep_jobs` | `older_than: float` | `int` |
 | `watch_jobs` | `events: Sink[JobInfo]` | a `Process` |
 | `aclose` | none | `null` |
 
@@ -465,6 +467,16 @@ with `no_such_method`:
 | `tail` | `start: int \| None`, `max_bytes: int` | `FileChunk` |
 | `wait` | `timeout: float \| None` | `JobInfo \| None` |
 | `kill` | `how: "term" \| "kill"` | `bool` |
+| `persist` | none | `bytes` |
+
+The token `persist` returns is the served workspace's own token with 16 bytes of
+HMAC-SHA256 in front, keyed by a secret of the serving process. `reclaim_job`
+takes only such a token, and only for a job whose `JobInfo` says `persisted`;
+anything else, a job's id included, is `JobNotFoundError`. The bytes mean
+nothing to the caller, and the key lasts as long as the serving process. A job
+started through a `Workspace` and not persisted is ended when that capability is
+closed or released, or its connection ends, unless the workspace was lent: a
+lent workspace's jobs are the lender's.
 
 `Executor`:
 
@@ -480,11 +492,11 @@ with `no_such_method`:
 These interfaces map the exceptions listed in `TRAVELLING_ERRORS` to an error
 whose `data` names the type in `type`, and for an `OSError` gives its `errno`,
 `strerror` and file name, so that the caller raises the same exception. The code
-is `not_found` for `FileNotFoundError`, `denied` for `PermissionError`,
-`bad_arguments` for `ValueError` and `ToolInputError`, and `failed` for the
-rest. The message of such an error is the exception's own text and is not
-redacted. A caller shows the `type` of a `failed` error it has no mapping for
-only if it is at most 200 characters and looks like a type's name.
+is `not_found` for `FileNotFoundError` and `JobNotFoundError`, `denied` for
+`PermissionError`, `bad_arguments` for `ValueError` and `ToolInputError`, and
+`failed` for the rest. The message of such an error is the exception's own text
+and is not redacted. A caller shows the `type` of a `failed` error it has no
+mapping for only if it is at most 200 characters and looks like a type's name.
 
 Held by `tests/test_exec_workspace_conformance.py`,
 `tests/test_exec_remote_workspace.py` and `tests/test_exec_remote_executor.py`.

@@ -99,19 +99,25 @@ argument, is refused with `EncodeError` before anything is sent. An `OSError`
 arrives as the same subclass with the same `errno` and file name.
 
 Jobs and forks cross too. `start_job` returns a `Job` that is a capability on
-the job: letting go of it, or losing the connection, leaves the job running, and
-`list_jobs` finds it again. `watch_jobs` streams each change into the caller's
-sink and ends with the connection. `fork` returns a `RemoteForkedWorkspace`,
-which is a whole remote workspace with `conclude` and `discard`. A fork belongs
-to the connection it was made over: if the connection ends before `conclude`,
-the fork is discarded, so a caller that crashes leaves no worktree behind. A
-fork has the same interface name on the wire as a workspace, so a tool call to a
-remote executor can name a fork of that executor's workspace and act in it.
-Revoking a lent workspace refuses, from that moment, every call on it, on its
-forks and theirs (concluded or not), and on every job handle any of them gave
-out; open forks are discarded and the jobs run on. A fork or a command that will
-not close is logged, and the rest are closed all the same. A fork that was
-concluded or discarded serves no more file calls.
+the job: letting go of it leaves the job running, and `list_jobs` finds it
+again. Closing the workspace or losing the connection ends a job that was not
+persisted, as closing a local workspace does. `persist` returns a token signed
+by the executor, and `reclaim_job` takes only such a token for a persisted job,
+so a job's id, which `list_jobs` gives anyone, is no token over the wire.
+`sweep_jobs` is passed through. `watch_jobs` streams each change into the
+caller's sink and ends with the connection. `fork` returns a
+`RemoteForkedWorkspace`, which is a whole remote workspace with `conclude` and
+`discard`. A fork belongs to the connection it was made over: if the connection
+ends before `conclude`, the fork is discarded, so a caller that crashes leaves
+no worktree behind. A fork has the same interface name on the wire as a
+workspace, so a tool call to a remote executor can name a fork of that
+executor's workspace and act in it. Revoking a lent workspace refuses, from that
+moment, every call on it, on its forks and theirs (concluded or not), and on
+every job handle any of them gave out; open forks are discarded with their
+unpersisted jobs, and the jobs of the lent workspace itself are left to the
+lender. A fork or a command that will not close is logged, and the rest are
+closed all the same. A fork that was concluded or discarded serves no more file
+calls.
 
 The workspace server is not a sandbox. It serves whatever path it is asked for
 and does not confine a path to the workspace root. From P2a it runs inside the
@@ -215,13 +221,31 @@ connection, remote = await connect_executor(near)
 
 ## What is left of P1
 
-- The rest of commit 11: `persist` and `reclaim` over the wire. They wait for
-  the second part of P0b, which adds them to `Workspace`.
+Nothing. The rest of commit 11, `persist` and `reclaim` over the wire, came
+after the second part of P0b added them to `Workspace`. Two decisions were taken
+then. Reclaim over the wire needs the job to be persisted and the token to carry
+the executor's signature, because a local token is the job's id and `list_jobs`
+publishes it; reclaiming an unpersisted job by its id stays a local convenience.
+And the close rule reaches the wire: a job started through a served workspace
+ends with it unless persisted, while a lent workspace leaves its jobs to the
+lender however the loan ends.
 
 Where the build differs from the design is listed in the design doc under P1.
-Two debts are recorded there for P2b: an error from a lent workspace carries the
-loop's paths in its text, and a `conclude` already running when a loan is
-revoked still finishes.
+Debts recorded there for P2b: an error from a lent workspace carries the loop's
+paths in its text, a `conclude` already running when a loan is revoked still
+finishes, and reclaim over the wire keeps its key only as long as the executor
+process and does not check the owner.
+
+Smaller debts of the jobs on the wire, left for later:
+
+- A `WorkspaceServer` keeps every job started through it until it closes, so a
+  long-lived server's list is never pruned of jobs that have ended.
+- A served fork that was concluded or discarded checks a token's signature
+  before it refuses the call, so it answers a bad token with `JobNotFoundError`
+  and a good one with `WorkspaceClosedError`. A revoked workspace refuses both
+  alike, with `PermissionError`.
+- Reclaiming a job that was swept raises the served workspace's
+  `JobNotFoundError`, whose text names the job's id.
 
 ## Breaking changes for the next release
 

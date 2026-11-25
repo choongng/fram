@@ -663,7 +663,9 @@ What was built, and where it differs from the text above:
   to reclaim a job whose record does not say `persisted`, and must check either
   that the caller is the recorded owner or that the token carries random bytes
   the executor issued for that job. Both facts are recorded in the manifest from
-  P0b on (below), so P1 adds the check and the bytes, not the record.
+  P0b on (below), so P1 adds the check and the bytes, not the record. Built
+  after P1 as the flag and the bytes, with the owner left unchecked (see "Where
+  P1 was built differently").
 - **Tokens kept in entries follow the branch and are exported.** An entry
   written with `append_entry` belongs to the branch it was written on, so a
   `/tree` to an earlier point leaves the token behind, and an HTML export of the
@@ -2476,13 +2478,19 @@ built.
   cannot be sent: the call raises `EncodeError`, as it does for any value the
   wire cannot carry, and nothing is sent.
 - Jobs on the wire (6.2). A `Job` is a capability on the job and not the job:
-  releasing it, or losing the connection, leaves the job running, and
-  `list_jobs` still names it. A watch is a `Process` whose sink is the caller's,
-  and it ends with its connection. The far side is not told when the caller's
-  sink raises (see Sinks below), so `RemoteWorkspace` kills the watch itself and
-  reports exit code 1, not killed, as a local watch does. A `tail` larger than a
-  piece is read in pieces from a start fixed by the first `info`, so a log that
-  grows meanwhile does not move the window.
+  releasing it leaves the job running, and `list_jobs` still names it. The job
+  itself belongs to the `WorkspaceServer` it was started through, as a local job
+  belongs to its workspace: when the caller closes the workspace or the
+  connection ends, a job not persisted is sent `TERM`, then `KILL` after two
+  seconds. A server that owns its workspace leaves that to the workspace's own
+  close, and one serving a lent workspace leaves it to the lender however the
+  loan ends: taken back, let go of by the executor, or with the connection. A
+  watch is a `Process` whose sink is the caller's, and it ends with its
+  connection. The far side is not told when the caller's sink raises (see Sinks
+  below), so `RemoteWorkspace` kills the watch itself and reports exit code 1,
+  not killed, as a local watch does. A `tail` larger than a piece is read in
+  pieces from a start fixed by the first `info`, so a log that grows meanwhile
+  does not move the window.
 - Forks on the wire (6.2). A fork is served under the same interface name as a
   workspace, `"Workspace"`, with `conclude` and `discard` added, so a fork can
   be named wherever a workspace can: a tool call to the executor that made it
@@ -2500,8 +2508,10 @@ built.
   fork the peer let go of while keeping a job from it, and a job whose
   `start_job` was running when the loan ended all answer `PermissionError`, and
   they do so from the moment `revoke` is called, not from when it has finished
-  closing things. Open forks are discarded, the deepest first. The jobs run on.
-  A command or a fork that will not close is logged and does not stop the others
+  closing things. Open forks are discarded, the deepest first, and a fork's jobs
+  that were not persisted end with it. A job started on the lent workspace
+  itself runs on: it is the lender's, and its workspace ends it on closing. A
+  command or a fork that will not close is logged and does not stop the others
   from being closed, and `RemoteExecutor` logs a failure to take a loan back and
   returns the tool's outcome all the same. One thing does outlive a revoke: a
   `conclude` that was already running when the loan ended runs to its end and
@@ -2524,10 +2534,26 @@ built.
   served fork, the server refuses its file calls, commands, jobs and forks with
   `WorkspaceClosedError`, whatever the workspace underneath would do with a
   path. Only `conclude` and `discard` still answer.
-- Not on the wire yet: `persist` and `reclaim`. `RemoteWorkspace.info` passes
-  the served workspace's features through unchanged, so when the second part of
-  P0b adds a feature for them, the remote workspace must have the methods in the
-  same commit or leave the feature out.
+- `persist`, `reclaim_job` and `sweep_jobs` (6.4) came after the second part of
+  P0b and are on the wire. P0b added no feature for them: `"jobs"` covers them,
+  and `RemoteWorkspace.info` passes the served workspace's features through, so
+  a remote workspace has every method a feature it shows promises. Reclaim is
+  stricter than locally. `persist` returns the served token with an HMAC-SHA256
+  of it in front, keyed by a secret of the serving process, and `reclaim_job`
+  takes only a token so signed, for a job whose record says `persisted`. A job's
+  id, which `list_jobs` publishes, reclaims nothing, and neither does a job that
+  was not persisted, so the local conformance cases that reclaim by id are
+  skipped for a remote workspace. `sweep_jobs` is passed through as it is.
+- Debts for P2b from reclaim over the wire. The key lives in the serving
+  process, so a token does not outlive a restart of the executor; the daemon of
+  P2a or P2b must keep its key in its state directory. The owner is recorded and
+  not checked: `JobSpec.owner` is what the caller said, and means something only
+  once a multi-loop executor knows its callers, which is also when `list_jobs`
+  must be filtered by owner (6.4, ambient listing). The tokens are secrets now,
+  so the branch and export problem of 6.4 is live for a session whose jobs run
+  on a remote executor. And the wire's close rule ends a job with `TERM` and
+  `KILL` through `Job`, not the job's process group, so a child that ignores
+  `TERM` after its leader has died is left to the served workspace's own close.
 - Ending a resumable connection (7.9). The design has no frame that says a
   connection is over, so a peer could only wait out the grace period after a
   deliberate close. A resumable connection that ends while its link is up sends
@@ -2804,8 +2830,8 @@ and is recorded in section 3 (D13 to D26). What is still open:
    acceptable one. Dropping would mean background jobs die with the connection
    in split placements, a grace period after its link is lost. *Settled: keep,
    with `sweep_jobs` added (section 6.4). The persistent flag and the owner are
-   recorded. What P1 still owes is a token with random bytes, and a reclaim that
-   requires the flag and checks the owner or the bytes.*
+   recorded. Over the wire the token is signed and reclaim requires the flag and
+   the signature; checking the owner is left to P2b (section 12, P1).*
 7. **Credentials for a sandboxed loop** (11.7).
 8. **Future work listed in 8.7**: local MCP servers, prompt contributions and
    event subscriptions from the executor. Not designed; checked for conflicts
