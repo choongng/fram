@@ -1005,6 +1005,50 @@ async def test_rpc_stops_reading_while_too_many_commands_wait(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
+async def test_rpc_refuses_a_malformed_answer_and_takes_the_next_one(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]
+    )
+    session = await _session(tmp_path, provider)
+    answers: list[object] = []
+
+    async def ask_first(event: object, context: object) -> None:
+        del event
+        answers.append(await context.ui.select("Which?", ["one", "two"]))  # type: ignore[attr-defined]
+
+    _probe_api(session).on("input", ask_first)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "one", "type": "prompt", "message": "hi"})
+        records = await _wait_for_records(
+            stdout, lambda records: any(r.get("method") == "select" for r in records)
+        )
+        dialog = next(r["id"] for r in records if r.get("method") == "select")
+        for wrong in ({"value": "three"}, {"value": 2}, {"confirmed": True}, {}):
+            stdin.send({"type": "extension_ui_response", "id": dialog, **wrong})
+        records = await _wait_for_records(
+            stdout,
+            lambda records: sum(r.get("command") == "extension_ui_response" for r in records) == 4,
+        )
+        assert answers == []
+        stdin.send({"type": "extension_ui_response", "id": dialog, "value": "two"})
+        await _wait_for_records(
+            stdout, lambda records: any(r["type"] == "agent_settled" for r in records)
+        )
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    refused = [r for r in records if r.get("command") == "extension_ui_response"]
+    assert [(r["success"], r["id"]) for r in refused] == [(False, dialog)] * 4
+    assert refused[0]["error"] == "value is not one of the options"
+    assert answers == ["two"]
+
+
+@pytest.mark.anyio
 async def test_rpc_dialog_resolves_as_cancelled_when_stdin_closes(tmp_path: Path) -> None:
     provider = FakeProvider(
         [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]

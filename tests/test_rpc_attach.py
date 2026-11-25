@@ -166,7 +166,14 @@ async def test_attach_with_a_seq_replays_what_followed_it(tmp_path: Path) -> Non
         first.close()
         late.close()
 
-    assert replay["data"] == {"mode": "replay", "seq": 3, "stream": stream}
+    assert replay["data"] == {
+        "mode": "replay",
+        "seq": 3,
+        "stream": stream,
+        "clientId": "c2",
+        "role": "observer",
+        "controller": "c1",
+    }
     assert replay["seq"] == 3
     # The response comes first, and then exactly what the other client was sent.
     assert late.records[0] is replay
@@ -222,8 +229,8 @@ async def test_replacing_the_messages_is_announced_to_numbered_clients_only(
     core = RpcCore(session)
 
     async with core.running(), anyio.create_task_group() as tasks:
-        pi_client = _join(core, tasks, numbered=False)
         numbered = _join(core, tasks)
+        pi_client = _join(core, tasks, numbered=False)
         await numbered.request({"type": "prompt", "message": "hi"})
         await numbered.wait_for(lambda record: record["type"] == "agent_settled")
         before = len(pi_client.records)

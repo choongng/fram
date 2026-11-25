@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sys
 from collections import deque
@@ -47,6 +48,7 @@ from tau_coding.session_stats import SessionStats
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
 # How many commands one client may have waiting to be carried out.
 _MAX_QUEUED_COMMANDS = 64
+_LOG = logging.getLogger(__name__)
 # How many of the latest events the core keeps for a client that re-attaches.
 DEFAULT_EVENT_RING_SIZE = 4096
 # And how much those may hold together, in characters of encoded JSON. A run
@@ -182,13 +184,43 @@ class RpcSession(Protocol):
     async def aclose(self) -> None: ...
 
 
+# What a client that is not the controller may send: the commands that read,
+# and `attach`, which says where the client stands.
+OBSERVER_COMMANDS = frozenset(
+    {
+        "attach",
+        "get_state",
+        "get_messages",
+        "get_available_models",
+        "get_available_thinking_levels",
+        "get_session_stats",
+        "get_fork_messages",
+        "get_entries",
+        "get_tree",
+        "get_last_assistant_text",
+        "get_commands",
+    }
+)
+
+
 class RpcClient:
     """One connection, as the core sees it: where the records for it go."""
 
-    def __init__(self, core: RpcCore, write_line: Callable[[str], None], *, numbered: bool) -> None:
+    def __init__(
+        self,
+        core: RpcCore,
+        write_line: Callable[[str], None],
+        *,
+        client_id: str,
+        numbered: bool,
+    ) -> None:
         self._core = core
         self._write_line = write_line
         self._numbered = numbered
+        self.id = client_id
+        # False once its input has ended: it can still be sent records, and
+        # commands it sent may still be waiting, but it will say nothing more.
+        self.readable = True
 
     def send_event(self, line: str, seq: int) -> None:
         """Send one encoded event, which the core numbered `seq`."""
@@ -256,6 +288,11 @@ class RpcCore:
     client that asked for numbers sees `seq` on every record: on an event its
     own number, on a response the number of the last event before it.
 
+    At most one client is the controller, and the rest are observers. Every
+    client is sent every event. Only the controller may send a command that
+    changes anything (`OBSERVER_COMMANDS` lists what the others may send). A
+    client that connects while there is no controller becomes it.
+
     The last `ring_size` events are kept, encoded, so that a client that was
     away can be sent what it missed (`events_after`).
 
@@ -270,6 +307,8 @@ class RpcCore:
     def __init__(self, session: RpcSession, *, ring_size: int = DEFAULT_EVENT_RING_SIZE) -> None:
         self._session = session
         self._clients: list[RpcClient] = []
+        self._client_count = 0
+        self._controller: RpcClient | None = None
         self._seq = 0
         # Names this core's numbering: a `seq` from another server's life must
         # not be taken for one of this one's.
@@ -289,11 +328,9 @@ class RpcCore:
         # The assistant message being streamed, as of the last event about it.
         self._partial: AssistantMessage | None = None
         self._closing = False
-        # A dialog can only be answered while a client can still be read.
-        self._readable_clients = 0
         self._ui = RpcUiBridge(
             self.publish,
-            can_ask=lambda: self._readable_clients > 0 and not self._closing,
+            can_ask=lambda: self._controller_listening() and not self._closing,
         )
         # The fakes some tests pass for a session have no extensions.
         runtime = getattr(session, "extension_runtime", None)
@@ -362,33 +399,60 @@ class RpcCore:
     def connect(self, write_line: Callable[[str], None], *, numbered: bool = False) -> RpcClient:
         """Add a client: it receives every event from now on.
 
-        With `numbered`, each record it is sent carries a `seq`.
+        With `numbered`, each record it is sent carries a `seq`. It becomes
+        the controller if there is none.
         """
-        client = RpcClient(self, write_line, numbered=numbered)
+        self._client_count += 1
+        client = RpcClient(self, write_line, client_id=f"c{self._client_count}", numbered=numbered)
         self._clients.append(client)
-        self._readable_clients += 1
+        if self._controller is None:
+            self._controller = client
         return client
 
     def input_closed(self, client: RpcClient) -> None:
         """Note that nothing more will be read from this client.
 
         Commands it sent earlier may still be waiting to be dispatched, and it
-        may still be reading, so it stays connected. With nobody left to answer
-        them, waiting dialogs resolve as cancelled.
+        may still be reading, so it stays connected, and keeps its role. If it
+        is the controller, nobody is left to answer waiting dialogs, and they
+        resolve as cancelled.
         """
-        del client
-        self._readable_clients -= 1
-        if self._readable_clients == 0:
+        client.readable = False
+        if client is self._controller:
             self._ui.cancel_pending()
 
     def disconnect(self, client: RpcClient) -> None:
-        """Remove a client. Nothing the session is doing is cancelled."""
+        """Remove a client. Nothing the session is doing is cancelled.
+
+        If it was the controller, there is none until a client connects.
+        Removing one that is already gone does nothing.
+        """
+        if client not in self._clients:
+            return
         self._clients.remove(client)
+        if client is self._controller:
+            self._controller = None
+            self._ui.cancel_pending()
 
     def answer_dialog(self, client: RpcClient, response: Mapping[str, object]) -> None:
-        """Take a client's answer to an extension dialog."""
-        del client
+        """Take the controller's answer to an extension dialog."""
+        if client is not self._controller:
+            client.fail(
+                response.get("id"),
+                "extension_ui_response",
+                "Only the controller may answer a dialog",
+            )
+            return
+        problem = self._ui.problem_with(response)
+        if problem is not None:
+            # The dialog is still open: a well-formed answer may follow.
+            client.fail(response.get("id"), "extension_ui_response", problem)
+            return
         self._ui.resolve(response)
+
+    def _controller_listening(self) -> bool:
+        """Whether there is a controller whose answers can still be read."""
+        return self._controller is not None and self._controller.readable
 
     def publish(self, value: object, *, numbered_only: bool = False) -> None:
         """Number one event and send it to every connected client.
@@ -401,9 +465,18 @@ class RpcCore:
         line = _encode(value)
         self._seq += 1
         self._remember(line)
+        failed: list[RpcClient] = []
         for client in tuple(self._clients):
             if client.numbered or not numbered_only:
-                client.send_event(line, self._seq)
+                try:
+                    client.send_event(line, self._seq)
+                except Exception:
+                    # One client that cannot be written to must not keep the
+                    # event from the others.
+                    _LOG.warning("Client %s could not be sent an event", client.id, exc_info=True)
+                    failed.append(client)
+        for client in failed:
+            self.disconnect(client)
         if isinstance(value, CompactionEndEvent) and not value.aborted:
             self._transcript_reset("compaction")
 
@@ -443,7 +516,15 @@ class RpcCore:
             "pendingMessageCount": self._session.queued_message_count,
         }
 
-    def _snapshot(self) -> dict[str, object]:
+    def _roles(self, client: RpcClient) -> dict[str, object]:
+        """Return who `client` is and who drives."""
+        return {
+            "clientId": client.id,
+            "role": "controller" if client is self._controller else "observer",
+            "controller": None if self._controller is None else self._controller.id,
+        }
+
+    def _snapshot(self, client: RpcClient) -> dict[str, object]:
         """Return everything a client needs to stand where the stream stands.
 
         All of it is read without a pause, so it is the state at one `seq`.
@@ -453,6 +534,7 @@ class RpcCore:
             "mode": "snapshot",
             "seq": self._seq,
             "stream": self._stream_id,
+            **self._roles(client),
             "state": self._state(),
             "messages": list(messages),
             "partialMessage": self._partial,
@@ -465,6 +547,13 @@ class RpcCore:
         command_type = command.get("type")
         if not isinstance(command_type, str):
             client.fail(request_id, "parse", "Command requires a string 'type'")
+            return
+        if client is not self._controller and command_type not in OBSERVER_COMMANDS:
+            client.fail(
+                request_id,
+                command_type,
+                f"Only the controller may send {command_type}; this client is an observer",
+            )
             return
         try:
             if command_type in {"prompt", "steer", "follow_up"}:
@@ -524,14 +613,19 @@ class RpcCore:
                 ):
                     missed = self.events_after(since)
                 if since is None or missed is None:
-                    client.respond(request_id, command_type, self._snapshot())
+                    client.respond(request_id, command_type, self._snapshot(client))
                     return
                 # The response stands where the client left off, and the
                 # events it missed follow it, so the client reads on in order.
                 client.respond(
                     request_id,
                     command_type,
-                    {"mode": "replay", "seq": since, "stream": self._stream_id},
+                    {
+                        "mode": "replay",
+                        "seq": since,
+                        "stream": self._stream_id,
+                        **self._roles(client),
+                    },
                     seq=cast(int, since),
                 )
                 for seq, line in missed:
@@ -833,8 +927,10 @@ class RpcCore:
                     async for event in stream:
                         self.publish(event)
                         await anyio.lowlevel.checkpoint()
-                except (RuntimeError, ValueError) as exc:
-                    self.publish({"type": "rpc_error", "error": str(exc)})
+                except Exception as exc:
+                    # Whatever a provider or a tool raised: the run is over,
+                    # and the server and its clients are not.
+                    self.publish({"type": "rpc_error", "error": _error_text(exc)})
                 held = await self._start_held_prompt()
                 if held is None:
                     break
@@ -876,8 +972,8 @@ class RpcCore:
             except StopAsyncIteration:
                 # An `input` hook handled it.
                 continue
-            except (RuntimeError, ValueError) as exc:
-                self.publish({"type": "rpc_error", "error": str(exc)})
+            except Exception as exc:
+                self.publish({"type": "rpc_error", "error": _error_text(exc)})
         return None
 
     def abort_requested(self, client: RpcClient) -> None:
@@ -885,10 +981,11 @@ class RpcCore:
 
         The command waits its turn like any other. The one ahead of it may be
         waiting for the answer to a dialog, though, and the abort would never
-        be reached. So the waiting dialogs resolve as cancelled now.
+        be reached. So the waiting dialogs resolve as cancelled now. An
+        observer may not abort, and its `abort` cancels nothing.
         """
-        del client
-        self._ui.cancel_pending()
+        if client is self._controller:
+            self._ui.cancel_pending()
 
     def end_run(self) -> None:
         """Drop the messages held for a run of their own, and cancel a run in progress."""
@@ -1089,6 +1186,13 @@ def parse_command(line: str) -> dict[str, object] | str:
         # be parsed and then not written.
         return "Command 'id' must be a string, a number, a boolean or null"
     return cast(dict[str, object], value)
+
+
+def _error_text(exc: Exception) -> str:
+    """Say what went wrong, also for an exception that carries no message."""
+    if isinstance(exc, (RuntimeError, ValueError)) and str(exc):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
 def _refuse_constant(name: str) -> object:
