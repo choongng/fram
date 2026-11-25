@@ -2654,6 +2654,15 @@ regression the default stays in-process.
 
 ### P2b: container executor
 
+**Deferred.** P2b is not built in this round; P3 is built ahead of it. What
+waits with it: the Docker and Incus attachments and the hostile-container
+discipline below; sharing a socket across users (section 5); the delivery
+question of section 14, item 1; and the evaluation of `fork(kind="sandbox")`
+that follows P2b. Rows 28 to 30 of 10.1, first assigned here, moved to P3. The
+debts P1 and P0b left for P2b are in the "built differently" list of P1: what an
+error tells the other side, path containment for a lent workspace, and the key,
+owner and process-group gaps of reclaim over the wire.
+
 **Deliverable.** `--workspace docker:<name>` and `--workspace incus:<name>`
 attach to `tau-exec` running inside an existing container. The core daemon needs
 only Python, `tau_exec`, `tau_wire`, `cbor2` and Pillow there, not the agent
