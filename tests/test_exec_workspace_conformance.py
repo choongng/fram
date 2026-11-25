@@ -11,13 +11,14 @@ them are with the implementations that do (`test_exec_local_workspace.py`).
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import pytest
 
-from tau_exec import ExecSpec, ListSink, Workspace, WsPath, run
+from tau_exec import ExecSpec, ListSink, LocalWorkspace, Workspace, WsPath, run
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
 
 # Commands the exec cases run. A fake has them scripted; a real one runs them.
@@ -60,7 +61,25 @@ def fake_subject(tmp_path: Path) -> Subject:
     return Subject(workspace, known_program="sh", add_program=workspace.add_program)
 
 
-SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject}
+def local_subject(tmp_path: Path) -> Subject:
+    root = tmp_path / "project"
+    root.mkdir()
+    workspace = LocalWorkspace(root, state_dir=tmp_path / "state")
+
+    def add_program(path: str) -> None:
+        program = root / path
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_bytes(b"#!/bin/sh\n")
+        program.chmod(0o755)
+
+    return Subject(
+        workspace, known_program="sh" if os.name == "posix" else "cmd", add_program=add_program
+    )
+
+
+SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
+# `LocalWorkspace` does not run commands yet, so the exec cases leave it out.
+EXEC_SUBJECTS = ("fake",)
 
 
 @pytest.fixture
@@ -78,6 +97,15 @@ async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterat
 @pytest.fixture
 def workspace(subject: Subject) -> Workspace:
     return subject.workspace
+
+
+@pytest.fixture(params=EXEC_SUBJECTS)
+async def exec_workspace(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[Workspace]:
+    made = SUBJECTS[request.param](tmp_path)
+    yield made.workspace
+    await made.workspace.aclose()
 
 
 pytestmark = pytest.mark.anyio
@@ -523,10 +551,10 @@ async def test_which_takes_a_name_with_a_separator_as_a_path(subject: Subject) -
 # -- exec ---------------------------------------------------------------------
 
 
-async def test_exec_streams_output_then_ends_the_sink_once(workspace: Workspace) -> None:
+async def test_exec_streams_output_then_ends_the_sink_once(exec_workspace: Workspace) -> None:
     sink: ListSink[bytes] = ListSink()
 
-    process = await workspace.exec(ExecSpec(command=PRINT_HELLO), sink)
+    process = await exec_workspace.exec(ExecSpec(command=PRINT_HELLO), sink)
     status = await process.wait()
 
     assert b"".join(sink.items) == b"hello"
@@ -535,29 +563,29 @@ async def test_exec_streams_output_then_ends_the_sink_once(workspace: Workspace)
     assert status.duration_seconds >= 0
 
 
-async def test_exec_reports_a_failing_exit_code_with_its_output(workspace: Workspace) -> None:
-    output, status = await run(workspace, ExecSpec(command=EXIT_THREE))
+async def test_exec_reports_a_failing_exit_code_with_its_output(exec_workspace: Workspace) -> None:
+    output, status = await run(exec_workspace, ExecSpec(command=EXIT_THREE))
 
     assert output == b"failing"
     assert (status.exit_code, status.timed_out, status.killed) == (3, False, False)
 
 
-async def test_exec_runs_an_argv_without_a_shell(workspace: Workspace) -> None:
-    output, status = await run(workspace, ExecSpec(argv=PRINT_ARGV))
+async def test_exec_runs_an_argv_without_a_shell(exec_workspace: Workspace) -> None:
+    output, status = await run(exec_workspace, ExecSpec(argv=PRINT_ARGV))
 
     assert output == b"from argv"
     assert status.exit_code == 0
 
 
-async def test_wait_may_be_asked_again(workspace: Workspace) -> None:
-    process = await workspace.exec(ExecSpec(command=PRINT_HELLO), ListSink())
+async def test_wait_may_be_asked_again(exec_workspace: Workspace) -> None:
+    process = await exec_workspace.exec(ExecSpec(command=PRINT_HELLO), ListSink())
 
     assert await process.wait() == await process.wait()
 
 
-async def test_kill_stops_a_running_command_and_keeps_its_status(workspace: Workspace) -> None:
+async def test_kill_stops_a_running_command_and_keeps_its_status(exec_workspace: Workspace) -> None:
     sink: ListSink[bytes] = ListSink()
-    process = await workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
+    process = await exec_workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
 
     await process.kill()
     status = await asyncio.wait_for(process.wait(), timeout=5)
@@ -567,9 +595,9 @@ async def test_kill_stops_a_running_command_and_keeps_its_status(workspace: Work
     assert sink.ended
 
 
-async def test_a_timeout_stops_the_command_and_keeps_its_output(workspace: Workspace) -> None:
+async def test_a_timeout_stops_the_command_and_keeps_its_output(exec_workspace: Workspace) -> None:
     output, status = await asyncio.wait_for(
-        run(workspace, ExecSpec(command=RUN_FOREVER, timeout=0.2)), timeout=5
+        run(exec_workspace, ExecSpec(command=RUN_FOREVER, timeout=0.2)), timeout=5
     )
 
     assert output == b"started"
@@ -577,9 +605,9 @@ async def test_a_timeout_stops_the_command_and_keeps_its_output(workspace: Works
     assert 0.2 <= status.duration_seconds < 5
 
 
-async def test_cancelling_the_wait_stops_the_command(workspace: Workspace) -> None:
+async def test_cancelling_the_wait_stops_the_command(exec_workspace: Workspace) -> None:
     sink: ListSink[bytes] = ListSink()
-    process = await workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
+    process = await exec_workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
     waiting = asyncio.create_task(process.wait())
     await asyncio.sleep(0.05)
 
@@ -592,58 +620,62 @@ async def test_cancelling_the_wait_stops_the_command(workspace: Workspace) -> No
     assert sink.ended
 
 
-async def test_aclose_stops_commands_still_running(workspace: Workspace) -> None:
+async def test_aclose_stops_commands_still_running(exec_workspace: Workspace) -> None:
     sink: ListSink[bytes] = ListSink()
-    process = await workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
+    process = await exec_workspace.exec(ExecSpec(command=RUN_FOREVER), sink)
 
-    await workspace.aclose()
+    await exec_workspace.aclose()
     status = await asyncio.wait_for(process.wait(), timeout=5)
 
     assert status.killed
     assert sink.ended
 
 
-async def test_exec_runs_in_the_root_unless_given_a_directory(workspace: Workspace) -> None:
-    root = (await workspace.info()).root
-    await workspace.write_file("sub/keep.txt", b"")
+async def test_exec_runs_in_the_root_unless_given_a_directory(exec_workspace: Workspace) -> None:
+    root = (await exec_workspace.info()).root
+    await exec_workspace.write_file("sub/keep.txt", b"")
 
-    at_root, _ = await run(workspace, ExecSpec(command=PRINT_CWD))
-    relative, _ = await run(workspace, ExecSpec(command=PRINT_CWD, cwd=WsPath("sub")))
-    absolute, _ = await run(workspace, ExecSpec(command=PRINT_CWD, cwd=WsPath(f"{root}/sub")))
+    at_root, _ = await run(exec_workspace, ExecSpec(command=PRINT_CWD))
+    relative, _ = await run(exec_workspace, ExecSpec(command=PRINT_CWD, cwd=WsPath("sub")))
+    absolute, _ = await run(exec_workspace, ExecSpec(command=PRINT_CWD, cwd=WsPath(f"{root}/sub")))
 
     assert at_root == f"{root}\n".encode()
     assert relative == f"{root}/sub\n".encode()
     assert absolute == relative
 
 
-async def test_exec_in_a_directory_that_is_not_there_fails_to_start(workspace: Workspace) -> None:
-    await workspace.write_file("plain.txt", b"")
+async def test_exec_in_a_directory_that_is_not_there_fails_to_start(
+    exec_workspace: Workspace,
+) -> None:
+    await exec_workspace.write_file("plain.txt", b"")
 
     with pytest.raises(FileNotFoundError):
-        await workspace.exec(ExecSpec(command=PRINT_CWD, cwd=WsPath("absent")), ListSink())
+        await exec_workspace.exec(ExecSpec(command=PRINT_CWD, cwd=WsPath("absent")), ListSink())
     with pytest.raises(NotADirectoryError):
-        await workspace.exec(ExecSpec(command=PRINT_CWD, cwd=WsPath("plain.txt")), ListSink())
+        await exec_workspace.exec(ExecSpec(command=PRINT_CWD, cwd=WsPath("plain.txt")), ListSink())
 
 
-async def test_exec_adds_env_to_the_environment_of_the_command(workspace: Workspace) -> None:
-    without, _ = await run(workspace, ExecSpec(command=PRINT_ADDED_VARIABLE))
+async def test_exec_adds_env_to_the_environment_of_the_command(exec_workspace: Workspace) -> None:
+    without, _ = await run(exec_workspace, ExecSpec(command=PRINT_ADDED_VARIABLE))
     added, _ = await run(
-        workspace, ExecSpec(command=PRINT_ADDED_VARIABLE, env={"TAU_EXEC_ADDED": "added"})
+        exec_workspace, ExecSpec(command=PRINT_ADDED_VARIABLE, env={"TAU_EXEC_ADDED": "added"})
     )
 
     assert (without, added) == (b"", b"added")
 
 
-async def test_exec_gives_the_command_its_stdin_or_an_empty_one(workspace: Workspace) -> None:
-    without, status = await asyncio.wait_for(run(workspace, ExecSpec(argv=COPY_STDIN)), timeout=5)
-    supplied, _ = await run(workspace, ExecSpec(argv=COPY_STDIN, stdin=b"piped in\n"))
+async def test_exec_gives_the_command_its_stdin_or_an_empty_one(exec_workspace: Workspace) -> None:
+    without, status = await asyncio.wait_for(
+        run(exec_workspace, ExecSpec(argv=COPY_STDIN)), timeout=5
+    )
+    supplied, _ = await run(exec_workspace, ExecSpec(argv=COPY_STDIN, stdin=b"piped in\n"))
 
     assert (without, status.exit_code) == (b"", 0)
     assert supplied == b"piped in\n"
 
 
-async def test_exec_merges_stderr_into_the_one_stream(workspace: Workspace) -> None:
-    output, _ = await run(workspace, ExecSpec(command=PRINT_ON_BOTH_STREAMS))
+async def test_exec_merges_stderr_into_the_one_stream(exec_workspace: Workspace) -> None:
+    output, _ = await run(exec_workspace, ExecSpec(command=PRINT_ON_BOTH_STREAMS))
 
     assert sorted(output.split()) == [b"err", b"out"]
 
@@ -661,9 +693,9 @@ class RefusingSink:
         self.ends.append(error)
 
 
-async def test_a_sink_that_fails_is_ended_once_with_the_error(workspace: Workspace) -> None:
+async def test_a_sink_that_fails_is_ended_once_with_the_error(exec_workspace: Workspace) -> None:
     sink = RefusingSink()
-    process = await workspace.exec(ExecSpec(command=PRINT_HELLO), sink)
+    process = await exec_workspace.exec(ExecSpec(command=PRINT_HELLO), sink)
 
     with pytest.raises(ConnectionError, match="receiver went away"):
         await asyncio.wait_for(process.wait(), timeout=5)

@@ -18,6 +18,7 @@ BUILTIN_RESOURCE_WHEEL_PATHS = {
 # `tau_exec` ships in the same wheel as the packages built on it.
 EXEC_PACKAGE_WHEEL_PATHS = {
     "tau_exec/__init__.py",
+    "tau_exec/local.py",
     "tau_exec/py.typed",
     "tau_exec/testing.py",
     "tau_exec/workspace.py",

@@ -2,9 +2,11 @@
 
 This package sits below `tau_coding` and imports nothing from it, from
 `tau_agent` or from `tau_ai`. It holds the `Workspace` interface, the plain data
-that crosses it, and (in `tau_exec.testing`) an in-memory workspace for tests.
+that crosses it, `LocalWorkspace` for a directory on this machine, and (in
+`tau_exec.testing`) an in-memory workspace for tests.
 """
 
+from tau_exec.local import LocalWorkspace
 from tau_exec.workspace import (
     EditResult,
     ExecSpec,
@@ -34,6 +36,7 @@ __all__ = [
     "FileStat",
     "KillHow",
     "ListSink",
+    "LocalWorkspace",
     "OutputStreamError",
     "Placement",
     "Process",

@@ -1,0 +1,254 @@
+"""`LocalWorkspace`: the workspace that is a directory on this machine.
+
+This is what the built-in tools do today, behind the `Workspace` interface:
+`pathlib` and `os` calls, made on a worker thread wherever they can block, so a
+slow disk does not stall the event loop.
+
+It enforces no path policy. A path outside the root is read and written like
+any other, as it is by the tools.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import stat as stat_module
+import sys
+import tempfile
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from tau_exec.workspace import (
+    EditResult,
+    ExecSpec,
+    FileChunk,
+    FileKind,
+    FileStat,
+    Process,
+    Sink,
+    TextEdit,
+    Workspace,
+    WorkspaceInfo,
+    WsPath,
+    split_glob_pattern,
+)
+
+
+class LocalWorkspace:
+    """A `Workspace` over a directory of the machine this process runs on."""
+
+    def __init__(self, root: Path | str, *, state_dir: Path | str | None = None) -> None:
+        """Root the workspace at `root`.
+
+        `state_dir` is where the executor keeps files of its own. Left out, it
+        is a directory under the system's temporary directory, named after this
+        workspace and not created until something is written there.
+        """
+        self._root = Path(root).expanduser().absolute()
+        self._workspace_id = uuid.uuid4().hex
+        self._state_dir = (
+            Path(tempfile.gettempdir()) / f"tau-exec-{self._workspace_id}"
+            if state_dir is None
+            else Path(state_dir).expanduser().absolute()
+        )
+        self._info: WorkspaceInfo | None = None
+
+    async def info(self) -> WorkspaceInfo:
+        if self._info is None:
+            self._info = WorkspaceInfo(
+                workspace_id=self._workspace_id,
+                root=WsPath(str(self._root)),
+                home=_home(),
+                state_dir=WsPath(str(self._state_dir)),
+                platform=sys.platform,
+                shell=None,
+                shell_is_bash=False,
+                placement="in_process",
+                features=frozenset(),
+            )
+        return self._info
+
+    async def stat(self, path: str) -> FileStat | None:
+        return await asyncio.to_thread(_stat, self._resolve(path))
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
+        if offset < 0:
+            raise ValueError("offset must not be negative")
+        if limit is not None and limit < 0:
+            raise ValueError("limit must not be negative")
+        return await asyncio.to_thread(_read, self._resolve(path), offset, limit)
+
+    async def read_files(
+        self, paths: Sequence[str], *, max_bytes_each: int
+    ) -> Sequence[FileChunk | None]:
+        if max_bytes_each < 0:
+            raise ValueError("max_bytes_each must not be negative")
+        return await asyncio.to_thread(self._read_each, list(paths), max_bytes_each)
+
+    async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
+        return await asyncio.to_thread(_write, self._resolve(path), data, create_parents)
+
+    async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
+        raise NotImplementedError("edit_file arrives with the edit code")
+
+    async def list_dir(self, path: str) -> Sequence[FileStat]:
+        return await asyncio.to_thread(_list_dir, self._resolve(path))
+
+    async def glob(
+        self, pattern: str, *, root: str | None = None, limit: int = 10_000
+    ) -> Sequence[WsPath]:
+        segments, directories_only = split_glob_pattern(pattern)
+        if Path(pattern).is_absolute():
+            raise ValueError("glob pattern must be relative")
+        base = self._root if root is None else self._resolve(root)
+        return await asyncio.to_thread(_glob, base, segments, directories_only, limit)
+
+    async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
+        return await asyncio.to_thread(self._which, list(names))
+
+    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+        raise NotImplementedError("exec arrives with process support")
+
+    async def aclose(self) -> None:
+        return None
+
+    def _resolve(self, path: str) -> Path:
+        """Expand ``~`` and anchor a relative path at the root, as the tools do.
+
+        ``~name`` is that user's home directory, looked up by the operating
+        system. Nothing else is tidied: a ``..`` stays in the path for the
+        kernel to follow.
+        """
+        try:
+            expanded = Path(path).expanduser()
+        except RuntimeError as error:
+            # There is no home directory to expand to: this process has none,
+            # or the path names a user the system does not know.
+            raise FileNotFoundError(path) from error
+        return expanded if expanded.is_absolute() else self._root / expanded
+
+    def _read_each(self, paths: Sequence[str], max_bytes_each: int) -> list[FileChunk | None]:
+        chunks: list[FileChunk | None] = []
+        for path in paths:
+            try:
+                chunks.append(_read(self._resolve(path), 0, max_bytes_each))
+            except OSError:
+                # Missing, not a file, refused, or a link that leads nowhere.
+                # One unreadable path does not cost the caller the others.
+                chunks.append(None)
+        return chunks
+
+    def _which(self, names: Sequence[str]) -> dict[str, WsPath | None]:
+        return {name: self._find_program(name) for name in names}
+
+    def _find_program(self, name: str) -> WsPath | None:
+        if not os.path.dirname(name):
+            program = shutil.which(name)
+            return None if program is None else WsPath(program)
+        # A name with a separator is a path. `shutil.which` would try it
+        # against this process's working directory; it belongs to the root.
+        try:
+            path = self._resolve(name)
+        except OSError:
+            return None
+        runnable = path.is_file() and os.access(path, os.X_OK)
+        return WsPath(str(path)) if runnable else None
+
+
+def _home() -> WsPath | None:
+    try:
+        return WsPath(str(Path.home()))
+    except RuntimeError:
+        return None
+
+
+def _kind(mode: int) -> FileKind:
+    if stat_module.S_ISREG(mode):
+        return "file"
+    if stat_module.S_ISDIR(mode):
+        return "dir"
+    if stat_module.S_ISLNK(mode):
+        return "symlink"
+    return "other"
+
+
+def _file_stat(path: Path, result: os.stat_result) -> FileStat:
+    return FileStat(
+        path=WsPath(str(path)),
+        kind=_kind(result.st_mode),
+        size=result.st_size,
+        mtime_ns=result.st_mtime_ns,
+    )
+
+
+def _stat(path: Path) -> FileStat | None:
+    try:
+        return _file_stat(path, path.stat())
+    except OSError:
+        pass
+    # Nothing at the end of the path: it is missing, or its links lead nowhere
+    # (a missing target, or a loop). A link is still something, and this is the
+    # one case reported as a symlink. Any other failure is raised from here.
+    try:
+        return _file_stat(path, path.lstat())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
+    with path.open("rb") as file:
+        total_size = os.fstat(file.fileno()).st_size
+        file.seek(offset)
+        data = file.read() if limit is None else file.read(limit)
+    return FileChunk(
+        data=data,
+        offset=offset,
+        total_size=total_size,
+        eof=offset + len(data) >= total_size,
+    )
+
+
+def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
+    if create_parents:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except FileExistsError as error:
+            # A file stands where a parent directory is needed.
+            raise NotADirectoryError(str(path.parent)) from error
+    path.write_bytes(data)
+    return _file_stat(path, path.stat())
+
+
+def _list_dir(path: Path) -> list[FileStat]:
+    with os.scandir(path) as entries:
+        found = [
+            _file_stat(path / entry.name, entry.stat(follow_symlinks=False)) for entry in entries
+        ]
+    return sorted(found, key=lambda entry: entry.path)
+
+
+def _glob(base: Path, segments: Sequence[str], directories_only: bool, limit: int) -> list[WsPath]:
+    if limit <= 0 or not base.is_dir():
+        return []
+    # A pattern that ends in `**` names directories only, as one that ends in a
+    # slash does. Python 3.13 widened `**` to files as well, and what `pathlib`
+    # makes of a trailing slash has changed too, so both rules are applied here
+    # to hold on every version.
+    directories_only = directories_only or segments[-1] == "**"
+    matches = sorted(
+        match
+        for match in base.glob("/".join(segments))
+        if match != base and not (directories_only and not match.is_dir())
+    )
+    return [WsPath(str(match)) for match in matches[:limit]]
+
+
+if TYPE_CHECKING:
+    # The type checker holds this implementation to the interface.
+    _conforms: type[Workspace] = LocalWorkspace
+
+
+__all__ = ["LocalWorkspace"]
