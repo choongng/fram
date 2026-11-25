@@ -121,9 +121,10 @@ oversized one plus the path of a file that holds all of it, which it can page
 through with `read` or search with `grep`. For `bash` and the other tools that
 run in the workspace, that path is a copy the workspace keeps for itself
 (`<session>.exec/outputs/<tool>-<call-id>.txt`), so it still works when the
-workspace is on another machine. The window is half the limit. It starts with a
-line saying the result was cut, such as
-`[Output cut: 145 lines, middle omitted, see marker below.]`.
+workspace is on another machine. A `!` command's copy is
+`bash-terminal-command.txt`, and later ones are numbered `-2`, `-3` and on. The
+window is half the limit. It starts with a line saying the result was cut, such
+as `[Output cut: 145 lines, middle omitted, see marker below.]`.
 
 By default the window keeps both ends of the result: about 40% from the start
 and 60% from the end, each cut between lines. A marker where the middle was
@@ -135,11 +136,12 @@ were left out:
 ```
 
 A tool can ask for something else. `read` keeps as many whole lines from the
-start as fit, and is not saved: it points back at the source file and the offset
-to continue from. A tool whose result is a finished report, such as a sub-agent
-tool from an extension, can ask for it whole: such a result is shown uncut up to
-1/8 of the context window, and cut like any other beyond that. See
-[`output_window`](extensions.md#tools) for how a tool declares this.
+start as fit, and its marker points back at the source file and the offset to
+continue from in place of the saved copy. A tool whose result is a finished
+report, such as a sub-agent tool from an extension, can ask for it whole: such a
+result is shown uncut up to 1/8 of the context window, and cut like any other
+beyond that. See [`output_window`](extensions.md#tools) for how a tool declares
+this.
 
 The limit is 1/50 of the model's context window, between 2,000 and 4,000 tokens
 (at about 4 characters per token): 8,000 characters on a window of 32K to 100K

@@ -10,9 +10,10 @@ wrote an 8,000-character summary, and output costs about five times input.
 
 The redesign has four parts:
 
-1. Every tool result except a successful `read` is saved to its own plain-text
-   file, so the agent can `grep` and `read` old outputs with the tools it
-   already has. A successful `read` is not saved: its source file is already on
+1. Every tool result is saved to its own plain-text file, so the agent can
+   `grep` and `read` old outputs with the tools it already has. A successful
+   `read` was at first not saved; since phase 31 it is, like any other result,
+   but nothing shown to the model names the copy: its source file is already on
    disk.
 2. Every session entry has a stable reference, `#N`, that the harness can
    resolve. The model never sees one during ordinary turns.

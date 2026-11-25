@@ -25,12 +25,14 @@ metadata API allows it. For the default local operations, files over 50 MB are
 classified from a 64 KB prefix and known image families are rejected before the
 full file is read. Large text files retain the existing read behavior.
 
-`ReadOperations` separates path validation and byte reading from the tool's
-classification and processing. Optional size and prefix callbacks enable the
-early image rejection; implementations that omit them retain the full-read
-fallback. The default remains the local filesystem. Tests can supply fake
-operations, and a future remote-filesystem integration can do so without moving
-local I/O into `tau_agent`.
+The workspace handle (`tau_exec.Workspace`) separates path validation and byte
+reading from the tool's classification and processing. Its `stat` gives the size
+and `read_file(range=...)` the prefix that enable the early image rejection. It
+replaced the `ReadOperations` callbacks this note first described (see
+`phase-31-workspace-tools-on-the-executor.md`). A session's default workspace
+remains the local filesystem. Tests can supply a `FakeWorkspace`, and a future
+remote-filesystem integration can supply its own handle without moving local I/O
+into `tau_agent`.
 
 ## Why it exists
 

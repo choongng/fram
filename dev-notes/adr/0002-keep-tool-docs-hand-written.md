@@ -14,8 +14,9 @@ docstrings, and Tau also has beginner-friendly tool documentation in
 
 This creates some duplication. A generated API reference, for example through
 `mkdocstrings`, could reduce drift between code and documentation by rendering
-factory docstrings such as `create_read_tool_definition()` and
-`create_bash_tool_definition()` directly into the docs site.
+factory docstrings such as `create_read_tool()` and `create_bash_tool()`
+directly into the docs site. (When this was written the examples were the
+`create_*_tool_definition()` factories, which phase 31 removed.)
 
 Tau's docs currently serve two different audiences:
 
@@ -60,8 +61,7 @@ If Tau later adopts generated docstring documentation, the generated pages
 should:
 
 - live under a separate API Reference section
-- include `ToolDefinition`, `create_coding_tools()`, and individual factory
-  functions such as `create_read_tool_definition()`
+- include the individual factory functions such as `create_read_tool()`
 - avoid replacing `docs/03-tools.md`
 - keep examples and behavior notes in hand-written conceptual pages
 - run in `mkdocs build --strict` without importing provider configuration,

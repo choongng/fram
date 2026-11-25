@@ -95,12 +95,25 @@ The result includes combined stdout/stderr output, exit code, timeout state, dur
 ## How to use the tools
 
 ```python
-from tau_coding import create_coding_tools
+from tau_coding import (
+    create_bash_tool,
+    create_edit_tool,
+    create_read_tool,
+    create_write_tool,
+)
 
-tools = create_coding_tools(cwd="/path/to/project")
+cwd = "/path/to/project"
+tools = [
+    create_read_tool(cwd=cwd),
+    create_write_tool(cwd=cwd),
+    create_edit_tool(cwd=cwd),
+    create_bash_tool(cwd=cwd),
+]
 ```
 
 Pass those tools into `AgentHarnessConfig` or directly into `run_agent_loop()`.
+`create_coding_tools()`, which this note first showed here, was removed in phase
+31: a session now builds its tools from the executor's list.
 
 ## Tests
 
