@@ -2490,6 +2490,38 @@ async def test_reload_picks_up_prompt_section_changes(tmp_path: Path) -> None:
     assert "## Late procedure\n\nRun the checks." in session.system_prompt
 
 
+SECTION_AT_START_EXTENSION = """
+def setup_loop(tau):
+    async def announce(event, context):
+        tau.set_prompt_section('Project types', 'auditor: audits the ledger.')
+
+    tau.on('session_start', announce)
+"""
+
+
+async def test_a_section_set_when_the_session_starts_is_kept_by_a_reload(
+    tmp_path: Path,
+) -> None:
+    # The reload stages its prompt before the new runtime's session start, and
+    # used to publish that over the prompt the start's handler had asked for.
+    provider = FakeProvider([])
+    config = _session_config(tmp_path, provider, extension_body=SECTION_AT_START_EXTENSION)
+    session = await CodingSession.load(config)
+    await session.emit_pending_session_start()
+    section = "## Project types\n\nauditor: audits the ledger."
+    assert section in session.system_prompt
+    before = session.system_prompt
+
+    summary = await session.reload()
+
+    assert section in session.system_prompt
+    assert session.system_prompt == before
+    # Nothing the prompt is made of changed, so it is not reported as rebuilt.
+    assert summary.system_prompt_rebuilt is False
+    assert session.system_prompt_inspection.text == session.system_prompt
+    await session.aclose()
+
+
 async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
     provider = FakeProvider([])
     session = await CodingSession.load(_session_config(tmp_path, provider))

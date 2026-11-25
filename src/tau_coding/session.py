@@ -3211,6 +3211,7 @@ class CodingSession:
         before_tool_names = tuple(tool.name for tool in self._harness.config.tools)
         before_guidelines = self._extension_runtime.prompt_guidelines
         before_sections = self._extension_runtime.sourced_prompt_sections
+        before_system = self._harness.config.system
 
         # Nothing below mutates the live session. Eligible extensions are loaded
         # first so project code cannot import before the destination decision.
@@ -3396,6 +3397,19 @@ class CodingSession:
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
+        if (
+            staged_runtime.sourced_prompt_sections != after_sections
+            or staged_runtime.prompt_guidelines != after_guidelines
+        ):
+            # A `session_start` handler of the new runtime set a prompt
+            # section. The prompt staged above was built before the handler
+            # ran, and the rebuild its change asked for was of the outgoing
+            # runtime's prompt, which the staged one has just replaced. So
+            # the prompt is built again, now that the new runtime is live.
+            self.refresh_system_prompt()
+            system_prompt_rebuilt = (
+                self._config.system is None and self._harness.config.system != before_system
+            )
         staged_runtime.attach_harness_listener(self._harness.subscribe)
         # Retirement invalidates publication synchronously; async close then
         # waits for cooperative provider callback cleanup or reports bounded
