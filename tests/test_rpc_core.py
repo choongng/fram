@@ -73,7 +73,8 @@ async def test_events_are_numbered_without_gaps_and_responses_carry_the_cursor(
             RpcConnection(core, client.read_line, client.write_line, numbered=True).run
         )
         first = await client.request({"type": "get_state"})
-        assert first["seq"] == 0
+        # The one event so far said that this client drives.
+        assert first["seq"] == 1
         for _ in range(2):
             start = len(client.records)
             await client.request({"type": "prompt", "message": "hi"})
@@ -82,8 +83,8 @@ async def test_events_are_numbered_without_gaps_and_responses_carry_the_cursor(
         client.close()
 
     seqs = [event["seq"] for event in client.events]
-    assert seqs == list(range(1, len(seqs) + 1))
-    assert last["seq"] == seqs[-1] == core.seq
+    assert seqs == list(range(2, len(seqs) + 2))
+    assert last["seq"] == seqs[-1]
     # A response never runs ahead of the events around it.
     order = [record["seq"] for record in client.records]
     assert order == sorted(order)
@@ -110,22 +111,23 @@ async def test_the_ring_gives_back_the_events_a_client_missed(tmp_path: Path) ->
     client = WireClient()
     core.connect(client.write_line, numbered=True)
 
-    assert core.events_after(0) == []
-    for number in range(1, 6):
+    # Connecting took number 1, which this client was not sent.
+    assert core.events_after(1) == []
+    for number in range(2, 7):
         core.publish({"type": "tick", "n": number})
 
-    assert core.events_after(5) == []
-    missed = core.events_after(2)
+    assert core.events_after(6) == []
+    missed = core.events_after(3)
     assert missed is not None
-    assert [seq for seq, _ in missed] == [3, 4, 5]
+    assert [seq for seq, _ in missed] == [4, 5, 6]
     # What is replayed is what was sent, apart from the number a client adds.
     assert [json.loads(line) for _, line in missed] == [
         {key: value for key, value in record.items() if key != "seq"}
         for record in client.records[2:]
     ]
     # Older than the ring, or from some other stream: the caller must resync.
-    assert core.events_after(1) is None
-    assert core.events_after(6) is None
+    assert core.events_after(2) is None
+    assert core.events_after(7) is None
     assert core.events_after(-1) is None
 
 

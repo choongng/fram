@@ -114,13 +114,14 @@ async def test_a_turn_runs_over_the_socket_and_the_session_outlives_the_connecti
         assert (await first.request({"type": "prompt", "message": "hi"}))["success"] is True
         await first.read_until(lambda record: record["type"] == "agent_settled")
         seqs = [record["seq"] for record in first.events]
-        assert seqs == list(range(1, len(seqs) + 1))
+        # Number 1 said that this client drives, to the clients before it.
+        assert seqs == list(range(2, len(seqs) + 2))
         await first.aclose()
 
         second = await SocketClient.connect(info.socket_path)
         state = await second.request({"type": "get_state"})
         assert state["data"]["messageCount"] == 2  # type: ignore[index]
-        assert state["seq"] == seqs[-1]
+        assert state["seq"] > seqs[-1]  # type: ignore[operator]
         assert (await second.request({"type": "prompt", "message": "again"}))["success"] is True
         settled = await second.read_until(lambda record: record["type"] == "agent_settled")
         assert settled["seq"] > seqs[-1]  # type: ignore[operator]
@@ -812,3 +813,53 @@ def test_a_signal_stops_the_server_and_removes_what_it_made(
             server.wait()
     assert not (short_tmp / "s.sock").exists()
     assert not (short_tmp / "token").exists()
+
+
+@pytest.mark.anyio
+async def test_two_clients_one_forbidden_command_one_take_over(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    """The test of step A4, over the socket and in the middle of a turn."""
+    provider = GatedProvider(tool_turn_streams())
+    provider.hold_before(2)
+    session = await load_session(tmp_path, provider)
+
+    async with serving(session, ServeOptions(socket_path=short_tmp / "s.sock")) as info:
+        driver = await SocketClient.connect(info.socket_path)
+        watcher = await SocketClient.connect(info.socket_path)
+        mine = (await driver.request({"type": "attach"}))["data"]
+        theirs = (await watcher.request({"type": "attach"}))["data"]
+        assert (mine["role"], theirs["role"]) == ("controller", "observer")  # type: ignore[index]
+        assert theirs["controller"] == mine["clientId"]  # type: ignore[index]
+
+        assert (await driver.request({"type": "prompt", "message": "hi"}))["success"] is True
+        with anyio.fail_after(5):
+            await provider.held.wait()
+
+        # The forbidden command: an observer may not stop the turn.
+        refused = await watcher.request({"type": "abort"})
+        assert refused["success"] is False
+        assert refused["error"] == "Only the controller may send abort; this client is an observer"
+
+        # The take-over.
+        taken = await watcher.request({"type": "control", "action": "take", "force": True})
+        assert taken["data"]["role"] == "controller"  # type: ignore[index]
+        told = await driver.read_until(lambda record: record["type"] == "control_changed")
+        assert told["controller"] == theirs["clientId"]  # type: ignore[index]
+        assert told["previous"] == mine["clientId"]  # type: ignore[index]
+        assert (await driver.request({"type": "abort"}))["success"] is False
+
+        # The turn was not disturbed, and both see it end.
+        provider.release()
+        await driver.read_until(lambda record: record["type"] == "agent_settled")
+        await watcher.read_until(lambda record: record["type"] == "agent_settled")
+        assert (await watcher.request({"type": "abort"}))["success"] is True
+        await driver.aclose()
+        await watcher.aclose()
+
+    assert [message.role for message in session.messages] == [
+        "user",
+        "assistant",
+        "toolResult",
+        "assistant",
+    ]

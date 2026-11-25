@@ -86,7 +86,7 @@ async def test_attach_while_idle_gives_the_state_and_the_messages(tmp_path: Path
     snapshot = attached["data"]
     assert attached["success"] is True
     assert snapshot["mode"] == "snapshot"  # type: ignore[index]
-    assert snapshot["seq"] == attached["seq"] == core.seq  # type: ignore[index]
+    assert snapshot["seq"] == attached["seq"] == state["seq"]  # type: ignore[index]
     assert snapshot["state"] == state["data"]  # type: ignore[index]
     assert snapshot["state"]["isStreaming"] is False  # type: ignore[index]
     assert snapshot["messages"] == messages["data"]["messages"]  # type: ignore[index]
@@ -143,7 +143,8 @@ async def test_attach_works_for_a_client_without_numbers(tmp_path: Path) -> None
         client.close()
 
     assert "seq" not in attached
-    assert attached["data"]["seq"] == 0  # type: ignore[index]
+    # The one event so far said that this client drives.
+    assert attached["data"]["seq"] == 1  # type: ignore[index]
 
 
 @pytest.mark.anyio
@@ -163,6 +164,7 @@ async def test_attach_with_a_seq_replays_what_followed_it(tmp_path: Path) -> Non
         late_events = list(late.events)
         elsewhere = await late.request({"type": "attach", "seq": 3, "stream": "another"})
         ahead = await late.request({"type": "attach", "seq": core.seq + 1, "stream": stream})
+        end = core.seq
         first.close()
         late.close()
 
@@ -177,8 +179,8 @@ async def test_attach_with_a_seq_replays_what_followed_it(tmp_path: Path) -> Non
     assert replay["seq"] == 3
     # The response comes first, and then exactly what the other client was sent.
     assert late.records[0] is replay
-    assert late_events == first.events[3:]
-    assert [event["seq"] for event in late_events] == list(range(4, core.seq + 1))
+    assert late_events == [event for event in first.events if event["seq"] > 3]  # type: ignore[operator]
+    assert [event["seq"] for event in late_events] == list(range(4, end + 1))
     # A seq from some other server's life, or one not reached yet, cannot be
     # resumed from.
     assert elsewhere["data"]["mode"] == "snapshot"  # type: ignore[index]
@@ -199,12 +201,13 @@ async def test_attach_falls_back_to_a_snapshot_when_the_ring_no_longer_reaches(
 
         late = _join(core, tasks)
         inside = await late.request({"type": "attach", "seq": core.seq - 4})
+        replayed = len(late.events)
         outside = await late.request({"type": "attach", "seq": core.seq - 5})
         first.close()
         late.close()
 
     assert inside["data"]["mode"] == "replay"  # type: ignore[index]
-    assert len(late.events) == 4
+    assert replayed == 4
     assert outside["data"]["mode"] == "snapshot"  # type: ignore[index]
     assert len(outside["data"]["messages"]) == 4  # type: ignore[index]
 
@@ -243,7 +246,7 @@ async def test_replacing_the_messages_is_announced_to_numbered_clients_only(
     assert numbered.events[-1] == {
         "type": "transcript_reset",
         "reason": "new_session",
-        "seq": core.seq,
+        "seq": after["seq"],
     }
     assert pi_client.records[before:] == []
     assert after["data"]["messages"] == []  # type: ignore[index]

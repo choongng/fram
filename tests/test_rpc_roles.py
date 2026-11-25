@@ -60,6 +60,7 @@ async def test_the_first_client_drives_and_the_second_watches(tmp_path: Path) ->
         await watcher.wait_for(lambda record: record["type"] == "agent_settled")
         state = await watcher.request({"type": "get_state"})
         messages = await watcher.request({"type": "get_messages"})
+        seen = (list(driver.events), list(watcher.events))
         await leave(driver)
         await leave(watcher)
 
@@ -67,7 +68,8 @@ async def test_the_first_client_drives_and_the_second_watches(tmp_path: Path) ->
     assert refused["error"] == "Only the controller may send prompt; this client is an observer"
     assert accepted["success"] is True
     # An observer is sent every event, and may read.
-    assert watcher.events == driver.events
+    assert seen[1] == seen[0]
+    assert len(seen[0]) > 10
     assert state["success"] is True
     assert len(messages["data"]["messages"]) == 4  # type: ignore[index]
 
@@ -206,6 +208,121 @@ async def test_a_client_that_connects_when_nobody_drives_becomes_the_controller(
         await leave(returned)
 
     assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+async def test_control_is_taken_only_by_force_from_a_client_that_is_there(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+
+        polite = await watcher.request({"type": "control", "action": "take"})
+        assert polite["success"] is False
+        assert polite["error"] == "Client c1 is the controller; send force to take over from it"
+        assert await roles(driver) == {"clientId": "c1", "role": "controller", "controller": "c1"}
+
+        forced = await watcher.request({"type": "control", "action": "take", "force": True})
+        assert forced["data"] == {"clientId": "c2", "role": "controller", "controller": "c2"}
+        changed = {
+            "type": "control_changed",
+            "controller": "c2",
+            "previous": "c1",
+            "reason": "take",
+            "forced": True,
+        }
+        # The one that lost the role is told.
+        assert driver.events[-1] == {**changed, "seq": forced["seq"]}
+        assert watcher.events[-1] == driver.events[-1]
+        refused = await driver.request({"type": "prompt", "message": "still mine?"})
+        assert refused["success"] is False
+        again = await watcher.request({"type": "control", "action": "take"})
+        assert again["success"] is True
+        assert again["seq"] == forced["seq"]  # nothing changed, nothing was announced
+
+        not_yours = await driver.request({"type": "control", "action": "release"})
+        assert not_yours == {
+            "type": "response",
+            "command": "control",
+            "success": False,
+            "error": "This client is not the controller",
+            "id": not_yours["id"],
+            "seq": forced["seq"],
+        }
+        released = await watcher.request({"type": "control", "action": "release"})
+        assert released["data"] == {"clientId": "c2", "role": "observer", "controller": None}
+        assert driver.events[-1]["reason"] == "release"
+        assert (await watcher.request({"type": "prompt", "message": "x"}))["success"] is False
+
+        # With nobody driving, asking is enough.
+        back = await driver.request({"type": "control", "action": "take"})
+        assert back["data"] == {"clientId": "c1", "role": "controller", "controller": "c1"}
+        assert (await driver.request({"type": "prompt", "message": "hi"}))["success"] is True
+        await driver.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(driver)
+        await leave(watcher)
+
+    assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ({"type": "control"}, "control requires an action of 'take' or 'release'"),
+        (
+            {"type": "control", "action": "seize"},
+            "control requires an action of 'take' or 'release'",
+        ),
+        (
+            {"type": "control", "action": "take", "force": "yes"},
+            "control requires a boolean 'force'",
+        ),
+    ],
+)
+async def test_control_refuses_what_it_does_not_understand(
+    tmp_path: Path, command: dict[str, object], error: str
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        response = await watcher.request(dict(command))
+        assert await roles(watcher) == {"clientId": "c2", "role": "observer", "controller": "c1"}
+        await leave(driver)
+        await leave(watcher)
+
+    assert response["success"] is False
+    assert response["error"] == error
+
+
+@pytest.mark.anyio
+async def test_control_passes_without_force_once_the_controller_has_left(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        await leave(driver)
+        assert watcher.events[-1] == {
+            "type": "control_changed",
+            "controller": None,
+            "previous": "c1",
+            "reason": "disconnect",
+            "seq": core.seq,
+        }
+        taken = await watcher.request({"type": "control", "action": "take"})
+        late = await join(core, tasks)
+        assert await roles(late) == {"clientId": "c3", "role": "observer", "controller": "c2"}
+        await leave(watcher)
+        await leave(late)
+
+    assert taken["data"] == {"clientId": "c2", "role": "controller", "controller": "c2"}
 
 
 class _BrokenProvider:

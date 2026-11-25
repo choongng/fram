@@ -185,10 +185,12 @@ class RpcSession(Protocol):
 
 
 # What a client that is not the controller may send: the commands that read,
-# and `attach`, which says where the client stands.
+# `attach`, which says where the client stands, and `control`, which is how it
+# becomes the controller.
 OBSERVER_COMMANDS = frozenset(
     {
         "attach",
+        "control",
         "get_state",
         "get_messages",
         "get_available_models",
@@ -291,7 +293,9 @@ class RpcCore:
     At most one client is the controller, and the rest are observers. Every
     client is sent every event. Only the controller may send a command that
     changes anything (`OBSERVER_COMMANDS` lists what the others may send). A
-    client that connects while there is no controller becomes it.
+    client that connects while there is no controller becomes it. `control`
+    takes the role, by force if a live client holds it, or gives it up. Each
+    change is announced with a `control_changed` event.
 
     The last `ring_size` events are kept, encoded, so that a client that was
     away can be sent what it missed (`events_after`).
@@ -404,9 +408,11 @@ class RpcCore:
         """
         self._client_count += 1
         client = RpcClient(self, write_line, client_id=f"c{self._client_count}", numbered=numbered)
-        self._clients.append(client)
         if self._controller is None:
-            self._controller = client
+            # Announced to the clients already here. This one learns its role
+            # from `attach`.
+            self._set_controller(client, "connect")
+        self._clients.append(client)
         return client
 
     def input_closed(self, client: RpcClient) -> None:
@@ -431,8 +437,7 @@ class RpcCore:
             return
         self._clients.remove(client)
         if client is self._controller:
-            self._controller = None
-            self._ui.cancel_pending()
+            self._set_controller(None, "disconnect")
 
     def answer_dialog(self, client: RpcClient, response: Mapping[str, object]) -> None:
         """Take the controller's answer to an extension dialog."""
@@ -449,6 +454,66 @@ class RpcCore:
             client.fail(response.get("id"), "extension_ui_response", problem)
             return
         self._ui.resolve(response)
+
+    def _set_controller(
+        self, client: RpcClient | None, reason: str, *, forced: bool = False
+    ) -> None:
+        """Make `client` the controller, or nobody, and tell the clients.
+
+        `forced` marks the event: the role was taken from a client that was
+        there and had not given it up.
+        """
+        previous = self._controller
+        self._controller = client
+        event: dict[str, object] = {
+            "type": "control_changed",
+            "controller": None if client is None else client.id,
+            "previous": None if previous is None else previous.id,
+            "reason": reason,
+        }
+        if forced:
+            event["forced"] = True
+        self.publish(event, numbered_only=True)
+        if client is None:
+            # Nobody is left to answer.
+            self._ui.cancel_pending()
+
+    def control(self, client: RpcClient, command: Mapping[str, object]) -> None:
+        """Carry out `control` and answer it: take the controller's role, or give it up.
+
+        A connection calls this the moment it reads the command, as it does
+        with a dialog answer. The client's earlier command may be the one
+        waiting for a dialog that only a controller may answer, and a `control`
+        queued behind it would never be reached.
+        """
+        request_id = command.get("id")
+        try:
+            self._control(client, command)
+        except ValueError as exc:
+            client.fail(request_id, "control", str(exc))
+            return
+        client.respond(request_id, "control", self._roles(client))
+
+    def _control(self, client: RpcClient, command: Mapping[str, object]) -> None:
+        action = command.get("action")
+        force = command.get("force", False)
+        if action not in {"take", "release"}:
+            raise ValueError("control requires an action of 'take' or 'release'")
+        if not isinstance(force, bool):
+            raise ValueError("control requires a boolean 'force'")
+        current = self._controller
+        if action == "release":
+            if client is not current:
+                raise ValueError("This client is not the controller")
+            self._set_controller(None, "release")
+        elif client is not current:
+            # A controller whose input has ended has left, though commands it
+            # sent may still be running.
+            if current is not None and current.readable and not force:
+                raise ValueError(
+                    f"Client {current.id} is the controller; send force to take over from it"
+                )
+            self._set_controller(client, "take", forced=current is not None and current.readable)
 
     def _controller_listening(self) -> bool:
         """Whether there is a controller whose answers can still be read."""
@@ -630,6 +695,9 @@ class RpcCore:
                 )
                 for seq, line in missed:
                     client.send_event(line, seq)
+                return
+            if command_type == "control":
+                self.control(client, command)
                 return
             if command_type == "get_messages":
                 client.respond(request_id, command_type, {"messages": list(self._session.messages)})
@@ -1082,8 +1150,8 @@ class RpcConnection:
         Commands are dispatched one at a time, in order, by `serve`. An answer
         to an extension dialog is not queued behind them: the command being
         dispatched may be the one that is waiting for it. For the same reason
-        the core is told of an `abort` when it is read, though the command
-        itself waits its turn.
+        `control` is carried out when it is read, and the core is told of an
+        `abort` then, though that command itself waits its turn.
 
         Only so many commands wait. Past that this stops reading until one is
         carried out, so that a client that writes faster than the session
@@ -1110,6 +1178,9 @@ class RpcConnection:
                         continue
                     if command.get("type") == "extension_ui_response":
                         self._core.answer_dialog(client, command)
+                        continue
+                    if command.get("type") == "control":
+                        self._core.control(client, command)
                         continue
                     if command.get("type") == "abort":
                         self._core.abort_requested(client)
