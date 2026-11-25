@@ -1,6 +1,6 @@
 """Let the agent ask the user a multiple-choice question.
 
-Install by copying into `~/.tau/extensions/`, or run:
+Install by copying into the `extensions/` folder of the agent's home, or run:
 
     tau -e examples/extensions/ask_user_question.py
 """
@@ -15,7 +15,7 @@ from tau_agent.tools import (
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
-from tau_coding.extensions import ExtensionAPI
+from tau_coding.extensions import LoopAPI
 
 
 def _result(text: str, *, selected: str | None = None) -> AgentToolResult:
@@ -25,8 +25,11 @@ def _result(text: str, *, selected: str | None = None) -> AgentToolResult:
     )
 
 
-def setup(tau: ExtensionAPI) -> None:
-    """Register the ask_user_question tool."""
+def setup_loop(tau: LoopAPI) -> None:
+    """Register the ask_user_question tool.
+
+    The tool asks the user through the session, so it belongs to the loop.
+    """
 
     async def ask_user_question(
         tool_call_id: str,

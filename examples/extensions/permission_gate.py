@@ -10,7 +10,7 @@ Install by copying into `~/.tau/extensions/`, or run:
 
 import re
 
-from tau_coding.extensions import ExtensionAPI, ToolCallHookEvent, ToolCallHookResult
+from tau_coding.extensions import LoopAPI, ToolCallHookEvent, ToolCallHookResult
 
 DANGEROUS_PATTERNS = (
     # rm with a flag cluster containing both r and f, in either order
@@ -40,6 +40,6 @@ def _gate_tool_call(event: ToolCallHookEvent, context) -> ToolCallHookResult | N
     return None
 
 
-def setup(tau: ExtensionAPI) -> None:
+def setup_loop(tau: LoopAPI) -> None:
     """Subscribe the bash guard."""
     tau.on("tool_call", _gate_tool_call)
