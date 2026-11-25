@@ -321,3 +321,35 @@ async def test_max_depth_setting_parses(tmp_path: Path) -> None:
     for dropped in (0, -1, 65, "4", True, 2.5):
         _set_max_depth(cwd, dropped)  # type: ignore[arg-type]
         assert (await load(LocalWorkspace(cwd), home=home)).max_depth == 3
+
+
+def _project_type(cwd: Path, name: str, description: str, **frontmatter: str) -> None:
+    lines = [f"description: {description}", *(f"{k}: {v}" for k, v in frontmatter.items())]
+    (cwd / ".tau" / "agents").mkdir(parents=True, exist_ok=True)
+    (cwd / ".tau" / "agents" / f"{name}.md").write_text(
+        "---\n" + "\n".join(lines) + f"\n---\nYou are {name}.\n"
+    )
+
+
+async def test_a_child_that_can_spawn_is_told_the_projects_agent_types(
+    tmp_path: Path, delegating: Delegators
+) -> None:
+    """A child is not started as a session is, and still has to know them."""
+    _project_type(tmp_path, "auditor", "Audits the ledger.")
+    runtime = _load_runtime(tmp_path)
+    runtime.bind(RecordingSession(tmp_path))
+
+    await _agent_tool(runtime).execute(
+        "call-1", {"prompt": "do the task", "description": "d"}
+    )
+
+    assert len(delegating) == 3
+    title = _extension_module().PROJECT_TYPES_TITLE  # type: ignore[attr-defined]
+    for child in delegating[:2]:
+        assert "agent" in child.tool_names()
+        system = str(child.calls[0]["system"])
+        assert title in system
+        assert "auditor: Audits the ledger." in system
+        assert system.count(title) == 1
+    # The last cannot spawn, and is not told of types it cannot use.
+    assert title not in str(delegating[2].calls[0]["system"])

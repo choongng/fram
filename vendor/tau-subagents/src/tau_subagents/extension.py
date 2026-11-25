@@ -221,6 +221,9 @@ AGENT_SNIPPET_DELEGATE = (
 
 
 PROJECT_TYPES_TITLE = "Project agent types"
+# Who owns the section in a child's prompt: the manager that started the
+# child, which is not one of the child's own extensions.
+SPAWNER_SOURCE_ID = "tau-subagents:spawner"
 
 
 def project_types_section(definitions: dict[str, AgentDefinition]) -> str:
@@ -1202,6 +1205,23 @@ class SubagentManager:
                 for tool in session._harness.config.tools
                 if tool.name not in SPAWN_TOOLS
             ]
+        # A session learns its project's agent types when it starts, and a
+        # child is loaded and prompted without that event. So a child that
+        # can spawn is told them here. One whose prompt is its parent's (a
+        # fork, an append-mode type) has them in it already.
+        if (
+            not definition.fork
+            and not append_active
+            and any(tool.name == "agent" for tool in session._harness.config.tools)  # noqa: SLF001
+        ):
+            project_types = await load_project_agent_definitions(child_workspace)
+            if project_types:
+                session.extension_runtime.set_prompt_section(
+                    SPAWNER_SOURCE_ID,
+                    "tau-subagents",
+                    PROJECT_TYPES_TITLE,
+                    project_types_section(project_types),
+                )
         # Tau listed the tools in the system prompt during the load, before
         # any were removed above, so it is rebuilt.
         if not definition.fork:
