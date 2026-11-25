@@ -142,7 +142,7 @@ the wheel is Tau.
 
 ```toml
 [project.entry-points."tau_coding.extensions"]
-tau_subagents = "tau_subagents.extension:setup"
+tau_subagents = "tau_subagents.extension"
 ```
 
 So it follows the user-extension rules: `--no-extensions` turns it off, a child

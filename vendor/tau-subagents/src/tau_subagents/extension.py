@@ -1948,13 +1948,144 @@ def render_steer_call(arguments: Mapping[str, object]) -> str:
     return f"{line} · {message}" if message else line
 
 
-def setup(tau: ExtensionAPI) -> None:
-    """Register subagent tools, the /agents command, and shutdown cleanup."""
-    manager = SubagentManager(tau)
+# The loop half tells the frontend half, over the shared event bus, when a
+# session has started and there is a manager to draw, and when it has ended.
+UI_ATTACH_CHANNEL = "tau-subagents:ui-attach"
+UI_DETACH_CHANNEL = "tau-subagents:ui-detach"
+
+# How each tool's row is drawn, by tool name: (render_call, render_result).
+TOOL_RENDERERS = {
+    "agent": (render_agent_call, render_agent_result),
+    "get_subagent_result": (render_get_result_call, None),
+    "steer_subagent": (render_steer_call, None),
+    "stop_subagent": (render_stop_call, None),
+}
+
+
+class _UiHost:
+    """The frontend half: owns the agents strip and the conversation viewer.
+
+    Component seam: both are Textual widgets mounted through the component
+    bridge. They are installed on session_start and not when the extension
+    loads, because the host attaches its UI bridge (making supports_components
+    True) only after CodingSession.load has already run the entry points with
+    the print-mode NullUiBridge.
+    """
+
+    def __init__(self, ui) -> None:  # noqa: ANN001 - () -> the UI facade
+        self._ui = ui
+        self.controller = None  # SubagentUiController | None
+
+    def attach(self, manager: SubagentManager):  # noqa: ANN201 - the controller
+        # supports_components is a runtime gate, not feature detection: the
+        # print-mode NullUiBridge reports False, and the extension then runs
+        # dialog-only, no strip.
+        components = self._ui().components
+        if not components.supports_components:
+            return None
+        # Defensive reinstall (bug fix 2): a controller can survive into the next
+        # bind if a session_start arrives without a matching shutdown (or the host
+        # force-cleared its slots on rebind). Tear the stale one down and mount
+        # fresh widgets against the host's current slots. The host sequences the
+        # same-tick teardown+reinstall, so the strip's slot never collides on its
+        # id (which used to raise DuplicateIds and drop the strip).
+        self.detach()
+        from .ui import SubagentUiController
+
+        controller = SubagentUiController(manager, components)
+        controller.install()
+        manager.sources_changed = controller.on_change
+        self.controller = controller
+        return controller
+
+    def detach(self) -> None:
+        # pi parity: the extension clears its own widgets on shutdown (the
+        # host also force-clears as a safety net on the next bridge install).
+        if self.controller is not None:
+            self.controller.teardown()
+            self.controller = None
+
+
+class _UiLink:
+    """The loop half's handle on a frontend it reaches only over the bus.
+
+    The payload it sends is itself: the frontend reads `manager` from it and
+    leaves the controller it built in `controller`, which is how `/agents`
+    opens the viewer. That is two halves sharing objects, which holds only
+    while both run in one process.
+    """
+
+    def __init__(self, events) -> None:  # noqa: ANN001 - the extension event bus
+        self._events = events
+        self.manager: SubagentManager | None = None
+        self.controller = None  # SubagentUiController | None
+
+    def attach(self, manager: SubagentManager) -> None:
+        self.manager = manager
+        self.controller = None
+        self._events.emit(UI_ATTACH_CHANNEL, self)
+
+    def detach(self) -> None:
+        self._events.emit(UI_DETACH_CHANNEL, None)
+        self.controller = None
+
+
+def _register_message_renderers(tau) -> None:  # noqa: ANN001
     # Notifications render as pi-style cards instead of raw
     # <task-notification> XML bubbles.
     tau.register_message_renderer("subagent-notification", render_notification)
     tau.register_message_renderer("subagent-stall", render_stall_notice)
+
+
+def setup_loop(tau) -> None:  # noqa: ANN001 - a LoopAPI
+    """Register subagent tools, the /agents command, and shutdown cleanup."""
+    _register_loop(tau, ui=_UiLink(tau.events), own_renderers=False)
+
+
+def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
+    """Register how notices and tool rows are drawn, and host the widgets."""
+    _register_message_renderers(tau)
+    for name, (render_call, render_result) in TOOL_RENDERERS.items():
+        tau.register_tool_renderer(
+            name, render_call=render_call, render_result=render_result
+        )
+    host = _UiHost(lambda: tau.ui)
+
+    def attach(link: _UiLink) -> None:
+        link.controller = host.attach(link.manager)
+
+    def detach(_: object) -> None:
+        host.detach()
+
+    tau.events.on(UI_ATTACH_CHANNEL, attach)
+    tau.events.on(UI_DETACH_CHANNEL, detach)
+
+
+def setup(tau: ExtensionAPI) -> None:
+    """Register everything at once, on a Tau that has one entry point.
+
+    This is the compatibility seam with upstream Tau, which calls `setup()`
+    and nothing else. A Tau that knows the three entry points calls
+    `setup_loop` and `setup_frontend` above and never this.
+    """
+    _register_message_renderers(tau)
+    _register_loop(tau, ui=_UiHost(lambda: tau.context.ui), own_renderers=True)
+
+
+def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
+    """Register what runs beside the model's loop.
+
+    `ui` is the frontend half or a link to it. `own_renderers` is for a Tau
+    whose tools carry the functions that draw their rows.
+    """
+    manager = SubagentManager(tau)
+
+    def drawn(name: str) -> dict[str, object]:
+        if not own_renderers:
+            return {}
+        render_call, render_result = TOOL_RENDERERS[name]
+        return {"render_call": render_call, "render_result": render_result}
+
     scheduler = SubagentScheduler(manager)
     # The registry and its one poller, built at `session_start` rather than
     # here: the store's root comes from `TAU_JOBS_DIR`, which is only what it
@@ -2014,40 +2145,6 @@ def setup(tau: ExtensionAPI) -> None:
         except Exception:  # noqa: BLE001 - scheduling must never break the session
             pass
 
-    # Component seam: the extension owns the agents strip and the
-    # conversation viewer as Textual widgets mounted through the component
-    # bridge. Installed lazily on session_start — NOT in setup() — because the
-    # host attaches its UI bridge (making supports_components True) only after
-    # CodingSession.load has already run setup() with the print-mode NullUiBridge.
-    ui_controller: list[object] = []  # 0 or 1 element (a nonlocal-friendly cell)
-
-    def _install_ui_components() -> None:
-        # supports_components is a runtime gate, not feature detection: the
-        # print-mode NullUiBridge reports False, and the extension then runs
-        # dialog-only, no strip.
-        components = tau.context.ui.components
-        if not components.supports_components:
-            return
-        # Defensive reinstall (bug fix 2): a controller can survive into the next
-        # bind if a session_start arrives without a matching shutdown (or the host
-        # force-cleared its slots on rebind). Tear the stale one down and mount
-        # fresh widgets against the host's current slots. The host sequences the
-        # same-tick teardown+reinstall, so the strip's slot never collides on its
-        # id (which used to raise DuplicateIds and drop the strip).
-        existing = _current_controller()
-        if existing is not None:
-            existing.teardown()
-            ui_controller.clear()
-        from .ui import SubagentUiController
-
-        controller = SubagentUiController(manager, components)
-        controller.install()
-        manager.sources_changed = controller.on_change
-        ui_controller.append(controller)
-
-    def _current_controller():  # noqa: ANN202 - SubagentUiController | None
-        return ui_controller[0] if ui_controller else None
-
     async def on_session_start(event: SessionStartEvent, context) -> None:  # noqa: ANN001
         del event, context
         if not scheduler.is_active():
@@ -2056,7 +2153,7 @@ def setup(tau: ExtensionAPI) -> None:
         # goes out is the retention setting, and the sweep is part of opening
         # the registry rather than a second pass over it.
         await start_watcher(manager._get_settings().jobs_retention_days)
-        _install_ui_components()
+        ui.attach(manager)
         # ADR 0003: age out durable transcripts. Best-effort and off-loop so
         # an enormous or slow ~/.tau/subagents/ tree cannot delay startup.
         retention = manager._get_settings().transcript_retention_days
@@ -2514,8 +2611,8 @@ def setup(tau: ExtensionAPI) -> None:
 
     def agents_command(args: str, context) -> str | None:  # noqa: ANN001
         del args, context
-        ui = tau.context.ui
-        if supports_menu(ui):
+        dialogs = tau.context.ui
+        if supports_menu(dialogs):
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -2527,7 +2624,7 @@ def setup(tau: ExtensionAPI) -> None:
                 # before the menu appears.
                 task = loop.create_task(
                     show_agents_menu(
-                        manager, ui, scheduler, controller=_current_controller()
+                        manager, dialogs, scheduler, controller=ui.controller
                     )
                 )
                 menu_tasks.add(task)
@@ -2565,12 +2662,7 @@ def setup(tau: ExtensionAPI) -> None:
                 )
         scheduler.stop()
         stop_watcher()
-        controller = _current_controller()
-        if controller is not None:
-            # pi parity: the extension clears its own widgets on shutdown (the
-            # host also force-clears as a safety net on the next bridge install).
-            controller.teardown()
-            ui_controller.clear()
+        ui.detach()
         await manager.shutdown()
         manager.runs.clear()
         manager._notify_sources()  # noqa: SLF001 - same-module teardown signal
@@ -2678,8 +2770,7 @@ def setup(tau: ExtensionAPI) -> None:
             prompt_snippet=(
                 AGENT_SNIPPET_DELEGATE if manager.nesting.delegate else AGENT_SNIPPET
             ),
-            render_call=render_agent_call,
-            render_result=render_agent_result,
+            **drawn("agent"),
             **report_tool_options(),  # type: ignore[arg-type]
         )
     )
@@ -2714,7 +2805,7 @@ def setup(tau: ExtensionAPI) -> None:
                 "required": ["agent_id"],
             },
             execute_fn=run_get_result_tool,
-            render_call=render_get_result_call,
+            **drawn("get_subagent_result"),
             **report_tool_options(),  # type: ignore[arg-type]
         )
     )
@@ -2743,7 +2834,7 @@ def setup(tau: ExtensionAPI) -> None:
                 "required": ["agent_id", "message"],
             },
             execute_fn=run_steer_tool,
-            render_call=render_steer_call,
+            **drawn("steer_subagent"),
         )
     )
     tau.register_tool(
@@ -2769,7 +2860,7 @@ def setup(tau: ExtensionAPI) -> None:
                 "required": ["agent_id"],
             },
             execute_fn=run_stop_tool,
-            render_call=render_stop_call,
+            **drawn("stop_subagent"),
         )
     )
     tau.register_tool(build_jobs_tool(run_jobs_tool))

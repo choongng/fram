@@ -67,7 +67,7 @@ def test_wheel_declares_tau_subagents_under_the_name_a_checkout_gets() -> None:
     # directory; sharing that name is what lets the checkout replace this copy.
     assert (REPO / "vendor" / "tau-subagents" / "src" / SUBAGENTS_EXTENSION).is_dir()
     assert project["entry-points"][PACKAGE_EXTENSION_GROUP] == {
-        SUBAGENTS_EXTENSION: "tau_subagents.extension:setup"
+        SUBAGENTS_EXTENSION: "tau_subagents.extension"
     }
     assert project["scripts"]["tau-job"] == "tau_subagents.job_run:main"
 

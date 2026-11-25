@@ -2567,7 +2567,9 @@ async def test_foreground_run_returns_result(tmp_path: Path) -> None:
     assert "agent-1 [completed]" in result.text
     # The result carries the completion-card details for the tool's
     # render_result hook (the foreground twin of the background notification).
-    assert agent_tool.render_result is not None
+    # Asked of the runtime, since which object holds the hook is the host's
+    # business: the tool on a Tau with `setup()`, the frontend on a later one.
+    assert runtime.render_tool_result("agent", result, False) is not None
     assert result.details is not None
     assert result.details["status"] == "completed"
     assert result.details["result_preview"] == "Subagent report: all good."
@@ -3112,3 +3114,64 @@ async def test_child_with_runtime_provider_config_builds_thinking_off_twin(
     assert len(sessions) == 1, result.text
     assert sessions[0]._thinking_off_provider(main) is off
     assert built == ["off"]
+
+
+class _OneEntryPointTau:
+    """Upstream Tau's `ExtensionAPI`, as far as `setup()` uses it while loading.
+
+    It records what is registered. A tool keeps the functions that draw its
+    row, as it does on a Tau with one entry point.
+    """
+
+    def __init__(self) -> None:
+        self.tools: dict[str, object] = {}
+        self.commands: list[str] = []
+        self.message_renderers: list[str] = []
+        self.hooks: list[str] = []
+        self.bus_channels: list[str] = []
+        self.events = SimpleNamespace(
+            on=lambda channel, handler: self.bus_channels.append(channel),
+            emit=lambda channel, payload: None,
+        )
+
+    def register_tool(self, tool: object) -> None:
+        self.tools[tool.name] = tool  # type: ignore[attr-defined]
+
+    def register_command(self, name: str, handler: object, **_: object) -> None:
+        self.commands.append(name)
+
+    def register_message_renderer(self, custom_type: str, renderer: object) -> None:
+        self.message_renderers.append(custom_type)
+
+    def on(self, event: str, handler: object) -> None:
+        self.hooks.append(event)
+
+
+def test_setup_registers_everything_on_a_tau_with_one_entry_point(
+    tmp_path: Path,
+) -> None:
+    # The compatibility seam: upstream Tau calls `setup()` and nothing else,
+    # so it has to register what `setup_loop` and `setup_frontend` do between
+    # them, with each tool carrying its own renderers.
+    _load_runtime(tmp_path)
+    module = _extension_module()
+    tau = _OneEntryPointTau()
+
+    module.setup(tau)  # type: ignore[attr-defined]
+
+    renderers = module.TOOL_RENDERERS  # type: ignore[attr-defined]
+    assert set(renderers) <= set(tau.tools)
+    assert {"agent", "get_subagent_result", "steer_subagent", "stop_subagent"} <= set(
+        tau.tools
+    )
+    for name, (render_call, render_result) in renderers.items():
+        tool = tau.tools[name]
+        assert tool.render_call is render_call  # type: ignore[attr-defined]
+        assert tool.render_result is render_result  # type: ignore[attr-defined]
+    assert tau.message_renderers == ["subagent-notification", "subagent-stall"]
+    assert "agents" in tau.commands
+    assert {"session_start", "session_shutdown", "turn_end", "agent_settled"} <= set(
+        tau.hooks
+    )
+    # No bus link to a frontend half: `setup()` hosts the widgets itself.
+    assert module.UI_ATTACH_CHANNEL not in tau.bus_channels  # type: ignore[attr-defined]
