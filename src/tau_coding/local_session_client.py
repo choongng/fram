@@ -207,6 +207,8 @@ class LocalSessionClient:
         """Read one field of the session as it is now."""
         if name == "messages":
             return tuple(self._session.messages)
+        if name == "sessions":
+            return _list_sessions(self._session, "all")
         return _READERS[name](self._session)
 
     def snapshot(self) -> SessionSnapshot:

@@ -32,6 +32,7 @@ from tau_coding.session_client import (
     SessionStateChanged,
     TranscriptReplaced,
 )
+from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
 from tau_coding.session_types import ModelChoice
 from tau_coding.skills import Skill
@@ -83,6 +84,23 @@ class SessionState:
     def messages(self) -> tuple[AgentMessage, ...]:
         """The conversation as of the last time it was replaced or looked at."""
         return cast("tuple[AgentMessage, ...]", self._read("messages"))
+
+    @property
+    def sessions(self) -> tuple[CodingSessionRecord, ...]:
+        """The sessions that can be resumed, the session's own directory first.
+
+        Not part of a snapshot: the index is a file, and reading it for every
+        event would cost more than everything else a snapshot holds. A state
+        with a look reads it when asked; one without has the listing it was
+        last given by `note_sessions`.
+        """
+        if self._look is not None:
+            self._values["sessions"] = self._look("sessions")
+        return cast("tuple[CodingSessionRecord, ...]", self._values.get("sessions", ()))
+
+    def note_sessions(self, records: tuple[CodingSessionRecord, ...]) -> None:
+        """Keep the answer to `SessionClient.list_sessions("all")`."""
+        self._values["sessions"] = records
 
     @property
     def cwd(self) -> Path:

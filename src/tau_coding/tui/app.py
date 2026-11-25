@@ -109,6 +109,7 @@ from tau_coding.extensions.api import (
     SlotWidgetContent,
     SlotWidgetFactory,
 )
+from tau_coding.local_session_client import local_session_client
 from tau_coding.oauth import login_openai_codex
 from tau_coding.oauth_registry import get_oauth_provider, oauth_provider_ids
 from tau_coding.oauth_types import (
@@ -154,8 +155,10 @@ from tau_coding.session import (
     jsonl_session_storage,
     parse_terminal_command,
 )
+from tau_coding.session_client import SessionClient
 from tau_coding.session_manager import CodingSessionRecord, SessionManager
 from tau_coding.session_preparation import prepare_coding_session
+from tau_coding.session_state import SessionState
 from tau_coding.shell_config import load_shell_settings
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import SystemPromptInspection
@@ -4718,8 +4721,9 @@ class TauTuiApp(App[None]):
 
     def __init__(
         self,
-        session: CodingSession,
+        session: CodingSession | SessionClient,
         *,
+        session_state: SessionState | None = None,
         tui_settings: TuiSettings | None = None,
         startup_message: str | None = None,
         startup_notice: str | None = None,
@@ -4750,8 +4754,15 @@ class TauTuiApp(App[None]):
         self.theme = self.tui_settings.resolved_theme.name
         self._applying_settings_theme = False
         self._bindings = BindingsMap(_app_bindings(self.tui_settings.keybindings))
-        self.session = session
-        self.state = TuiState(skills=session.skills, cwd=session.cwd)
+        # The session is reached through a client, and read through the copy
+        # of its state that the client keeps current. A session passed as it
+        # is gets a client in this process.
+        self.client: SessionClient = local_session_client(session)
+        self.session_state: SessionState = session_state or self.client.open_state()
+        # Still here for the calls not yet moved behind the client.
+        in_process: Any = getattr(self.client, "session", None)
+        self.session: Any = in_process
+        self.state = TuiState(skills=self.session_state.skills, cwd=self.session_state.cwd)
         if startup_update_notice is not None:
             self.state.add_item("status", startup_update_notice, highlight="update")
         for alert in startup_alerts:
@@ -4792,7 +4803,7 @@ class TauTuiApp(App[None]):
         self._extension_main_view_lock = asyncio.Lock()
         self._extension_swap_tasks: set[asyncio.Task[None]] = set()
         self._extension_component_failures_reported: set[str] = set()
-        self._connect_extension_runtime(session)
+        self._connect_extension_runtime(self.session)
         self._prompt_worker: Worker[None] | None = None
         # The run that owns the session, from its submit call until its worker
         # finishes or is interrupted. The session accepts queued messages only
@@ -4857,7 +4868,7 @@ class TauTuiApp(App[None]):
 
     def _sync_session_title(self) -> None:
         """Reflect the active session name in the terminal tab title."""
-        self._terminal_session_title = getattr(self.session, "session_title", None)
+        self._terminal_session_title = self.session_state.session_title
         self._sync_terminal_title()
 
     def _is_working(self) -> bool:
@@ -4936,7 +4947,7 @@ class TauTuiApp(App[None]):
             trust_resolution = getattr(self.session, "project_trust_resolution", None)
             trusted = trust_resolution is None or trust_resolution.trusted
             theme_dirs = TauResourcePaths(
-                cwd=self.session.cwd,
+                cwd=self.session_state.cwd,
                 project_resources_enabled=trusted,
             ).themes_dirs
         try:
@@ -5416,7 +5427,7 @@ class TauTuiApp(App[None]):
                     self._switch_model(
                         ModelChoice(
                             provider_name=command.model_selection_provider
-                            or self.session.provider_name,
+                            or self.session_state.provider_name,
                             model=command.model_selection_model,
                         )
                     ),
@@ -5440,7 +5451,7 @@ class TauTuiApp(App[None]):
                 await self._set_thinking_level(command.thinking_level)
             if command.theme is not None:
                 self._set_tui_theme(command.theme)
-            self.state.set_skills(self.session.skills)
+            self.state.set_skills(self.session_state.skills)
             if command.message:
                 if _command_message_uses_notification(text, command.message):
                     self._notify(command.message)
@@ -5475,11 +5486,11 @@ class TauTuiApp(App[None]):
 
     def _is_session_running(self) -> bool:
         """Return whether the session's agent is running and can queue messages."""
-        return bool(getattr(self.session, "is_running", False))
+        return self.session_state.is_running
 
     def _can_queue_with_session(self) -> bool:
         """Return whether a message queued now would be read by the running agent."""
-        can_queue = getattr(self.session, "can_queue_messages", None)
+        can_queue = self.session_state.can_queue_messages
         return self._is_session_running() if can_queue is None else bool(can_queue)
 
     def _has_held_prompts(self) -> bool:
@@ -5617,10 +5628,10 @@ class TauTuiApp(App[None]):
 
     def _load_session_messages_from_session(self) -> None:
         """Load visible session messages and reseed prompt history from them."""
-        self.state.load_messages(self.session.messages)
+        self.state.load_messages(self.session_state.messages)
         self._prompt_history = tuple(
             message.text
-            for message in self.session.messages
+            for message in self.session_state.messages
             if isinstance(message, UserMessage) and message.text.strip()
         )
 
@@ -5669,7 +5680,7 @@ class TauTuiApp(App[None]):
                 self._compaction_worker = None
                 self._refresh_chrome_if_mounted()
         self.state.clear()
-        self.state.set_skills(self.session.skills)
+        self.state.set_skills(self.session_state.skills)
         self._load_session_messages_from_session()
         self._notify(compact_message)
         self._refresh()
@@ -6690,7 +6701,9 @@ class TauTuiApp(App[None]):
                     and isinstance(event.message, AssistantMessage)
                     and event.message.stop_reason == "error"
                 ):
-                    _attach_diagnostic_log_path_to_error(self.state, self.session)
+                    _attach_diagnostic_log_path_to_error(
+                        self.state, self.session_state.last_diagnostic_log_path
+                    )
                     will_auto_retry = getattr(self.session, "will_auto_retry", None)
                     if not (callable(will_auto_retry) and will_auto_retry(event.message)):
                         _attach_retry_hint_to_error(self.state, event.message)
@@ -6699,7 +6712,9 @@ class TauTuiApp(App[None]):
                     and event.reason == "overflow"
                     and (event.aborted or event.error_message)
                 ):
-                    _attach_diagnostic_log_path_to_error(self.state, self.session)
+                    _attach_diagnostic_log_path_to_error(
+                        self.state, self.session_state.last_diagnostic_log_path
+                    )
                 await self._apply_streaming_transcript_event(event)
                 if isinstance(event, AgentSettledEvent):
                     self.call_after_refresh(_collect_garbage_while_idle)
@@ -6718,13 +6733,13 @@ class TauTuiApp(App[None]):
         except Exception as exc:  # noqa: BLE001 - surface unexpected worker errors in the TUI
             if active_run_id != self._prompt_run_id:
                 return
-            if getattr(self.session, "has_pending_selection", False):
+            if self.session_state.has_pending_selection:
                 prompt = self.query_one("#prompt", PromptInput)
                 if not prompt.text:
                     prompt.text = text
                     prompt.move_cursor(_text_end_location(text))
                     prompt.focus()
-            message = _format_prompt_error(exc, self.session)
+            message = _format_prompt_error(exc, self.session_state.last_diagnostic_log_path)
             self.state.error = message
             self.state.add_item("error", message)
             self.state.running = False
@@ -6945,7 +6960,7 @@ class TauTuiApp(App[None]):
         self._compaction_worker = None
         self._compacting = False
         self.state.clear()
-        self.state.set_skills(self.session.skills)
+        self.state.set_skills(self.session_state.skills)
         self._load_session_messages_from_session()
         self._refresh()
         if notify:
@@ -7230,12 +7245,12 @@ class TauTuiApp(App[None]):
         if self.state.running:
             self._notify(f"{BRANDING.product_name} is already working. Press Escape to cancel.")
             return
-        if getattr(self.session, "session_manager", None) is None:
+        if not self.session_state.can("sessions"):
             self._notify("No sessions found.")
             return
         picker = SessionPickerScreen(
             (),
-            local_cwd=Path(self.session.cwd),
+            local_cwd=Path(self.session_state.cwd),
             theme=self.tui_settings.resolved_theme,
             loading_other_projects=True,
             current_project_loaded=False,
@@ -7278,7 +7293,7 @@ class TauTuiApp(App[None]):
 
     def _open_prompt_template_picker(self) -> None:
         self.push_screen(
-            PromptTemplatePickerScreen(self.session.prompt_templates),
+            PromptTemplatePickerScreen(self.session_state.prompt_templates),
             callback=self._handle_prompt_template_picker_result,
         )
 
@@ -7331,7 +7346,7 @@ class TauTuiApp(App[None]):
                 severity="error",
             )
         else:
-            self.state.set_skills(self.session.skills)
+            self.state.set_skills(self.session_state.skills)
             self._completion_state = self._build_completion_state("")
             self._refresh()
             self._notify(f"Saved /{template.name} and reloaded resources.")
@@ -7340,7 +7355,7 @@ class TauTuiApp(App[None]):
     def _open_skills_picker(self) -> None:
         """Open loaded-skill discovery."""
         self.push_screen(
-            SkillPickerScreen(self.session.skills, theme=self.tui_settings.resolved_theme),
+            SkillPickerScreen(self.session_state.skills, theme=self.tui_settings.resolved_theme),
             callback=self._handle_skill_picker_result,
         )
 
@@ -7552,13 +7567,13 @@ class TauTuiApp(App[None]):
             )
             return
         try:
-            previous_cwd = Path(self.session.cwd).resolve()
+            previous_cwd = Path(self.session_state.cwd).resolve()
             resume_message = await self.session.resume(session_id)
             self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session.skills)
+            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
-            current_cwd = Path(self.session.cwd).resolve()
+            current_cwd = Path(self.session_state.cwd).resolve()
             if current_cwd != previous_cwd:
                 resume_message = f"{resume_message} ({_short_path(current_cwd)})"
             self._notify(resume_message)
@@ -7641,7 +7656,7 @@ class TauTuiApp(App[None]):
             if isawaitable(result):
                 result = await result
             self.state.clear()
-            self.state.set_skills(self.session.skills)
+            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
             if isinstance(result, SessionTreeBranchResult):
                 if result.input_prefill is not None:
@@ -7666,7 +7681,7 @@ class TauTuiApp(App[None]):
             await new_session()
             self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session.skills)
+            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
             self._notify(f"Error: {exc}", severity="error")
@@ -7963,17 +7978,7 @@ class TauTuiApp(App[None]):
         self._refresh()
 
     def _available_model_choices(self) -> tuple[ModelChoice, ...]:
-        fallback_choices = (
-            ModelChoice(provider_name=self.session.provider_name, model=model)
-            for model in self.session.available_models
-        )
-        return tuple(
-            getattr(
-                self.session,
-                "available_model_choices",
-                fallback_choices,
-            )
-        )
+        return self.session_state.available_model_choices
 
     def _open_local_backend_picker(self) -> None:
         """Open the generic local-backend chooser and require confirmation."""
@@ -8039,20 +8044,16 @@ class TauTuiApp(App[None]):
         """Open a read-only view of tools from the active session."""
         self.push_screen(
             ToolsReferenceScreen(
-                self.session.tools,
-                extension_sources=self.session.extension_tool_sources,
+                self.session_state.tools,
+                extension_sources=self.session_state.extension_tool_sources or {},
                 theme=self.tui_settings.resolved_theme,
             )
         )
 
     def _open_model_picker(self) -> None:
         choices = self._available_model_choices()
-        scoped = tuple(getattr(self.session, "scoped_model_choices", ()))
-        if (
-            not choices
-            and not scoped
-            and not getattr(self.session, "has_stale_active_model", False)
-        ):
+        scoped = self.session_state.scoped_model_choices
+        if not choices and not scoped and not self.session_state.has_stale_active_model:
             self._notify(
                 "No configured providers are usable. Run /login to set up a provider.",
                 severity="warning",
@@ -8061,8 +8062,8 @@ class TauTuiApp(App[None]):
         picker = ModelPickerScreen(
             choices,
             scoped_choices=scoped,
-            current_model=self.session.model,
-            provider_name=self.session.provider_name,
+            current_model=self.session_state.model,
+            provider_name=self.session_state.provider_name,
             theme=self.tui_settings.resolved_theme,
             on_toggle_scoped=None,
             picker_kind="model",
@@ -8091,17 +8092,13 @@ class TauTuiApp(App[None]):
         if self.screen is picker and picker.is_mounted:
             picker.update_choices(
                 self._available_model_choices(),
-                tuple(getattr(self.session, "scoped_model_choices", ())),
+                self.session_state.scoped_model_choices,
             )
 
     def _open_scoped_models_picker(self) -> None:
         choices = self._available_model_choices()
-        scoped = tuple(getattr(self.session, "scoped_model_choices", ()))
-        if (
-            not choices
-            and not scoped
-            and not getattr(self.session, "has_stale_active_model", False)
-        ):
+        scoped = self.session_state.scoped_model_choices
+        if not choices and not scoped and not self.session_state.has_stale_active_model:
             self._notify(
                 "No configured providers are usable. Run /login to set up a provider.",
                 severity="warning",
@@ -8110,12 +8107,12 @@ class TauTuiApp(App[None]):
         picker = ModelPickerScreen(
             choices,
             scoped_choices=scoped,
-            current_model=self.session.model,
-            provider_name=self.session.provider_name,
+            current_model=self.session_state.model,
+            provider_name=self.session_state.provider_name,
             theme=self.tui_settings.resolved_theme,
             on_toggle_scoped=self._toggle_scoped_model,
             picker_kind="scoped",
-            initial_thinking_level=self.session.thinking_level,
+            initial_thinking_level=self.session_state.thinking_level,
         )
         picker.on_first_refresh = lambda: self._start_model_picker_refresh(picker)
         self.push_screen(
@@ -8126,12 +8123,12 @@ class TauTuiApp(App[None]):
         toggle_scoped_model = getattr(self.session, "toggle_scoped_model", None)
         if toggle_scoped_model is None:
             self._notify("Scoped model controls are not available.", severity="warning")
-            return tuple(getattr(self.session, "scoped_model_choices", ()))
+            return self.session_state.scoped_model_choices
         try:
             return tuple(toggle_scoped_model(choice))
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
             self._notify(f"Could not update scoped models: {exc}", severity="error")
-            return tuple(getattr(self.session, "scoped_model_choices", ()))
+            return self.session_state.scoped_model_choices
 
     def _handle_scoped_models_picker_result(
         self, picker: ModelPickerScreen, choice: ModelChoice | None
@@ -8140,7 +8137,7 @@ class TauTuiApp(App[None]):
         picker.cancel_refresh()
         if (
             picker.initial_thinking_level is not None
-            and picker.initial_thinking_level != self.session.thinking_level
+            and picker.initial_thinking_level != self.session_state.thinking_level
         ):
             self.call_after_refresh(self._refresh_chrome)
 
@@ -8166,7 +8163,7 @@ class TauTuiApp(App[None]):
             else:
                 set_model_choice = getattr(self.session, "set_model_choice", None)
                 if set_model_choice is None:
-                    if choice.provider_name != self.session.provider_name:
+                    if choice.provider_name != self.session_state.provider_name:
                         self.session.set_provider(choice.provider_name)
                     self.session.set_model(choice.model)
                 else:
@@ -8311,11 +8308,13 @@ class TauTuiApp(App[None]):
         self._sync_text_selection_state()
         self._sync_queue_state()
         sidebar = self.query_one("#sidebar", SessionSidebar)
-        sidebar.update_from_session(self.session, theme=theme)
+        sidebar.update_from_session(self.session_state, theme=theme)
         if self._extension_sidebar_theme != theme:
             self._rebuild_extension_sidebar_sections(theme=theme)
         compact_info = self.query_one("#compact-session-info", CompactSessionInfo)
-        compact_info.update_from_session(self.session, theme=theme, git_branch=self._git_branch())
+        compact_info.update_from_session(
+            self.session_state, theme=theme, git_branch=self._git_branch()
+        )
         queued_messages = self.query_one("#queued-messages", Static)
         held_prompts = self._waiting_prompt_texts()
         queue_render_key = (
@@ -8335,10 +8334,9 @@ class TauTuiApp(App[None]):
         self._refresh_footer_bindings()
 
     def _sync_queue_state(self) -> None:
-        queue_event = getattr(self.session, "queue_update_event", None)
-        if not callable(queue_event):
-            return
-        self.adapter.apply(queue_event())
+        queue = self.session_state.queue
+        if queue is not None:
+            self.adapter.apply(queue)
 
     def _refresh_chrome_if_mounted(self) -> None:
         """Refresh chrome when the app is mounted, ignoring teardown races."""
@@ -8585,21 +8583,23 @@ class TauTuiApp(App[None]):
         self._notify(f"Sidebar {state} for this session.")
 
     def _build_completion_state(self, text: str, *, cursor: int | None = None) -> CompletionState:
-        registry = _session_command_registry(self.session)
+        registry = _session_command_registry(self.session_state)
         return build_completion_state(
             text,
             cursor=cursor,
             command_registry=registry,
-            skills=self.session.skills,
-            prompt_templates=self.session.prompt_templates,
-            model_names=self.session.available_models,
+            skills=self.session_state.skills,
+            prompt_templates=self.session_state.prompt_templates,
+            model_names=self.session_state.available_models,
             provider_names=(
-                *self.session.available_providers,
+                *self.session_state.available_providers,
                 *LOGIN_PROVIDER_ALIASES,
             ),
-            thinking_levels=getattr(self.session, "available_thinking_levels", ()),
+            thinking_levels=self.session_state.available_thinking_levels or (),
             theme_names=available_tui_theme_names(),
-            session_options=(_session_options(self.session) if text.startswith("/resume ") else ()),
+            session_options=(
+                _session_options(self.session_state) if text.startswith("/resume ") else ()
+            ),
             files=self._completion_files(),
         )
 
@@ -8608,7 +8608,7 @@ class TauTuiApp(App[None]):
         workspace = getattr(self.session, "workspace", None)
         if workspace is None:
             # A session with no workspace, as a test double may be.
-            return HostFiles(self.session.cwd)
+            return HostFiles(self.session_state.cwd)
         index = self._file_index
         if index is None or index.workspace is not workspace:
             if index is not None:
@@ -8846,15 +8846,16 @@ def _completion_item_extra_wrapped_lines(
     return max(line_count - 1, 0)
 
 
-def _session_command_registry(session: CodingSession) -> CommandRegistry:
-    registry = getattr(session, "command_registry", None)
+def _session_command_registry(session: SessionState) -> CommandRegistry:
+    registry = session.command_registry
     if isinstance(registry, CommandRegistry):
         return registry
     return create_default_command_registry()
 
 
-def _session_options(session: CodingSession) -> tuple[CompletionOption, ...]:
-    return tuple(_session_option(record) for record in _session_records(session))
+def _session_options(session: SessionState) -> tuple[CompletionOption, ...]:
+    records = cast("tuple[SessionCompletionRecord, ...]", session.sessions)
+    return tuple(_session_option(record) for record in records)
 
 
 def _local_session_records(session: CodingSession) -> tuple[SessionCompletionRecord, ...]:
@@ -9379,11 +9380,10 @@ def _text_end_location(text: str) -> tuple[int, int]:
     return (line.count("\n") + 1 if line else 0, len(column_text))
 
 
-def _format_prompt_error(exc: BaseException, session: CodingSession) -> str:
+def _format_prompt_error(exc: BaseException, log_path: Path | None) -> str:
     detail = str(exc) or type(exc).__name__
     message = f"Error: {detail}"
-    log_path = getattr(session, "last_diagnostic_log_path", None)
-    if isinstance(log_path, Path):
+    if log_path is not None:
         return f"{message}\nLog: {log_path}"
     return message
 
@@ -9410,9 +9410,8 @@ def _attach_retry_hint_to_error(state: TuiState, message: AssistantMessage) -> N
             return
 
 
-def _attach_diagnostic_log_path_to_error(state: TuiState, session: CodingSession) -> None:
-    log_path = getattr(session, "last_diagnostic_log_path", None)
-    if not isinstance(log_path, Path) or state.error is None:
+def _attach_diagnostic_log_path_to_error(state: TuiState, log_path: Path | None) -> None:
+    if log_path is None or state.error is None:
         return
     message = f"Error: {state.error}\nLog: {log_path}"
     state.error = message
