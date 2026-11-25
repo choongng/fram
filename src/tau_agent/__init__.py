@@ -65,6 +65,7 @@ from tau_agent.tools import (
     ToolExecutionMode,
     ToolExecutor,
     ToolOutputWindow,
+    ToolReportedError,
     ToolUpdateCallback,
 )
 from tau_agent.turns import AgentTurnContext, AgentTurnDecision, FinishTurn

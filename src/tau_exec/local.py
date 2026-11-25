@@ -36,6 +36,7 @@ from tau_exec.workspace import (
     Sink,
     TextEdit,
     Workspace,
+    WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
     split_glob_pattern,
@@ -125,23 +126,26 @@ class LocalWorkspace:
 
         A working directory that does not exist, or an argv whose program
         cannot be found, raises here, before anything has run. So does a
-        workspace that has been closed, or is closing.
+        workspace that has been closed, with `WorkspaceClosedError`.
         """
-        if self._closed:
-            raise RuntimeError("the workspace is closed")
+        self._refuse_when_closed()
         info = await self.info()
         cwd = self._root if spec.cwd is None else self._resolve(spec.cwd)
         process = await start_process(spec, cwd=cwd, shell=info.shell)
-        if self._closed:
-            # Closed while the process was starting: nothing would stop it later.
-            running = LocalProcess(process, spec, output, on_done=lambda _: None)
-            await running.stop()
-            raise RuntimeError("the workspace is closed")
         running = LocalProcess(process, spec, output, on_done=self._processes.discard)
         self._processes.add(running)
+        if self._closed:
+            # Closed while the command was starting: `aclose` did not see it.
+            await running.stop()
+            self._refuse_when_closed()
         return running
 
+    def _refuse_when_closed(self) -> None:
+        if self._closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+
     async def aclose(self) -> None:
+        """Stop the commands still running. No command starts here afterwards."""
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
 

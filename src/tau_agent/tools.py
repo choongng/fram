@@ -123,6 +123,21 @@ class AgentTool:
         return await self.execute_fn(tool_call_id, arguments, signal, on_update)
 
 
+class ToolReportedError(Exception):
+    """A tool ran and its result reports a failure.
+
+    Raising is how a tool tells the loop its result is an error. A plain
+    exception leaves the loop only a message to show the model. This one
+    carries the whole result, so its images, `details`, `terminate` and
+    `added_tool_names` reach the session as they would for a success. The
+    message is the result's text.
+    """
+
+    def __init__(self, result: AgentToolResult) -> None:
+        super().__init__(result.text)
+        self.result = result
+
+
 __all__ = [
     "AgentTool",
     "AgentToolResult",
@@ -135,5 +150,6 @@ __all__ = [
     "ToolResultRenderer",
     "ToolExecutor",
     "ToolOutputWindow",
+    "ToolReportedError",
     "ToolUpdateCallback",
 ]

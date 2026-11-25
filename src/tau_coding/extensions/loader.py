@@ -11,14 +11,24 @@ from importlib.metadata import EntryPoint, entry_points
 from importlib.util import module_from_spec, spec_from_file_location
 from inspect import iscoroutinefunction
 from pathlib import Path
+from types import ModuleType
 from typing import Literal
 
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 
+# An extension module defines one entry point for each place its code runs. A
+# module may define any of the three; each is called with that place's API.
+LOOP_ENTRY_ATTRIBUTE = "setup_loop"
+EXECUTOR_ENTRY_ATTRIBUTE = "setup_executor"
+FRONTEND_ENTRY_ATTRIBUTE = "setup_frontend"
+ENTRY_ATTRIBUTES = (EXECUTOR_ENTRY_ATTRIBUTE, LOOP_ENTRY_ATTRIBUTE, FRONTEND_ENTRY_ATTRIBUTE)
+# The single entry point extensions had before the three above. A module that
+# defines only this one still loads; one that defines any of the three does not
+# have this one called.
 EXTENSION_ENTRY_ATTRIBUTE = "setup"
 _MODULE_NAME_PREFIX = "tau_extension"
 # Installed distributions declare extensions under this entry-point group, each
-# pointing at a setup function: `name = "package.module:setup"`.
+# naming the module that defines the entry points: `name = "package.module"`.
 PACKAGE_EXTENSION_GROUP = "tau_coding.extensions"
 # Comma-separated package extension names to skip.
 DISABLE_PACKAGE_EXTENSIONS_ENV = "TAU_DISABLE_PACKAGE_EXTENSIONS"
@@ -52,9 +62,12 @@ class LoadedExtension:
     name: str
     path: Path | None
     source_id: str
-    setup: Callable[..., object]
+    setup: Callable[..., object] | None = None
     source: ExtensionSource = "explicit"
     hidden: bool = False
+    setup_loop: Callable[..., object] | None = None
+    setup_executor: Callable[..., object] | None = None
+    setup_frontend: Callable[..., object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,22 +406,12 @@ def _load_extension(
         del sys.modules[module_name]
         return None, [_error_diagnostic(entry, f"failed to import extension: {exc!r}")]
 
-    setup = _checked_setup(
-        getattr(module, EXTENSION_ENTRY_ATTRIBUTE, None),
-        missing="extension does not define a callable "
-        f"`{EXTENSION_ENTRY_ATTRIBUTE}(tau)` entry point",
-    )
-    if isinstance(setup, str):
+    entry_points = _module_entry_points(module)
+    if isinstance(entry_points, str):
         del sys.modules[module_name]
-        return None, [_error_diagnostic(entry, setup)]
+        return None, [_error_diagnostic(entry, entry_points)]
 
-    return LoadedExtension(
-        name=entry.name,
-        path=entry.path,
-        source_id=source_id,
-        setup=setup,
-        source=entry.source,
-    ), []
+    return _loaded(entry, entry_points, source_id=source_id, path=entry.path), []
 
 
 def _load_package_extension(
@@ -417,38 +420,87 @@ def _load_package_extension(
     *,
     source_id: str,
 ) -> tuple[LoadedExtension | None, list[ResourceDiagnostic]]:
-    """Import an installed extension's setup function from its entry point.
+    """Import an installed extension from its entry point.
 
-    The module imports under its own package name, like any installed package,
-    so reload does not re-import it (see `unload_extension_modules`).
+    The entry point names the module that defines `setup_loop`,
+    `setup_executor` and `setup_frontend`. One that names a function is an
+    old-style `setup`. The module imports under its own package name, like any
+    installed package, so reload does not re-import it (see
+    `unload_extension_modules`).
     """
     try:
         loaded = entry_point.load()
     except BaseException as exc:  # noqa: BLE001 - extensions are an isolation boundary
         return None, [_error_diagnostic(entry, f"failed to import {entry_point.value}: {exc!r}")]
-    setup = _checked_setup(
-        loaded, missing=f"package extension entry point {entry_point.value} is not callable"
-    )
-    if isinstance(setup, str):
-        return None, [_error_diagnostic(entry, setup)]
+    entry_points: dict[str, Callable[..., object]] | str
+    if isinstance(loaded, ModuleType):
+        entry_points = _module_entry_points(loaded)
+    else:
+        setup = _checked_entry_point(
+            loaded,
+            EXTENSION_ENTRY_ATTRIBUTE,
+            missing=f"package extension entry point {entry_point.value} is not callable",
+        )
+        entry_points = setup if isinstance(setup, str) else {EXTENSION_ENTRY_ATTRIBUTE: setup}
+    if isinstance(entry_points, str):
+        return None, [_error_diagnostic(entry, entry_points)]
+    return _loaded(entry, entry_points, source_id=source_id, path=None), []
+
+
+def _loaded(
+    entry: DiscoveredExtension,
+    entry_points: dict[str, Callable[..., object]],
+    *,
+    source_id: str,
+    path: Path | None,
+) -> LoadedExtension:
     return LoadedExtension(
         name=entry.name,
-        path=None,
+        path=path,
         source_id=source_id,
-        setup=setup,
-        source="package",
-    ), []
+        setup=entry_points.get(EXTENSION_ENTRY_ATTRIBUTE),
+        source=entry.source,
+        setup_loop=entry_points.get(LOOP_ENTRY_ATTRIBUTE),
+        setup_executor=entry_points.get(EXECUTOR_ENTRY_ATTRIBUTE),
+        setup_frontend=entry_points.get(FRONTEND_ENTRY_ATTRIBUTE),
+    )
 
 
-def _checked_setup(setup: object, *, missing: str) -> Callable[..., object] | str:
-    """Return `setup` if it can be an extension entry point, else why it cannot."""
-    if not callable(setup):
-        return missing
-    if iscoroutinefunction(setup):
-        return (
-            f"`{EXTENSION_ENTRY_ATTRIBUTE}` must be a sync function (async setup is not supported)"
+def _module_entry_points(module: ModuleType) -> dict[str, Callable[..., object]] | str:
+    """Return the entry points `module` defines by name, or why it has none usable."""
+    found: dict[str, Callable[..., object]] = {}
+    for attribute in ENTRY_ATTRIBUTES:
+        candidate = getattr(module, attribute, None)
+        if candidate is None:
+            continue
+        checked = _checked_entry_point(
+            candidate, attribute, missing=f"`{attribute}` must be a function"
         )
-    return setup
+        if isinstance(checked, str):
+            return checked
+        found[attribute] = checked
+    if found:
+        return found
+    setup = _checked_entry_point(
+        getattr(module, EXTENSION_ENTRY_ATTRIBUTE, None),
+        EXTENSION_ENTRY_ATTRIBUTE,
+        missing=(
+            "extension defines no entry point: it needs at least one of "
+            "`setup_loop(api)`, `setup_executor(api)` and `setup_frontend(api)`"
+        ),
+    )
+    return setup if isinstance(setup, str) else {EXTENSION_ENTRY_ATTRIBUTE: setup}
+
+
+def _checked_entry_point(
+    candidate: object, attribute: str, *, missing: str
+) -> Callable[..., object] | str:
+    """Return `candidate` if it can be an extension entry point, else why it cannot."""
+    if not callable(candidate):
+        return missing
+    if iscoroutinefunction(candidate):
+        return f"`{attribute}` must be a sync function (async setup is not supported)"
+    return candidate
 
 
 def unload_extension_modules() -> int:

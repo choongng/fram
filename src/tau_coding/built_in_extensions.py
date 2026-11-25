@@ -13,7 +13,7 @@ from tau_coding.credentials import CredentialStore
 from tau_coding.paths import TauPaths
 
 if TYPE_CHECKING:
-    from tau_coding.extensions.api import ExtensionAPI
+    from tau_coding.extensions.api import ExecutorAPI, ExtensionAPI, FrontendAPI, LoopAPI
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,47 +34,70 @@ class BuiltInExtensionContext:
 
 BuiltInExtensionSetup = Callable[["ExtensionAPI"], None]
 BuiltInExtensionContextSetup = Callable[["ExtensionAPI", BuiltInExtensionContext], None]
+BuiltInLoopSetup = Callable[["LoopAPI"], None]
+BuiltInLoopContextSetup = Callable[["LoopAPI", BuiltInExtensionContext], None]
+BuiltInExecutorSetup = Callable[["ExecutorAPI"], None]
+BuiltInFrontendSetup = Callable[["FrontendAPI"], None]
 
 
 @dataclass(frozen=True, slots=True)
 class BuiltInExtension:
-    """One trusted extension setup function shipped as part of Tau.
+    """One trusted extension shipped as part of Tau.
 
-    Built-ins use the normal extension API and runtime lifecycle. They differ
-    only in provenance: Tau declares their callable directly, loads them before
-    filesystem extensions, and may hide them from ordinary extension listings.
+    Built-ins use the normal extension APIs and runtime lifecycle. They differ
+    only in provenance: Tau declares their entry points directly, loads them
+    before filesystem extensions, and may hide them from ordinary extension
+    listings. A declaration gives any of `setup_loop`, `setup_executor` and
+    `setup_frontend`; `setup_loop_with_context`, when given, is called in place
+    of `setup_loop` with the trusted runtime dependencies. `setup` and
+    `setup_with_context` are the old single entry point.
     """
 
     name: str
-    setup: BuiltInExtensionSetup
+    setup: BuiltInExtensionSetup | None = None
     hidden: bool = True
     setup_with_context: BuiltInExtensionContextSetup | None = None
+    setup_loop: BuiltInLoopSetup | None = None
+    setup_executor: BuiltInExecutorSetup | None = None
+    setup_frontend: BuiltInFrontendSetup | None = None
+    setup_loop_with_context: BuiltInLoopContextSetup | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Built-in extension name must be a non-empty string")
         if self.name != self.name.strip():
             raise ValueError("Built-in extension name must not have surrounding whitespace")
-        if not callable(self.setup):
-            raise ValueError("Built-in extension setup must be callable")
-        setup_call = type(self.setup).__call__
-        if iscoroutinefunction(self.setup) or iscoroutinefunction(setup_call):
-            raise ValueError("Built-in extension setup must be a sync function")
         if not isinstance(self.hidden, bool):
             raise ValueError("Built-in extension hidden flag must be a boolean")
-        if self.setup_with_context is not None:
-            if not callable(self.setup_with_context):
-                raise ValueError("Built-in contextual setup must be callable")
-            context_setup_call = type(self.setup_with_context).__call__
-            if iscoroutinefunction(self.setup_with_context) or iscoroutinefunction(
-                context_setup_call
-            ):
-                raise ValueError("Built-in contextual setup must be a sync function")
+        entry_points = {
+            "setup": self.setup,
+            "setup_loop": self.setup_loop,
+            "setup_executor": self.setup_executor,
+            "setup_frontend": self.setup_frontend,
+        }
+        if all(entry_point is None for entry_point in entry_points.values()):
+            raise ValueError("Built-in extension setup must be callable")
+        for label, entry_point in entry_points.items():
+            _check_entry_point(entry_point, f"extension {label}")
+        _check_entry_point(self.setup_with_context, "contextual setup")
+        _check_entry_point(self.setup_loop_with_context, "contextual setup_loop")
+        if self.setup_loop_with_context is not None and self.setup_loop is None:
+            raise ValueError("Built-in contextual setup_loop needs a setup_loop beside it")
 
     @property
     def source_id(self) -> str:
         """Return the stable host-owned source identity for this declaration."""
         return f"built-in:{self.name}"
+
+
+def _check_entry_point(entry_point: object, label: str) -> None:
+    """Raise unless `entry_point` is absent or a sync callable."""
+    if entry_point is None:
+        return
+    if not callable(entry_point):
+        raise ValueError(f"Built-in {label} must be callable")
+    if iscoroutinefunction(entry_point) or iscoroutinefunction(type(entry_point).__call__):
+        raise ValueError(f"Built-in {label} must be a sync function")
 
 
 def _llama_cpp_setup(api: ExtensionAPI) -> None:
