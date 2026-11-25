@@ -96,6 +96,12 @@ class ExportTable:
         del self._ids[id(entry.key)]
         return entry.target
 
+    def remove(self, capability_id: int) -> None:
+        """Forget an entry whose references all went at once, as a stream's do at its end."""
+        entry = self._entries.pop(capability_id, None)
+        if entry is not None:
+            del self._ids[id(entry.key)]
+
     def drop(self, capability_id: int) -> None:
         """Take back one reference that was never sent. The target is not closed."""
         entry = self._entries.get(capability_id)

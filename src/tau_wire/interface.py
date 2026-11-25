@@ -22,14 +22,14 @@ import inspect
 import typing
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast, get_origin
+from typing import Any, cast, get_args, get_origin
 
 import cbor2
 
 from tau_wire.connection import Connection, InboundCall, Target
 from tau_wire.errors import RemoteError
 from tau_wire.exports import BOOTSTRAP_ID, RemoteRef
-from tau_wire.payload import Hosted, hosted_tag, read_capability_tag, yours_tag
+from tau_wire.payload import Hosted, Yours, hosted_tag, read_capability_tag, yours_tag
 from tau_wire.schema import (
     Capability,
     EncodeError,
@@ -38,6 +38,13 @@ from tau_wire.schema import (
     declare_capability_type,
     from_wire,
     to_wire,
+)
+from tau_wire.streams import (
+    MAX_WINDOW,
+    SINK_INTERFACE,
+    RemoteSink,
+    SinkReceiver,
+    is_sink_type,
 )
 
 _REQUIRED: Any = inspect.Parameter.empty
@@ -170,6 +177,8 @@ class MessageCodec:
 
     def encode_capability(self, value: object, declared: object) -> cbor2.CBORTag:
         connection = self.connection
+        if is_sink_type(get_origin(declared) or declared):
+            return self._encode_sink(value, declared)
         ref = value._ref if isinstance(value, Stub) else value
         if isinstance(ref, RemoteRef):
             if ref.connection is not connection:
@@ -196,7 +205,11 @@ class MessageCodec:
 
     def decode_capability(self, tag: cbor2.CBORTag, declared: object) -> object:
         read = read_capability_tag(tag)
+        if is_sink_type(get_origin(declared) or declared):
+            return self._decode_sink(read, declared)
         spec = spec_of(declared)
+        if isinstance(read, Hosted) and read.window is not None:
+            raise ValidationError("a sink arrived where an interface was declared")
         if isinstance(read, Hosted):
             if spec is None:
                 return self.adopt(read)
@@ -209,6 +222,41 @@ class MessageCodec:
         if spec is not None and export.interface != spec.name:
             raise ValidationError(f"expected a {spec.name}, got a {export.interface}")
         return export.key
+
+    def _encode_sink(self, value: object, declared: object) -> cbor2.CBORTag:
+        if not callable(getattr(value, "put", None)) or not callable(getattr(value, "end", None)):
+            raise EncodeError(f"expected a sink, got {type(value).__name__}")
+        if isinstance(value, RemoteSink):
+            raise EncodeError("a sink the peer hosts cannot be passed on")
+        connection = self.connection
+        item_type = _item_type(declared)
+        receiver = SinkReceiver(
+            connection,
+            cast(Any, value),
+            lambda item: from_wire(item, item_type, MessageCodec(connection)),
+            connection.stream_window,
+        )
+        receiver.capability_id = self.export(receiver, SINK_INTERFACE, lambda: receiver)
+        return hosted_tag(receiver.capability_id, SINK_INTERFACE, receiver.window)
+
+    def _decode_sink(self, read: Hosted | Yours, declared: object) -> object:
+        if (
+            not isinstance(read, Hosted)
+            or read.interface != SINK_INTERFACE
+            or read.window is None
+            or not 0 < read.window <= MAX_WINDOW
+        ):
+            raise ValidationError("expected a sink with its window")
+        connection = self.connection
+        item_type = _item_type(declared)
+        sink: RemoteSink[Any] = RemoteSink(
+            connection,
+            self.adopt(read),
+            lambda item: to_wire(item, item_type, MessageCodec(connection)),
+            read.window,
+        )
+        connection._senders[read.capability_id] = sink
+        return sink
 
     def adopt(self, hosted: Hosted) -> RemoteRef:
         ref = self.connection.adopt(hosted)
@@ -228,6 +276,11 @@ class MessageCodec:
         for ref in adopted:
             ref.release()
         self.adopted.clear()
+
+
+def _item_type(declared: object) -> object:
+    arguments = get_args(declared)
+    return arguments[0] if arguments else object
 
 
 class Dispatcher[P]:

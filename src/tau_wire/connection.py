@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import weakref
 from collections import deque
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, cast
 
 from tau_wire.errors import (
     CANCELLED,
@@ -74,6 +75,22 @@ class Target(Protocol):
         ...
 
 
+class StreamTarget(Protocol):
+    """A target that takes the frames of a stream."""
+
+    def on_item(self, frame: Frame) -> None: ...
+
+    def on_end(self, frame: Frame) -> None: ...
+
+
+class CreditTaker(Protocol):
+    """The sending end of a stream, as the connection sees it."""
+
+    def add_credit(self, amount: int) -> None: ...
+
+    def wake(self) -> None: ...
+
+
 class Connection:
     """One side of a conversation over a link.
 
@@ -91,6 +108,7 @@ class Connection:
         send_buffer: int = DEFAULT_SEND_BUFFER,
         max_inbound_calls: int = DEFAULT_MAX_INBOUND_CALLS,
         max_exports: int = DEFAULT_MAX_EXPORTS,
+        stream_window: int = 256 * 1024,
     ) -> None:
         self._opened = asyncio.Event()
         if isinstance(link, FramedLink):
@@ -104,6 +122,8 @@ class Connection:
         self.exports = ExportTable(max_exports=max_exports)
         if bootstrap is not None:
             self.exports.set_bootstrap(bootstrap)
+        self.stream_window = stream_window
+        self._senders: weakref.WeakValueDictionary[int, CreditTaker] = weakref.WeakValueDictionary()
         self._closers: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -175,6 +195,8 @@ class Connection:
             if not future.done():
                 future.set_exception(Disconnected(str(reason) or type(reason).__name__))
         self._calls.clear()
+        for sender in list(self._senders.values()):
+            sender.wake()
         self._outbox_changed.set()
         self._teardown = asyncio.create_task(self._tear_down(), name="tau-wire-teardown")
 
@@ -281,8 +303,30 @@ class Connection:
             target = self.exports.release(frame.capability_id, count)
             if target is not None:
                 self._close_soon(target)
+        elif kind is Kind.ITEM:
+            self._stream(frame).on_item(frame)
+        elif kind is Kind.END:
+            receiver = self._stream(frame)
+            receiver.on_end(frame)
+            # The end of a stream gives back the reference to its sink.
+            self.exports.remove(frame.capability_id)
+            self._close_soon(cast(Target, receiver))
+        elif kind is Kind.CREDIT:
+            amount = decode_payload(frame.payload, self.limits)
+            if type(amount) is not int or amount <= 0:
+                raise ProtocolError("malformed credit")
+            sender = self._senders.get(frame.capability_id)
+            # Credit for a stream this side already ended is a harmless late arrival.
+            if sender is not None:
+                sender.add_credit(amount)
         else:
             raise ProtocolError(f"unexpected {kind.name} frame")
+
+    def _stream(self, frame: Frame) -> StreamTarget:
+        export = self.exports.get(frame.capability_id)
+        if export is None or not hasattr(export.target, "on_item"):
+            raise ProtocolError("stream frame for something that is not a sink")
+        return cast(StreamTarget, export.target)
 
     def _reply(self, frame: Frame) -> asyncio.Future[object]:
         """Close the call a reply answers. Its caller may have stopped waiting."""
