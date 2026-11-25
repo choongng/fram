@@ -231,7 +231,8 @@ class JobSpec:
     log_max_bytes: int = 0
     """Bytes the log may reach before the executor kills the job. 0 is no limit."""
     owner: str | None = None
-    """Who started it, such as a session ID. Kept for display only."""
+    """Who started it, such as a session ID. Recorded with the job and read back
+    as `JobInfo.owner`. The executor does not act on it."""
 
     def __post_init__(self) -> None:
         if not self.argv:
@@ -265,6 +266,11 @@ class JobInfo:
     """Bytes in the log now."""
     reason: str | None = None
     """Why the job is ``unreadable``, in the executor's words. None otherwise."""
+    owner: str | None = None
+    """`JobSpec.owner` as the job was started with, or None when it named none."""
+    persisted: bool = False
+    """Whether `Job.persist` was called, by any holder, so that the job outlives
+    the workspace that started it."""
 
 
 class Job(Protocol):
@@ -274,6 +280,9 @@ class Job(Protocol):
     executor keeps and `tail` reads. Nothing here depends on the job still
     running, or on its record still being kept: a job whose record is gone
     reads ``unreadable``.
+
+    A job belongs to the workspace that started it and is ended when that
+    workspace closes, unless `persist` was called first.
     """
 
     async def info(self) -> JobInfo: ...
@@ -300,6 +309,20 @@ class Job(Protocol):
         """Signal the job and everything it started. False when nothing was there.
 
         The job is over some time after this returns; `wait` says when.
+        """
+        ...
+
+    async def persist(self) -> bytes:
+        """Let the job outlive the workspace that started it, and name it.
+
+        From here on closing the workspace leaves the job running: it ends by
+        itself, at its cap, or when somebody kills it. What is returned is a
+        token for `Workspace.reclaim_job`, which gives a `Job` for this job to
+        whoever presents it, in this session or a later one. The token is a
+        secret between the caller and the executor, and its bytes mean nothing
+        to anyone else. Calling this again returns a token for the same job.
+        Raises `JobNotFoundError` when the job's record is gone or cannot be
+        marked, and the job is then left to end with its workspace.
         """
         ...
 
@@ -427,10 +450,31 @@ class Workspace(Protocol):
         the executor keeps its log. Unlike a command from `exec` it is not tied
         to a wait: nobody need hold the `Job` for it to run to its end.
 
+        The job is this workspace's: closing the workspace ends it, with a
+        ``term`` and then a ``kill``, unless `Job.persist` was called.
+
         Raises `JobsUnavailableError` when this workspace runs no jobs
         (`WorkspaceInfo.features` lists ``"jobs"`` when it does), and `OSError`
         when the job could not be started: its working directory is missing,
         or its program cannot be found.
+        """
+        ...
+
+    async def reclaim_job(self, token: bytes) -> Job:
+        """Return a hold on the job a token from `Job.persist` names.
+
+        The job may have been started by another workspace on the same
+        executor, in a session that is long over. It stays persistent: closing
+        this workspace does not end it.
+
+        An executor whose tokens are no secret may give a hold on a job that
+        was not persisted as well. The hold changes nothing about that job: the
+        workspace that started it still ends it on closing, unless some holder
+        calls `Job.persist` first. `JobInfo.persisted` says which it is.
+
+        Raises `JobNotFoundError` when the executor has no job for the token:
+        the token is not one it gave out, or the job's record has been swept.
+        Raises `JobsUnavailableError` where `start_job` does.
         """
         ...
 
@@ -464,7 +508,8 @@ class Workspace(Protocol):
     async def aclose(self) -> None:
         """Release the workspace, stopping any command still running.
 
-        `exec` raises `RuntimeError` once this has been called.
+        A job started here and not persisted is ended too. `exec` raises
+        `RuntimeError` once this has been called.
         """
         ...
 
@@ -573,6 +618,10 @@ class JobsUnavailableError(RuntimeError):
     """This workspace runs no jobs."""
 
 
+class JobNotFoundError(LookupError):
+    """The executor has no job for a reclaim token."""
+
+
 class WorkspaceClosedError(RuntimeError):
     """A command was started in a workspace that has been closed.
 
@@ -628,6 +677,7 @@ __all__ = [
     "ForkedWorkspace",
     "Job",
     "JobInfo",
+    "JobNotFoundError",
     "JobSpec",
     "JobStatus",
     "JobsUnavailableError",

@@ -196,6 +196,9 @@ class JobActions:
         )
         try:
             job = await self._workspace().start_job(spec)
+            # A job of this tool is one that survives the session, and a
+            # workspace ends the jobs it started unless they are persisted.
+            await job.persist()
             info = await job.info()
         except (OSError, ValueError, RuntimeError) as exc:
             return failure(f"Could not start job: {exc}")

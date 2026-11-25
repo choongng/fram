@@ -52,6 +52,7 @@ from tau_exec.workspace import (
     ForkUnavailableError,
     Job,
     JobInfo,
+    JobNotFoundError,
     JobSpec,
     KillHow,
     Process,
@@ -131,6 +132,7 @@ class FakeWorkspace:
         """Every job started here or in a fork of this workspace, in order."""
         self._job_feeds: list[asyncio.Queue[JobInfo]] = []
         self._job_watches: set[JobWatch] = set()
+        self._own_jobs: list[FakeJob] = []
         self.closed = False
         self._forkable = forkable
         self._forks: set[FakeFork] = set()
@@ -374,7 +376,18 @@ class FakeWorkspace:
             f"fake-job-{len(self.jobs) + 1:04d}", spec, cwd, scripted, on_change=self._job_changed
         )
         self.jobs.append(job)
+        self._own_jobs.append(job)
         return job
+
+    async def reclaim_job(self, token: bytes) -> Job:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        # Persisted or not, as a `LocalWorkspace` does: the token is the id,
+        # which `list_jobs` gives to anyone who asks.
+        for job in self.jobs:
+            if job.id.encode() == token:
+                return job
+        raise JobNotFoundError(f"no job for the token {token!r}")
 
     def _job_changed(self, info: JobInfo) -> None:
         for feed in self._job_feeds:
@@ -404,6 +417,9 @@ class FakeWorkspace:
             await process.kill()
         for watch in list(self._job_watches):
             await watch.kill()
+        for job in self._own_jobs:
+            if not job.persisted:
+                await job.kill()
         for fork in list(self._forks):
             await fork._discard(by_parent=True)
 
@@ -587,7 +603,7 @@ class FakeJob:
 
     What the command printed is its log from the start. One whose result hangs
     is running until it is killed, its cap runs out, or a test calls `finish`.
-    Tests may read `id` and `spec`.
+    Tests may read `id`, `spec` and `persisted`.
     """
 
     def __init__(
@@ -601,6 +617,8 @@ class FakeJob:
     ) -> None:
         self.id = job_id
         self.spec = spec
+        self.persisted = False
+        """Whether `persist` was called, so that closing the workspace spares it."""
         self._on_change = on_change
         self._cwd = cwd
         self._log = result.output
@@ -646,6 +664,8 @@ class FakeJob:
             ended_at=self._ended_at,
             outcome=self._outcome,
             log_size=len(self._log),
+            owner=self.spec.owner,
+            persisted=self.persisted,
         )
 
     async def tail(self, *, start: int | None = None, max_bytes: int) -> FileChunk:
@@ -675,6 +695,10 @@ class FakeJob:
             return False
         self._end(-15 if how == "term" else -9, "signalled")
         return True
+
+    async def persist(self) -> bytes:
+        self.persisted = True
+        return self.id.encode()
 
     def _until_deadline(self) -> float | None:
         return None if self._deadline is None else max(0.0, self._deadline - time.time())

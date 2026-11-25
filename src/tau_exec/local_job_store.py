@@ -102,6 +102,9 @@ class JobRecord:
     error: str | None = None
     #: When the process started, in clock ticks since boot; None if not known.
     pid_ticks: int | None = None
+    #: Whether `JobStore.mark_persisted` was called: the job is meant to
+    #: outlive the workspace that started it.
+    persisted: bool = False
 
     def status(
         self,
@@ -215,6 +218,7 @@ class JobStore:
                     "deadline": deadline,
                     "unit": unit,
                     "parent_session": parent_session,
+                    "persisted": False,
                 },
             )
             # A directory, not a file: the rename fails rather than replace a
@@ -292,6 +296,30 @@ class JobStore:
         # row has. Within a second the manifest's own clock decides.
         jobs.sort(key=lambda job: (job.id[:_STAMP_LENGTH], job.started_at, job.id), reverse=True)
         return jobs[:limit] if limit > 0 else []
+
+    def mark_persisted(self, job_id: str) -> bool:
+        """Record in the manifest that a job outlives whoever started it.
+
+        The one change a manifest takes after the spawn. It is written whole
+        and swapped in, so a reader sees the manifest before or after and never
+        half of it. Returns False when there is no manifest to mark, which is a
+        job whose record is gone or cannot be read.
+        """
+        job = self.get(job_id)
+        if job is None or job.error is not None:
+            return False
+        if job.persisted:
+            return True
+        manifest = job.dir / MANIFEST_NAME
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
+            data["persisted"] = True
+            _write_json_atomic(manifest, data)
+        except (OSError, ValueError):
+            return False
+        return True
 
     def finish(self, job: JobRecord, *, rc: int, outcome: str, ended_at: float) -> JobRecord:
         """Write `done.json` for a job that has exited; return its new snapshot.
@@ -425,6 +453,8 @@ class JobStore:
             outcome=job.outcome,
             log_size=_size(job.log_path),
             reason=job.error,
+            owner=job.parent_session,
+            persisted=job.persisted,
         )
 
     def info_of(self, job_id: str) -> JobInfo:
@@ -629,6 +659,7 @@ def _job_from_manifest(
     unit: str | None,
     parent_session: str | None,
     pid_ticks: int | None = None,
+    persisted: bool = False,
 ) -> JobRecord:
     return JobRecord(
         id=job_id,
@@ -644,6 +675,7 @@ def _job_from_manifest(
         dir=directory,
         log_path=directory / LOG_NAME,
         pid_ticks=pid_ticks,
+        persisted=persisted,
     )
 
 
@@ -683,6 +715,9 @@ def _read_job(directory: Path) -> JobRecord:
             unit=_optional_str(data.get("unit")),
             parent_session=_optional_str(data.get("parent_session")),
             pid_ticks=_optional_int(data.get("pid_ticks")),
+            # A manifest written before this was recorded says nothing, and a
+            # job nobody is known to have persisted was not.
+            persisted=data.get("persisted") is True,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return _placeholder(directory, data, f"manifest malformed: {exc}")
@@ -841,7 +876,9 @@ def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     A reader never sees a partial manifest, and a failed write leaves the
     previous file in place rather than a truncated one.
     """
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # The random part keeps two threads of one process, both marking one job
+    # persisted, from writing through one temporary file.
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with temp.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)

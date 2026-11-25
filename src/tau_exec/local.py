@@ -32,6 +32,7 @@ from tau_exec.errors import ToolInputError
 from tau_exec.job_watch import JobWatch
 from tau_exec.local_job_store import JobStore
 from tau_exec.local_jobs import (
+    CLOSE_GRACE_SECONDS,
     WATCH_SECONDS,
     LocalJob,
     job_changes,
@@ -61,6 +62,7 @@ from tau_exec.workspace import (
     ForkUnavailableError,
     Job,
     JobInfo,
+    JobNotFoundError,
     JobSpec,
     JobsUnavailableError,
     Process,
@@ -85,6 +87,7 @@ class LocalWorkspace:
         state_dir: Path | str | None = None,
         jobs_dir: Path | str | None = None,
         jobs_watch_seconds: float = WATCH_SECONDS,
+        jobs_close_grace: float = CLOSE_GRACE_SECONDS,
     ) -> None:
         """Root the workspace at `root`.
 
@@ -99,6 +102,8 @@ class LocalWorkspace:
         what `list_jobs` reads. Workspaces given the same one see each other's
         jobs, whatever their roots. Left out, it is ``jobs`` under the state
         directory. `jobs_watch_seconds` is how often `watch_jobs` reads it.
+        `jobs_close_grace` is how long a job that was not persisted has to end
+        after ``term`` when this workspace closes, before it is sent ``kill``.
         """
         self._root = Path(root).expanduser().absolute()
         self._workspace_id = uuid.uuid4().hex
@@ -112,7 +117,10 @@ class LocalWorkspace:
             self._state_dir / "jobs" if jobs_dir is None else Path(jobs_dir).expanduser().absolute()
         )
         self._jobs_watch_seconds = jobs_watch_seconds
+        self._jobs_close_grace = jobs_close_grace
         self._job_watches: dict[JobWatch, asyncio.Event] = {}
+        # The jobs started here and not persisted, which end when this closes.
+        self._own_jobs: dict[str, LocalJob] = {}
         self._info: WorkspaceInfo | None = None
         self._processes: set[LocalProcess] = set()
         self._forks: set[_WorktreeFork] = set()
@@ -267,21 +275,86 @@ class LocalWorkspace:
         cwd = self._root if spec.cwd is None else self._resolve(spec.cwd)
         # It forks, and a fork made on the loop's own thread would carry the
         # loop into the supervisor. A worker thread has none.
-        job = await _to_thread_to_the_end(
-            spawn_detached,
-            self._jobs,
-            label=spec.label,
-            argv=list(spec.argv),
-            cwd=cwd,
-            cap=spec.cap_seconds,
-            env=spec.env,
-            parent_session=spec.owner,
-            log_max_bytes=spec.log_max_bytes,
+        spawning = asyncio.ensure_future(
+            asyncio.to_thread(
+                spawn_detached,
+                self._jobs,
+                label=spec.label,
+                argv=list(spec.argv),
+                cwd=cwd,
+                cap=spec.cap_seconds,
+                env=spec.env,
+                parent_session=spec.owner,
+                log_max_bytes=spec.log_max_bytes,
+            )
         )
+        try:
+            job = await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            # The thread goes on and may yet start the job, which nobody would
+            # then hold. Wait for it, and end the job it started. The job is
+            # this workspace's meanwhile, so that a close ends it should the
+            # end be cancelled in its turn.
+            while not spawning.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({spawning})
+            if not spawning.cancelled() and spawning.exception() is None:
+                abandoned = self._own_job(spawning.result().id)
+                await abandoned.end(grace=self._jobs_close_grace)
+                self._own_jobs.pop(abandoned.id, None)
+            raise
+        started = self._own_job(job.id)
+        if self._closed:
+            # Closed while the job was starting: `aclose` did not see it.
+            await self._end_own_jobs()
+            self._refuse_when_closed()
+        return started
+
+    def _own_job(self, job_id: str) -> LocalJob:
+        """Hold a job started here, for closing to end."""
         for wake in self._job_watches.values():
             # A watch of this workspace need not wait for its timer to see it.
             wake.set()
-        return LocalJob(self._jobs, job.id)
+        job = LocalJob(self._jobs, job_id, on_persist=self._release_job)
+        self._own_jobs[job_id] = job
+        return job
+
+    def _release_job(self, job_id: str) -> None:
+        self._own_jobs.pop(job_id, None)
+
+    async def _end_own_jobs(self) -> None:
+        """End the jobs started here, and forget each one once it has ended.
+
+        Not before: a close that is cancelled while it waits out a job's grace
+        leaves that job on the list, so that closing again still kills it.
+        """
+
+        async def end(job: LocalJob) -> None:
+            await job.end(grace=self._jobs_close_grace)
+            self._own_jobs.pop(job.id, None)
+
+        await asyncio.gather(*(end(job) for job in list(self._own_jobs.values())))
+
+    async def reclaim_job(self, token: bytes) -> Job:
+        """Return the job whose id `token` is.
+
+        A local token is the job's id and nothing more. Anyone who holds this
+        workspace can list the registry and run commands beside it, so a secret
+        in the token would keep nobody out. For the same reason a job that was
+        not persisted is given too: the hold lets its holder read and stop the
+        job, and leaves it to end with the workspace that started it.
+        """
+        self._refuse_when_closed()
+        if not _RUNS_JOBS:
+            raise JobsUnavailableError("a local workspace runs jobs on POSIX systems only")
+        try:
+            job_id = token.decode()
+        except UnicodeDecodeError:
+            raise JobNotFoundError("the token names no job in this registry") from None
+        # `get` answers None for anything that is not the shape of an id.
+        if await asyncio.to_thread(self._jobs.get, job_id) is None:
+            raise JobNotFoundError(f"no job {job_id!r} in this registry")
+        return LocalJob(self._jobs, job_id)
 
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
         return await asyncio.to_thread(self._list_jobs, limit)
@@ -317,11 +390,13 @@ class LocalWorkspace:
     async def aclose(self) -> None:
         """Stop the commands still running. No command starts here afterwards.
 
-        A state directory this workspace made for itself goes with it, and so
-        does every fork that was not concluded.
+        A job started here is ended unless it was persisted. A state directory
+        this workspace made for itself goes with it, and so does every fork
+        that was not concluded.
         """
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
+        await self._end_own_jobs()
         await asyncio.gather(*(watch.kill() for watch in list(self._job_watches)))
         await asyncio.gather(*(fork._discard(by_parent=True) for fork in list(self._forks)))
         for repo in self._forked_repos:

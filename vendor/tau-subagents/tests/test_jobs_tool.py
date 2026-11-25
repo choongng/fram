@@ -109,6 +109,19 @@ async def test_spawn_starts_a_job_and_names_its_id(
     assert job.spec.argv == GREET
 
 
+async def test_a_spawned_job_outlives_the_workspace_that_started_it(
+    workspace: FakeWorkspace, actions: JobActions
+) -> None:
+    """A workspace ends the jobs it started, unless they were persisted."""
+    await _spawn(actions, SERVE)
+
+    await workspace.aclose()
+
+    (job,) = workspace.jobs
+    assert job.persisted
+    assert (await job.info()).status == "running"
+
+
 async def test_spawn_records_the_session_and_the_defaults(
     workspace: FakeWorkspace, actions: JobActions
 ) -> None:

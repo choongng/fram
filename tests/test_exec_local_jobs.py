@@ -19,6 +19,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from tau_exec import JobSpec, LocalWorkspace
+from tau_exec import JobNotFoundError, JobSpec, LocalWorkspace
 from tau_exec import local_job_store as job_store
 from tau_exec import local_jobs as job_run
 from tau_exec.local_job_store import JobRecord, JobStore, read_process_ticks
@@ -487,6 +488,261 @@ def test_workspaces_given_one_registry_list_each_others_jobs(tmp_path: Path) -> 
     _run(scenario())
 
 
+def test_a_token_reclaims_a_job_in_a_later_workspace_on_the_registry(tmp_path: Path) -> None:
+    """What a resumed session does: its first workspace is long closed."""
+
+    async def scenario() -> None:
+        first = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs")
+        job = await first.start_job(
+            JobSpec(label="kept", argv=["/bin/sh", "-c", "echo up; sleep 30"], cap_seconds=60)
+        )
+        token = await job.persist()
+        started = await job.info()
+        await first.aclose()
+        del job
+
+        second = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs")
+        again = await second.reclaim_job(token)
+        try:
+            assert token == started.id.encode()
+            assert (await again.info()).status == "running"
+            # Reclaimed, it is not the second workspace's to end either.
+            await second.aclose()
+            assert (await again.info()).status == "running"
+        finally:
+            await again.kill(how="kill")
+        assert await again.wait(timeout=10) is not None
+
+    _run(scenario())
+
+
+def test_closing_kills_a_job_that_does_not_end_when_asked(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", jobs_close_grace=0.2)
+        job = await workspace.start_job(
+            JobSpec(label="deaf", argv=["/bin/sh", "-c", "trap '' TERM; echo up; sleep 30"])
+        )
+        for _ in range(100):
+            if (await job.tail(start=0, max_bytes=10)).data:
+                break
+            await asyncio.sleep(0.05)
+
+        await workspace.aclose()
+
+        done = await job.wait(timeout=10)
+        assert done is not None
+        assert done.outcome == "signalled"
+        assert done.exit_code == -signal.SIGKILL
+
+    _run(scenario())
+
+
+def test_closing_kills_what_a_job_started_when_the_job_itself_ended_when_asked(
+    tmp_path: Path, reaper: list[int]
+) -> None:
+    """The job's own process dies at TERM. Its child ignores TERM and runs on."""
+    child_pid = tmp_path / "child.pid"
+    # A signal that is ignored stays ignored across an exec, so the inner shell
+    # and the sleep it becomes are deaf to TERM, and `$$` there is its own pid.
+    # The job's own shell waits for it and dies at the TERM.
+    inner = f"echo $$ > {child_pid}; exec sleep 30"
+    command = f"(trap '' TERM; exec /bin/sh -c '{inner}') & wait"
+
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", jobs_close_grace=0.3)
+        job = await workspace.start_job(JobSpec(label="tree", argv=["/bin/sh", "-c", command]))
+        for _ in range(100):
+            if child_pid.is_file() and child_pid.read_text().strip():
+                break
+            await asyncio.sleep(0.05)
+        reaper.append(int(child_pid.read_text()))
+
+        await workspace.aclose()
+
+        done = await job.wait(timeout=10)
+        assert done is not None
+        assert done.exit_code == -signal.SIGTERM
+
+    _run(scenario())
+
+    assert _wait_gone(int(child_pid.read_text()))
+
+
+def test_closing_again_after_a_cancelled_close_still_kills_the_job(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", jobs_close_grace=1.0)
+        job = await workspace.start_job(
+            JobSpec(label="deaf", argv=["/bin/sh", "-c", "trap '' TERM; echo up; sleep 30"])
+        )
+        try:
+            for _ in range(100):
+                if (await job.tail(start=0, max_bytes=10)).data:
+                    break
+                await asyncio.sleep(0.05)
+
+            closing = asyncio.ensure_future(workspace.aclose())
+            await asyncio.sleep(0.2)
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            assert (await job.info()).status == "running"
+
+            await workspace.aclose()
+
+            done = await job.wait(timeout=10)
+            assert done is not None
+            assert done.exit_code == -signal.SIGKILL
+        finally:
+            await job.kill(how="kill")
+
+    _run(scenario())
+
+
+def test_a_start_cancelled_while_the_job_spawns_ends_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper: list[int]
+) -> None:
+    """The cancellation waits out the spawn, and the job it gave is ended."""
+    from tau_exec import local as local_module
+
+    started = threading.Event()
+    go_on = threading.Event()
+    spawned: list[JobRecord] = []
+    spawn = local_module.spawn_detached
+
+    def slow_spawn(*args: Any, **kwargs: Any) -> JobRecord:
+        started.set()
+        go_on.wait(timeout=10)
+        record = spawn(*args, **kwargs)
+        spawned.append(record)
+        reaper.append(record.pid)
+        return record
+
+    monkeypatch.setattr(local_module, "spawn_detached", slow_spawn)
+
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", jobs_close_grace=0.2)
+        starting = asyncio.ensure_future(
+            workspace.start_job(JobSpec(label="nap", argv=["sleep", "30"]))
+        )
+        await asyncio.to_thread(started.wait, 10)
+        starting.cancel()
+        await asyncio.sleep(0)
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert spawned
+        record = workspace._jobs.get(spawned[0].id)
+        assert record is not None and record.status() not in job_run.LIVE_STATUSES
+        await workspace.aclose()
+
+    _run(scenario())
+
+
+def test_a_job_persisted_through_another_hold_is_spared_by_its_starter(tmp_path: Path) -> None:
+    """Persistence is in the manifest, so the workspace that closes reads it there."""
+
+    async def scenario() -> None:
+        first = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs")
+        second = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs")
+        job = await first.start_job(JobSpec(label="kept", argv=["sleep", "30"], owner="s-1"))
+        try:
+            assert (await job.info()).persisted is False
+            manifest = next((tmp_path / "jobs").glob("*/*/job.json"))
+            assert json.loads(manifest.read_text())["persisted"] is False
+
+            again = await second.reclaim_job((await job.info()).id.encode())
+            await again.persist()
+
+            recorded = json.loads(manifest.read_text())
+            assert recorded["persisted"] is True
+            assert recorded["parent_session"] == "s-1"
+            assert (await job.info()).persisted is True
+            await first.aclose()
+            assert (await job.info()).status == "running"
+        finally:
+            await job.kill(how="kill")
+            await second.aclose()
+
+    _run(scenario())
+
+
+def test_a_persist_that_cannot_mark_the_job_leaves_it_to_its_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", jobs_close_grace=0.2)
+        job = await workspace.start_job(JobSpec(label="kept", argv=["sleep", "30"]))
+        try:
+            monkeypatch.setattr(JobStore, "mark_persisted", lambda self, job_id: False)
+            with pytest.raises(JobNotFoundError):
+                await job.persist()
+
+            await workspace.aclose()
+
+            done = await job.wait(timeout=10)
+            assert done is not None and not done.persisted
+        finally:
+            await job.kill(how="kill")
+
+    _run(scenario())
+
+
+def test_a_manifest_that_does_not_say_reads_as_not_persisted(store: JobStore) -> None:
+    job = _recorded(store, "old", time.time())
+    manifest = job.dir / "job.json"
+    data = json.loads(manifest.read_text())
+    del data["persisted"]
+    manifest.write_text(json.dumps(data))
+
+    read = store.get(job.id)
+    assert read is not None
+    assert read.persisted is False
+    assert store.mark_persisted(job.id) is True
+    assert store.mark_persisted(job.id) is True
+    again = store.get(job.id)
+    assert again is not None and again.persisted is True
+    assert store.mark_persisted("20260101-000000-abcd") is False
+    assert not list(job.dir.glob(".*.tmp"))
+
+
+def test_a_job_started_in_a_fork_ends_with_the_fork(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+            check=True,
+        )
+        workspace = LocalWorkspace(tmp_path, jobs_dir=tmp_path / "jobs", state_dir=tmp_path / "s")
+        fork = await workspace.fork(kind="worktree", label="t1")
+        ended = await fork.start_job(JobSpec(label="in the fork", argv=["sleep", "30"]))
+        kept = await fork.start_job(JobSpec(label="kept", argv=["sleep", "30"]))
+        await kept.persist()
+
+        await fork.discard()
+
+        try:
+            assert await ended.wait(timeout=10) is not None
+            assert (await kept.info()).status == "running"
+        finally:
+            await kept.kill(how="kill")
+            await workspace.aclose()
+
+    _run(scenario())
+
+
 def test_the_registry_is_under_the_state_directory_unless_named(tmp_path: Path) -> None:
     async def scenario() -> None:
         workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
@@ -686,3 +942,18 @@ def test_a_watch_outlives_a_reading_that_fails(
         assert _run(scenario()) == "after"
     assert not failures
     assert "the registry is being odd" in caplog.text
+
+
+@pytest.mark.parametrize("pgid", [0, 1, -1])
+def test_no_signal_goes_to_a_group_that_cannot_be_a_jobs(
+    pgid: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Group 0 is this process's own, and group 1 is everything it may signal."""
+    sent: list[tuple[int, int]] = []
+    # Recorded and never sent: the real call is what this guards against.
+    monkeypatch.setattr(job_run.os, "killpg", lambda group, sig: sent.append((group, sig)))
+
+    assert job_run._kill_group(pgid, how="kill") is False
+    assert job_run._kill_group(pgid, how="term") is False
+    assert job_run._group_exists(pgid) is False
+    assert sent == []
