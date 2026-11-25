@@ -1670,7 +1670,7 @@ Workspace reads during session setup (10):
 | 19 | `resources.py:50` `TauResourcePaths` | one object listing host and project directories as `Path` | split into host paths and `WsPath`s |
 | 20 | `session.py:6336` `_load_session_resources` | synchronous; the one caller of 15-18 | async; one batched read |
 | 21 | `project_trust.py:143` `canonicalize_project_path`, `172` `ProtectedResourceDetector` (180-287), `500` `ProjectTrustCoordinator.resolve` | resolves and globs the project to count protected inputs | detection through the workspace; the trust store stays host; the key gains the workspace ID. **P2a**: unchanged, since both placements share the host's files and are keyed by host directory; the lasting key for a workspace that does not comes from the descriptor in P2b |
-| 22 | `extensions/loader.py:79` `extension_dirs`, `275` `_discover_in_dir`, `303` `_manifest_entries`, `367` `_load_extension` | finds and imports project extension code in the loop, and calls its `setup()` | three entry points (P0e, 8.4); for project code only `setup_executor` (8.3) |
+| 22 | `extensions/loader.py:79` `extension_dirs`, `275` `_discover_in_dir`, `303` `_manifest_entries`, `367` `_load_extension` | finds and imports project extension code in the loop, and calls its `setup()` | three entry points (P0e, 8.4); for project code only `setup_executor` (8.3). **P2a**: in `local_process` the daemon finds and imports a project's extensions, by rules shared with the loop's loader (`tau_exec.extension_discovery`); the loop never reads them |
 | 23 | `session.py:1615-1651` `_buffer_result`, `outputs_dir`; the `read` exception at `session.py:1584`; `tool_buffers.py:609` `_write_buffer`, `617` `_write_output` | saves outputs beside the session file, except `read` results, and tells the model to `read` them | saved for every tool; the marker names the executor's copy (10.3) |
 | 24 | `session.py:5656` `_resolve_export_destination` | writes an export into `cwd` | host directory by default; into the workspace only on request |
 
@@ -2652,6 +2652,12 @@ regression the default stays in-process.
 6. Suite parametrised over placements; executor-death tests.
 7. Measurements; dev-note; user docs.
 
+**Where P2a was built differently.**
+
+- Dependencies of executor-placed extensions (14, item 2). An extension loaded
+  in the daemon imports from the daemon's environment and nothing else; a failed
+  import says so. Per-extension environments are future work.
+
 ### P2b: container executor
 
 **Deferred.** P2b is not built in this round; P3 is built ahead of it. What
@@ -2910,7 +2916,12 @@ and is recorded in section 3 (D13 to D26). What is still open:
    or restricting shipped (user-directory) extensions to the daemon's own
    dependencies and requiring anything heavier to be installed in the image.
    Conflicting versions between two extensions rule out the shared environment
-   in general.
+   in general. *Settled for P2a: the third. An extension loaded in the daemon,
+   shipped or a project's, imports from the daemon's environment, which in
+   `local_process` is Tau's own, and nothing else. An import that fails for want
+   of a module is reported with a note saying so. An environment per extension
+   is future work, needed once the daemon runs somewhere Tau's environment is
+   not (P2b).*
 3. **Several workspaces** (8.6): whether the primary can change; what attaching
    mid-session costs the prompt cache; what sub-agents inherit; untrusted
    secondary workspaces.

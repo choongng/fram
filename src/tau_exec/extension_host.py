@@ -19,9 +19,21 @@ The loop names it in an `ExtensionRequest`, in one of two ways:
   import. The loop sends the files, and the daemon writes them to a
   directory of its own and imports them from there.
 
-Either way, what the extension imports must be importable here, which with
-one environment for both it is. An extension that will not import is
-reported, not fatal.
+Either way, what the extension imports must be importable here. The daemon
+runs in Tau's own environment, so an extension may import what Tau has and
+what was installed beside it, and nothing else: there is no environment of an
+extension's own. An extension that will not import is reported, and the
+report says where its imports are looked for; it is not fatal.
+
+A project's extensions
+----------------------
+
+A project's extensions are code in the workspace, so the loop never reads or
+imports them. It names their directory in `ExtensionGeneration.load_project`,
+and the daemon finds them there by the loop's own rules
+(`tau_exec.extension_discovery`), imports each, and calls its
+`setup_executor` and nothing else. It reports which entry points each module
+defines, so that the loop can say which were not called.
 
 Generations
 -----------
@@ -52,6 +64,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol
 
 from tau_exec.executor import LocalExecutor, ToolExecute, ToolPrepare, ToolSpec
+from tau_exec.extension_discovery import DiscoveryProblem, discover_in_directory
 from tau_exec.remote_executor import ExecutorCalls, ExecutorServer
 from tau_exec.workspace import Workspace
 from tau_wire import InterfaceSpec, interface
@@ -62,6 +75,18 @@ SHIPPED_SOURCE_BYTES = 8 * 1024 * 1024
 """The most source the loop sends for one extension."""
 
 ENTRY_POINT = "setup_executor"
+ENTRY_POINTS = ("setup_executor", "setup_loop", "setup_frontend")
+"""The entry points an extension module may define, of which only one runs here."""
+
+IMPORTS_NOTE = (
+    "; the executor process imports from the Python environment it runs in, so what"
+    " an extension imports must be installed there"
+)
+"""Added to the report of an import that failed for want of a module.
+
+It does not name the program: this text reaches the user as it is, in Tau or in
+a distribution of it under another name.
+"""
 
 _MODULE_PREFIX = "tau_exec_extension"
 _generations = itertools.count(1)
@@ -119,10 +144,47 @@ class ExtensionOutcome:
     notes: tuple[ExtensionNote, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectExtension:
+    """One of a project's extensions, as the daemon found and loaded it.
+
+    `entry_points` are those its module defines, empty when it could not be
+    imported; only `setup_executor` was called.
+    """
+
+    name: str
+    source_id: str
+    path: str
+    entry_points: tuple[str, ...]
+    outcome: ExtensionOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectProblem:
+    """Something wrong with a project's extension directory."""
+
+    path: str
+    message: str
+    severity: Severity = "warning"
+    name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectExtensions:
+    """What came of loading a project's extensions here."""
+
+    extensions: tuple[ProjectExtension, ...] = ()
+    problems: tuple[ProjectProblem, ...] = ()
+
+
 class ExtensionGenerationCalls(Protocol):
     """One load of a session's extensions in the daemon."""
 
     async def load(self, request: ExtensionRequest) -> ExtensionOutcome: ...
+
+    async def load_project(self, directory: str) -> ProjectExtensions:
+        """Find the extensions in `directory`, of the workspace, and load each here."""
+        ...
 
     async def executor(self) -> ExecutorCalls: ...
 
@@ -133,7 +195,7 @@ class ExtensionGenerationCalls(Protocol):
 
 EXTENSION_GENERATION: InterfaceSpec[ExtensionGenerationCalls] = interface(
     ExtensionGenerationCalls,
-    methods=("load", "executor", "aclose"),
+    methods=("load", "load_project", "executor", "aclose"),
     name="ExtensionGeneration",
 )
 
@@ -223,11 +285,73 @@ class ExtensionGeneration:
         except _Unloadable as exc:
             _log.warning("extension %s could not be loaded: %s", request.name, exc)
             return ExtensionOutcome(unloadable=str(exc))
-        api = ExecutorExtensionAPI(request.name, self._executor)
+        return self._set_up(request.name, setup)
+
+    async def load_project(self, directory: str) -> ProjectExtensions:
+        problems: list[DiscoveryProblem] = []
+        named: list[ProjectProblem] = []
+        loaded: list[ProjectExtension] = []
+        seen_names: set[str] = set()
+        seen_paths: set[Path] = set()
+        for found in discover_in_directory(Path(directory), problems):
+            resolved = found.path.resolve()
+            if resolved in seen_paths:
+                continue
+            if found.name in seen_names:
+                named.append(
+                    ProjectProblem(
+                        str(found.path),
+                        "duplicate extension name ignored (first-loaded wins)",
+                        name=found.name,
+                    )
+                )
+                continue
+            seen_names.add(found.name)
+            seen_paths.add(resolved)
+            loaded.append(self._load_found(found.name, found.path, found.package_dir, resolved))
+        return ProjectExtensions(
+            extensions=tuple(loaded),
+            problems=tuple(
+                ProjectProblem(str(problem.path), problem.message, problem.severity)
+                for problem in problems
+            )
+            + tuple(named),
+        )
+
+    def _load_found(
+        self, name: str, path: Path, package_dir: Path | None, resolved: Path
+    ) -> ProjectExtension:
+        def project(entry_points: tuple[str, ...], outcome: ExtensionOutcome) -> ProjectExtension:
+            return ProjectExtension(
+                name=name,
+                source_id=f"extension:{resolved.as_uri()}",
+                path=str(path),
+                entry_points=entry_points,
+                outcome=outcome,
+            )
+
+        try:
+            module = self._import_path(name, path, package_dir)
+            defined: list[str] = []
+            for attribute in ENTRY_POINTS:
+                candidate = getattr(module, attribute, None)
+                if candidate is not None:
+                    _entry_point(candidate, attribute, entry=attribute)
+                    defined.append(attribute)
+        except _Unloadable as exc:
+            _log.warning("project extension %s could not be loaded: %s", name, exc)
+            return project((), ExtensionOutcome(unloadable=str(exc)))
+        setup = getattr(module, ENTRY_POINT, None)
+        if setup is None:
+            return project(tuple(defined), ExtensionOutcome())
+        return project(tuple(defined), self._set_up(name, setup))
+
+    def _set_up(self, name: str, setup: Callable[..., object]) -> ExtensionOutcome:
+        api = ExecutorExtensionAPI(name, self._executor)
         try:
             setup(api)
         except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
-            _log.warning("setup_executor of extension %s failed", request.name, exc_info=True)
+            _log.warning("setup_executor of extension %s failed", name, exc_info=True)
             api.withdraw()
             return ExtensionOutcome(failed=repr(exc), notes=tuple(api.notes))
         finally:
@@ -254,7 +378,7 @@ class ExtensionGeneration:
         try:
             found: Any = importlib.import_module(name)
         except BaseException as exc:  # noqa: BLE001 - extensions are an isolation boundary
-            raise _Unloadable(f"failed to import {name}: {exc!r}") from exc
+            raise _Unloadable(f"failed to import {name}: {exc!r}{_imports_note(exc)}") from exc
         for part in attribute.split("."):
             found = getattr(found, part, None)
         return _entry_point(found, f"{name}:{attribute}")
@@ -275,22 +399,27 @@ class ExtensionGeneration:
             except OSError as exc:
                 raise _Unloadable(f"its source could not be written here: {exc}") from exc
         entry = root.joinpath(*_relative(request.entry or "").parts)
-        slug = "".join(char if char.isalnum() else "_" for char in request.name).lower()
+        return self._import_path(request.name, entry, root if request.package else None)
+
+    def _import_path(self, name: str, entry: Path, package_dir: Path | None) -> Any:
+        """Import the file `entry`, as a package rooted at `package_dir` if one is given."""
+        self._count += 1
+        slug = "".join(char if char.isalnum() else "_" for char in name).lower()
         module_name = f"{_MODULE_PREFIX}_{self.number}_{self._count}_{slug}"
         spec = spec_from_file_location(
             module_name,
             entry,
-            submodule_search_locations=[str(root)] if request.package else None,
+            submodule_search_locations=[str(package_dir)] if package_dir is not None else None,
         )
         if spec is None or spec.loader is None:
-            raise _Unloadable(f"could not create an import spec for {request.entry}")
+            raise _Unloadable(f"could not create an import spec for {entry}")
         module = module_from_spec(spec)
         sys.modules[module_name] = module
         self._modules.append(module_name)
         try:
             spec.loader.exec_module(module)
         except BaseException as exc:  # noqa: BLE001 - extensions are an isolation boundary
-            raise _Unloadable(f"failed to import extension: {exc!r}") from exc
+            raise _Unloadable(f"failed to import extension: {exc!r}{_imports_note(exc)}") from exc
         return module
 
     def _root(self) -> Path:
@@ -310,14 +439,21 @@ def _relative(path: str) -> PurePosixPath:
     return relative
 
 
-def _entry_point(candidate: object, where: str) -> Callable[..., object]:
+def _entry_point(
+    candidate: object, where: str, *, entry: str = ENTRY_POINT
+) -> Callable[..., object]:
     if candidate is None:
-        raise _Unloadable(f"{where} defines no `{ENTRY_POINT}`")
+        raise _Unloadable(f"{where} defines no `{entry}`")
     if not callable(candidate):
-        raise _Unloadable(f"`{ENTRY_POINT}` must be a function")
+        raise _Unloadable(f"`{entry}` must be a function")
     if iscoroutinefunction(candidate):
-        raise _Unloadable(f"`{ENTRY_POINT}` must be a sync function (async setup is not supported)")
+        raise _Unloadable(f"`{entry}` must be a sync function (async setup is not supported)")
     return candidate
+
+
+def _imports_note(exc: BaseException) -> str:
+    """Where a module that could not be found was looked for, if it was one."""
+    return IMPORTS_NOTE if isinstance(exc, ImportError) else ""
 
 
 __all__ = [
@@ -329,5 +465,8 @@ __all__ = [
     "ExtensionNote",
     "ExtensionOutcome",
     "ExtensionRequest",
+    "ProjectExtension",
+    "ProjectExtensions",
+    "ProjectProblem",
     "ShippedFile",
 ]

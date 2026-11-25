@@ -72,9 +72,11 @@ from tau_coding.extensions.api import (
     UiBridge,
 )
 from tau_coding.extensions.loader import (
+    NO_ENTRY_POINT_MESSAGE,
     ExtensionSourceMetadata,
     LoadedExtension,
     load_extensions,
+    project_extension_dir,
     unload_extension_modules,
 )
 from tau_coding.extensions.provider_registry import (
@@ -95,7 +97,13 @@ from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
 from tau_exec.executor import Executor, ToolExecute, ToolPrepare
-from tau_exec.extension_host import SHIPPED_SOURCE_BYTES, ExtensionRequest, ShippedFile
+from tau_exec.extension_host import (
+    SHIPPED_SOURCE_BYTES,
+    ExtensionRequest,
+    ProjectExtension,
+    ProjectExtensions,
+    ShippedFile,
+)
 from tau_exec.launcher import RemoteExtensions
 
 # Host callback that delivers a message through the frontend's serialized run
@@ -329,6 +337,25 @@ def _source_files(root: Path) -> Iterator[Path]:
                 yield Path(directory, name)
 
 
+def _project_refusal(
+    name: str, path: Path | None, refused: Sequence[str], *, loads: bool
+) -> ResourceDiagnostic:
+    """Say which of a project extension's entry points are not called, and why."""
+    names = " and ".join(f"`{label}`" for label in refused)
+    return ResourceDiagnostic(
+        kind="extension",
+        name=name,
+        path=path,
+        message=(
+            f"{names} not called: a project extension runs only"
+            " where the workspace is, so it may define"
+            " `setup_executor` and nothing else. Move the rest to"
+            " a user extension."
+        ),
+        severity="warning" if loads else "error",
+    )
+
+
 def _call_with_context[API: LoopAPI](
     setup: Callable[[API, BuiltInExtensionContext], None],
     runtime: ExtensionRuntime,
@@ -365,6 +392,9 @@ class ExtensionRuntime:
         # there, once that process is known: see `attach_executor_host`.
         self._defer_executor_setup = defer_executor_setup
         self._pending_executor_setups: list[tuple[LoadedExtension, RegisteredExtension]] = []
+        # A project's extensions are workspace code: with the workspace in an
+        # executor process, that process finds and loads them, never the loop.
+        self._pending_project: TauResourcePaths | None = None
         self._built_in_extensions = tuple(
             built_in_extension_registry.BUILT_IN_EXTENSIONS
             if built_in_extensions is None
@@ -459,6 +489,9 @@ class ExtensionRuntime:
         if paths.cwd is not None:
             self._workspace_root = paths.cwd
         self._load_built_ins()
+        if self._defer_executor_setup and include_project_dir and include_resource_dirs:
+            self._pending_project = paths
+            include_project_dir = False
         result = load_extensions(
             paths,
             extra_paths=extra_paths,
@@ -522,6 +555,7 @@ class ExtensionRuntime:
         self._tool_renderers.clear()
         self._executor = None
         self._pending_executor_setups.clear()
+        self._pending_project = None
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
         self._cancel_bus_tasks()
@@ -633,6 +667,7 @@ class ExtensionRuntime:
         self._tool_renderers.clear()
         self._executor = None
         self._pending_executor_setups.clear()
+        self._pending_project = None
         self._close_workspaces_in_background()
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
@@ -660,19 +695,9 @@ class ExtensionRuntime:
             refused = [label for label, _ in entry_points if label != "setup_executor"]
             entry_points = [entry for entry in entry_points if entry[0] == "setup_executor"]
             if refused:
-                names = " and ".join(f"`{label}`" for label in refused)
                 self._load_diagnostics.append(
-                    ResourceDiagnostic(
-                        kind="extension",
-                        name=extension.name,
-                        path=extension.path,
-                        message=(
-                            f"{names} not called: a project extension runs only"
-                            " where the workspace is, so it may define"
-                            " `setup_executor` and nothing else. Move the rest to"
-                            " a user extension."
-                        ),
-                        severity="error" if not entry_points else "warning",
+                    _project_refusal(
+                        extension.name, extension.path, refused, loads=bool(entry_points)
                     )
                 )
                 if not entry_points:
@@ -751,6 +776,15 @@ class ExtensionRuntime:
         it publishes. An extension whose `setup_executor` fails there, or
         cannot be loaded there, is unloaded here too.
         """
+        project, self._pending_project = self._pending_project, None
+        if host is None and project is not None:
+            # No executor process: the project's extensions load here, as they
+            # do in-process.
+            result = load_extensions(project, include_project_dir=True, include_user_dir=False)
+            self._load_diagnostics.extend(result.diagnostics)
+            for extension in result.extensions:
+                self._setup_extension(extension)
+        project_directory = None if project is None else project_extension_dir(project)
         pending, self._pending_executor_setups = self._pending_executor_setups, []
         pending = [entry for entry in pending if entry[1] in self._extensions]
         if host is None:
@@ -764,9 +798,10 @@ class ExtensionRuntime:
                 except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
                     self._setup_failed(extension, registered, f"setup_executor failed: {exc!r}")
             return
-        if not pending:
+        if not pending and project_directory is None:
             return
-        loaded: list[tuple[LoadedExtension, RegisteredExtension, tuple[str, ...]]] = []
+        # (extension name, source ID, the tools it published there)
+        loaded: list[tuple[str, str, tuple[str, ...]]] = []
         try:
             remote = await host.open_extensions()
             self._workspaces.append(remote)
@@ -814,7 +849,11 @@ class ExtensionRuntime:
                         extension, registered, f"setup_executor failed: {outcome.failed}"
                     )
                 else:
-                    loaded.append((extension, registered, outcome.tools))
+                    loaded.append((extension.name, extension.source_id, outcome.tools))
+            if project_directory is not None:
+                loaded.extend(
+                    self._project_loaded(await remote.load_project(str(project_directory)))
+                )
             specs = {spec.name: spec for spec in await remote.executor.tool_specs()}
         except Exception as gone:  # noqa: BLE001 - extensions are an isolation boundary
             # The daemon gone (`ExecutorProcessGone`), or a failure it could
@@ -827,15 +866,31 @@ class ExtensionRuntime:
                         registered,
                         f"setup_executor could not run in the executor process: {gone}",
                     )
+            for _, source_id, _ in loaded:
+                registered_project = self._extension_by_source(source_id)
+                if registered_project is not None and registered_project.source == "project":
+                    self._extensions.remove(registered_project)
+            if project_directory is not None:
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        path=project_directory,
+                        message=(
+                            "the project's extensions could not be loaded in the executor"
+                            f" process: {gone}"
+                        ),
+                        severity="error",
+                    )
+                )
             return
         executor = remote.executor
-        for extension, _, tools in loaded:
+        for extension_name, source_id, tools in loaded:
             for name in tools:
-                if self._tool_name_taken(extension.name, name):
+                if self._tool_name_taken(extension_name, name):
                     continue
                 self._tools[name] = RegisteredExtensionTool(
-                    extension=extension.name,
-                    source_id=extension.source_id,
+                    extension=extension_name,
+                    source_id=source_id,
                     tool=executor_tool_proxy(
                         executor,
                         specs[name],
@@ -843,6 +898,86 @@ class ExtensionRuntime:
                         hints=self._call_hints,
                     ),
                 )
+
+    def _project_loaded(self, project: ProjectExtensions) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Register the project extensions the executor process loaded, and say what it found.
+
+        Each is told of as it would be had it loaded here: which entry points
+        were not called, and why one did not load.
+        """
+        for problem in project.problems:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=problem.name,
+                    path=Path(problem.path),
+                    message=problem.message,
+                    severity=problem.severity,
+                )
+            )
+        loaded: list[tuple[str, str, tuple[str, ...]]] = []
+        for found in project.extensions:
+            path = Path(found.path)
+            outcome = found.outcome
+
+            def error(message: str, found: ProjectExtension = found, path: Path = path) -> None:
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=found.name,
+                        path=path,
+                        message=message,
+                        severity="error",
+                    )
+                )
+
+            if self._extension_by_source(found.source_id) is not None:
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=found.name,
+                        path=path,
+                        message="duplicate extension source ignored (first-loaded wins)",
+                    )
+                )
+                continue
+            if outcome.unloadable is not None:
+                error(outcome.unloadable)
+                continue
+            if not found.entry_points:
+                error(NO_ENTRY_POINT_MESSAGE)
+                continue
+            refused = [label for label in found.entry_points if label != "setup_executor"]
+            loads = "setup_executor" in found.entry_points
+            if refused:
+                self._load_diagnostics.append(
+                    _project_refusal(found.name, path, refused, loads=loads)
+                )
+            for note in outcome.notes:
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=found.name,
+                        message=note.message,
+                        severity=note.severity,
+                    )
+                )
+            if not loads:
+                continue
+            if outcome.failed is not None:
+                error(f"setup_executor failed: {outcome.failed}")
+                continue
+            self._extensions.append(
+                RegisteredExtension(
+                    name=found.name,
+                    source_id=found.source_id,
+                    path=path,
+                    api=LoopAPI(self, found.name, self._generation, source_id=found.source_id),
+                    source="project",
+                )
+            )
+            loaded.append((found.name, found.source_id, outcome.tools))
+        return loaded
 
     def _remove_registrations(self, source_id: str) -> None:
         if self._executor is not None:

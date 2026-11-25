@@ -42,7 +42,12 @@ from typing import IO, Any, cast
 
 from tau_exec.daemon import DAEMON, ExecutorHostCalls, WorkspaceOptions
 from tau_exec.executor import Executor, ToolCallContext, ToolOutcome, ToolSpec
-from tau_exec.extension_host import ExtensionGenerationCalls, ExtensionOutcome, ExtensionRequest
+from tau_exec.extension_host import (
+    ExtensionGenerationCalls,
+    ExtensionOutcome,
+    ExtensionRequest,
+    ProjectExtensions,
+)
 from tau_exec.remote import RemoteWorkspace, wire_version
 from tau_exec.remote_executor import RemoteExecutor
 from tau_exec.workspace import Workspace
@@ -192,6 +197,11 @@ class RemoteExtensions:
         """Load one extension, running its `setup_executor` in the daemon."""
         async with self._executor._translated():
             return await self._generation.load(request)
+
+    async def load_project(self, directory: str) -> ProjectExtensions:
+        """Load the project extensions in `directory`, of the workspace, in the daemon."""
+        async with self._executor._translated():
+            return await self._generation.load_project(directory)
 
     async def aclose(self) -> None:
         if self._closed:

@@ -207,6 +207,124 @@ async def test_without_the_executor_process_setup_executor_runs_here(
     await session.aclose()
 
 
+# -- a project's extensions ---------------------------------------------------
+
+PROJECT_TOOL = """
+import os
+from pathlib import Path
+
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+with open(Path(__file__).parent / "imported-by", "a") as record:
+    record.write(f"{os.getpid()}\\n")
+
+
+async def where(arguments, ctx):
+    return ToolOutcome(content=[TextPart(str(os.getpid()))])
+
+
+def setup_executor(api):
+    api.register_tool(
+        ToolSpec(
+            name="project_where",
+            label="Where",
+            description="Say where the tool ran.",
+            parameters={"type": "object", "properties": {}},
+        ),
+        where,
+    )
+
+
+def setup_loop(api):
+    raise AssertionError("a project extension's setup_loop is never called")
+"""
+
+
+def _project_extension(tmp_path: Path, name: str, body: str) -> Path:
+    directory = tmp_path / "project" / ".tau" / "extensions"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{name}.py").write_text(body, encoding="utf-8")
+    return directory
+
+
+def _trusting(tmp_path: Path, **overrides: object) -> CodingSessionConfig:
+    return _config(tmp_path, trust_override="approve", project_extensions_enabled=True, **overrides)
+
+
+async def test_a_project_extension_is_found_and_loaded_only_in_the_executor_process(
+    tmp_path: Path,
+) -> None:
+    directory = _project_extension(tmp_path, "nearby", PROJECT_TOOL)
+    session = await CodingSession.load(_trusting(tmp_path))
+    workspace = session.workspace
+    assert isinstance(workspace, LocalProcessWorkspace)
+
+    result = await _tool(session, "project_where").execute("call-1", {})
+
+    assert result.text == str(workspace.pid)
+    # Its module ran in the executor process alone, and its setup_loop never ran.
+    assert (directory / "imported-by").read_text() == f"{workspace.pid}\n"
+    assert "nearby" in session.extension_runtime.extension_names
+    [refused] = _errors(session)
+    assert refused.startswith("`setup_loop` not called: a project extension runs only")
+    await session.aclose()
+
+
+async def test_a_project_extension_is_reloaded_in_the_executor_process(tmp_path: Path) -> None:
+    directory = _project_extension(tmp_path, "nearby", PROJECT_TOOL)
+    session = await CodingSession.load(_trusting(tmp_path))
+    workspace = session.workspace
+    assert isinstance(workspace, LocalProcessWorkspace)
+
+    await session.reload()
+
+    assert (directory / "imported-by").read_text() == f"{workspace.pid}\n" * 2
+    assert (await _tool(session, "project_where").execute("call-1", {})).text
+    await session.aclose()
+
+
+async def test_an_untrusted_project_extension_is_not_loaded_anywhere(tmp_path: Path) -> None:
+    directory = _project_extension(tmp_path, "nearby", PROJECT_TOOL)
+    session = await CodingSession.load(
+        _config(tmp_path, trust_override="decline", project_extensions_enabled=True)
+    )
+
+    assert not (directory / "imported-by").exists()
+    assert "nearby" not in session.extension_runtime.extension_names
+    await session.aclose()
+
+
+async def test_a_project_extension_that_will_not_import_says_where_imports_come_from(
+    tmp_path: Path,
+) -> None:
+    _project_extension(tmp_path, "needy", "import no_such_package_here\n")
+    session = await CodingSession.load(_trusting(tmp_path))
+
+    [error] = _errors(session)
+    assert error.startswith("failed to import extension: ModuleNotFoundError(")
+    assert error.endswith("so what an extension imports must be installed there")
+    assert "needy" not in session.extension_runtime.extension_names
+    await session.aclose()
+
+
+async def test_without_the_executor_process_a_project_extension_loads_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(*_: object, **__: object) -> LocalProcessWorkspace:
+        raise LaunchError("the executor process could not be started: no python")
+
+    monkeypatch.setattr("tau_coding.session.launch_local_process", refuse)
+    directory = _project_extension(tmp_path, "nearby", PROJECT_TOOL)
+    session = await CodingSession.load(_trusting(tmp_path))
+    assert isinstance(session.workspace, LocalWorkspace)
+
+    result = await _tool(session, "project_where").execute("call-1", {})
+
+    assert result.text == str(os.getpid())
+    assert (directory / "imported-by").read_text() == f"{os.getpid()}\n"
+    await session.aclose()
+
+
 async def test_a_generation_that_cannot_be_opened_unloads_the_extension(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -271,6 +389,8 @@ async def test_a_module_that_will_not_import_is_reported(tmp_path: Path) -> None
     assert outcome.unloadable == (
         "failed to import no_such_module_here:"
         " ModuleNotFoundError(\"No module named 'no_such_module_here'\")"
+        "; the executor process imports from the Python environment it runs in, so"
+        " what an extension imports must be installed there"
     )
     await generation.aclose()
 
@@ -304,3 +424,31 @@ def test_the_api_offers_only_what_setup_executor_may_use(tmp_path: Path) -> None
     assert api.name == "named"
     with pytest.raises(AttributeError, match="only `name` and `register_tool`"):
         _ = api.events
+
+
+async def test_the_daemon_finds_a_projects_extensions_by_the_loops_rules(tmp_path: Path) -> None:
+    directory = tmp_path / "extensions"
+    (directory / "packaged").mkdir(parents=True)
+    (directory / "packaged" / "helper.py").write_text("NAME = 'helper'\n")
+    (directory / "packaged" / "extension.py").write_text(
+        "from .helper import NAME\ndef setup_executor(api):\n    pass\n"
+    )
+    (directory / "plain.py").write_text("def setup_frontend(api):\n    pass\n")
+    (directory / "_skipped.py").write_text("raise SystemExit\n")
+    (directory / "broken").mkdir()
+    (directory / "broken" / "pyproject.toml").write_text("[tool.tau]\nextensions = 3\n")
+    generation = ExtensionGeneration(LocalWorkspace(tmp_path))
+
+    found = await generation.load_project(str(directory))
+
+    assert [(e.name, e.entry_points) for e in found.extensions] == [
+        ("packaged", ("setup_executor",)),
+        ("plain", ("setup_frontend",)),
+    ]
+    assert found.extensions[0].source_id == (
+        f"extension:{(directory / 'packaged' / 'extension.py').resolve().as_uri()}"
+    )
+    assert [(p.message, p.severity) for p in found.problems] == [
+        ("`tool.tau.extensions` must be a list of file paths", "error")
+    ]
+    await generation.aclose()
