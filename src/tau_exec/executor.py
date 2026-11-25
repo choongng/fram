@@ -242,6 +242,21 @@ class LocalExecutor:
             )
         self._tools[spec.name] = _RegisteredTool(spec, execute, prepare_arguments)
 
+    def unregister_tool(self, name: str, execute: ToolExecute) -> bool:
+        """Withdraw the tool `name` that runs `execute`; return whether it went.
+
+        The function a tool was registered with is the proof of owning it: a
+        name that is not registered, or that another registration holds, is
+        left alone and reported as `False`. A caller can use this to take back
+        the tools of a source that failed part-way through registering them,
+        so that a half-loaded source publishes nothing.
+        """
+        registered = self._tools.get(name)
+        if registered is None or registered.execute != execute:
+            return False
+        del self._tools[name]
+        return True
+
     async def workspace(self) -> Workspace:
         return self._workspace
 

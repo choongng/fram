@@ -246,6 +246,29 @@ async def test_arguments_pass_through_unless_the_tool_prepares_them() -> None:
     assert await awaiting.prepare_arguments("count", raw) == {"path": "notes.txt"}
 
 
+async def test_an_unregistered_tool_is_no_longer_published_and_its_name_is_free() -> None:
+    executor = LocalExecutor(FakeWorkspace())
+    executor.register_tool(COUNT_SPEC, count)
+
+    assert executor.unregister_tool("count", count) is True
+    assert executor.unregister_tool("never-registered", count) is False
+
+    assert list(await executor.tool_specs()) == []
+    executor.register_tool(COUNT_SPEC, count)
+    assert [spec.name for spec in await executor.tool_specs()] == ["count"]
+
+
+async def test_a_tool_is_withdrawn_only_by_the_registration_that_owns_it() -> None:
+    executor = LocalExecutor(FakeWorkspace())
+    executor.register_tool(COUNT_SPEC, count)
+
+    async def another(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        raise AssertionError("never run")
+
+    assert executor.unregister_tool("count", another) is False
+    assert [spec.name for spec in await executor.tool_specs()] == ["count"]
+
+
 async def test_registration_refuses_duplicates_and_a_dishonest_spec() -> None:
     executor = LocalExecutor(FakeWorkspace())
     executor.register_tool(COUNT_SPEC, count)
