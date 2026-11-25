@@ -45,18 +45,22 @@ class Recording:
 
 
 def _send(provider: object, text: str, *, enabled: bool = True) -> list[Any]:
-    history = [UserMessage(content="Write codec.py."), AssistantMessage(content="")]
+    # One request message, compared as itself: two built apart can carry
+    # timestamps a millisecond apart.
+    history = [
+        UserMessage(content="Write codec.py."),
+        AssistantMessage(content=""),
+        UserMessage(content=text),
+    ]
     guard = RequestGuard(
         provider,  # type: ignore[arg-type]
         setting=lambda: ReasoningGuardSetting(enabled=enabled),
     )
-    guard.stream_response(
-        model="m", system="s", messages=[*history, UserMessage(content=text)], tools=[]
-    )
+    guard.stream_response(model="m", system="s", messages=history, tools=[])
     assert isinstance(provider, Recording)
     sent = provider.sent[-1]
-    assert sent[: len(history) + 1] == [*history, UserMessage(content=text)]
-    return sent[len(history) + 1 :]
+    assert sent[: len(history)] == history
+    return sent[len(history) :]
 
 
 def test_a_follow_up_is_sent_with_its_reply_begun() -> None:
