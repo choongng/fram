@@ -32,13 +32,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import select
 import shutil
 import signal
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +63,15 @@ SPAWN_FAILED_RC = 1
 REPORT_SECONDS = 30.0
 # Statuses a job that is not over answers with.
 LIVE_STATUSES = ("running", "overdue")
+
+# How often a watch reads the registry: a finished job is reported within two
+# seconds, for a directory listing nobody notices.
+WATCH_SECONDS = 2.0
+# How many of the newest jobs a watch reads each time to find the new ones. It
+# reads the ones it knows are running besides, however old they are.
+WATCH_LIMIT = 50
+
+_LOG = logging.getLogger(__name__)
 
 
 async def spawn(
@@ -387,6 +397,86 @@ async def wait_for_finish(
             if remaining <= 0:
                 return None
             await asyncio.sleep(min(poll, remaining))
+
+
+def job_statuses(store: JobStore, seen: Mapping[str, JobInfo] | None = None) -> dict[str, JobInfo]:
+    """Read what a watch compares, by id.
+
+    With no `seen`, every job in the registry, which is a watch's first
+    reading. With the jobs already seen, every job that is not among them,
+    every one of them that was running, and the newest `WATCH_LIMIT`. The store
+    reads every manifest to put the jobs in order, so a job is found wherever
+    it is; what is left out is the state of the jobs known to be over.
+    """
+    known = {} if seen is None else seen
+    read: dict[str, JobInfo] = {}
+    for place, job in enumerate(store.recent(limit=_EVERY_JOB)):
+        before = known.get(job.id)
+        if seen is None or before is None or before.status in LIVE_STATUSES or place < WATCH_LIMIT:
+            read[job.id] = store.info(job)
+    for job_id, before in known.items():
+        # A job that was running and whose directory is gone has a status too.
+        if before.status in LIVE_STATUSES and job_id not in read:
+            read[job_id] = store.info_of(job_id)
+    return read
+
+
+# More jobs than a registry holds.
+_EVERY_JOB = 1 << 62
+
+
+async def job_changes(
+    store: JobStore,
+    seen: dict[str, JobInfo],
+    *,
+    interval: float,
+    wake: asyncio.Event,
+) -> AsyncIterator[JobInfo]:
+    """Yield a job each time it appears in the registry or changes status.
+
+    `seen` is the reading to compare the first one against: every job there
+    was when the watch began. The registry is a directory that other processes
+    write to, so it is read on a timer; `wake` is set by whoever knows of a
+    change sooner, and brings the next reading forward.
+
+    A reading is of every job not seen before, however many began since the
+    last one, of every job that was running at the last reading, so that a job
+    is followed to its end however many were started after it, and of the
+    newest `WATCH_LIMIT`. What has been seen is kept for as long as the watch
+    runs. A job that falls out of the newest and comes back, when newer ones
+    are swept away, is therefore not a new job.
+    """
+    seen = dict(seen)
+    doubted: set[str] = set()
+    while True:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(wake.wait(), timeout=interval)
+        wake.clear()
+        try:
+            now = await asyncio.to_thread(job_statuses, store, seen)
+        except Exception:
+            # A registry that cannot be read just now has no news, and a watch
+            # that ended here would end without a word to whoever relies on it.
+            _LOG.exception("could not read the job registry at %s", store.root)
+            continue
+        held: set[str] = set()
+        # Oldest first, so that two jobs are reported in the order they began.
+        for job_id in sorted(now, key=lambda key: (now[key].started_at, key)):
+            before, info = seen.get(job_id), now[job_id]
+            if before is not None and before.status == info.status:
+                continue
+            if info.status == "lost" and job_id not in doubted:
+                # A job reads `lost` between its exit and its supervisor's
+                # marker. Keep the earlier reading, and believe the next one.
+                held.add(job_id)
+                if before is not None:
+                    now[job_id] = before
+                else:
+                    del now[job_id]
+                continue
+            yield info
+        doubted = held
+        seen.update(now)
 
 
 class LocalJob:

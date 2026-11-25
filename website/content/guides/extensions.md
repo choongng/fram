@@ -485,10 +485,11 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   `start_job(tau_exec.JobSpec(label=..., argv=[...]))` starts a command that is
   not tied to the call that started it, and returns a `Job`. Ask the job for its
   `info()`, read its log with `tail(start=..., max_bytes=...)`, `wait` for it
-  and `kill` it; `list_jobs()` gives the jobs of the registry, newest first. A
-  spec may set a working directory, variables added to the environment, a time
-  cap and a limit on the log's size. A workspace that runs jobs lists `"jobs"`
-  in the `features` of its `info()`.
+  and `kill` it; `list_jobs()` gives the jobs of the registry, newest first, and
+  `watch_jobs(sink)` puts a `JobInfo` in a sink each time a job appears in the
+  registry or its status changes. A spec may set a working directory, variables
+  added to the environment, a time cap and a limit on the log's size. A
+  workspace that runs jobs lists `"jobs"` in the `features` of its `info()`.
 - `ctx.tool_call_id` identifies the call.
 - `ctx.cancel` is set when the user interrupts; a long tool should stop and
   return what it has.

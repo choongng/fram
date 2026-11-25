@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import fcntl
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from collections.abc import Iterator
@@ -31,6 +34,9 @@ from tau_exec.local_job_store import JobRecord, JobStore, read_process_ticks
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="jobs need POSIX process groups and killpg"
 )
+
+# What this process runs, for a record that stands this process in for a job's.
+_OWN_ARGV = Path("/proc/self/cmdline").read_bytes().decode().split("\0")[:-1] or ["python"]
 
 # A marker unique enough that `pgrep -f` cannot match another user's sleep.
 MARKER = "47.13"
@@ -433,6 +439,39 @@ def test_a_supervisor_is_not_left_for_its_starter_to_reap(
         os.waitpid(forked[0], os.WNOHANG)
 
 
+def test_a_supervisor_and_its_job_hold_none_of_their_starters_descriptors(
+    tmp_path: Path,
+) -> None:
+    """A port its starter listened on, a lock it took, are free once it lets go."""
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("needs /proc to list a process's descriptors")
+    store = JobStore(root=tmp_path / "jobs")
+    listening = socket.socket()
+    listening.bind(("127.0.0.1", 0))
+    listening.listen()
+    held = (tmp_path / "held.lock").open("w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    ours = {os.readlink(f"/proc/self/fd/{fd}") for fd in (listening.fileno(), held.fileno())}
+    record = job_run.spawn_detached(store, label="nap", argv=["sleep", "63"], cwd=tmp_path)
+    try:
+        stat = Path(f"/proc/{record.pid}/stat").read_text()
+        supervisor = int(stat[stat.rindex(")") + 2 :].split()[1])
+        links = {
+            os.readlink(f"/proc/{supervisor}/fd/{fd}")
+            for fd in os.listdir(f"/proc/{supervisor}/fd")
+        }
+        assert not links & ours
+        assert sorted(os.listdir(f"/proc/{record.pid}/fd")) == ["0", "1", "2"]
+        listening.close()
+        held.close()
+        with (tmp_path / "held.lock").open("w") as again:
+            fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        job_run.kill_job(record, how="kill")
+        listening.close()
+        held.close()
+
+
 def test_workspaces_given_one_registry_list_each_others_jobs(tmp_path: Path) -> None:
     async def scenario() -> None:
         (tmp_path / "a").mkdir()
@@ -494,3 +533,156 @@ def test_a_job_whose_record_is_gone_reads_unreadable(tmp_path: Path) -> None:
         assert gone is not None and gone.status == "unreadable"
 
     _run(scenario())
+
+
+def test_a_watch_reports_a_job_whose_supervisor_died_as_lost(store: JobStore) -> None:
+    async def scenario() -> list[str]:
+        gone = await asyncio.create_subprocess_exec("/bin/sh", "-c", "true")
+        await gone.wait()
+        # A manifest that names a process which no longer exists.
+        job = store.create(
+            label="orphan",
+            argv=("/bin/sh", "-c", "true"),
+            cwd="/",
+            pid=gone.pid,
+            pgid=gone.pid,
+            started_at=time.time(),
+        )
+        seen = {job.id: dataclasses.replace(store.info(job), status="running")}
+        changes = job_run.job_changes(store, seen, interval=0.01, wake=asyncio.Event())
+        statuses = [(await anext(changes)).status]
+        store.finish(job, rc=0, outcome="exited", ended_at=time.time())
+        statuses.append((await anext(changes)).status)
+        await changes.aclose()
+        return statuses
+
+    # `lost` is believed on its second reading, and a marker still counts after.
+    assert _run(scenario()) == ["lost", "done"]
+
+
+def _recorded(store: JobStore, label: str, started_at: float, *, over: bool = True) -> JobRecord:
+    """A job in the registry: one that ended at once, or this process as one running."""
+    job = store.create(
+        label=label,
+        argv=tuple(_OWN_ARGV),
+        cwd="/",
+        pid=os.getpid(),
+        pgid=os.getpgid(0),
+        started_at=started_at,
+    )
+    return store.finish(job, rc=0, outcome="exited", ended_at=started_at) if over else job
+
+
+def test_a_watch_follows_a_running_job_that_newer_ones_have_pushed_out_of_view(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_run, "WATCH_LIMIT", 2)
+
+    async def scenario() -> list[tuple[str, str]]:
+        old = _recorded(store, "old", 1_700_000_000.0, over=False)
+        for second in range(1, 5):
+            _recorded(store, f"newer-{second}", 1_700_000_000.0 + second)
+        # The first reading is of every job, so the old one is known to run.
+        seen = job_run.job_statuses(store)
+        assert seen[old.id].status == "running"
+        changes = job_run.job_changes(store, seen, interval=0.01, wake=asyncio.Event())
+        store.finish(old, rc=3, outcome="exited", ended_at=time.time())
+        told = await asyncio.wait_for(anext(changes), timeout=5)
+        await changes.aclose()
+        return [(told.label, told.status)]
+
+    assert _run(scenario()) == [("old", "done")]
+
+
+def test_a_watch_follows_a_job_that_left_its_view_after_it_began(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_run, "WATCH_LIMIT", 2)
+
+    async def scenario() -> list[tuple[str, str]]:
+        changes = job_run.job_changes(store, {}, interval=0.01, wake=asyncio.Event())
+        first = _recorded(store, "first", 1_700_000_000.0, over=False)
+        told = [await asyncio.wait_for(anext(changes), timeout=5)]
+        for second in range(1, 4):
+            _recorded(store, f"newer-{second}", 1_700_000_000.0 + second)
+            told.append(await asyncio.wait_for(anext(changes), timeout=5))
+        store.finish(first, rc=0, outcome="exited", ended_at=time.time())
+        told.append(await asyncio.wait_for(anext(changes), timeout=5))
+        await changes.aclose()
+        return [(info.label, info.status) for info in told]
+
+    assert _run(scenario()) == [
+        ("first", "running"),
+        ("newer-1", "done"),
+        ("newer-2", "done"),
+        ("newer-3", "done"),
+        ("first", "done"),
+    ]
+
+
+def test_a_job_that_comes_back_into_a_watchs_view_is_not_a_new_job(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_run, "WATCH_LIMIT", 2)
+
+    async def scenario() -> list[str]:
+        jobs = [_recorded(store, f"job-{n}", 1_700_000_000.0 + n) for n in range(4)]
+        seen = job_run.job_statuses(store)
+        changes = job_run.job_changes(store, seen, interval=0.01, wake=asyncio.Event())
+        reading = asyncio.ensure_future(anext(changes))
+        await asyncio.sleep(0.1)
+        # The two newest are swept away, and the two before them are the newest.
+        for job in jobs[2:]:
+            job_store._remove_job_dir(job.dir)
+        await asyncio.sleep(0.1)
+        assert not reading.done()
+        _recorded(store, "new", 1_700_000_100.0)
+        told = await asyncio.wait_for(reading, timeout=5)
+        await changes.aclose()
+        return [told.label]
+
+    assert _run(scenario()) == ["new"]
+
+
+def test_a_watch_reports_every_job_of_a_burst(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More jobs may begin between two readings than a watch keeps in view."""
+    monkeypatch.setattr(job_run, "WATCH_LIMIT", 2)
+
+    async def scenario() -> list[str]:
+        _recorded(store, "before", 1_700_000_000.0)
+        seen = job_run.job_statuses(store)
+        for second in range(1, 6):
+            _recorded(store, f"burst-{second}", 1_700_000_000.0 + second)
+        changes = job_run.job_changes(store, seen, interval=0.01, wake=asyncio.Event())
+        told = [await asyncio.wait_for(anext(changes), timeout=5) for _ in range(5)]
+        await changes.aclose()
+        return [info.label for info in told]
+
+    assert _run(scenario()) == [f"burst-{second}" for second in range(1, 6)]
+
+
+def test_a_watch_outlives_a_reading_that_fails(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    read = job_run.job_statuses
+    failures = [RuntimeError("the registry is being odd"), ValueError("and again")]
+
+    def failing_at_first(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if failures:
+            raise failures.pop(0)
+        return read(*args, **kwargs)
+
+    async def scenario() -> str:
+        changes = job_run.job_changes(store, {}, interval=0.01, wake=asyncio.Event())
+        monkeypatch.setattr(job_run, "job_statuses", failing_at_first)
+        _recorded(store, "after", 1_700_000_000.0)
+        told = await asyncio.wait_for(anext(changes), timeout=5)
+        await changes.aclose()
+        return told.label
+
+    with caplog.at_level("ERROR", logger="tau_exec.local_jobs"):
+        assert _run(scenario()) == "after"
+    assert not failures
+    assert "the registry is being odd" in caplog.text

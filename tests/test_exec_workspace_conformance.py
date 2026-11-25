@@ -21,8 +21,10 @@ import pytest
 
 from tau_exec import (
     ExecSpec,
+    ForkDiscardedError,
     ForkUnavailableError,
     Job,
+    JobInfo,
     JobSpec,
     ListSink,
     LocalWorkspace,
@@ -104,7 +106,8 @@ def fake_subject(tmp_path: Path) -> Subject:
 def local_subject(tmp_path: Path) -> Subject:
     root = tmp_path / "project"
     root.mkdir()
-    workspace = LocalWorkspace(root, state_dir=tmp_path / "state")
+    # A watch that reads the registry often, so the cases need not wait for it.
+    workspace = LocalWorkspace(root, state_dir=tmp_path / "state", jobs_watch_seconds=0.05)
 
     def add_program(path: str) -> None:
         program = root / path
@@ -1049,7 +1052,8 @@ async def test_closing_a_workspace_discards_its_open_forks(repository: Workspace
 
     await repository.aclose()
 
-    assert (await fork.conclude(description="too late")).has_changes is False
+    with pytest.raises(ForkDiscardedError):
+        await fork.conclude(description="too late")
 
 
 # -- jobs ------------------------------------------------------------------
@@ -1254,6 +1258,125 @@ async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> 
     assert done is not None
     assert done.cwd == (await fork.info()).root
     assert [info.id for info in await repository.list_jobs()] == [done.id]
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never became true")
+
+
+def _reports(sink: ListSink[JobInfo], job_id: str) -> list[str]:
+    return [info.status for info in sink.items if info.id == job_id]
+
+
+async def test_a_watch_reports_a_job_starting_and_ending(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    job_id = (await job.info()).id
+    await _until(lambda: _reports(sink, job_id) == ["running"])
+    await job.kill()
+    await _until(lambda: _reports(sink, job_id) == ["running", "done"])
+
+    ended = sink.items[-1]
+    assert (ended.label, ended.outcome) == ("server", "signalled")
+    assert ended == await job.info()
+    assert sink.ended is False
+    await watch.kill()
+    assert (sink.ended, sink.error) == (True, None)
+
+
+async def test_a_watch_reports_a_job_that_was_there_only_when_it_changes(
+    jobs: Workspace,
+) -> None:
+    before = await jobs.start_job(JobSpec(label="before", argv=JOB_RUN_FOREVER))
+    finished = await jobs.start_job(JobSpec(label="finished", argv=JOB_HELLO))
+    assert await finished.wait(timeout=20) is not None
+    sink: ListSink[JobInfo] = ListSink()
+    await jobs.watch_jobs(sink)
+
+    after = await jobs.start_job(JobSpec(label="after", argv=JOB_HELLO))
+    await before.kill()
+    await _until(lambda: {info.label for info in sink.items} == {"before", "after"})
+    await _until(lambda: sink.items[-1].status == "done")
+
+    assert _reports(sink, (await before.info()).id) == ["done"]
+    # Seen running or not, a job that ran to its end is reported over.
+    assert _reports(sink, (await after.info()).id)[-1] == "done"
+
+
+async def test_a_killed_watch_reports_nothing_more(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    await watch.kill()
+    await watch.kill()
+    status = await watch.wait()
+    job = await jobs.start_job(JobSpec(label="unseen", argv=JOB_HELLO))
+    assert await job.wait(timeout=20) is not None
+    await asyncio.sleep(0.2)
+
+    assert (status.killed, status.exit_code) == (True, None)
+    assert (sink.items, sink.ended, sink.error) == ([], True, None)
+
+
+async def test_cancelling_the_wait_for_a_watch_stops_it(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    waiting = asyncio.ensure_future(watch.wait())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    assert sink.ended is True
+    assert (await watch.wait()).killed is True
+
+
+async def test_closing_a_workspace_ends_its_watches(jobs: Workspace) -> None:
+    sink: ListSink[JobInfo] = ListSink()
+    watch = await jobs.watch_jobs(sink)
+
+    await jobs.aclose()
+
+    assert (sink.ended, sink.error) == (True, None)
+    assert (await watch.wait()).killed is True
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.watch_jobs(ListSink())
+
+
+async def test_a_watch_whose_sink_fails_ends_with_the_error(jobs: Workspace) -> None:
+    class Refusing(ListSink[JobInfo]):
+        async def put(self, item: JobInfo) -> None:
+            raise RuntimeError("no room")
+
+    sink = Refusing()
+    watch = await jobs.watch_jobs(sink)
+
+    await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+    status = await asyncio.wait_for(watch.wait(), timeout=20)
+
+    assert (status.killed, status.exit_code) == (False, 1)
+    assert (sink.ended, sink.error) == (True, "no room")
+
+
+async def test_two_watches_are_each_told(jobs: Workspace) -> None:
+    first: ListSink[JobInfo] = ListSink()
+    second: ListSink[JobInfo] = ListSink()
+    await jobs.watch_jobs(first)
+    await jobs.watch_jobs(second)
+
+    job = await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+    job_id = (await job.info()).id
+
+    for sink in (first, second):
+        await _until(lambda sink=sink: _reports(sink, job_id)[-1:] == ["done"])
 
 
 @pytest.mark.parametrize(

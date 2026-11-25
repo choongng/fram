@@ -24,6 +24,7 @@ from tau_exec import (
     EditResult,
     ExecSpec,
     FileStat,
+    ForkDiscardedError,
     ForkNotSavedError,
     ForkUnavailableError,
     ListSink,
@@ -1053,6 +1054,31 @@ async def test_closing_removes_the_worktrees_of_forks_left_open(tmp_path: Path) 
     assert "tau-agent" not in _git(["worktree", "list"], repo)
     with pytest.raises(WorkspaceClosedError):
         await workspace.fork(kind="worktree", label="t2")
+
+
+async def test_a_fork_its_parent_ended_cannot_be_concluded(tmp_path: Path) -> None:
+    """Its changes went with it, which a result of no changes would hide."""
+    repo = tmp_path / "repo"
+    _init_repository(repo)
+    workspace = LocalWorkspace(repo)
+    parent = await workspace.fork(kind="worktree", label="t1")
+    child = await parent.fork(kind="worktree", label="t2")
+    await child.write_file("new.txt", b"dirty\n")
+    left_open = await workspace.fork(kind="worktree", label="t3")
+    discarded = await workspace.fork(kind="worktree", label="t4")
+
+    assert not (await parent.conclude(description="parent")).has_changes
+    with pytest.raises(ForkDiscardedError):
+        await child.conclude(description="child")
+    with pytest.raises(ForkDiscardedError):
+        await child.conclude(description="child")
+    await discarded.discard()
+    await workspace.aclose()
+    with pytest.raises(ForkDiscardedError):
+        await left_open.conclude(description="left open")
+    # A fork its caller discarded reports no changes, as before.
+    assert not (await discarded.conclude(description="discarded")).has_changes
+    assert _git(["branch", "--list", "tau-agent-*"], repo).strip() == ""
 
 
 async def test_a_repository_with_no_commit_cannot_be_forked(tmp_path: Path) -> None:

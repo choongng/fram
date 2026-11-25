@@ -22,6 +22,8 @@ on the way.
   label as a string.
 - A class that stands in for a session towards the extension runtime
   (`BoundSession`) needs an `executor` property.
+- `tau_exec.Workspace` has a further method, `watch_jobs`, to be added in the
+  same way.
 - `tau_exec.Workspace` has two more methods, `start_job` and `list_jobs`. A
   class that implements the interface elsewhere must add them; one that runs no
   jobs raises `JobsUnavailableError`.
@@ -132,3 +134,15 @@ on the way.
   status were two looks at the directory, and a marker written between them gave
   a job that was `done` with no exit code. Both `info` and `wait` read again in
   that case. Moving the read off the event loop exposed it.
+- **What `watch_jobs` reports.** A job when it is first seen, and again each
+  time its status changes. Jobs already there when the call returns are not
+  reported until they change, so the extension seeds itself from `list_jobs` and
+  keeps the diffing the design leaves with it. `LocalWorkspace` reads the
+  registry every two seconds (`jobs_watch_seconds`), as the extension's poller
+  did, and at once after a `start_job` of its own. A `lost` reading counts on
+  its second sight, as it does in `wait`. A watch keeps the fifty newest jobs in
+  view, which is the listing the poller read.
+- **A watch is a `Process` with nothing to signal.** `kill` stops it whatever
+  `how` says, and `wait` reports `killed`. A sink that raises ends the watch
+  with the error and an exit code of 1. `tau_exec.job_watch.JobWatch` is the one
+  class behind both implementations.

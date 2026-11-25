@@ -29,8 +29,15 @@ from typing import TYPE_CHECKING
 
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
+from tau_exec.job_watch import JobWatch
 from tau_exec.local_job_store import JobStore
-from tau_exec.local_jobs import LocalJob, spawn_detached
+from tau_exec.local_jobs import (
+    WATCH_SECONDS,
+    LocalJob,
+    job_changes,
+    job_statuses,
+    spawn_detached,
+)
 from tau_exec.local_process import LocalProcess, resolve_shell, start_process
 from tau_exec.local_worktree import (
     Worktree,
@@ -77,6 +84,7 @@ class LocalWorkspace:
         *,
         state_dir: Path | str | None = None,
         jobs_dir: Path | str | None = None,
+        jobs_watch_seconds: float = WATCH_SECONDS,
     ) -> None:
         """Root the workspace at `root`.
 
@@ -90,7 +98,7 @@ class LocalWorkspace:
         `jobs_dir` is the registry of jobs: where `start_job` records them and
         what `list_jobs` reads. Workspaces given the same one see each other's
         jobs, whatever their roots. Left out, it is ``jobs`` under the state
-        directory.
+        directory. `jobs_watch_seconds` is how often `watch_jobs` reads it.
         """
         self._root = Path(root).expanduser().absolute()
         self._workspace_id = uuid.uuid4().hex
@@ -103,6 +111,8 @@ class LocalWorkspace:
         self._jobs = JobStore(
             self._state_dir / "jobs" if jobs_dir is None else Path(jobs_dir).expanduser().absolute()
         )
+        self._jobs_watch_seconds = jobs_watch_seconds
+        self._job_watches: dict[JobWatch, asyncio.Event] = {}
         self._info: WorkspaceInfo | None = None
         self._processes: set[LocalProcess] = set()
         self._forks: set[_WorktreeFork] = set()
@@ -227,7 +237,12 @@ class LocalWorkspace:
                 " repository, the repository has no commit yet, or git worktree add failed"
             )
         try:
-            fork = _WorktreeFork(worktree, jobs_dir=self._jobs.root, on_end=self._forks.discard)
+            fork = _WorktreeFork(
+                worktree,
+                jobs_dir=self._jobs.root,
+                jobs_watch_seconds=self._jobs_watch_seconds,
+                on_end=self._forks.discard,
+            )
         except BaseException:
             await _to_thread_to_the_end(remove_worktree, worktree)
             raise
@@ -263,6 +278,9 @@ class LocalWorkspace:
             parent_session=spec.owner,
             log_max_bytes=spec.log_max_bytes,
         )
+        for wake in self._job_watches.values():
+            # A watch of this workspace need not wait for its timer to see it.
+            wake.set()
         return LocalJob(self._jobs, job.id)
 
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
@@ -270,6 +288,27 @@ class LocalWorkspace:
 
     def _list_jobs(self, limit: int) -> list[JobInfo]:
         return [self._jobs.info(job) for job in self._jobs.recent(limit=limit)]
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        """Report changes in the registry, read every `jobs_watch_seconds`.
+
+        The registry is a directory, and a job may be started in it by another
+        process, so it is polled. The poll is here, with the directory.
+        """
+        self._refuse_when_closed()
+        if not _RUNS_JOBS:
+            raise JobsUnavailableError("a local workspace runs jobs on POSIX systems only")
+        # Read before returning, so that a job started after this is news.
+        seen = await asyncio.to_thread(job_statuses, self._jobs)
+        self._refuse_when_closed()
+        wake = asyncio.Event()
+        watch = JobWatch(
+            job_changes(self._jobs, seen, interval=self._jobs_watch_seconds, wake=wake),
+            events,
+            on_done=lambda ended: self._job_watches.pop(ended, None),
+        )
+        self._job_watches[watch] = wake
+        return watch
 
     def _refuse_when_closed(self) -> None:
         if self._closed:
@@ -283,7 +322,8 @@ class LocalWorkspace:
         """
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
-        await asyncio.gather(*(fork.discard() for fork in list(self._forks)))
+        await asyncio.gather(*(watch.kill() for watch in list(self._job_watches)))
+        await asyncio.gather(*(fork._discard(by_parent=True) for fork in list(self._forks)))
         for repo in self._forked_repos:
             await asyncio.to_thread(prune_worktrees, repo)
         self._forked_repos.clear()
@@ -342,10 +382,13 @@ class _WorktreeFork(LocalWorkspace):
         worktree: Worktree,
         *,
         jobs_dir: Path,
+        jobs_watch_seconds: float,
         on_end: Callable[[_WorktreeFork], object],
     ) -> None:
         # The parent's registry, so a job started in the fork is listed there.
-        super().__init__(worktree.work_path, jobs_dir=jobs_dir)
+        super().__init__(
+            worktree.work_path, jobs_dir=jobs_dir, jobs_watch_seconds=jobs_watch_seconds
+        )
         self._worktree = worktree
         self._on_end = on_end
         self._result: ForkResult | None = None

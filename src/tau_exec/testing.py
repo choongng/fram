@@ -28,7 +28,7 @@ import fnmatch
 import io
 import posixpath
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from time import monotonic
@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 
 from tau_exec.edits import edit_content
 from tau_exec.errors import ToolInputError
+from tau_exec.job_watch import JobWatch
 from tau_exec.workspace import (
     NO_HOME_DIRECTORY,
     EditResult,
@@ -128,6 +129,8 @@ class FakeWorkspace:
         """Every `ExecSpec` passed to `exec`, in order."""
         self.jobs: list[FakeJob] = []
         """Every job started here or in a fork of this workspace, in order."""
+        self._job_feeds: list[asyncio.Queue[JobInfo]] = []
+        self._job_watches: set[JobWatch] = set()
         self.closed = False
         self._forkable = forkable
         self._forks: set[FakeFork] = set()
@@ -367,9 +370,29 @@ class FakeWorkspace:
             raise UnscriptedCommandError(f"FakeWorkspace has no scripted result for {argv!r}")
         if callable(scripted):
             scripted = scripted(ExecSpec(argv=argv, cwd=spec.cwd, env=spec.env))
-        job = FakeJob(f"fake-job-{len(self.jobs) + 1:04d}", spec, cwd, scripted)
+        job = FakeJob(
+            f"fake-job-{len(self.jobs) + 1:04d}", spec, cwd, scripted, on_change=self._job_changed
+        )
         self.jobs.append(job)
         return job
+
+    def _job_changed(self, info: JobInfo) -> None:
+        for feed in self._job_feeds:
+            feed.put_nowait(info)
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        if self.closed:
+            raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
+        feed: asyncio.Queue[JobInfo] = asyncio.Queue()
+        self._job_feeds.append(feed)
+
+        def ended(watch: JobWatch) -> None:
+            self._job_watches.discard(watch)
+            self._job_feeds.remove(feed)
+
+        watch = JobWatch(_drain(feed), events, on_done=ended)
+        self._job_watches.add(watch)
+        return watch
 
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
         newest_first = sorted(self.jobs, key=lambda job: job.id, reverse=True)
@@ -379,6 +402,8 @@ class FakeWorkspace:
         self.closed = True
         for process in list(self._processes):
             await process.kill()
+        for watch in list(self._job_watches):
+            await watch.kill()
         for fork in list(self._forks):
             await fork._discard(by_parent=True)
 
@@ -500,6 +525,8 @@ class FakeFork(FakeWorkspace):
         )
         self._scripts = parent._scripts
         self.jobs = parent.jobs
+        # One registry, so a watch on either sees the jobs of both.
+        self._job_feeds = parent._job_feeds
         self._parent = parent
         self.label = label
         self.concluded: ForkResult | None = None
@@ -563,9 +590,18 @@ class FakeJob:
     Tests may read `id` and `spec`.
     """
 
-    def __init__(self, job_id: str, spec: JobSpec, cwd: str, result: FakeExecResult) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        spec: JobSpec,
+        cwd: str,
+        result: FakeExecResult,
+        *,
+        on_change: Callable[[JobInfo], object] = lambda info: None,
+    ) -> None:
         self.id = job_id
         self.spec = spec
+        self._on_change = on_change
         self._cwd = cwd
         self._log = result.output
         self._started_at = time.time()
@@ -574,10 +610,16 @@ class FakeJob:
         self._exit_code: int | None = None
         self._ended_at: float | None = None
         self._outcome: str | None = None
+        # A watcher is told of the start, and then of the end, as two changes.
+        self._on_change(self._info())
         if 0 < spec.log_max_bytes < len(self._log):
             self._end(-9, "log_overflow")
         elif not result.hangs:
             self._end(result.exit_code, "exited")
+        elif spec.cap_seconds is not None:
+            # Nothing runs the job, so a timer ends it for those who only watch.
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().call_later(spec.cap_seconds + 0.01, self._settle)
 
     def finish(self, exit_code: int = 0, *, output: bytes | str = b"") -> None:
         """End a running job as if its command had printed `output` and exited."""
@@ -589,6 +631,9 @@ class FakeJob:
 
     async def info(self) -> JobInfo:
         self._settle()
+        return self._info()
+
+    def _info(self) -> JobInfo:
         return JobInfo(
             id=self.id,
             label=self.spec.label,
@@ -644,6 +689,12 @@ class FakeJob:
         self._outcome = outcome
         self._ended_at = time.time()
         self._over.set()
+        self._on_change(self._info())
+
+
+async def _drain(feed: asyncio.Queue[JobInfo]) -> AsyncIterator[JobInfo]:
+    while True:
+        yield await feed.get()
 
 
 class _FakeProcess:

@@ -434,6 +434,25 @@ class Workspace(Protocol):
         """
         ...
 
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        """Feed `events` a `JobInfo` each time a job in the registry changes.
+
+        A job is reported when it is first seen and each time its status
+        changes after that, most of all when it ends. The `JobInfo` is the job
+        as it was just after the change. Jobs already there when this call
+        returns are not reported until they change, so a caller that wants
+        them asks `list_jobs` first; a job started after it returns is.
+
+        A job that both starts and ends between two looks of the executor may
+        be reported once, already over. An executor that keeps only so many
+        jobs in view reports the newest.
+
+        The watch runs until the returned process is killed or the workspace is
+        closed, and the sink is ended then. Raises `JobsUnavailableError` where
+        `start_job` does.
+        """
+        ...
+
     async def aclose(self) -> None:
         """Release the workspace, stopping any command still running.
 
