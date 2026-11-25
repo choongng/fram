@@ -7,11 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from tau_coding.resource_files import ResourceDir, run_host
 from tau_coding.resources import (
+    ProjectResources,
     ResourceDiagnostic,
     ResourceError,
     TauResourcePaths,
     derive_description,
+    ordered_resource_dirs,
     parse_markdown_resource,
 )
 
@@ -42,8 +45,13 @@ def load_prompt_templates(paths: TauResourcePaths | None = None) -> list[PromptT
     """Load markdown prompt templates from Tau and `.agents` resource directories."""
     resource_paths = paths or TauResourcePaths()
     templates_by_name: dict[str, PromptTemplate] = {}
-    for prompts_dir in resource_paths.prompts_dirs:
-        for template in _load_prompt_templates_from_dir(prompts_dir):
+    for prompts_dir in _ordered_prompt_dirs(resource_paths, resource_paths.host_project()):
+        templates, diagnostics = run_host(
+            _load_prompt_templates_from_dir_with_diagnostics(prompts_dir)
+        )
+        if diagnostics:
+            raise ResourceError(diagnostics[0].message)
+        for template in templates:
             templates_by_name[template.name] = template
     return sorted(templates_by_name.values(), key=lambda template: template.name)
 
@@ -53,10 +61,22 @@ def load_prompt_templates_with_diagnostics(
 ) -> tuple[list[PromptTemplate], list[ResourceDiagnostic]]:
     """Load prompt templates and return non-fatal discovery diagnostics."""
     resource_paths = paths or TauResourcePaths()
+    return run_host(read_prompt_templates(resource_paths, resource_paths.host_project()))
+
+
+async def read_prompt_templates(
+    paths: TauResourcePaths,
+    project: ProjectResources | None,
+) -> tuple[list[PromptTemplate], list[ResourceDiagnostic]]:
+    """Read the user's templates from the host and a project's through its reader.
+
+    `load_prompt_templates_with_diagnostics` is the same for a project on the
+    host.
+    """
     templates_by_name: dict[str, PromptTemplate] = {}
     diagnostics: list[ResourceDiagnostic] = []
-    for prompts_dir in resource_paths.prompts_dirs:
-        templates, directory_diagnostics = _load_prompt_templates_from_dir_with_diagnostics(
+    for prompts_dir in _ordered_prompt_dirs(paths, project):
+        templates, directory_diagnostics = await _load_prompt_templates_from_dir_with_diagnostics(
             prompts_dir
         )
         diagnostics.extend(directory_diagnostics)
@@ -73,6 +93,14 @@ def load_prompt_templates_with_diagnostics(
                 )
             templates_by_name[template.name] = template
     return sorted(templates_by_name.values(), key=lambda template: template.name), diagnostics
+
+
+def _ordered_prompt_dirs(
+    paths: TauResourcePaths, project: ProjectResources | None
+) -> list[ResourceDir]:
+    return ordered_resource_dirs(
+        paths.user_prompts_dirs, () if project is None else project.prompts_dirs, project
+    )
 
 
 def parse_prompt_template_arguments(text: str) -> list[str]:
@@ -220,24 +248,21 @@ def _parse_prompt_template_command(text: str) -> tuple[str, str]:
     return match.group(1).lower(), (match.group(2) or "").strip()
 
 
-def _load_prompt_templates_from_dir(prompts_dir: Path) -> list[PromptTemplate]:
-    templates, diagnostics = _load_prompt_templates_from_dir_with_diagnostics(prompts_dir)
-    if diagnostics:
-        first = diagnostics[0]
-        raise ResourceError(first.message)
-    return templates
-
-
-def _load_prompt_templates_from_dir_with_diagnostics(
-    prompts_dir: Path,
+async def _load_prompt_templates_from_dir_with_diagnostics(
+    prompts_dir: ResourceDir,
 ) -> tuple[list[PromptTemplate], list[ResourceDiagnostic]]:
-    if not prompts_dir.exists() or not prompts_dir.is_dir():
+    entries = await prompts_dir.reader.list_dir(prompts_dir.path)
+    if entries is None:
         return [], []
 
+    directory = Path(prompts_dir.path)
     templates: list[PromptTemplate] = []
     diagnostics: list[ResourceDiagnostic] = []
-    seen: set[str] = set()
-    for path in sorted(prompts_dir.glob("*.md"), key=lambda item: item.name):
+    wanted: list[Path] = []
+    for entry in entries:
+        path = directory / entry.name
+        if not entry.name.endswith(".md"):
+            continue
         name = path.stem
         if not is_prompt_template_candidate(path):
             diagnostics.append(
@@ -252,34 +277,28 @@ def _load_prompt_templates_from_dir_with_diagnostics(
                 )
             )
             continue
-        if name in seen:
-            diagnostics.append(
-                ResourceDiagnostic(
-                    kind="prompt",
-                    name=name,
-                    path=path,
-                    message=f"Duplicate prompt template name ignored in {prompts_dir}",
-                )
-            )
+        wanted.append(path)
+
+    texts = await prompts_dir.reader.read_texts([prompts_dir.path / path.name for path in wanted])
+    for path, text in zip(wanted, texts, strict=True):
+        name = path.stem
+        if isinstance(text, str):
+            templates.append(_build_prompt_template(name, path, text))
             continue
-        seen.add(name)
-        try:
-            templates.append(_load_prompt_template(name, path))
-        except (OSError, UnicodeDecodeError) as exc:
-            diagnostics.append(
-                ResourceDiagnostic(
-                    kind="prompt",
-                    name=name,
-                    path=path,
-                    message=f"could not read prompt template: {exc}",
-                    severity="error",
-                )
+        reason = "it is no longer there" if text is None else str(text)
+        diagnostics.append(
+            ResourceDiagnostic(
+                kind="prompt",
+                name=name,
+                path=path,
+                message=f"could not read prompt template: {reason}",
+                severity="error",
             )
+        )
     return templates, diagnostics
 
 
-def _load_prompt_template(name: str, path: Path) -> PromptTemplate:
-    raw = path.read_text(encoding="utf-8")
+def _build_prompt_template(name: str, path: Path, raw: str) -> PromptTemplate:
     metadata, content = parse_markdown_resource(raw)
     description = metadata.get("description") or derive_description(content)
     return PromptTemplate(name=name, path=path, content=content, description=description)
