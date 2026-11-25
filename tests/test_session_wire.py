@@ -1,0 +1,507 @@
+"""`SessionClient` over the wire: the server, the remote client, and what travels."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import tau_coding.session_wire as session_wire
+from conftest import isolate_home
+from pi_event_helpers import assistant_done, assistant_start
+from tau_agent.messages import UserMessage
+from tau_agent.session import JsonlSessionStorage
+from tau_ai import FakeProvider
+from tau_coding.local_session_client import LocalSessionClient
+from tau_coding.session import CodingSession, CodingSessionConfig
+from tau_coding.session_client import (
+    SessionClient,
+    SessionEvent,
+    SessionStateChanged,
+    TranscriptReplaced,
+)
+from tau_coding.session_state import SessionState
+from tau_coding.session_types import ModelChoice
+from tau_coding.session_wire import (
+    RemoteSessionClient,
+    RemoteSessionError,
+    connect_session,
+    serve_session_wire,
+    snapshot_from_json,
+    snapshot_to_json,
+)
+from tau_wire import RemoteError, WireError
+from test_session_client import _Collector, _RecordingFrontend, _Session
+from wire_support import LINKS, eventually, make_links, no_stray_tasks
+
+
+@asynccontextmanager
+async def served(
+    client: SessionClient | Callable[[], SessionClient],
+    kind: str = "memory",
+    *,
+    runs: set[asyncio.Task[None]] | None = None,
+) -> AsyncIterator[RemoteSessionClient]:
+    """A remote client of `client`, over a link of the given kind."""
+    near, far = await make_links(kind)
+    acceptor = serve_session_wire(client, runs=runs)
+    accepting = asyncio.create_task(acceptor.accept(far))
+    remote = await connect_session(near)
+    await accepting
+    try:
+        yield remote
+    finally:
+        await remote.aclose()
+        await acceptor.aclose()
+        await no_stray_tasks()
+
+
+async def _coding_session(tmp_path: Path, provider: FakeProvider) -> CodingSession:
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+        )
+    )
+
+
+def test_the_remote_client_is_a_session_client() -> None:
+    assert isinstance(RemoteSessionClient(None), SessionClient)  # type: ignore[arg-type]
+
+
+def test_every_call_of_the_interface_is_one_the_server_answers() -> None:
+    for name in session_wire.SESSION.methods:
+        assert callable(getattr(session_wire.SessionServer, name)), name
+    for name in session_wire.FRONTEND.methods:
+        assert callable(getattr(session_wire._FrontendServer, name)), name
+
+
+@pytest.mark.anyio
+async def test_a_snapshot_travels_with_its_tools_and_commands_as_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = await _coding_session(tmp_path, FakeProvider([]))
+    client = LocalSessionClient(session)
+    sent = (await client.attach(_Collector())).snapshot
+
+    received = snapshot_from_json(snapshot_to_json(sent))
+
+    assert sent.tools and sent.command_registry is not None
+    assert received.command_registry is not None
+    assert [tool.name for tool in received.tools] == [tool.name for tool in sent.tools]
+    assert [tool.parameters for tool in received.tools] == [
+        dict(tool.parameters) for tool in sent.tools
+    ]
+    assert [(c.name, c.aliases, c.usage) for c in received.command_registry.list_commands()] == [
+        (c.name, c.aliases, c.usage) for c in sent.command_registry.list_commands()
+    ]
+    assert received.cwd == sent.cwd
+    assert isinstance(received.cwd, Path)
+    assert received.capabilities == sent.capabilities
+    assert isinstance(received.capabilities, frozenset)
+    assert received.session_stats == sent.session_stats
+    assert received.session_file == sent.session_file
+    # What is not a tool or the registry arrives equal to what was sent.
+    for name in ("model", "thinking_level", "available_model_choices", "skills", "context_files"):
+        assert getattr(received, name) == getattr(sent, name), name
+    with pytest.raises(RuntimeError, match="session's process"):
+        await received.tools[0].execute_fn("id", {})
+    await client.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", LINKS)
+async def test_a_coding_session_runs_through_a_remote_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider = FakeProvider([[assistant_start(), assistant_done({"content": "hi there"})]])
+    session = await _coding_session(tmp_path, provider)
+    local = LocalSessionClient(session)
+    async with served(local, kind) as remote:
+        changes: _Collector[SessionEvent] = _Collector()
+        attachment = await remote.attach(changes)
+        state = SessionState(attachment)
+        events: _Collector[Any] = _Collector()
+
+        await remote.prompt("hello", events)
+        await eventually(lambda: any(isinstance(c, TranscriptReplaced) for c in changes.items))
+        for change in changes.items:
+            state.apply(change)
+
+        assert attachment.messages == ()
+        assert attachment.snapshot.session_id == session.session_id
+        assert events.ended == [None]
+        assert [event.type for event in events.items][-1] == "agent_settled"
+        assert state.is_running is False
+        assert state.session_stats.turn_count == 1
+        assert [message.role for message in state.messages] == ["user", "assistant"]
+        assert remote.workspace is None
+        assert remote.frontend_host is None
+        entries = await remote.session_entries()
+        assert entries == await local.session_entries()
+
+        await remote.detach(changes)
+        assert changes.ended == [None]
+    # Leaving does not close the session: it belongs to whoever serves it.
+    assert [each.sink for each in local._attached] == []
+    assert len((await local.attach(_Collector())).messages) == 2
+    await local.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_long_transcript_travels_in_pieces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_wire, "CHUNK_BYTES", 64)
+    session = _Session(tmp_path)
+    session.messages = tuple(UserMessage(content=f"message {n} " + "x" * 50) for n in range(20))
+    async with served(LocalSessionClient(session)) as remote:
+        attachment = await remote.attach(_Collector())
+
+        assert attachment.messages == session.messages
+        assert attachment.snapshot.cwd == tmp_path
+
+
+@pytest.mark.anyio
+async def test_state_that_changes_reaches_an_attached_frontend(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+    local = LocalSessionClient(session)
+    async with served(local) as remote:
+        changes: _Collector[SessionEvent] = _Collector()
+        state = SessionState(await remote.attach(changes))
+
+        await remote.select_model(ModelChoice("acme", "large"), commit=True)
+        await eventually(lambda: bool(changes.items))
+        for change in changes.items:
+            state.apply(change)
+
+        assert session.model == "large"
+        assert state.model == "large"
+        assert all(isinstance(change, SessionStateChanged) for change in changes.items)
+
+
+@pytest.mark.anyio
+async def test_a_command_is_handled_by_the_session_and_its_result_comes_back(
+    tmp_path: Path,
+) -> None:
+    async with served(LocalSessionClient(_Session(tmp_path))) as remote:
+        result = await remote.handle_command("/thing")
+
+        assert result.handled is True
+        assert result.message == "ran /thing"
+        assert result.pending_message is None
+        assert await remote.resume("session-9") == "Resumed session-9"
+
+
+@dataclass
+class _Failing(_Session):
+    error: BaseException | None = None
+
+    async def resume(self, session_id: str) -> str:
+        assert self.error is not None
+        raise self.error
+
+
+class _Odd(Exception):
+    pass
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raised", "arrives"),
+    [
+        (FileNotFoundError("no such session"), FileNotFoundError),
+        (ValueError("not a session id"), ValueError),
+        (RuntimeError("a run is in progress"), RuntimeError),
+        (KeyError("session-9"), KeyError),
+        (_Odd("something of the session's own"), RemoteSessionError),
+    ],
+)
+async def test_an_error_arrives_with_its_type_where_it_has_one_and_always_its_text(
+    tmp_path: Path, raised: BaseException, arrives: type[BaseException]
+) -> None:
+    session = _Failing(tmp_path, error=raised)
+    async with served(LocalSessionClient(session)) as remote:
+        with pytest.raises(arrives) as caught:
+            await remote.resume("session-9")
+
+        assert type(caught.value) is arrives
+        assert str(raised) in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", LINKS)
+async def test_a_remote_frontend_is_asked_what_the_sessions_extensions_ask(
+    tmp_path: Path, kind: str
+) -> None:
+    from tau_coding.extensions.runtime import ExtensionRuntime
+
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    async with served(LocalSessionClient(session), kind) as remote:
+        frontend = _RecordingFrontend()
+        await remote.attach_frontend(frontend)
+        ui = runtime.ui
+
+        assert ui.has_ui is True
+        ui.notify("careful", "warning")
+        ui.set_status("lint", "3 problems")
+        assert await ui.select("Pick", ["a", "b"], timeout=1.5) == "b"
+        assert await ui.confirm("Sure?", "really") is True
+        assert await ui.input("Name", "hint") == "typed"
+        assert await ui.editor("Message", "draft", timeout=2) == "draft!"
+        ui.set_status("lint", None)
+        ui.set_widget("todo", ["one"], placement="below_prompt")
+        ui.set_title("review")
+        ui.set_editor_text("/commit ")
+        await eventually(lambda: len(frontend.calls) == 10)
+        # What was told arrives in the order it was said, questions among it.
+        assert frontend.calls == [
+            ("notify", "careful", "warning"),
+            ("set_status", "lint", "3 problems"),
+            ("select", "Pick", ("a", "b"), 1.5),
+            ("confirm", "Sure?", "really", None),
+            ("input", "Name", "hint", None),
+            ("editor", "Message", "draft", 2),
+            ("set_status", "lint", None),
+            ("set_widget", "todo", ["one"], "below_prompt"),
+            ("set_title", "review"),
+            ("set_editor_text", "/commit "),
+        ]
+
+        await remote.attach_frontend(None)
+        assert runtime.ui.has_ui is False
+
+
+@pytest.mark.anyio
+async def test_a_frontend_that_leaves_is_detached_and_its_questions_get_no_answer(
+    tmp_path: Path,
+) -> None:
+    from tau_coding.extensions.runtime import ExtensionRuntime
+
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    local = LocalSessionClient(session)
+    async with served(local) as remote:
+        await remote.attach(_Collector())
+        await remote.attach_frontend(_RecordingFrontend())
+        assert runtime.ui.has_ui is True
+
+        await remote.aclose()
+        await eventually(lambda: runtime.ui.has_ui is False)
+        await eventually(lambda: [each.sink for each in local._attached] == [])
+
+        assert await runtime.ui.confirm("Sure?", "really") is False
+
+
+@dataclass
+class _Held(_Session):
+    """A session whose run waits until it is let go."""
+
+    started: asyncio.Event | None = None
+    go: asyncio.Event | None = None
+    cancelled: bool = False
+
+    async def prompt(self, content: str, **options: Any) -> AsyncIterator[Any]:
+        assert self.started is not None and self.go is not None
+        self.is_running = True
+        self.started.set()
+        try:
+            await self.go.wait()
+            yield assistant_done({"content": "done"})
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        finally:
+            self.is_running = False
+            self.closed.append(content)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", [True, False])
+async def test_a_run_outlives_the_connection_that_started_it_only_where_runs_are_kept(
+    tmp_path: Path, kept: bool
+) -> None:
+    session = _Held(tmp_path, started=asyncio.Event(), go=asyncio.Event())
+    runs: set[asyncio.Task[None]] = set()
+    async with served(LocalSessionClient(session), runs=runs if kept else None) as remote:
+        events: _Collector[Any] = _Collector()
+        prompting = asyncio.create_task(remote.prompt("hello", events))
+        await session.started.wait()  # type: ignore[union-attr]
+        assert len(runs) == (1 if kept else 0)
+
+        await remote.aclose()
+        with pytest.raises((WireError, asyncio.CancelledError)):
+            await prompting
+        assert len(events.ended) == 1 and events.ended[0] is not None
+
+        if kept:
+            await asyncio.sleep(0.05)
+            assert session.closed == []
+            session.go.set()  # type: ignore[union-attr]
+        await eventually(lambda: session.closed == ["hello"])
+        await eventually(lambda: not runs)
+        assert session.cancelled is (not kept)
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_prompt_call_ends_a_run_that_is_not_kept(tmp_path: Path) -> None:
+    session = _Held(tmp_path, started=asyncio.Event(), go=asyncio.Event())
+    async with served(LocalSessionClient(session)) as remote:
+        events: _Collector[Any] = _Collector()
+        prompting = asyncio.create_task(remote.prompt("hello", events))
+        await session.started.wait()  # type: ignore[union-attr]
+
+        prompting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompting
+
+        await eventually(lambda: session.closed == ["hello"])
+        assert session.cancelled is True
+        assert await remote.resume("session-1") == "Resumed session-1"
+
+
+@pytest.mark.anyio
+async def test_a_kept_run_goes_on_when_its_caller_stops_waiting(tmp_path: Path) -> None:
+    """A frontend that leaves mid-turn cancels its call with the connection open."""
+    session = _Held(tmp_path, started=asyncio.Event(), go=asyncio.Event())
+    runs: set[asyncio.Task[None]] = set()
+    async with served(LocalSessionClient(session), runs=runs) as remote:
+        prompting = asyncio.create_task(remote.prompt("hello", _Collector()))
+        await session.started.wait()  # type: ignore[union-attr]
+
+        prompting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompting
+        await asyncio.sleep(0.05)
+        assert session.cancelled is False and len(runs) == 1
+
+        session.go.set()  # type: ignore[union-attr]
+        await eventually(lambda: session.closed == ["hello"])
+        await eventually(lambda: not runs)
+        assert session.cancelled is False
+
+
+class _Stuck:
+    """A sink that never finishes taking what it is given."""
+
+    def __init__(self) -> None:
+        self.ended: list[str | None] = []
+
+    async def put(self, item: object) -> None:
+        await asyncio.Event().wait()
+
+    async def end(self, error: str | None = None) -> None:
+        self.ended.append(error)
+
+
+@pytest.mark.anyio
+async def test_a_frontend_that_does_not_read_its_state_is_dropped_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_wire, "MAX_PENDING_STATES", 4)
+    relay = session_wire._StateRelay(_Stuck())  # type: ignore[arg-type]
+    session = _Session(tmp_path)
+    local = LocalSessionClient(session)
+    relay.start(await local.attach(relay))
+    snapshot = (await local.attach(_Collector())).snapshot
+    messages = (UserMessage(content="hi"),)
+
+    # A newer state replaces one still waiting, so states alone never gather.
+    for _ in range(50):
+        await relay.put(SessionStateChanged(snapshot))
+    with pytest.raises(RuntimeError, match="not reading"):
+        for _ in range(4):
+            await relay.put(SessionStateChanged(snapshot))
+            await relay.put(TranscriptReplaced(messages))
+    with pytest.raises(RuntimeError, match="not reading"):
+        await relay.put(SessionStateChanged(snapshot))
+    assert relay._pump is not None
+    relay._pump.cancel()
+
+
+@pytest.mark.anyio
+async def test_each_connection_gets_a_client_of_its_own_where_one_is_made_for_it(
+    tmp_path: Path,
+) -> None:
+    made: list[LocalSessionClient] = []
+    closed: list[LocalSessionClient] = []
+
+    class _Counted(LocalSessionClient):
+        async def aclose(self) -> None:
+            closed.append(self)
+
+    def make() -> SessionClient:
+        made.append(_Counted(_Session(tmp_path)))
+        return made[-1]
+
+    async with served(make) as remote:
+        assert (await remote.attach(_Collector())).snapshot.model == "small"
+        assert len(made) == 1 and closed == []
+        await remote.aclose()
+        await eventually(lambda: closed == made)
+
+
+@pytest.mark.anyio
+async def test_a_server_of_another_build_refuses_the_connection(tmp_path: Path) -> None:
+    near, far = await make_links("memory")
+    acceptor = serve_session_wire(LocalSessionClient(_Session(tmp_path)), version="another")
+    accepting = asyncio.create_task(acceptor.accept(far))
+
+    with pytest.raises(RemoteError) as refused:
+        await connect_session(near)
+
+    assert refused.value.code == "version_mismatch"
+    await asyncio.wait({accepting})
+    await acceptor.aclose()
+    await no_stray_tasks()
+
+
+@pytest.mark.anyio
+async def test_a_token_is_asked_for_where_the_server_has_one(tmp_path: Path) -> None:
+    def right(auth: bytes | None) -> bool:
+        return auth == b"sesame"
+
+    for offered, admitted in ((b"sesame", True), (b"guess", False), (None, False)):
+        near, far = await make_links("memory")
+        acceptor = serve_session_wire(LocalSessionClient(_Session(tmp_path)), auth=right)
+        accepting = asyncio.create_task(acceptor.accept(far))
+        if admitted:
+            remote = await connect_session(near, auth=offered)
+            assert (await remote.attach(_Collector())).snapshot.model == "small"
+            await remote.aclose()
+            await accepting
+        else:
+            with pytest.raises(RemoteError):
+                await connect_session(near, auth=offered)
+            await asyncio.wait({accepting})
+        await acceptor.aclose()
+    await no_stray_tasks()
+
+
+def test_a_value_is_refused_once_its_chunks_pass_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_wire, "MAX_VALUE_BYTES", 10)
+    assembler = session_wire._Assembler()
+
+    assert assembler.take(session_wire.Chunk("event", b"12345678", False)) is None
+    with pytest.raises(ValueError, match="more than 10 bytes"):
+        assembler.take(session_wire.Chunk("event", b"123", True))
+    # What was kept is let go, and the next value starts afresh.
+    assert assembler.take(session_wire.Chunk("event", b"12", True)) == ("event", b"12")
