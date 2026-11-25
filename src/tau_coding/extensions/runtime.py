@@ -46,19 +46,16 @@ from tau_coding.extensions.api import (
     BusHandler,
     CustomMessageView,
     ExecutorAPI,
-    ExtensionAPI,
     ExtensionCommandContext,
     ExtensionCommandHandler,
     ExtensionContext,
     ExtensionError,
     ExtensionGeneration,
     ExtensionHandler,
-    ExtensionUi,
     FrontendAPI,
     InputEvent,
     InputHookResult,
     LoopAPI,
-    LoopUi,
     MessageRenderer,
     MessageRenderOptions,
     NullUiBridge,
@@ -388,9 +385,6 @@ class ExtensionRuntime:
             return
         self._built_ins_loaded = True
         for declaration in self._built_in_extensions:
-            setup = declaration.setup
-            if declaration.setup_with_context is not None:
-                setup = partial(_call_with_context, declaration.setup_with_context, self)
             setup_loop = declaration.setup_loop
             if declaration.setup_loop_with_context is not None:
                 setup_loop = partial(_call_with_context, declaration.setup_loop_with_context, self)
@@ -399,7 +393,6 @@ class ExtensionRuntime:
                     name=declaration.name,
                     path=None,
                     source_id=declaration.source_id,
-                    setup=setup,
                     source="built-in",
                     hidden=declaration.hidden,
                     setup_loop=setup_loop,
@@ -566,8 +559,7 @@ class ExtensionRuntime:
             )
             return
         entry_points = _entry_points(extension)
-        legacy = not entry_points and extension.setup is not None
-        if extension.source == "project" and not legacy:
+        if extension.source == "project":
             # Code that lives in the workspace runs where the workspace is, and
             # nowhere else: the loop and the frontend never execute it.
             refused = [label for label, _ in entry_points if label != "setup_executor"]
@@ -590,13 +582,7 @@ class ExtensionRuntime:
                 )
                 if not entry_points:
                     return
-        api_type = ExtensionAPI if legacy else LoopAPI
-        api = api_type(
-            self,
-            extension.name,
-            self._generation,
-            source_id=source_id,
-        )
+        api = LoopAPI(self, extension.name, self._generation, source_id=source_id)
         registered = RegisteredExtension(
             name=extension.name,
             source_id=source_id,
@@ -604,15 +590,11 @@ class ExtensionRuntime:
             api=api,
             source=extension.source,
             hidden=extension.hidden,
-            legacy=legacy,
         )
         self._extensions.append(registered)
         # The executor's tools are published first, so that the loop's setup
         # sees them, and the frontend last, when everything it may draw exists.
         steps: list[tuple[str, Callable[[], object]]] = []
-        if legacy:
-            assert extension.setup is not None
-            steps.append(("setup", partial(extension.setup, api)))
         for label, entry_point in entry_points:
             entry_api: LoopAPI | ExecutorAPI | FrontendAPI = api
             if label == "setup_executor":
@@ -707,7 +689,7 @@ class ExtensionRuntime:
         self._provider_registry.unregister_source(source_id)
         self._local_backend_registry.unregister_source(source_id)
 
-    # -- registration (called through ExtensionAPI) -------------------------
+    # -- registration (called through LoopAPI) -------------------------
 
     def register_provider(self, source_id: str, provider: DynamicProvider) -> None:
         """Register or atomically replace one exact extension source layer."""
@@ -725,9 +707,7 @@ class ExtensionRuntime:
         """Register a loop-placed extension tool; first registration per name wins."""
         if self._tool_name_taken(extension_name, tool.name):
             return
-        extension = self._extension_by_source(source_id)
-        legacy = extension is not None and extension.legacy
-        if not legacy and (tool.render_call is not None or tool.render_result is not None):
+        if tool.render_call is not None or tool.render_result is not None:
             # Drawing belongs to the frontend, which may not be this process.
             self._load_diagnostics.append(
                 ResourceDiagnostic(
@@ -888,16 +868,7 @@ class ExtensionRuntime:
                     ),
                 )
             )
-        own = self._tool_renderers.get((tool_name, owner.source_id))
-        if own is not None:
-            return own
-        # A tool registered by an old-style `setup()` carries its renderers itself.
-        return RegisteredToolRenderer(
-            extension=owner.extension,
-            source_id=owner.source_id,
-            render_call=owner.tool.render_call,
-            render_result=owner.tool.render_result,
-        )
+        return self._tool_renderers.get((tool_name, owner.source_id))
 
     def register_command(
         self,
@@ -1192,7 +1163,7 @@ class ExtensionRuntime:
     def register_skill_dir(self, source_id: str, extension_name: str, path: str | Path) -> None:
         """Register a skills directory contributed by an extension.
 
-        See ``ExtensionAPI.register_skill_dir`` for what ``path`` holds and how
+        See ``LoopAPI.register_skill_dir`` for what ``path`` holds and how
         its skills rank. Contributions are deduplicated by resolved path and
         owned by the registering source so failed setup and retirement clean
         them up.
@@ -1317,7 +1288,7 @@ class ExtensionRuntime:
         if self._session is None:
             raise ExtensionError(
                 "extension API used before the session was bound; "
-                "register handlers in setup() and act on events instead"
+                "register handlers in setup_loop() and act on events instead"
             )
         return self._session
 
@@ -1415,7 +1386,7 @@ class ExtensionRuntime:
         """Return extension-contributed skill directories in registration order."""
         return tuple(skill_dir for _, _, skill_dir in self._skill_dirs)
 
-    # -- actions (called through ExtensionAPI) --------------------------------
+    # -- actions (called through LoopAPI) --------------------------------
 
     def send_user_message(self, content: str, *, deliver_as: str = "follow_up") -> None:
         """Deliver a user message into the active run, or start one when idle."""
@@ -1769,15 +1740,10 @@ class ExtensionRuntime:
     def _fresh_context(self, source_id: str) -> ExtensionContext:
         """Return a fresh context for one handler invocation."""
         api = self._api_for(source_id)
-        extension = self._extension_by_source(source_id)
-        ui_type: type[LoopUi] = (
-            ExtensionUi if extension is not None and extension.legacy else LoopUi
-        )
         return ExtensionContext(
             self,
             api._generation,
             extension_name=self._extension_display_name(source_id),
-            ui_type=ui_type,
         )
 
     def _api_for(self, source_id: str) -> LoopAPI:

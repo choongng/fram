@@ -40,7 +40,6 @@ from tau_coding import (
     resolve_provider_selection,
 )
 from tau_coding.extensions import (
-    ExtensionAPI,
     SessionShutdownEvent,
     SessionStartEvent,
 )
@@ -428,7 +427,7 @@ class AgentRun:
 class SubagentManager:
     """Spawns and tracks subagent runs for one Tau session."""
 
-    def __init__(self, api: ExtensionAPI) -> None:
+    def __init__(self, api) -> None:  # noqa: ANN001 - a LoopAPI, or upstream's ExtensionAPI
         self._api = api
         # Read here, not at spawn time: a manager is built in `setup()`,
         # which runs inside the scope its session's parent set, whereas a
@@ -2061,7 +2060,7 @@ def setup_frontend(tau) -> None:  # noqa: ANN001 - a FrontendAPI
     tau.events.on(UI_DETACH_CHANNEL, detach)
 
 
-def setup(tau: ExtensionAPI) -> None:
+def setup(tau) -> None:  # noqa: ANN001 - upstream's ExtensionAPI
     """Register everything at once, on a Tau that has one entry point.
 
     This is the compatibility seam with upstream Tau, which calls `setup()`

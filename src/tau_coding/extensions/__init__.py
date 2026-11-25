@@ -8,7 +8,6 @@ from tau_coding.extensions.api import (
     CustomMessageMarkup,
     CustomMessageView,
     ExecutorAPI,
-    ExtensionAPI,
     ExtensionCommandContext,
     ExtensionCommandHandler,
     ExtensionContext,
@@ -47,6 +46,7 @@ from tau_coding.extensions.api import (
     WrongEntryPointError,
 )
 from tau_coding.extensions.loader import (
+    REMOVED_API_NAMES,
     DiscoveredExtension,
     ExtensionLoadResult,
     ExtensionSource,
@@ -55,6 +55,7 @@ from tau_coding.extensions.loader import (
     discover_extensions,
     extension_dirs,
     load_extensions,
+    removed_name_error,
 )
 from tau_coding.extensions.provider_registry import (
     DEFAULT_PROVIDER_REFRESH_TIMEOUT_SECONDS,
@@ -131,6 +132,16 @@ from tau_coding.local_backends import (
     SearchModels,
 )
 
+
+def __getattr__(name: str) -> object:
+    # Reached only for a name this module lacks. One that went with `setup()`
+    # is answered with how to port; `ImportError` rather than `AttributeError`
+    # because Python replaces the latter's message in `from ... import name`.
+    if name in REMOVED_API_NAMES:
+        raise removed_name_error(__name__, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AGENT_EVENT_TYPES",
     "AGENT_EVENT_WILDCARD",
@@ -152,7 +163,6 @@ __all__ = [
     "DynamicProviderRegistry",
     "EffectiveProvider",
     "ExecutorAPI",
-    "ExtensionAPI",
     "ExtensionCommandContext",
     "ExtensionCommandHandler",
     "ExtensionContext",

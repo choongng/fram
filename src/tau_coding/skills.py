@@ -54,7 +54,7 @@ def load_skills(
     within the same directory remain invalid.
 
     ``extra_skill_dirs`` are skills directories contributed by extensions; see
-    ``ExtensionAPI.register_skill_dir``. They load first, so the built-in
+    ``LoopAPI.register_skill_dir``. They load first, so the built-in
     directories win.
     """
     resource_paths = paths or TauResourcePaths()

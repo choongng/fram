@@ -22,14 +22,39 @@ LOOP_ENTRY_ATTRIBUTE = "setup_loop"
 EXECUTOR_ENTRY_ATTRIBUTE = "setup_executor"
 FRONTEND_ENTRY_ATTRIBUTE = "setup_frontend"
 ENTRY_ATTRIBUTES = (EXECUTOR_ENTRY_ATTRIBUTE, LOOP_ENTRY_ATTRIBUTE, FRONTEND_ENTRY_ATTRIBUTE)
-# The single entry point extensions had before the three above. A module that
-# defines only this one still loads; one that defines any of the three does not
-# have this one called.
-EXTENSION_ENTRY_ATTRIBUTE = "setup"
 _MODULE_NAME_PREFIX = "tau_extension"
 # Installed distributions declare extensions under this entry-point group, each
 # naming the module that defines the entry points: `name = "package.module"`.
 PACKAGE_EXTENSION_GROUP = "tau_coding.extensions"
+# The published extensions guide, which has the section on porting `setup()`.
+EXTENSIONS_GUIDE_URL = "https://twotimespi.dev/guides/extensions/"
+# Said to the author of an extension written for the single `setup()` entry
+# point, which is gone.
+PORTING_MESSAGE = (
+    "`setup()` is no longer an entry point, and the extensions guide has a section"
+    f" on porting one: {EXTENSIONS_GUIDE_URL}"
+)
+# Said of a module with none of the entry points, whatever else it defines.
+NO_ENTRY_POINT_MESSAGE = (
+    "extension defines no entry point: it needs at least one of `setup_loop(api)`,"
+    " `setup_executor(api)` and `setup_frontend(api)`. A helper file that is not"
+    f" an extension is skipped when its name starts with `_`. {PORTING_MESSAGE}"
+)
+# Names `tau_coding.extensions` exported for `setup()` and no longer has. An
+# extension written for `setup()` fails on importing one before the loader can
+# look for its entry points.
+REMOVED_API_NAMES = ("ExtensionAPI", "BuiltInExtensionSetup", "BuiltInExtensionContextSetup")
+
+
+def removed_name_error(module: str, name: str) -> ImportError:
+    """Return the error for asking `module` for a name that went with `setup()`."""
+    return ImportError(
+        f"cannot import name {name!r} from {module!r}: it was removed with `setup()`."
+        f" {PORTING_MESSAGE}",
+        name=module,
+    )
+
+
 # Comma-separated package extension names to skip.
 DISABLE_PACKAGE_EXTENSIONS_ENV = "TAU_DISABLE_PACKAGE_EXTENSIONS"
 
@@ -62,7 +87,6 @@ class LoadedExtension:
     name: str
     path: Path | None
     source_id: str
-    setup: Callable[..., object] | None = None
     source: ExtensionSource = "explicit"
     hidden: bool = False
     setup_loop: Callable[..., object] | None = None
@@ -413,7 +437,9 @@ def _load_extension(
         spec.loader.exec_module(module)
     except BaseException as exc:  # noqa: BLE001 - extensions are an isolation boundary
         del sys.modules[module_name]
-        return None, [_error_diagnostic(entry, f"failed to import extension: {exc!r}")]
+        return None, [
+            _error_diagnostic(entry, f"failed to import extension: {_import_failure(exc)}")
+        ]
 
     entry_points = _module_entry_points(module)
     if isinstance(entry_points, str):
@@ -421,6 +447,25 @@ def _load_extension(
         return None, [_error_diagnostic(entry, entry_points)]
 
     return _loaded(entry, entry_points, source_id=source_id, path=entry.path), []
+
+
+def _import_failure(exc: BaseException) -> str:
+    """Describe a failed import, saying so when it is the mark of a `setup()` extension."""
+    if (
+        isinstance(exc, ImportError)
+        and (exc.name or "").startswith("tau_coding")
+        and any(f"'{name}'" in str(exc) for name in REMOVED_API_NAMES)
+    ):
+        # `tau_coding.extensions` words the error itself; one of its
+        # submodules raises Python's own, which says nothing of porting.
+        if PORTING_MESSAGE in str(exc):
+            return str(exc)
+        return str(removed_name_error(exc.name or "tau_coding.extensions", _missing_name(exc)))
+    return repr(exc)
+
+
+def _missing_name(exc: ImportError) -> str:
+    return next(name for name in REMOVED_API_NAMES if f"'{name}'" in str(exc))
 
 
 def _load_package_extension(
@@ -432,25 +477,30 @@ def _load_package_extension(
     """Import an installed extension from its entry point.
 
     The entry point names the module that defines `setup_loop`,
-    `setup_executor` and `setup_frontend`. One that names a function is an
-    old-style `setup`. The module imports under its own package name, like any
-    installed package, so reload does not re-import it (see
+    `setup_executor` and `setup_frontend`; one that names anything else, a
+    function for instance, is refused. The module imports under its own package
+    name, like any installed package, so reload does not re-import it (see
     `unload_extension_modules`).
     """
     try:
         loaded = entry_point.load()
     except BaseException as exc:  # noqa: BLE001 - extensions are an isolation boundary
-        return None, [_error_diagnostic(entry, f"failed to import {entry_point.value}: {exc!r}")]
-    entry_points: dict[str, Callable[..., object]] | str
-    if isinstance(loaded, ModuleType):
-        entry_points = _module_entry_points(loaded)
-    else:
-        setup = _checked_entry_point(
-            loaded,
-            EXTENSION_ENTRY_ATTRIBUTE,
-            missing=f"package extension entry point {entry_point.value} is not callable",
-        )
-        entry_points = setup if isinstance(setup, str) else {EXTENSION_ENTRY_ATTRIBUTE: setup}
+        return None, [
+            _error_diagnostic(
+                entry, f"failed to import {entry_point.value}: {_import_failure(exc)}"
+            )
+        ]
+    if not isinstance(loaded, ModuleType):
+        return None, [
+            _error_diagnostic(
+                entry,
+                f'package entry point `{entry_point.name} = "{entry_point.value}"` names'
+                f" a {type(loaded).__name__}, not a module: declare"
+                f' `{entry_point.name} = "{entry_point.module}"`, the module that defines'
+                " the extension's entry points",
+            )
+        ]
+    entry_points = _module_entry_points(loaded)
     if isinstance(entry_points, str):
         return None, [_error_diagnostic(entry, entry_points)]
     return _loaded(entry, entry_points, source_id=source_id, path=None), []
@@ -467,7 +517,6 @@ def _loaded(
         name=entry.name,
         path=path,
         source_id=source_id,
-        setup=entry_points.get(EXTENSION_ENTRY_ATTRIBUTE),
         source=entry.source,
         setup_loop=entry_points.get(LOOP_ENTRY_ATTRIBUTE),
         setup_executor=entry_points.get(EXECUTOR_ENTRY_ATTRIBUTE),
@@ -488,17 +537,7 @@ def _module_entry_points(module: ModuleType) -> dict[str, Callable[..., object]]
         if isinstance(checked, str):
             return checked
         found[attribute] = checked
-    if found:
-        return found
-    setup = _checked_entry_point(
-        getattr(module, EXTENSION_ENTRY_ATTRIBUTE, None),
-        EXTENSION_ENTRY_ATTRIBUTE,
-        missing=(
-            "extension defines no entry point: it needs at least one of "
-            "`setup_loop(api)`, `setup_executor(api)` and `setup_frontend(api)`"
-        ),
-    )
-    return setup if isinstance(setup, str) else {EXTENSION_ENTRY_ATTRIBUTE: setup}
+    return found or NO_ENTRY_POINT_MESSAGE
 
 
 def _checked_entry_point(

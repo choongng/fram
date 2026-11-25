@@ -13,14 +13,14 @@ from tau_coding.credentials import CredentialStore
 from tau_coding.paths import TauPaths
 
 if TYPE_CHECKING:
-    from tau_coding.extensions.api import ExecutorAPI, ExtensionAPI, FrontendAPI, LoopAPI
+    from tau_coding.extensions.api import ExecutorAPI, FrontendAPI, LoopAPI
 
 
 @dataclass(frozen=True, slots=True)
 class BuiltInExtensionContext:
     """Trusted runtime dependencies supplied only to bundled extensions.
 
-    Filesystem extensions receive the ordinary :class:`ExtensionAPI` only. The
+    Filesystem extensions receive the ordinary :class:`LoopAPI` only. The
     context exists so a bundled integration uses the session's Tau home,
     credential store, environment snapshot, and deterministic HTTP client
     rather than silently reaching process-global defaults.
@@ -32,8 +32,6 @@ class BuiltInExtensionContext:
     http_client: httpx.AsyncClient | None = None
 
 
-BuiltInExtensionSetup = Callable[["ExtensionAPI"], None]
-BuiltInExtensionContextSetup = Callable[["ExtensionAPI", BuiltInExtensionContext], None]
 BuiltInLoopSetup = Callable[["LoopAPI"], None]
 BuiltInLoopContextSetup = Callable[["LoopAPI", BuiltInExtensionContext], None]
 BuiltInExecutorSetup = Callable[["ExecutorAPI"], None]
@@ -49,14 +47,11 @@ class BuiltInExtension:
     before filesystem extensions, and may hide them from ordinary extension
     listings. A declaration gives any of `setup_loop`, `setup_executor` and
     `setup_frontend`; `setup_loop_with_context`, when given, is called in place
-    of `setup_loop` with the trusted runtime dependencies. `setup` and
-    `setup_with_context` are the old single entry point.
+    of `setup_loop` with the trusted runtime dependencies.
     """
 
     name: str
-    setup: BuiltInExtensionSetup | None = None
     hidden: bool = True
-    setup_with_context: BuiltInExtensionContextSetup | None = None
     setup_loop: BuiltInLoopSetup | None = None
     setup_executor: BuiltInExecutorSetup | None = None
     setup_frontend: BuiltInFrontendSetup | None = None
@@ -70,16 +65,14 @@ class BuiltInExtension:
         if not isinstance(self.hidden, bool):
             raise ValueError("Built-in extension hidden flag must be a boolean")
         entry_points = {
-            "setup": self.setup,
             "setup_loop": self.setup_loop,
             "setup_executor": self.setup_executor,
             "setup_frontend": self.setup_frontend,
         }
         if all(entry_point is None for entry_point in entry_points.values()):
-            raise ValueError("Built-in extension setup must be callable")
+            raise ValueError("Built-in extension needs at least one entry point")
         for label, entry_point in entry_points.items():
             _check_entry_point(entry_point, f"extension {label}")
-        _check_entry_point(self.setup_with_context, "contextual setup")
         _check_entry_point(self.setup_loop_with_context, "contextual setup_loop")
         if self.setup_loop_with_context is not None and self.setup_loop is None:
             raise ValueError("Built-in contextual setup_loop needs a setup_loop beside it")
@@ -132,6 +125,4 @@ __all__ = [
     "BUILT_IN_EXTENSIONS",
     "BuiltInExtension",
     "BuiltInExtensionContext",
-    "BuiltInExtensionContextSetup",
-    "BuiltInExtensionSetup",
 ]

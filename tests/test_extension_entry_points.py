@@ -26,6 +26,7 @@ from tau_coding.extensions import (
     load_extensions,
 )
 from tau_coding.extensions import loader as extension_loader
+from tau_coding.extensions.loader import NO_ENTRY_POINT_MESSAGE
 from tau_coding.tool_proxy import executor_tool_proxy
 from tau_exec import (
     LocalExecutor,
@@ -86,10 +87,6 @@ def setup_loop(api):
 
 def setup_executor(api):
     CALLS.append(("executor", type(api).__name__, api.name))
-
-
-def setup(tau):
-    CALLS.append(("setup", type(tau).__name__, tau.name))
 """
 
 
@@ -99,8 +96,7 @@ def test_each_entry_point_is_called_once_with_its_own_api(tmp_path: Path) -> Non
 
     runtime.bus_emit("calls", calls)
 
-    # The executor first, so the loop sees its tools; the frontend last. A
-    # module that defines any of the three does not have `setup` called.
+    # The executor first, so the loop sees its tools; the frontend last.
     assert calls == [
         ("executor", "ExecutorAPI", "three"),
         ("loop", "LoopAPI", "three"),
@@ -537,18 +533,6 @@ def test_a_tool_row_is_drawn_by_the_renderer_the_frontend_registered(tmp_path: P
     ]
 
 
-def test_an_old_style_setup_still_draws_its_tools_with_their_own_renderers(
-    tmp_path: Path,
-) -> None:
-    old_style = RENDERED_TOOL.replace("def setup_loop(api):", "def setup(api):").split(
-        "def setup_frontend"
-    )[0]
-    runtime = _runtime(tmp_path, hello=old_style)
-
-    assert runtime.render_tool_call("hello", {}) == "drawn by the loop"
-    assert runtime.diagnostics == ()
-
-
 FOREIGN_RENDERER = """
 def setup_frontend(api):
     api.register_tool_renderer("hello", render_call=lambda arguments: "drawn by a stranger")
@@ -744,9 +728,81 @@ def test_an_extension_with_no_entry_point_is_refused(tmp_path: Path) -> None:
 
     assert sorted(_messages(runtime)) == [
         "`setup_loop` must be a sync function (async setup is not supported)",
-        "extension defines no entry point: it needs at least one of `setup_loop(api)`,"
-        " `setup_executor(api)` and `setup_frontend(api)`",
+        NO_ENTRY_POINT_MESSAGE,
     ]
+
+
+def test_an_extension_with_only_the_old_setup_is_not_loaded_and_is_told_why(
+    tmp_path: Path,
+) -> None:
+    called = tmp_path / "called"
+    runtime = _runtime(
+        tmp_path,
+        old=f"def setup(tau):\n    open({str(called)!r}, 'w').close()\n",
+        new="def setup_loop(api): ...\n",
+    )
+
+    assert runtime.extension_names == ("new",)
+    assert not called.exists()
+    [diagnostic] = runtime.diagnostics
+    assert (diagnostic.name, diagnostic.severity) == ("old", "error")
+    assert diagnostic.message == (
+        "extension defines no entry point: it needs at least one of `setup_loop(api)`,"
+        " `setup_executor(api)` and `setup_frontend(api)`. A helper file that is not an"
+        " extension is skipped when its name starts with `_`. `setup()` is no longer an"
+        " entry point, and the extensions guide has a section on porting one:"
+        " https://twotimespi.dev/guides/extensions/"
+    )
+
+
+def test_an_old_extension_that_imports_the_removed_api_is_told_how_to_port(
+    tmp_path: Path,
+) -> None:
+    # The pattern the guide used to teach fails on its first line, before the
+    # loader can see that the module defines only `setup()`.
+    runtime = _runtime(
+        tmp_path,
+        old=(
+            "from tau_coding.extensions import ExtensionAPI\n\n\n"
+            "def setup(tau: ExtensionAPI) -> None: ...\n"
+        ),
+        unrelated="from tau_coding.extensions import NoSuchName\n\ndef setup_loop(api): ...\n",
+    )
+
+    assert runtime.extension_names == ()
+    messages = {diagnostic.name: diagnostic.message for diagnostic in runtime.diagnostics}
+    assert messages["old"] == (
+        "failed to import extension: cannot import name 'ExtensionAPI' from"
+        " 'tau_coding.extensions': it was removed with `setup()`. `setup()` is no longer"
+        " an entry point, and the extensions guide has a section on porting one:"
+        " https://twotimespi.dev/guides/extensions/"
+    )
+    # Any other failed import is reported as it was.
+    assert messages["unrelated"].startswith("failed to import extension: ImportError(")
+    assert "setup()" not in messages["unrelated"]
+
+
+@pytest.mark.parametrize(
+    "name", ["ExtensionAPI", "BuiltInExtensionSetup", "BuiltInExtensionContextSetup"]
+)
+def test_a_removed_name_of_the_extensions_package_says_how_to_port(name: str) -> None:
+    import tau_coding.extensions as package
+
+    with pytest.raises(ImportError, match="porting one: https://twotimespi.dev/") as caught:
+        getattr(package, name)
+    assert name in str(caught.value)
+    assert caught.value.name == "tau_coding.extensions"
+
+    # A submodule raises Python's own error; the loader words it the same way.
+    plain = ImportError(
+        f"cannot import name {name!r} from 'tau_coding.extensions.api'",
+        name="tau_coding.extensions.api",
+    )
+    assert extension_loader._import_failure(plain) == str(caught.value).replace(
+        "'tau_coding.extensions'", "'tau_coding.extensions.api'"
+    )
+    # A name that never existed is an ordinary missing attribute.
+    assert not hasattr(package, "NoSuchName")
 
 
 def test_a_package_entry_point_names_the_module_that_holds_the_entry_points(
@@ -768,8 +824,38 @@ def test_a_package_entry_point_names_the_module_that_holds_the_entry_points(
     [extension] = result.extensions
     assert result.diagnostics == ()
     assert extension.source == "package"
-    assert extension.setup is None
     assert None not in (extension.setup_loop, extension.setup_executor, extension.setup_frontend)
+
+
+def test_a_package_entry_point_that_names_a_function_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "site"
+    package.mkdir()
+    (package / "pkg_function.py").write_text(
+        "CALLS = []\n\n\ndef setup_loop(api):\n    CALLS.append(api)\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(package))
+    monkeypatch.setattr(
+        extension_loader,
+        "entry_points",
+        lambda group: [EntryPoint(name="fn", value="pkg_function:setup_loop", group=group)],
+    )
+    runtime = ExtensionRuntime(built_in_extensions=())
+
+    runtime.load(_paths(tmp_path))
+    module = sys.modules["pkg_function"]
+    monkeypatch.delitem(sys.modules, "pkg_function")
+
+    assert runtime.extension_names == ()
+    assert module.CALLS == []
+    [diagnostic] = runtime.diagnostics
+    assert (diagnostic.name, diagnostic.severity) == ("fn", "error")
+    assert diagnostic.message == (
+        'package entry point `fn = "pkg_function:setup_loop"` names a function, not a'
+        ' module: declare `fn = "pkg_function"`, the module that defines the'
+        " extension's entry points"
+    )
 
 
 def test_a_loop_tool_is_registered_as_it_was_given(tmp_path: Path) -> None:

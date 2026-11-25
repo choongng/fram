@@ -356,7 +356,7 @@ class WrongEntryPointError(ExtensionError, AttributeError):
 _STALE_MESSAGE = (
     "extension instance is stale after reload: state captured before /reload"
     " (a saved `tau` API object, context, or ui handle) must not be reused;"
-    " the reloaded extension received a fresh API in its new setup()"
+    " the reloaded extension received fresh API objects at its entry points"
 )
 
 
@@ -364,7 +364,7 @@ class ExtensionGeneration:
     """Liveness token for one extension load generation.
 
     Ports Pi's ``assertActive``/``invalidate`` staleness guard: every
-    :class:`ExtensionAPI` method and every :class:`ExtensionContext`/
+    :class:`LoopAPI` method and every :class:`ExtensionContext`/
     :class:`ExtensionUi` read checks this token before touching the runtime,
     so state captured before a `/reload` fails loudly instead of silently
     acting against the new registration set. Only reload invalidates; session
@@ -926,11 +926,10 @@ class ExtensionContext:
         generation: ExtensionGeneration | None = None,
         *,
         extension_name: str = "",
-        ui_type: type[LoopUi] = LoopUi,
     ) -> None:
         self._runtime = runtime
         self._generation = generation if generation is not None else ExtensionGeneration()
-        self._ui = ui_type(runtime, self._generation, extension_name=extension_name)
+        self._ui = LoopUi(runtime, self._generation, extension_name=extension_name)
 
     @property
     def cwd(self) -> Path:
@@ -1164,8 +1163,6 @@ class LoopAPI:
     the new world.
     """
 
-    _ui_type: type[LoopUi] = LoopUi
-
     def __init__(
         self,
         runtime: ExtensionRuntime,
@@ -1182,7 +1179,6 @@ class LoopAPI:
             runtime,
             self._generation,
             extension_name=extension_name,
-            ui_type=self._ui_type,
         )
         self._events = ExtensionEvents(runtime, self._source_id, self._generation)
 
@@ -1381,28 +1377,6 @@ class LoopAPI:
         self._runtime.ui.notify(message, level)
 
 
-class ExtensionAPI(LoopAPI):
-    """The object handed to an old-style `setup(tau)` entry point.
-
-    It is the loop's API with the frontend's registrations added, which is
-    what `setup(tau)` offered before the entry points were split. It goes away
-    with `setup()`.
-    """
-
-    _ui_type = ExtensionUi
-
-    def register_message_renderer(
-        self,
-        custom_type: str,
-        renderer: MessageRenderer,
-    ) -> None:
-        """Register a renderer for custom messages with this ``custom_type``."""
-        self._generation.assert_active()
-        self._runtime.register_message_renderer(
-            self._source_id, self._extension_name, custom_type, renderer
-        )
-
-
 class ExecutorAPI:
     """The object handed to an extension's `setup_executor(api)` entry point.
 
@@ -1585,6 +1559,3 @@ class RegisteredExtension:
     source: Literal["built-in", "user", "explicit", "project", "package"] = "explicit"
     hidden: bool = False
     handlers: dict[str, list[ExtensionHandler]] = field(default_factory=dict)
-    #: Loaded through an old-style `setup(tau)`, which got both the loop's and
-    #: the frontend's registrations on one object.
-    legacy: bool = False
