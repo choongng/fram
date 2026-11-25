@@ -47,6 +47,22 @@ reads, waits for and stops the job through it. Letting go of it leaves the job
 running, as it does locally. `watch_jobs` is a stream of `JobInfo` to the
 caller's sink, and the watch is stopped as a command is.
 
+A job belongs to the `WorkspaceServer` it was started through, as a local job
+belongs to its workspace: when the caller closes the workspace, or the
+connection ends, a job started there and not persisted is sent ``term``, and
+``kill`` after a grace. A lent workspace (``WorkspaceServer(lent=True)``)
+leaves its jobs to the lender, whose own workspace started them and ends them
+when it closes, however the loan ends: taken back, let go of, or with its
+connection.
+
+`Job.persist` returns a token that is the served workspace's own token with
+an HMAC in front of it, keyed by a secret of the serving process. A local
+token is the job's id, which `list_jobs` gives to anyone, so over the wire
+`reclaim_job` takes only a token this process signed, and only for a job
+whose record says it was persisted. Anything else is `JobNotFoundError`,
+whether or not a job by that name exists. The key lives as long as the
+process, so a token outlives a connection but not a restart of the executor.
+
 A fork is a workspace served in its turn, with `conclude` and `discard`. It
 belongs to the `WorkspaceServer` it was made through: closing that, or losing
 its connection, discards a fork that was not concluded, as closing a local
@@ -88,13 +104,17 @@ grows, so the pieces need no such check.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
+import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from typing import cast
 
 from tau_exec.errors import ToolInputError
+from tau_exec.local_jobs import CLOSE_GRACE_SECONDS, LocalJob
 from tau_exec.stream_end import stream_end
 from tau_exec.workspace import (
     EditResult,
@@ -110,6 +130,7 @@ from tau_exec.workspace import (
     ForkUnavailableError,
     Job,
     JobInfo,
+    JobNotFoundError,
     JobSpec,
     JobsUnavailableError,
     KillHow,
@@ -121,6 +142,7 @@ from tau_exec.workspace import (
     WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
+    check_sweep_age,
 )
 from tau_wire import (
     InterfaceSpec,
@@ -160,12 +182,14 @@ TRAVELLING_ERRORS: tuple[type[Exception], ...] = (
     ForkNotSavedError,
     ForkDiscardedError,
     JobsUnavailableError,
+    JobNotFoundError,
 )
 """The exception types that keep their type across a connection."""
 
 _travelling: dict[str, type[Exception]] = {cls.__name__: cls for cls in TRAVELLING_ERRORS}
 _codes: list[tuple[type[Exception], str]] = [
     (FileNotFoundError, "not_found"),
+    (JobNotFoundError, "not_found"),
     (PermissionError, "denied"),
     (UnicodeError, "failed"),
     (ValueError, "bad_arguments"),
@@ -258,7 +282,10 @@ PROCESS: InterfaceSpec[Process] = interface(
     Process, methods=("wait", "kill"), to_error=error_reply, from_error=error_raised
 )
 JOB: InterfaceSpec[Job] = interface(
-    Job, methods=("info", "tail", "wait", "kill"), to_error=error_reply, from_error=error_raised
+    Job,
+    methods=("info", "tail", "wait", "kill", "persist"),
+    to_error=error_reply,
+    from_error=error_raised,
 )
 _WORKSPACE_METHODS = (
     "info",
@@ -273,7 +300,9 @@ _WORKSPACE_METHODS = (
     "exec",
     "fork",
     "start_job",
+    "reclaim_job",
     "list_jobs",
+    "sweep_jobs",
     "watch_jobs",
     "aclose",
 )
@@ -308,6 +337,30 @@ def wire_version() -> str:
 
 
 # -- the serving side ---------------------------------------------------------
+
+
+TOKEN_MAC_BYTES = 16
+"""The bytes of HMAC-SHA256 a reclaim token over the wire starts with."""
+
+_TOKEN_KEY = secrets.token_bytes(32)
+"""What signs reclaim tokens, unless a server is given a key of its own."""
+
+NOT_RECLAIMED = "the token names no persisted job on this executor"
+
+
+def _signed(token: bytes, key: bytes) -> bytes:
+    """The token a caller is given for a job the served workspace calls `token`."""
+    mac = hmac.new(key, token, hashlib.sha256).digest()[:TOKEN_MAC_BYTES]
+    return mac + token
+
+
+def _unsigned(token: bytes, key: bytes) -> bytes:
+    """The served workspace's own token inside one `_signed` gave out."""
+    mac, inner = token[:TOKEN_MAC_BYTES], token[TOKEN_MAC_BYTES:]
+    expected = hmac.new(key, inner, hashlib.sha256).digest()[:TOKEN_MAC_BYTES]
+    if len(token) <= TOKEN_MAC_BYTES or not hmac.compare_digest(mac, expected):
+        raise JobNotFoundError(NOT_RECLAIMED)
+    return inner
 
 
 class _PiecewiseSink:
@@ -356,9 +409,10 @@ class ProcessServer:
 class JobServer:
     """Answers for one job. Letting go of it leaves the job running."""
 
-    def __init__(self, job: Job, loan: _Loan) -> None:
+    def __init__(self, job: Job, loan: _Loan, token_key: bytes) -> None:
         self.job = job
         self._loan = loan
+        self._token_key = token_key
 
     def _held(self) -> Job:
         if self._loan.revoked:
@@ -376,6 +430,27 @@ class JobServer:
 
     async def kill(self, how: KillHow = "term") -> bool:
         return await self._held().kill(how=how)
+
+    async def persist(self) -> bytes:
+        return _signed(await self._held().persist(), self._token_key)
+
+
+async def _end_job(job: Job, grace: float) -> None:
+    """Stop a job started through a server that is closing, unless it was persisted.
+
+    A local job is ended as its workspace ends it, by its process group: its
+    own process may end at ``term`` while a child that ignores it runs on.
+    Any other is followed by its status, which is all a `Job` tells.
+    """
+    if isinstance(job, LocalJob):
+        await job.end(grace=grace)
+        return
+    info = await job.info()
+    if info.persisted or info.status not in ("running", "overdue"):
+        return
+    await job.kill(how="term")
+    if await job.wait(timeout=grace) is None:
+        await job.kill(how="kill")
 
 
 REVOKED = "this workspace was lent for one call, and the call has ended"
@@ -433,20 +508,40 @@ class WorkspaceServer:
     any of them gave out.
 
     The forks made through it are its own. Closing it discards those not yet
-    concluded, whether or not it owns the workspace. Jobs are nobody's: they
-    run on.
+    concluded, whether or not it owns the workspace. So are the jobs started
+    through it: closing it ends those not persisted, with ``term`` and, after
+    `jobs_close_grace` seconds, ``kill``. When it owns the workspace, the
+    workspace's own close does that; when it serves a workspace `lent` by the
+    peer's caller, or was revoked, the jobs are left to the lender. Persisting
+    a job, or reclaiming one, goes by a token signed with `token_key` (see the
+    module's notes).
     """
 
     def __init__(
-        self, workspace: Workspace, *, owned: bool = False, loan: _Loan | None = None
+        self,
+        workspace: Workspace,
+        *,
+        owned: bool = False,
+        loan: _Loan | None = None,
+        token_key: bytes | None = None,
+        jobs_close_grace: float = CLOSE_GRACE_SECONDS,
+        lent: bool = False,
     ) -> None:
+        if token_key is not None and not token_key:
+            raise ValueError("a token key must not be empty")
         self._workspace = workspace
         self._owned = owned
+        self._lent = lent
         self._processes: set[ProcessServer] = set()
         # Every fork made here whose capability the peer still holds.
         self._forks: set[ForkServer] = set()
+        # Every job started here and not yet ended by a close, which closing
+        # ends unless it was persisted.
+        self._jobs: list[Job] = []
         self._closed = False
         self._loan = _Loan() if loan is None else loan
+        self._token_key = _TOKEN_KEY if token_key is None else token_key
+        self._jobs_close_grace = jobs_close_grace
 
     @property
     def workspace(self) -> Workspace:
@@ -514,7 +609,7 @@ class WorkspaceServer:
     async def fork(self, kind: ForkKind, label: str) -> ForkServer:
         self._refuse_when_closed()
         fork = await self.workspace.fork(kind=kind, label=label)
-        served = ForkServer(fork, self._forks.discard, self._loan)
+        served = ForkServer(fork, self._forks.discard, self._loan, self._token_key)
         self._forks.add(served)
         if self._closed:
             # Closed while the fork was being made: `aclose` did not see it.
@@ -525,12 +620,36 @@ class WorkspaceServer:
     async def start_job(self, spec: JobSpec) -> JobServer:
         self._refuse_when_closed()
         job = await self.workspace.start_job(spec)
+        self._jobs.append(job)
+        if self._closed and not self._loan.revoked:
+            # Closed while the job was starting: `aclose` did not see it. The
+            # caller is told that the job did not start, so it is ended even
+            # where the jobs started here are left to a lender.
+            if self._lent:
+                self._jobs.remove(job)
+                await _end_job(job, self._jobs_close_grace)
+            else:
+                await self._end_jobs()
+            self._refuse_when_closed()
         # A hold made while `revoke` ran is refused as the others are: it
         # looks at the loan on every call.
-        return JobServer(job, self._loan)
+        return JobServer(job, self._loan, self._token_key)
+
+    async def reclaim_job(self, token: bytes) -> JobServer:
+        """Give a hold on a persisted job, for a token `JobServer.persist` signed."""
+        self._refuse_when_closed()
+        job = await self.workspace.reclaim_job(_unsigned(token, self._token_key))
+        if not (await job.info()).persisted:
+            # Only `persist` has a token signed, but the job's record decides.
+            raise JobNotFoundError(NOT_RECLAIMED)
+        return JobServer(job, self._loan, self._token_key)
 
     async def list_jobs(self, limit: int = 50) -> Sequence[JobInfo]:
         return await self.workspace.list_jobs(limit=limit)
+
+    async def sweep_jobs(self, older_than: float) -> int:
+        self._refuse_when_closed()
+        return await self.workspace.sweep_jobs(older_than=older_than)
 
     async def watch_jobs(self, events: Sink[JobInfo]) -> ProcessServer:
         try:
@@ -554,12 +673,29 @@ class WorkspaceServer:
         if self._closed:
             raise WorkspaceClosedError("the workspace is closed")
 
-    async def aclose(self) -> None:
-        """Stop the commands, close the forks, and close the workspace if owned.
+    async def _end_jobs(self) -> list[BaseException | None]:
+        """End the jobs started here that were not persisted, unless that is not ours to do.
 
-        A command or a fork that would not close is logged and does not stop
-        the rest: one fork's failure must not leave another's worktree behind,
-        nor this workspace open. Only this workspace's own failure is raised.
+        Each is forgotten once it has ended, not before: a close cancelled while
+        it waits out a job's grace leaves that job here, so closing again ends it.
+        """
+        if self._owned or self._lent or self._loan.revoked:
+            return []
+
+        async def end(job: Job) -> None:
+            await _end_job(job, self._jobs_close_grace)
+            with suppress(ValueError):
+                self._jobs.remove(job)
+
+        return await asyncio.gather(*(end(job) for job in list(self._jobs)), return_exceptions=True)
+
+    async def aclose(self) -> None:
+        """Stop the commands and the jobs, close the forks, and close the workspace if owned.
+
+        A command, a job or a fork that would not close is logged and does not
+        stop the rest: one fork's failure must not leave another's worktree
+        behind, nor this workspace open. Only this workspace's own failure is
+        raised.
         """
         self._closed = True
         try:
@@ -568,13 +704,14 @@ class WorkspaceServer:
             failed = await asyncio.gather(
                 *(process.aclose() for process in processes), return_exceptions=True
             )
+            failed += await self._end_jobs()
             # Each closes its own forks before itself.
             failed += await asyncio.gather(
                 *(fork.close_with_parent() for fork in forks), return_exceptions=True
             )
             for error in failed:
                 if isinstance(error, Exception):
-                    _log.warning("a served command or fork did not close", exc_info=error)
+                    _log.warning("a served command, job or fork did not close", exc_info=error)
         finally:
             if self._owned:
                 self._owned = False
@@ -595,9 +732,13 @@ class ForkServer(WorkspaceServer):
     """
 
     def __init__(
-        self, fork: ForkedWorkspace, on_closed: Callable[[ForkServer], object], loan: _Loan
+        self,
+        fork: ForkedWorkspace,
+        on_closed: Callable[[ForkServer], object],
+        loan: _Loan,
+        token_key: bytes,
     ) -> None:
-        super().__init__(fork, owned=True, loan=loan)
+        super().__init__(fork, owned=True, loan=loan, token_key=token_key)
         self._fork = fork
         self._on_closed = on_closed
         self._over = False
@@ -788,6 +929,9 @@ class RemoteJob:
     async def kill(self, *, how: KillHow = "term") -> bool:
         return await self._job.kill(how=how)
 
+    async def persist(self) -> bytes:
+        return await self._job.persist()
+
 
 class RemoteWorkspace:
     """A `Workspace` served over a connection.
@@ -917,8 +1061,24 @@ class RemoteWorkspace:
         self._refuse_when_closed()
         return RemoteJob(await self._stub.start_job(spec), piece_bytes=self._piece_bytes)
 
+    async def reclaim_job(self, token: bytes) -> Job:
+        """A hold on a persisted job, for a token `Job.persist` gave on this executor.
+
+        Stricter than a local workspace: an id that `list_jobs` gave is no
+        token here, and neither is a job that was not persisted.
+        """
+        self._refuse_when_closed()
+        return RemoteJob(await self._stub.reclaim_job(token), piece_bytes=self._piece_bytes)
+
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
         return await self._stub.list_jobs(limit=limit)
+
+    async def sweep_jobs(self, *, older_than: float) -> int:
+        self._refuse_when_closed()
+        # Refused here as it is locally. The wire takes no float that is not
+        # finite, and would refuse it with an error of its own.
+        check_sweep_age(older_than)
+        return await self._stub.sweep_jobs(older_than=older_than)
 
     async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
         self._refuse_when_closed()

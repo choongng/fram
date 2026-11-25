@@ -22,6 +22,7 @@ from tau_exec import (
     ExecSpec,
     Executor,
     ImagePart,
+    JobSpec,
     ListSink,
     LocalExecutor,
     LocalWorkspace,
@@ -402,6 +403,42 @@ async def test_a_loan_ends_with_a_call_that_failed_or_was_cancelled() -> None:
         for workspace in kept:
             with pytest.raises(PermissionError, match="lent for one call"):
                 await workspace.read_file("where.txt")
+
+
+@pytest.mark.parametrize("ending", ["let go of", "connection lost"])
+async def test_a_job_started_on_a_loan_is_the_lenders(ending: str) -> None:
+    callers = FakeWorkspace()
+    callers.script(("sleep", "30"), output="started", hangs=True)
+    local = LocalExecutor(FakeWorkspace())
+    started = asyncio.Event()
+
+    async def starts(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        assert ctx.workspace is not None
+        await ctx.workspace.start_job(JobSpec(label="server", argv=("sleep", "30")))
+        if ending == "let go of":
+            # What dropping the capability does, before the loan is taken back.
+            await ctx.workspace.aclose()
+            return text("started")
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    local.register_tool(spec("starts"), starts)
+    async with remote(local) as far:
+        lending = RemoteExecutor(far.executor._stub, lend_workspace=True)
+        if ending == "let go of":
+            assert await call(lending, "starts", workspace=callers) == text("started")
+        else:
+            running = asyncio.create_task(call(lending, "starts", workspace=callers))
+            await started.wait()
+            await far.server.aclose()
+            with pytest.raises(Disconnected):
+                await asyncio.wait_for(running, 10)
+
+    # The executor's end of the loan ended nothing of the lender's.
+    assert [(await job.info()).status for job in callers.jobs] == ["running"]
+    await callers.aclose()
+    assert [(await job.info()).status for job in callers.jobs] == ["done"]
 
 
 @pytest.mark.parametrize("failing", ["a fork of the loan", "the taking back"])

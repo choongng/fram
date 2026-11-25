@@ -1433,6 +1433,8 @@ async def test_a_job_says_who_started_it(jobs: Workspace) -> None:
 
 async def test_a_job_that_was_not_persisted_is_reclaimed_by_its_id(jobs: Workspace) -> None:
     """Both executors here give out the id as the token, and `list_jobs` gives the id."""
+    if isinstance(jobs, RemoteWorkspace):
+        pytest.skip("over a connection only a token from `persist` reclaims a job")
     job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
     (listed,) = await jobs.list_jobs()
 
@@ -1448,6 +1450,8 @@ async def test_a_job_that_was_not_persisted_is_reclaimed_by_its_id(jobs: Workspa
 
 
 async def test_persisting_through_a_reclaimed_hold_spares_the_job(jobs: Workspace) -> None:
+    if isinstance(jobs, RemoteWorkspace):
+        pytest.skip("over a connection only a token from `persist` reclaims a job")
     job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
     again = await jobs.reclaim_job((await job.info()).id.encode())
 
@@ -1465,6 +1469,27 @@ async def test_a_reclaimed_job_is_not_ended_with_the_workspace(jobs: Workspace) 
     await jobs.aclose()
 
     assert (await again.info()).status == "running"
+
+
+async def test_over_a_connection_an_id_reclaims_no_job(jobs: Workspace) -> None:
+    """`list_jobs` gives every id, so over the wire an id is not a token."""
+    if not isinstance(jobs, RemoteWorkspace):
+        pytest.skip("a local token is the job's id")
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+    job_id = (await job.info()).id
+
+    # Not persisted, and then persisted: an id is refused either way.
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(job_id.encode())
+    token = await job.persist()
+    assert token != job_id.encode()
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(job_id.encode())
+    # Nor is a token with its signature changed.
+    with pytest.raises(JobNotFoundError):
+        await jobs.reclaim_job(bytes([token[0] ^ 1]) + token[1:])
+
+    assert (await (await jobs.reclaim_job(token)).info()).id == job_id
 
 
 @pytest.mark.parametrize("token", [b"", b"no-such-job", b"\xff\xfe", b"../../etc"])
