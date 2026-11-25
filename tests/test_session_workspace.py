@@ -15,12 +15,20 @@ from tau_ai import FakeProvider
 from tau_coding import (
     CodingSession,
     CodingSessionConfig,
+    IdentityPathMap,
     SessionManager,
     TauPaths,
     TauResourcePaths,
 )
 from tau_coding.project_trust import ProjectTrustRequest, TrustChoice
-from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace, WorkspaceInfo
+from tau_exec import (
+    LocalExecutor,
+    LocalWorkspace,
+    ModelHints,
+    Workspace,
+    WorkspaceInfo,
+    WsPath,
+)
 from tau_exec.builtin_tools import register_bash_tool, register_read_tool
 from tau_exec.line_anchors import anchor_hash
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
@@ -716,6 +724,64 @@ async def test_project_extension_code_on_this_machine_is_not_loaded_for_a_worksp
     assert "where" not in [tool.name for tool in elsewhere.tools]
     await own.aclose()
     await elsewhere.aclose()
+
+
+class UnderStateDir:
+    """A map for an executor that holds copies of the host's files elsewhere."""
+
+    def to_workspace(self, host_path: Path) -> WsPath:
+        return WsPath(f"/state/host{host_path}")
+
+
+async def test_a_host_only_skill_is_named_to_the_model_by_its_executor_path(
+    tmp_path: Path,
+) -> None:
+    user_skill = tmp_path / "home-tau" / "skills" / "user-skill" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True)
+    user_skill.write_text(_skill("user"))
+    workspace = FakeWorkspace({".tau/skills/ws-skill/SKILL.md": _skill("workspace")})
+
+    session = await CodingSession.load(
+        _config(
+            tmp_path,
+            workspace=workspace,
+            system=None,
+            trust_override="approve",
+            path_map=UnderStateDir(),
+        )
+    )
+
+    assert session.path_map.to_workspace(user_skill) == f"/state/host{user_skill}"
+    by_name = {skill.name: skill for skill in session.skills}
+    # The skill keeps its own path, which is where this machine edits it.
+    assert by_name["user-skill"].path == user_skill
+    assert str(by_name["user-skill"].model_path) == f"/state/host{user_skill}"
+    # A skill of the project is in the workspace already.
+    assert str(by_name["ws-skill"].model_path) == f"{FAKE_ROOT}/.tau/skills/ws-skill/SKILL.md"
+    assert f"In /state/host{user_skill.parent.parent}/, each at" in session.system_prompt
+    assert f"In {FAKE_ROOT}/.tau/skills/, each at" in session.system_prompt
+    assert f"In {user_skill.parent.parent}/" not in session.system_prompt
+    invoked = session.expand_prompt_text("/skill:user-skill")
+    assert f'location="/state/host{user_skill}"' in invoked
+    assert f"References are relative to /state/host{user_skill.parent}." in invoked
+    await session.reload()
+    assert f"In /state/host{user_skill.parent.parent}/, each at" in session.system_prompt
+    await session.aclose()
+
+
+async def test_by_default_a_host_only_skill_is_named_by_its_own_path(tmp_path: Path) -> None:
+    user_skill = tmp_path / "home-tau" / "skills" / "user-skill" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True)
+    user_skill.write_text(_skill("user"))
+
+    session = await CodingSession.load(_config(tmp_path, system=None))
+
+    assert isinstance(session.path_map, IdentityPathMap)
+    (skill,) = session.skills
+    assert skill.workspace_path is None
+    assert skill.model_path == user_skill
+    assert f"In {user_skill.parent.parent}/, each at" in session.system_prompt
+    await session.aclose()
 
 
 async def test_a_workspace_rooted_at_a_link_reads_the_project_trust_looked_at(

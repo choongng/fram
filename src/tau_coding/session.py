@@ -122,6 +122,7 @@ from tau_coding.history_index import (
 from tau_coding.model_profiles import ModelProfileStore, context_chars_per_token
 from tau_coding.models_dev_store import ModelsDevRefreshResult, refresh_models_dev_catalog
 from tau_coding.oauth import account_id_from_access_token
+from tau_coding.path_map import IdentityPathMap, PathMap
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import (
     CanonicalProjectPath,
@@ -515,6 +516,13 @@ class CodingSessionConfig:
     host gives a session a workspace of its own (a fork, a worktree) on an
     executor it shares with other sessions.
     """
+    path_map: PathMap = field(default_factory=IdentityPathMap)
+    """Where the executor reads the files that exist only on this machine.
+
+    The user's skills, and the transcripts of sub-agents, are under the Tau
+    home, while the model opens files in the workspace. The default suits a
+    workspace that sees this machine's files under their own names.
+    """
     system: str | None = None
     custom_system_prompt: str | None = None
     append_system_prompt: str | None = None
@@ -848,6 +856,7 @@ class CodingSession:
             system_prompt_enabled=config.system is None,
             custom_system_prompt_explicit=config.custom_system_prompt is not None,
             extra_skill_dirs=extension_runtime.skill_dirs,
+            path_map=config.path_map,
         )
         if summary.categories:
             resources = replace(
@@ -1086,6 +1095,15 @@ class CodingSession:
     def workspace(self) -> Workspace:
         """Return the workspace handle this session's tool calls act on."""
         return self._workspace
+
+    @property
+    def path_map(self) -> PathMap:
+        """Return the map from a host-only file to the executor's path for it.
+
+        Consult it before naming such a file to the model: a user skill, or a
+        sub-agent's transcript or report.
+        """
+        return self._config.path_map
 
     def model_hints(self) -> ModelHints:
         """Return what a tool call is told about the active model.
@@ -3208,6 +3226,7 @@ class CodingSession:
             system_prompt_enabled=self._config.system is None,
             custom_system_prompt_explicit=self._config.custom_system_prompt is not None,
             extra_skill_dirs=staged_runtime.skill_dirs,
+            path_map=self._config.path_map,
         )
         if trust_summary is not None and trust_summary.categories:
             assert staged_resolution is not None
@@ -6566,6 +6585,7 @@ async def _load_session_resources(
     system_prompt_enabled: bool = True,
     custom_system_prompt_explicit: bool = False,
     extra_skill_dirs: Sequence[Path] = (),
+    path_map: PathMap | None = None,
 ) -> SessionResources:
     """Read a session's resources: the user's from the host, the project's from `workspace`.
 
@@ -6582,7 +6602,7 @@ async def _load_session_resources(
     skill_diagnostics: list[ResourceDiagnostic]
     if skills_enabled:
         loaded_skills, skill_diagnostics = await read_skills(
-            resource_paths, project, extra_skill_dirs=extra_skill_dirs
+            resource_paths, project, extra_skill_dirs=extra_skill_dirs, path_map=path_map
         )
     else:
         loaded_skills, skill_diagnostics = [], []

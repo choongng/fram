@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from tau_coding.resource_files import ResourceDir, run_host
+from tau_coding.path_map import PathMap
+from tau_coding.resource_files import HostReader, ResourceDir, run_host
 from tau_coding.resources import (
     ProjectResources,
     ResourceDiagnostic,
@@ -28,6 +29,17 @@ class Skill:
     content: str
     description: str | None = None
     disable_model_invocation: bool = False
+    workspace_path: Path | None = None
+    """Where the session's executor reads the file, when not at `path`.
+
+    Set for a skill that exists only on the loop's host, by the session's
+    `PathMap`. A skill of the project is already named by its workspace path.
+    """
+
+    @property
+    def model_path(self) -> Path:
+        """The path the model is told to open: the executor's name for the file."""
+        return self.workspace_path or self.path
 
 
 def is_skill_candidate(path: Path) -> bool:
@@ -105,16 +117,21 @@ async def read_skills(
     project: ProjectResources | None,
     *,
     extra_skill_dirs: Sequence[Path] = (),
+    path_map: PathMap | None = None,
 ) -> tuple[list[Skill], list[ResourceDiagnostic]]:
     """Read the user's skills from the host and a project's through its reader.
 
-    `load_skills_with_diagnostics` is the same for a project on the host.
+    `load_skills_with_diagnostics` is the same for a project on the host. With
+    a `path_map`, each skill read from the host is given the path the executor
+    reads it under.
     """
     skills_by_name: dict[str, Skill] = {}
     diagnostics: list[ResourceDiagnostic] = []
 
     for skills_dir in _ordered_skill_dirs(paths, project, extra_skill_dirs):
         skills, directory_diagnostics = await _load_skills_from_dir_with_diagnostics(skills_dir)
+        if path_map is not None and isinstance(skills_dir.reader, HostReader):
+            skills = [_with_workspace_path(skill, path_map) for skill in skills]
         diagnostics.extend(directory_diagnostics)
         for skill in skills:
             previous = skills_by_name.get(skill.name)
@@ -160,8 +177,8 @@ def format_skill_invocation(
 ) -> str:
     """Format a full skill invocation prompt."""
     skill_block = (
-        f'<skill name="{skill.name}" location="{skill.path}">\n'
-        f"References are relative to {skill.path.parent}.\n\n"
+        f'<skill name="{skill.name}" location="{skill.model_path}">\n'
+        f"References are relative to {skill.model_path.parent}.\n\n"
         f"{skill.content.strip()}\n"
         "</skill>"
     )
@@ -286,6 +303,11 @@ async def _load_skills_from_dir_with_diagnostics(
             continue
         skills.append(_build_skill(name, skill_path, text))
     return skills, diagnostics
+
+
+def _with_workspace_path(skill: Skill, path_map: PathMap) -> Skill:
+    mapped = Path(path_map.to_workspace(skill.path))
+    return skill if mapped == skill.path else replace(skill, workspace_path=mapped)
 
 
 def _build_skill(name: str, path: Path, raw: str) -> Skill:
