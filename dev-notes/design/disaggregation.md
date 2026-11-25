@@ -1782,9 +1782,26 @@ Recorded as each step landed ([Phase
 
 - Pi's `editor`, `setStatus`, `setWidget`, `setTitle` and `set_editor_text`
   methods are not implemented. Tau's `LoopUi` has no call that produces them.
+  They are assigned to P3, as frontend methods over `SessionClient`: each of
+  them changes what a frontend shows, which is what `setup_frontend` code does
+  in the frontend's own process, and `SessionClient` is what will carry such a
+  call from the loop to a frontend that is somewhere else.
 - Reading and dispatching became two tasks in the connection. A dialog raised
   while a command is dispatched would otherwise wait for an answer that sits
   unread behind that command.
+- `abort` cancels waiting dialogs, and does so when it is read. Queued like any
+  other command, it would wait behind the `prompt` whose dialog it is meant to
+  break. Its response still comes in its turn.
+- At most 64 commands of one client wait to be dispatched. Past that the reader
+  stops, which gives a fast writer the back-pressure it had when reading and
+  dispatching were one loop. The price is that a reader stopped this way reads
+  no dialog answer and no `abort`. A client that has 64 commands queued behind
+  one that asks a question has to wait for the dialog's timeout or close its
+  input. Reading on and keeping only answers and aborts was rejected: the reader
+  would then hold every other line it read, without bound.
+- An answer that does not fit its dialog gets a failed `response` and leaves the
+  dialog open. Pi's protocol answers a dialog response with nothing, which is
+  kept for an answer that is taken.
 
 **A2.**
 
@@ -1796,6 +1813,25 @@ Recorded as each step landed ([Phase
 - A response takes no number of its own. It carries the `seq` of the last event
   before it. The ring then holds events only, and "contiguous" has one meaning.
   A response is not replayed: the client that would want it is gone.
+- The ring also has a size, 64 million characters of encoded JSON, and drops its
+  oldest events to stay within it. It is a constant (`MAX_EVENT_RING_CHARS`) and
+  not an option, and counts characters and not bytes, which costs nothing per
+  event. `--mode rpc` keeps no ring at all.
+- A run pauses for one turn of the event loop after each event it publishes.
+  Before the split, writing an event waited for a lock, and what had been read
+  meanwhile (an `abort`, the end of stdin) took effect between two events. With
+  a provider that never waits the split lost that, and a script of `prompt`
+  followed by the end of input wrote a different sequence. At the end of stdin
+  `--mode rpc` now cancels the run when the last command has been dispatched,
+  and disconnects its client only after the run has settled. One difference from
+  the earlier code is left: both race the end of input against the run, and in 1
+  of 240 runs of the script the run won here.
+- What is written is strict JSON and valid UTF-8: a float that is not finite
+  becomes `null`, and half a surrogate pair becomes `?`. A command holding `NaN`
+  or `Infinity` fails to parse. An `id` may be a string, a number, a boolean or
+  `null`; one that is an array or an object is refused, since it is echoed in
+  the response and one nested deeply enough could be parsed and then not
+  written.
 
 **A3.**
 
@@ -1833,6 +1869,82 @@ Recorded as each step landed ([Phase
 - A connection whose outgoing queue fills is closed. The design does not say
   what happens to a client that does not read; the alternatives are to block the
   loop or to grow without bound.
+- A server holds an `flock` on `<socket>.lock` while it lives, and a second
+  server on the path is refused before it writes a token or binds. Probing the
+  socket alone left a window in which two servers started together both found
+  nothing listening. At the end a server removes the socket only if the path
+  still names the inode it bound, and the token file only if it still holds its
+  token.
+- With `--socket` or `--token-file`, the parent directory must belong to the
+  user and be writable by nobody else, sticky bit or not. This refuses `/tmp`,
+  on purpose: there another user can put a socket of their own at the path
+  before the server does, or after it has gone. A directory that is shared with
+  a container under another uid will need an exception, with the token as the
+  gate, and belongs with P2b like the peer check above. A group-writable
+  directory is accepted when the group is the user's private one (the process's
+  gid, the user's name, `gr_mem` empty), since a umask of 002 makes every
+  directory so. A second user whose primary group it is would not show in
+  `gr_mem`; systems with user private groups do not set that up.
+- An exception in one connection is logged and ends that connection only.
+- SIGHUP stops the server as SIGTERM does.
+- `--linger` counts from the last connect or disconnect, which the server
+  records, and not from the first look that found nobody there.
+
+**A4.**
+
+- The first client to connect is the controller, not the first to send `attach`.
+  A Pi client never sends `attach`, and must be able to drive.
+- A client that connects while there is no controller becomes it. Section 11.4
+  gives that only to the first client and has every later one ask with
+  `control`. A client that drops and comes back alone would then find itself an
+  observer of its own session. A client that was already connected when the
+  controller left is not promoted, and asks.
+- A controller whose input has ended gives up the role at that moment, with a
+  `control_changed` whose reason is `input_ended`, though its connection lasts
+  until the commands it sent are done. Those commands are still carried out as a
+  controller's, until another client has the role. A client that connects
+  meanwhile becomes the controller.
+- `control_changed` carries `"forced": true` when the role was taken from a
+  controller that was there.
+- A client that cannot be written to is disconnected, and the event goes to the
+  others.
+- `control` is carried out when it is read, like a dialog answer, and not in
+  queue order. Queued, a `take` waited behind the client's own `prompt` when
+  that prompt was held by a dialog only a controller may answer, and the client
+  could neither answer nor abort. It also removes the race in which an answer
+  sent right behind a `take` was read first and refused. What remains: the
+  response to `control` can overtake the responses to earlier commands, and a
+  reader stopped by 64 queued commands reads no `control` either.
+- `RpcClient.readable` is gone. Since a controller gives up the role the moment
+  its input ends, no controller is ever unreadable, and the conditions that
+  asked were dead code.
+- An `id` that is an array or an object is refused at parsing, with no `id` in
+  the response. Echoing one nested a few hundred deep raised `RecursionError`
+  when the response was encoded. Scalars other than strings are still echoed, as
+  before.
+- A run that raises anything, not only `RuntimeError` and `ValueError`, ends
+  with an `rpc_error` event. Other types are reported with their name, as in
+  `KeyError: 'x'`.
+- On stop the server first resolves waiting dialogs as cancelled and asks no
+  more (`RpcCore.begin_close`), then ends the connections.
+- Three events were added, numbered and sent to socket connections only:
+  `control_changed`, of which the design asks only that a controller that is
+  taken over from be told; `extension_ui_resolved`, without which an observer
+  that shows a dialog never learns that somebody else answered it; and A3's
+  `transcript_reset`.
+- An observer's `extension_ui_response` gets a failed `response`. Pi's protocol
+  answers a dialog response with nothing, which is kept for the controller.
+- `--detached-dialogs` defaults to `wait` under `tau serve`, as section 11.4 has
+  it, and to `cancel` in `--mode rpc`, which has no option for it: its one
+  client cannot come back.
+- Commands are not serialised across clients. Each connection dispatches its own
+  in order, and the role is checked when a command is dispatched. A command of
+  the old controller that is already running when another client takes over runs
+  to its end beside the new controller's. P3's `SessionClient` is the place to
+  queue them, if that proves to matter.
+- `--linger` does not count down while a dialog waits with nobody connected, if
+  the command that raised it is still being dispatched: that connection is not
+  finished.
 
 ## 12. Phases
 

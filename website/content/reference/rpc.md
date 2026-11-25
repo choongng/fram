@@ -87,10 +87,21 @@ an `extension_ui_response` that carries the same `id`. The records are Pi's.
   An answer that arrives later is ignored.
 - A response gets no `response` record of its own, and an `id` nobody is waiting
   for is ignored.
+- A response that does not fit its dialog is refused: a `value` that is not a
+  string, a `confirmed` that is not a boolean, or for `select` a `value` that is
+  not one of the `options`. It gets a failed `response` with
+  `"command": "extension_ui_response"` and the dialog's `id`, and the dialog
+  stays open for a correct answer.
 - A response is read at once, also while an earlier command is still being
   carried out. A `prompt` whose `input` hook asks a question does not block the
   answer.
+- `abort` resolves waiting dialogs as cancelled. Like a response it takes effect
+  when it is read, so it also ends a `prompt` that is held by its own dialog.
+  Its `response` still comes in its turn.
 - When stdin closes, waiting dialogs resolve as cancelled.
+- At most 64 commands wait behind the one being carried out. Past that Tau stops
+  reading until one is done, and then reads no dialog response and no `abort`
+  either. Do not queue more commands than that behind one that may ask.
 
 `ui.notify` arrives as a request with `"method": "notify"`, a `message` and a
 `notifyType` of `info`, `warning` or `error`. It needs no answer. Before this,
@@ -98,13 +109,15 @@ RPC mode printed notifications on stderr.
 
 Pi's other methods (`editor`, `setStatus`, `setWidget`, `setTitle`,
 `set_editor_text`) are not sent: the loop side of a Tau extension has no call
-that would produce them.
+that would produce them. They are planned as methods of the frontend, with the
+remote TUI.
 
 ## `tau serve`: a session behind a socket
 
 ```bash
 tau [--provider NAME] [--model MODEL] [--cwd PATH] [--session ID] serve \
-    [--socket PATH] [--token-file PATH] [--linger SECONDS]
+    [--socket PATH] [--token-file PATH] [--linger SECONDS] \
+    [--detached-dialogs wait|cancel]
 ```
 
 `tau serve` loads one session and listens on a Unix socket. Each connection
@@ -119,10 +132,19 @@ When the socket is ready, the server prints one line on stdout:
 {"type":"serve_ready","socket":"/home/me/.tau/serve/0a1b.sock","tokenFile":null,"sessionId":"0a1b","pid":4242}
 ```
 
-It stops at SIGINT or SIGTERM, or with `--linger SECONDS` once that long has
-passed with no client connected and no run in progress. Stopping closes the
-connections, cancels a run in progress, closes the session, and removes the
-socket and the token file.
+It stops at SIGINT, SIGTERM or SIGHUP, or with `--linger SECONDS` once that long
+has passed with no client connected and no run in progress. The time counts from
+the last client to connect or disconnect. Stopping removes the socket first, so
+that a client connecting meanwhile is refused and not kept waiting, then closes
+the connections, cancels a run in progress, closes the session, and removes the
+token file. It removes each only if it is still the one this server made. A run
+that has not ended two seconds after it was told to stop, because its provider
+has stalled between two chunks, is cancelled outright.
+
+One server listens on a socket path. It holds a lock on `<socket>.lock` for as
+long as it lives, and a second `tau serve` on the same path fails with
+`Another server is already listening on <path>` and touches neither the socket
+nor the token file of the first.
 
 ### Who may connect
 
@@ -141,13 +163,26 @@ socket and the token file.
   the `attach`.
 - There is no TCP listener. For another machine, forward the socket with `ssh`
   (`ssh -L /local/path.sock:/remote/path.sock host`).
-- With `--socket PATH` the directory is yours: Tau does not change its mode. A
-  stale socket file at the path is replaced; a live one, or a file that is not a
-  socket, is an error.
+- With `--socket PATH` or `--token-file PATH` the directory is yours, and Tau
+  does not change its mode. It must belong to you and be writable by nobody
+  else, or the server refuses to start: whoever can write to the directory can
+  replace the file in it. `/tmp/tau.sock` is therefore refused; make a directory
+  of your own (`mktemp -d`) and put the socket there. A directory its group can
+  write to is accepted only when that group is your own private one: it is the
+  group you run as, it has your user name, and it lists no members. That is what
+  a umask of `002` leaves on systems that give each user a group. Otherwise the
+  error names the `chmod g-w` that makes the directory usable. A stale socket
+  file at the path is replaced; a live one, or a file that is not a socket, is
+  an error.
+- Nothing a connection sends ends the server or another connection. A line that
+  cannot be parsed gets a failed `response`, and a connection that fails in any
+  other way is dropped alone.
 
-A client that does not read is not allowed to hold the session up. Each
-connection has a bounded queue of outgoing records, and one that overflows it is
-disconnected. It can connect again and `attach`.
+A client that does not read is not allowed to hold the session up, nor the
+server's memory. Each connection has a queue of outgoing records, bounded both
+in records and in characters (twice what the event ring holds, room for a whole
+replay), and one that overflows it is disconnected. It can connect again and
+`attach`.
 
 ### `seq`
 
@@ -163,7 +198,7 @@ connection.
 
 ```json
 {"id":"a","type":"attach"}
-{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"snapshot","seq":17,"stream":"5d0c2e9a41b7f3aa","state":{},"messages":[],"partialMessage":null,"pendingDialogs":[]}}
+{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"snapshot","seq":17,"stream":"5d0c2e9a41b7f3aa","clientId":"c2","role":"observer","controller":"c1","state":{},"messages":[],"partialMessage":null,"pendingDialogs":[]}}
 ```
 
 A snapshot holds everything at one `seq`:
@@ -172,6 +207,9 @@ A snapshot holds everything at one `seq`:
 | --- | --- |
 | `seq` | The events that follow are numbered from `seq + 1` |
 | `stream` | Names this server's numbering; send it back with `seq` |
+| `clientId` | This connection's name, such as `c2` |
+| `role` | `controller` or `observer` |
+| `controller` | The `clientId` of the controller, or `null` |
 | `state` | What `get_state` returns |
 | `messages` | What `get_messages` returns: the messages of the current branch |
 | `partialMessage` | The assistant message being streamed, as far as it has come, or `null` |
@@ -182,15 +220,16 @@ it came from:
 
 ```json
 {"id":"a","type":"attach","seq":17,"stream":"5d0c2e9a41b7f3aa"}
-{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"replay","seq":17,"stream":"5d0c2e9a41b7f3aa"}}
+{"id":"a","type":"response","command":"attach","success":true,"seq":17,"data":{"mode":"replay","seq":17,"stream":"5d0c2e9a41b7f3aa","clientId":"c3","role":"controller","controller":"c3"}}
 {"type":"message_update","seq":18}
 ```
 
 While the server still holds the events after that `seq` (it keeps the latest
-4096), it answers with `"mode": "replay"` and sends them again, in order, and
-then the live ones. If it no longer holds them, or the `stream` is another
-server's, it answers with a snapshot. A client must therefore handle both
-answers to the same command.
+4096, or fewer when together they pass 64 million characters of JSON), it
+answers with `"mode": "replay"` and sends them again, in order, and then the
+live ones. If it no longer holds them, or the `stream` is another server's, it
+answers with a snapshot. A client must therefore handle both answers to the same
+command.
 
 The rules for a client:
 
@@ -210,11 +249,94 @@ A client that follows them holds the same transcript as the session, wherever in
 a turn it dropped and came back. `transcript_reset` is not one of Pi's events
 and is not sent on stdio.
 
+### Several clients
+
+Any number of clients may be connected. Each is sent every event. At most one is
+the **controller**, and the others are **observers**.
+
+- The first client to connect is the controller. So is one that connects while
+  there is none. `attach` tells a client its `role`.
+- An observer may send `attach`, `control`, and the commands that read:
+  `get_state`, `get_messages`, `get_available_models`,
+  `get_available_thinking_levels`, `get_session_stats`, `get_fork_messages`,
+  `get_entries`, `get_tree`, `get_last_assistant_text` and `get_commands`. Any
+  other command fails with
+  `Only the controller may send <command>; this client is an observer`, and
+  changes nothing.
+- When the controller disconnects there is no controller. A client that is
+  already connected is not promoted: it asks.
+- A controller that closes its side of the connection has left, from that
+  moment. The commands it had already sent are still carried out, and it is sent
+  their responses if it still reads, but the role is free.
+
+```json
+{"id":"c","type":"control","action":"take"}
+{"id":"c","type":"response","command":"control","success":true,"seq":41,"data":{"clientId":"c2","role":"controller","controller":"c2"}}
+```
+
+`control` with `"action": "take"` makes the sender the controller when there is
+none. Against a controller that is there it fails, unless the command carries
+`"force": true`. `"action": "release"` gives the role up, and fails for a client
+that does not hold it. A turn in progress is not disturbed by either.
+
+`control` is carried out when it is read, as a dialog response is, and not in
+its turn behind the client's earlier commands. A client whose `prompt` is
+waiting for a dialog can therefore take the role back and answer, and a dialog
+response sent right behind a `take` is a controller's. The `response` to
+`control` can come before the responses to commands sent ahead of it.
+
+Every change is announced to all clients:
+
+```json
+{"type":"control_changed","controller":"c2","previous":"c1","reason":"take","seq":41}
+```
+
+`reason` is `connect`, `take`, `release`, `input_ended` or `disconnect`, and
+`controller` is `null` after the last three. `input_ended` is the usual way for
+a controller to go: it closed its connection. `disconnect` is for one the server
+dropped: it let too much pile up unread, or the server is stopping. A take that
+was forced from a controller that was there carries `"forced": true`; the field
+is absent otherwise. A client that connects and becomes the controller is not
+sent the event about itself; it reads its role from `attach`.
+
+### Dialogs with several clients
+
+Every client is sent each `extension_ui_request`, and only the controller's
+`extension_ui_response` is taken. Another client's gets a failed `response` with
+`"command": "extension_ui_response"` and the dialog's `id`. When a dialog
+resolves, by an answer, a cancellation or its timeout, all clients are sent
+
+```json
+{"type":"extension_ui_resolved","id":"9f2c","seq":44}
+```
+
+and should close what they were showing.
+
+What happens to a dialog while no controller is there to answer is set by
+`--detached-dialogs`:
+
+- `wait`, the default: the dialog stays open. It is in `pendingDialogs` of the
+  next snapshot, and whoever is the controller then may answer it. A dialog with
+  a timeout still ends at its timeout. A dialog without one holds its turn, and
+  the server, until somebody answers.
+- `cancel`: the dialog resolves at once as cancelled, which is what a headless
+  run does, and what `--mode rpc` does when stdin closes.
+
+`control_changed` and `extension_ui_resolved` are not Pi's events, and are not
+sent on stdio.
+
 ## Framing
 
 Split records only on LF (`\n`). A trailing CR is accepted for CRLF input. Unicode line
 separators such as U+2028 and U+2029 are ordinary characters inside JSON strings. Records are
 limited to 16 MiB.
+
+A command must be JSON to the letter. `NaN` and `Infinity` are not, and a line
+that holds one fails with a `parse` response, as does one nested too deeply to
+read. An `id` is a string, a number, a boolean or `null`: a command whose `id`
+is an array or an object fails with a `parse` response that echoes no `id`. What
+Tau writes is JSON to the letter and valid UTF-8 too: half of a surrogate pair
+in an `id` comes back as `?`, and a number too large for a float as `null`.
 
 ## Minimal Node/Electron client
 
