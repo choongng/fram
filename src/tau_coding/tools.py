@@ -24,6 +24,7 @@ from tau_agent.messages import ImageContent, TextContent
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
+    AsyncToolArgumentPreparer,
     ToolArgumentPreparer,
     ToolCancellationToken,
     ToolOutputWindow,
@@ -261,7 +262,7 @@ class ToolDefinition:
         [Mapping[str, JSONValue], ToolCancellationToken | None], Awaitable[AgentToolResult]
     ]
     changes_workspace: bool = False
-    prepare_arguments: ToolArgumentPreparer | None = None
+    prepare_arguments: ToolArgumentPreparer | AsyncToolArgumentPreparer | None = None
     output_window: ToolOutputWindow = "ends"
 
     def to_agent_tool(self) -> AgentTool:

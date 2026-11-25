@@ -1,6 +1,7 @@
 """tau_agent checks tool-call arguments against the tool's declared schema."""
 
-from collections.abc import AsyncIterator, Mapping
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Mapping
 
 import pytest
 
@@ -18,7 +19,7 @@ from tau_agent import (
 )
 from tau_agent.loop import run_agent_loop
 from tau_agent.tool_arguments import argument_problems
-from tau_agent.tools import ToolArgumentPreparer
+from tau_agent.tools import AsyncToolArgumentPreparer, ToolArgumentPreparer
 from tau_agent.types import JSONValue
 from tau_ai import CancellationToken, FakeProvider
 
@@ -45,7 +46,8 @@ READ_SCHEMA: dict[str, JSONValue] = {
 async def _run(
     schema: Mapping[str, JSONValue],
     arguments: dict[str, JSONValue],
-    prepare: ToolArgumentPreparer | None = None,
+    prepare: ToolArgumentPreparer | AsyncToolArgumentPreparer | None = None,
+    signal: CancellationToken | None = None,
 ) -> tuple[ToolResultMessage, list[Mapping[str, JSONValue]]]:
     """Run one `read` call with `arguments`; return its result and what the tool got."""
     seen: list[Mapping[str, JSONValue]] = []
@@ -81,6 +83,7 @@ async def _run(
         messages=messages,
         tools=[tool],
         max_turns=1,
+        signal=signal,
     )
     _ = [event async for event in events]
     result = next(m for m in messages if isinstance(m, ToolResultMessage))
@@ -201,6 +204,121 @@ async def test_a_failing_preparer_refuses_the_call() -> None:
     assert seen == []
     assert result.is_error is True
     assert "cannot read these arguments" in result.text
+
+
+@pytest.mark.anyio
+async def test_an_awaitable_preparer_is_awaited_before_the_arguments_are_checked() -> None:
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        assert isinstance(arguments, Mapping)
+        return {"path": arguments["file"]}
+
+    result, seen = await _run(READ_SCHEMA, {"file": "a.py"}, prepare)
+
+    assert result.is_error is False
+    assert seen == [{"path": "a.py"}]
+
+
+@pytest.mark.anyio
+async def test_a_failing_awaitable_preparer_refuses_the_call() -> None:
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        raise ValueError("the executor could not read these arguments")
+
+    result, seen = await _run(READ_SCHEMA, {"path": "a.py"}, prepare)
+
+    assert seen == []
+    assert result.is_error is True
+    assert "the executor could not read these arguments" in result.text
+
+
+class _Signal:
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def is_cancelled(self) -> bool:
+        return self.cancelled
+
+
+@pytest.mark.anyio
+async def test_an_abort_while_a_preparer_is_pending_ends_the_call_without_running_it() -> None:
+    signal = _Signal()
+    released: list[str] = []
+
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        # A preparer whose other process never answers.
+        signal.cancelled = True
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.append("cancelled")
+        raise AssertionError("unreachable")
+
+    result, seen = await asyncio.wait_for(
+        _run(READ_SCHEMA, {"path": "a.py"}, prepare, signal), timeout=5
+    )
+    await asyncio.sleep(0)
+
+    assert seen == []
+    assert result.is_error is True
+    assert result.text == "Operation aborted"
+    assert released == ["cancelled"]
+
+
+@pytest.mark.anyio
+async def test_an_abort_seen_only_after_preparation_still_stops_the_tool() -> None:
+    signal = _Signal()
+
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        assert isinstance(arguments, Mapping)
+        signal.cancelled = True
+        return dict(arguments)
+
+    result, seen = await _run(READ_SCHEMA, {"path": "a.py"}, prepare, signal)
+
+    assert seen == []
+    assert result.is_error is True
+    assert result.text == "Operation aborted"
+
+
+@pytest.mark.anyio
+async def test_a_preparer_whose_own_wait_is_cancelled_refuses_the_call() -> None:
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        # As when the process answering it goes away mid-call.
+        raise asyncio.CancelledError
+
+    result, seen = await _run(READ_SCHEMA, {"path": "a.py"}, prepare)
+
+    assert seen == []
+    assert result.is_error is True
+    assert "argument preparation was cancelled" in result.text
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_run_while_a_preparer_waits_cancels_the_run() -> None:
+    started = asyncio.Event()
+
+    async def prepare(arguments: object) -> Mapping[str, JSONValue]:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    running = asyncio.create_task(_run(READ_SCHEMA, {"path": "a.py"}, prepare))
+    await started.wait()
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+
+@pytest.mark.anyio
+async def test_a_preparer_that_raises_before_returning_its_awaitable_refuses_the_call() -> None:
+    def prepare(arguments: object) -> Awaitable[Mapping[str, JSONValue]]:
+        raise ValueError("the executor is not connected")
+
+    result, seen = await _run(READ_SCHEMA, {"path": "a.py"}, prepare)
+
+    assert seen == []
+    assert result.is_error is True
+    assert "the executor is not connected" in result.text
 
 
 def test_additional_properties_schema_and_type_lists_are_checked() -> None:
