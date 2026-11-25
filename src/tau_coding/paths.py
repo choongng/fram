@@ -86,6 +86,11 @@ class TauPaths:
         return self.logs_dir / "agent-calls.jsonl"
 
     @property
+    def executor_log_path(self) -> Path:
+        """Return the log every `tau-exec` daemon a session starts appends to."""
+        return self.logs_dir / "tau-exec.log"
+
+    @property
     def models_store_path(self) -> Path:
         """Return the persisted remote model-catalog cache path."""
         return self.home / "models-store.json"

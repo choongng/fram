@@ -11,6 +11,9 @@ reaches it in one of two ways:
   connection made to it, until it is told to stop with SIGTERM or SIGINT.
   It refuses a path where another daemon is listening.
 
+Either way, SIGTERM closes what the daemon holds, ending the commands running
+in its workspaces, before it exits.
+
 What a connection is given
 --------------------------
 
@@ -57,6 +60,7 @@ from tau_exec.remote_executor import ExecutorCalls, ExecutorServer
 from tau_exec.workspace import WsPath
 from tau_wire import (
     Acceptor,
+    Connection,
     InterfaceSpec,
     Served,
     StreamLink,
@@ -169,8 +173,12 @@ def serve_daemon(**options: Any) -> Acceptor:
 # -- the process --------------------------------------------------------------
 
 
-async def serve_descriptor(fd: int) -> None:
-    """Serve the one connection on the inherited socket `fd`, until it ends."""
+async def serve_descriptor(fd: int, stop: asyncio.Event | None = None) -> None:
+    """Serve the one connection on the inherited socket `fd`, until it ends.
+
+    Setting `stop` ends the connection from this side, which closes the
+    workspace and stops every command still running in it.
+    """
     sock = socket.socket(fileno=fd)
     # Inherited, it was inheritable; a command started without closing its
     # descriptors, by an extension say, would hold the connection open after
@@ -180,9 +188,26 @@ async def serve_descriptor(fd: int) -> None:
     try:
         connection = await acceptor.accept(await socket_link(sock))
         if connection is not None:
-            await connection.wait_closed()
+            await _until_closed_or(connection, stop)
     finally:
         await acceptor.aclose()
+
+
+async def _until_closed_or(connection: Connection, stop: asyncio.Event | None) -> None:
+    """Wait for `connection` to end, ending it first if `stop` is set."""
+    if stop is None:
+        await connection.wait_closed()
+        return
+    closed = asyncio.create_task(connection.wait_closed())
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((closed, stopped), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        closed.cancel()
+        stopped.cancel()
+    if stop.is_set():
+        _log.info("tau-exec %d told to stop; closing its workspace", os.getpid())
+        await connection.aclose()
 
 
 async def serve_socket(path: Path, stop: asyncio.Event) -> None:
@@ -313,7 +338,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         # handler that does nothing, not `SIG_IGN`, which every command it
         # runs would inherit, making them deaf to an interrupt sent them.
         signal.signal(signal.SIGINT, _ignore_interrupt)
-        asyncio.run(serve_descriptor(args.fd))
+
+        async def descriptor() -> None:
+            # Terminated, it closes the workspace as if the loop had let go.
+            stop = asyncio.Event()
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+            await serve_descriptor(args.fd, stop)
+
+        asyncio.run(descriptor())
         return 0
 
     async def listen() -> None:
