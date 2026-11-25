@@ -43,6 +43,7 @@ from tau_coding.extensions import (
     SessionShutdownEvent,
     SessionStartEvent,
 )
+from tau_coding.project_trust import workspace_project_path
 from tau_coding.provider_runtime import create_model_provider
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
 from tau_exec import ForkedWorkspace, ForkNotSavedError, ForkUnavailableError
@@ -87,7 +88,6 @@ from .prompts import (
     build_child_system_prompt,
     build_parent_context,
     detect_environment,
-    inherited_resource_paths,
     resolve_skill_blocks,
     sub_agent_role,
 )
@@ -1019,17 +1019,25 @@ class SubagentManager:
         # A viewer opened on the queued run painted its header without a
         # model; push so it picks the resolved one up immediately.
         self._notify_run(run)
+        # The child acts on a workspace handle: the parent's, or a fork of
+        # it. Its tools are the ones the parent's executor publishes, bound
+        # to that handle.
+        workspace = self._api.context.workspace
+        child_workspace = workspace
         child_cwd = cwd
         if (definition.isolation or run.requested_isolation) == "worktree":
             try:
-                worktree = await self._api.context.workspace.fork(
-                    kind="worktree", label=run.agent_id
-                )
+                worktree = await workspace.fork(kind="worktree", label=run.agent_id)
             except ForkUnavailableError as error:
                 raise RuntimeError(WORKTREE_ERROR_MESSAGE) from error
             run.worktree = worktree
             run.used_worktree = True
-            child_cwd = Path((await worktree.info()).root)
+            child_workspace = worktree
+            # A session is still labelled with a directory of this machine.
+            # A fork made here has one; one made elsewhere keeps the parent's.
+            fork_root = workspace_project_path(await worktree.info())
+            if not fork_root.workspace:
+                child_cwd = fork_root.value
         if run.output_writer is not None:
             await run.output_writer.write_initial(run.prompt)
         storage = _MemoryStorage()
@@ -1044,15 +1052,15 @@ class SubagentManager:
             # parent session continued. Its instruction to do the task itself
             # is in the task message (wrap_fork_task).
             assert capture is not None
-            storage.entries = build_fork_entries(capture, child_cwd)
+            storage.entries = build_fork_entries(capture, str(child_cwd))
             prompt_text: str | None = capture.system_prompt
             append_active = True
             # The snapshot pins a full transcript copy; the seed has it now.
             run.fork_capture = None
         else:
-            skill_blocks = resolve_skill_blocks(
+            skill_blocks = await resolve_skill_blocks(
                 definition.skills if isinstance(definition.skills, tuple) else None,
-                cwd,
+                workspace,
             )
             if definition.memory is not None:
                 memory_rw = definition.tools is None or bool(
@@ -1069,7 +1077,7 @@ class SubagentManager:
                     parent_prompt = None
             environment = ""
             if definition.prompt_mode == "append" and parent_prompt:
-                environment = await detect_environment(child_cwd)
+                environment = await detect_environment(child_workspace)
             can_spawn = (
                 not run.requested_isolated
                 and (definition.tools is None or "agent" in definition.tools)
@@ -1105,6 +1113,8 @@ class SubagentManager:
                 provider=provider,
                 model=selection.model,
                 cwd=child_cwd,
+                executor=self._api.context.executor,
+                workspace=child_workspace,
                 storage=storage,
                 system=prompt_text if append_active else None,
                 custom_system_prompt=None if append_active else prompt_text,
@@ -1112,15 +1122,11 @@ class SubagentManager:
                 # default coding prompt when the agent type has none. An
                 # append-mode prompt is a full override with the role in it.
                 append_system_prompt=None if append_active else role,
-                # Children always discover skills natively (Tau defaults
-                # resource paths from the session cwd). skills: true pins
-                # discovery to the PARENT cwd, which matters under worktree
-                # isolation where the default would use the worktree copy.
-                resource_paths=(
-                    inherited_resource_paths(cwd)
-                    if definition.skills is True
-                    else None
-                ),
+                # Children always discover skills natively, in the workspace
+                # they act on. skills: true pins discovery to the PARENT's
+                # workspace, which matters under worktree isolation where the
+                # default would use the worktree copy.
+                resources_workspace=workspace if definition.skills is True else None,
                 provider_name=selection.provider.name,
                 # Long unattended tasks outgrow any window, so children compact
                 # like the parent: between turns once past the threshold.

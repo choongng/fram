@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from tau_ai import FakeProvider
+from tau_exec import LocalWorkspace
 
 # Reuse the runtime/provider fakes and helpers from the main test module.
 from test_extension import (
@@ -231,7 +232,12 @@ class _FakeApi:
 
     def __init__(self, cwd, session_id="session-1") -> None:  # noqa: ANN001
         self.context = SimpleNamespace(
-            cwd=cwd, session_id=session_id, provider_name="fake", model="fake"
+            cwd=cwd,
+            workspace=LocalWorkspace(cwd),
+            executor=None,
+            session_id=session_id,
+            provider_name="fake",
+            model="fake",
         )
         self.followed_up: list[str] = []
         self.notifications: list[str] = []

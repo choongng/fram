@@ -18,15 +18,14 @@ another agent, as its parent did.
 
 from __future__ import annotations
 
-import asyncio
 import re
-import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tau_coding import TauResourcePaths
-from tau_coding.skills import Skill, format_skill_invocation, load_skills
+from tau_coding.resources import ResourceError, project_resources
+from tau_coding.skills import Skill, format_skill_invocation, read_skills
+from tau_exec import ExecSpec, Workspace, run
 
 from .paths import tau_home
 
@@ -122,24 +121,38 @@ def build_parent_context(transcript: object) -> str:
     return PARENT_CONTEXT_HEADER + "\n\n".join(parts) + PARENT_CONTEXT_FOOTER
 
 
-def load_available_skills(cwd: Path, home: Path | None = None) -> list[Skill]:
-    """Load skills visible from cwd (project `.tau/skills` overrides user)."""
-    return load_skills(inherited_resource_paths(cwd, home))
+async def load_available_skills(
+    workspace: Workspace, home: Path | None = None
+) -> list[Skill]:
+    """Load the skills a session in `workspace` sees.
+
+    The user's are read from the Tau home on this machine and the project's
+    (`.tau/skills`, which override the user's) through the workspace.
+    """
+    paths = user_resource_paths(home)
+    project = await project_resources(workspace, dirname=paths.project_dirname)
+    skills, diagnostics = await read_skills(paths, project)
+    for diagnostic in diagnostics:
+        if diagnostic.severity == "error":
+            raise ResourceError(diagnostic.message)
+    return skills
 
 
-def inherited_resource_paths(cwd: Path, home: Path | None = None) -> TauResourcePaths:
-    """Resource paths for a child that inherits skills natively (skills: true)."""
-    return TauResourcePaths(root=tau_home(home), cwd=cwd)
+def user_resource_paths(home: Path | None = None) -> TauResourcePaths:
+    """The user's resource folders; a project's are read through a workspace."""
+    return TauResourcePaths(root=tau_home(home))
 
 
-def resolve_skill_blocks(
-    names: tuple[str, ...] | None, cwd: Path, home: Path | None = None
+async def resolve_skill_blocks(
+    names: tuple[str, ...] | None, workspace: Workspace, home: Path | None = None
 ) -> list[tuple[str, str]]:
     """Resolve named skills to (name, block) pairs; missing → placeholder."""
     if not names:
         return []
     try:
-        available = {skill.name: skill for skill in load_available_skills(cwd, home)}
+        available = {
+            skill.name: skill for skill in await load_available_skills(workspace, home)
+        }
     except Exception:  # noqa: BLE001 - unreadable skill dirs degrade to placeholders
         available = {}
     blocks: list[tuple[str, str]] = []
@@ -206,41 +219,49 @@ def build_child_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
-async def detect_environment(cwd: Path) -> str:
-    """Build the append-mode environment block for cwd without blocking the loop."""
-    return await asyncio.to_thread(_detect_environment_blocking, cwd)
-
-
-def _detect_environment_blocking(cwd: Path) -> str:
+async def detect_environment(workspace: Workspace) -> str:
+    """Build the append-mode environment block for the workspace a child acts on."""
+    info = await workspace.info()
     return (
         "# Environment\n"
-        f"Working directory: {cwd}\n"
-        f"{_git_status_line(cwd)}\n"
-        f"Platform: {sys.platform}"
+        f"Working directory: {info.root}\n"
+        f"{await _git_status_line(workspace)}\n"
+        f"Platform: {info.platform}"
     )
 
 
-def _git_status_line(cwd: Path) -> str:
+# A workspace hands back what a command printed as one stream. Git warns on
+# standard error (an unsafe directory, a deprecated setting), and a warning
+# read as the answer made a repository look like none, or named a branch after
+# the warning. So standard error is sent nowhere before git starts.
+_QUIET_GIT = ("sh", "-c", 'exec git "$@" 2>/dev/null', "git")
+_QUIET_GIT_WINDOWS = ("cmd", "/d", "/c", "git")
+
+
+async def _git(workspace: Workspace, *arguments: str) -> str | None:
+    """Return what a git command printed in the workspace, or None if it failed.
+
+    Only its standard output: see `_QUIET_GIT`.
+    """
     try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
+        if (await workspace.info()).platform == "win32":
+            argv = (*_QUIET_GIT_WINDOWS, *arguments, "2>NUL")
+        else:
+            argv = (*_QUIET_GIT, *arguments)
+        output, status = await run(
+            workspace, ExecSpec(argv=argv, timeout=GIT_TIMEOUT_SECONDS)
         )
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            return "Not a git repository"
-        branch = subprocess.run(
-            ["git", "branch", "--show-current"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError):
+    except Exception:  # noqa: BLE001 - no git there, or the workspace failed
+        return None
+    if status.exit_code != 0:
+        return None
+    return output.decode("utf-8", errors="replace").strip()
+
+
+async def _git_status_line(workspace: Workspace) -> str:
+    if await _git(workspace, "rev-parse", "--is-inside-work-tree") != "true":
         return "Not a git repository"
-    name = branch.stdout.strip() if branch.returncode == 0 else ""
-    if name:
+    name = await _git(workspace, "branch", "--show-current")
+    if name and len(name.split()) == 1:
         return f"Git repository: yes\nBranch: {name}"
     return "Git repository: yes"

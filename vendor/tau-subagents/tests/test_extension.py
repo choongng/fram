@@ -24,8 +24,9 @@ from tau_ai import (
 )
 from tau_coding import OpenAICompatibleProviderConfig, TauResourcePaths
 from tau_coding.extensions import ExtensionContext, ExtensionRuntime
-from tau_coding.resources import resource_paths_with_cwd
-from tau_exec import LocalWorkspace
+from tau_exec import LocalExecutor, LocalWorkspace
+from tau_exec.builtin_tools import register_builtin_tools
+from tau_exec.testing import FakeWorkspace
 
 pytestmark = pytest.mark.anyio
 
@@ -58,15 +59,6 @@ def _indexes_skill(system: str, name: str) -> bool:
     return f"<name>{name}</name>" in index or f"\n- {name}:" in index
 
 
-def _resource_plans_are_rebound() -> bool:
-    """Whether Tau rebinds a supplied resource plan to the session cwd."""
-    plan = TauResourcePaths(root=Path("/home/.tau"), cwd=Path("/parent"))
-    return resource_paths_with_cwd(plan, Path("/child")).cwd != plan.cwd
-
-
-_RESOURCE_PLANS_ARE_REBOUND = _resource_plans_are_rebound()
-
-
 def _is_summary_request(call: dict[str, object]) -> bool:
     """Whether a provider call asks for a compaction summary.
 
@@ -90,6 +82,8 @@ class RecordingSession:
         self.cwd = tmp_path
         # The parent's workspace: where a child's worktree is forked from.
         self.workspace = LocalWorkspace(tmp_path)
+        # No executor of its own: a child makes one over its workspace.
+        self.executor = None
         self.model = "fake"
         self.provider_name = "fake"
         self.session_id = "session-1"
@@ -798,6 +792,23 @@ async def test_smart_mode_partial_delivery_then_straggler(
     assert "<agent-id>agent-1</agent-id>" in straggler_note
 
 
+async def test_the_environment_block_reads_gits_answer_and_not_its_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git traces and warns on standard error, which a workspace merges in."""
+    _load_runtime(tmp_path)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    subprocess.run(["git", "checkout", "-q", "-b", "topic"], cwd=repo, check=True)
+    monkeypatch.setenv("GIT_TRACE", "1")
+    workspace = LocalWorkspace(repo)
+
+    environment = await _prompts_module().detect_environment(workspace)  # type: ignore[attr-defined]
+
+    assert environment.splitlines()[2:4] == ["Git repository: yes", "Branch: topic"]
+    await workspace.aclose()
+
+
 async def test_build_child_system_prompt_append_mode(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     module = _extension_module()
@@ -809,7 +820,7 @@ async def test_build_child_system_prompt_append_mode(tmp_path: Path) -> None:
         prompt_mode="append",
     )
 
-    environment = await prompts.detect_environment(tmp_path)  # type: ignore[attr-defined]
+    environment = await prompts.detect_environment(LocalWorkspace(tmp_path))  # type: ignore[attr-defined]
     assert environment == (
         "# Environment\n"
         f"Working directory: {tmp_path}\n"
@@ -887,7 +898,7 @@ async def test_resolve_skill_blocks(tmp_path: Path) -> None:
     )
     home = tmp_path / "empty-home"
 
-    blocks = module.resolve_skill_blocks(("foo", "missing"), cwd, home)  # type: ignore[attr-defined]
+    blocks = await module.resolve_skill_blocks(("foo", "missing"), LocalWorkspace(cwd), home)  # type: ignore[attr-defined]
 
     assert blocks[0][0] == "foo"
     assert '<skill name="foo"' in blocks[0][1]
@@ -1029,6 +1040,96 @@ async def test_a_fork_that_could_not_be_saved_is_reported_with_its_place(
     assert (Path(kept) / "made.txt").read_text() == "made"
     assert not (repo / "made.txt").exists()
     _git_stdout(["worktree", "remove", "--force", kept], repo)
+
+
+def _tool_use(text: str, call_id: str, name: str, arguments: dict[str, object]) -> list[object]:
+    return [
+        AssistantStartEvent(partial=AssistantMessage(model="fake")),
+        AssistantDoneEvent(
+            reason="toolUse",
+            message=AssistantMessage(
+                content=[
+                    TextContent(text=text),
+                    ToolCall(id=call_id, name=name, arguments=arguments),
+                ],
+                stop_reason="toolUse",
+            ),
+        ),
+    ]
+
+
+async def test_a_sub_agent_runs_in_a_workspace_that_is_no_directory_here(
+    tmp_path: Path,
+) -> None:
+    """The child gets the parent's workspace handle and its executor's tools.
+
+    Nothing of the workspace is on this machine's disk, so a child that
+    opened a path itself, or built tools over a directory, would find nothing.
+    """
+    runtime = _load_runtime(tmp_path)
+    workspace = FakeWorkspace({"notes.txt": "FROM-THE-WORKSPACE\n"})
+    executor = LocalExecutor(workspace)
+    await register_builtin_tools(executor)
+    session = RecordingSession(tmp_path)
+    session.workspace = workspace  # type: ignore[assignment]
+    session.executor = executor  # type: ignore[assignment]
+    runtime.bind(session)
+    module = _extension_module()
+    provider = FakeProvider(
+        [
+            _tool_use("reading", "c1", "read", {"path": "notes.txt"}),
+            _tool_use("writing", "c2", "write", {"path": "out.txt", "content": "made"}),
+            _text_stream("done"),
+        ]
+    )
+    _patch_provider_factory(module, provider)
+
+    result = await _agent_tool(runtime).execute(
+        "call-1", {"prompt": "read it", "description": "read"}
+    )
+
+    assert "done" in result.text
+    assert "FROM-THE-WORKSPACE" in str(provider.calls[1][2])
+    assert (await workspace.read_file("out.txt")).data == b"made"
+    assert not (tmp_path / "out.txt").exists()
+    # The child was offered what the parent's executor publishes.
+    offered = [tool.name for tool in provider.calls[0][3]]
+    published = [spec.name for spec in await executor.tool_specs()]
+    assert published == ["read", "write", "edit", "bash"]
+    # The whole list: the executor's tools, in its order, then the one tool a
+    # session adds itself. The extension's own are withheld at this depth.
+    assert offered == [*published, "history"]
+
+
+async def test_an_isolated_sub_agent_works_in_a_fork_of_that_workspace(
+    tmp_path: Path,
+) -> None:
+    runtime = _load_runtime(tmp_path)
+    workspace = FakeWorkspace({"notes.txt": "original\n"}, forkable=True)
+    executor = LocalExecutor(workspace)
+    await register_builtin_tools(executor)
+    session = RecordingSession(tmp_path)
+    session.workspace = workspace  # type: ignore[assignment]
+    session.executor = executor  # type: ignore[assignment]
+    runtime.bind(session)
+    module = _extension_module()
+    provider = FakeProvider(
+        [
+            _tool_use("writing", "c1", "write", {"path": "notes.txt", "content": "changed"}),
+            _text_stream("done"),
+        ]
+    )
+    _patch_provider_factory(module, provider)
+
+    result = await _agent_tool(runtime).execute(
+        "call-1",
+        {"prompt": "change it", "description": "change", "isolation": "worktree"},
+    )
+
+    # The change is in what the fork saved, and the parent's file is as it was.
+    assert "tau-agent-agent-1" in result.text
+    assert workspace.fork_refs["tau-agent-agent-1"]["notes.txt"] == b"changed"
+    assert (await workspace.read_file("notes.txt")).data == b"original\n"
 
 
 async def test_background_worktree_failure_delivers_error_notification(
@@ -1594,13 +1695,6 @@ async def test_invalid_thinking_rejected(tmp_path: Path) -> None:
     assert "Unknown agent_id: agent-1" in unknown.text
 
 
-@pytest.mark.xfail(
-    _RESOURCE_PLANS_ARE_REBOUND,
-    reason="Tau 0.4+ rebinds a child's resource plan to the child cwd, so "
-    "skills: true can no longer pin discovery to the parent under worktree "
-    "isolation",
-    strict=True,
-)
 async def test_skills_true_pins_discovery_to_parent_cwd_under_worktree(
     tmp_path: Path,
 ) -> None:
@@ -2786,7 +2880,7 @@ async def test_fork_entries_are_parent_chained(tmp_path: Path) -> None:
             AssistantMessage(content="a"),
         ),
     )
-    entries = fork_mod.build_fork_entries(capture, tmp_path)
+    entries = fork_mod.build_fork_entries(capture, str(tmp_path))
     assert entries[0].type == "session_info"
     assert entries[0].parent_id is None
     for previous, entry in zip(entries, entries[1:], strict=False):

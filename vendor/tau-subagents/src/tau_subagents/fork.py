@@ -19,13 +19,9 @@ model fidelity lives in provider selection instead.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.session import MessageEntry, SessionEntry, SessionInfoEntry
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 FORK_FILLER_RESULT = "(forked here — this call's result is not part of the fork)"
 
@@ -84,14 +80,15 @@ def capture_fork(context) -> ForkCapture:  # noqa: ANN001 - ExtensionContext
     )
 
 
-def build_fork_entries(capture: ForkCapture, cwd: Path) -> list[SessionEntry]:
+def build_fork_entries(capture: ForkCapture, label: str) -> list[SessionEntry]:
     """Seed entries for the fork's storage: session info + chained messages.
 
     The `parent_id` chain is load-bearing: the child's first persisted turn
     triggers a leaf-path replay, and unchained entries would be silently
-    dropped by Tau's missing-parent detachment.
+    dropped by Tau's missing-parent detachment. `label` names where the fork
+    works: the root of its workspace.
     """
-    info = SessionInfoEntry(cwd=str(cwd))
+    info = SessionInfoEntry(cwd=label)
     entries: list[SessionEntry] = [info]
     parent_id = info.id
     for message in capture.messages:
