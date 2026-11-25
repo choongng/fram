@@ -2657,6 +2657,19 @@ regression the default stays in-process.
 - Dependencies of executor-placed extensions (14, item 2). An extension loaded
   in the daemon imports from the daemon's environment and nothing else; a failed
   import says so. Per-extension environments are future work.
+- Not the whole suite runs in both placements, only representatives of it: the
+  workspace conformance suite, which gains a `process` subject (and repository)
+  served by a real daemon, and `test_session_in_both_placements.py`, which runs
+  the built-in tools, a scripted turn, image reads, project resources, and a
+  shipped and a project extension's tools in both. The rest of the suite builds
+  its sessions over a `FakeWorkspace` or a given one, where the placement does
+  not apply. There is no separate executor conformance suite to parametrise; the
+  executor's own tests are of `LocalExecutor` and of `RemoteExecutor` over a
+  socketpair.
+- Seven conformance cases use a workspace's handles after closing it. Closing a
+  `LocalProcessWorkspace` ends its daemon and every handle with it, so those
+  cases are skipped for it, and `test_exec_launcher.py` checks from outside the
+  daemon that closing it ends the commands and jobs it ran.
 
 ### P2b: container executor
 

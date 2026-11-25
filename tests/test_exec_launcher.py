@@ -100,6 +100,24 @@ async def test_closing_the_workspace_ends_the_daemon_and_its_descriptors(
     assert _descriptors() <= before
 
 
+async def test_closing_the_workspace_ends_what_runs_in_it(tmp_path: Path) -> None:
+    # What the conformance suite checks through handles, which here end with
+    # the daemon, so it is checked from outside.
+    workspace = await launch_local_process(_options(tmp_path))
+    root = tmp_path / "project"
+    await workspace.exec(ExecSpec(command="echo $$ > command.pid; exec sleep 30"), ListSink())
+    await workspace.start_job(
+        JobSpec(label="sleeper", argv=("sh", "-c", "echo $$ > job.pid; exec sleep 30"))
+    )
+    await eventually(lambda: (root / "command.pid").is_file() and (root / "job.pid").is_file())
+    pids = [int((root / name).read_text()) for name in ("command.pid", "job.pid")]
+    assert all(_alive(pid) for pid in pids)
+
+    await workspace.aclose()
+
+    await eventually(lambda: not any(_alive(pid) for pid in pids))
+
+
 async def test_a_terminated_daemon_ends_what_runs_in_it(tmp_path: Path) -> None:
     workspace = await launch_local_process(_options(tmp_path))
     root = tmp_path / "project"
