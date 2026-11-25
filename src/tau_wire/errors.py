@@ -42,6 +42,7 @@ ERROR_CODES = frozenset(
         "overloaded",
         "version_mismatch",
         "resume_refused",
+        "closed",
         "failed",
     }
 )

@@ -12,6 +12,28 @@ Calls come in addressed to a capability, and are run by that capability's
 When the connection ends, for whatever reason, every call still waiting raises
 `Disconnected`, every handler still running is cancelled, and every target is
 closed.
+
+Links and resumption
+--------------------
+
+A connection made resumable at the handshake (`make_resumable`, with a grace
+period above zero) outlives its link. It keeps every counted frame it sent
+until the peer's `ACK` covers it, and it counts the counted frames it
+received. When the link is lost, by a failed read or write or by sent frames
+staying unacknowledged too long, nothing above this module is told: calls
+stay in flight, handlers keep running, and what they send waits in the same
+buffer, whose bound makes its writers wait. The side that opened the
+connection asks for new links and presents the token in `RESUME`; the other
+side is handed the new link by its acceptor (`resume_on`). Each side tells
+the other its count, drops what the peer has, and sends the rest again. The
+connection ends, as above, when no link came within the grace period.
+
+A connection that is not resumable ends with its link, keeps no frame once
+it is written, and sends no `ACK`.
+
+A resumable connection that ends while its link is up says so, with an
+`ERROR` frame whose correlation ID is zero, so that the peer does not wait
+out the grace period for it.
 """
 
 from __future__ import annotations
@@ -21,7 +43,7 @@ import contextlib
 import contextvars
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol, cast
 
 from tau_wire.errors import (
@@ -34,7 +56,7 @@ from tau_wire.errors import (
     RemoteError,
 )
 from tau_wire.exports import BOOTSTRAP_ID, DEFAULT_MAX_EXPORTS, ExportTable, RemoteRef
-from tau_wire.frames import DEFAULT_MAX_FRAME, Frame, Kind, pack_frame
+from tau_wire.frames import DEFAULT_MAX_FRAME, HEADER_SIZE, Frame, Kind, pack_frame
 from tau_wire.links import FramedLink, Link, LinkLost
 from tau_wire.payload import (
     DEFAULT_LIMITS,
@@ -50,6 +72,45 @@ DEFAULT_SEND_BUFFER = 4 * DEFAULT_MAX_FRAME
 DEFAULT_MAX_INBOUND_CALLS = 1024
 CLOSE_FLUSH_SECONDS = 1.0
 DEFAULT_CANCEL_GRACE = 2.0
+ACK_DELAY_SECONDS = 1.0
+"""A received frame is acknowledged within this long."""
+ACK_BYTES = 64 * 1024
+"""Or sooner, once this much has arrived unacknowledged."""
+ACK_TIMEOUT_SECONDS = 15.0
+"""Sent frames unacknowledged for this long mean the link is lost."""
+WRITE_FAILED_SECONDS = 0.2
+"""After a failed write, how long the read side has to say why before the link is given up."""
+RESUME_SECONDS = 30.0
+"""How long one attempt to resume over a new link may take."""
+RECONNECT_DELAY_SECONDS = 0.05
+"""The wait before the second attempt at a new link; it doubles after that."""
+RECONNECT_DELAY_LIMIT_SECONDS = 2.0
+CLOSED = "closed"
+"""The code of the frame that says the connection is over."""
+RESUME_REFUSED = "resume_refused"
+HELLO_MAX_FRAME = 64 * 1024
+"""The frame bound until the handshake is done: a `hello`, or a `RESUME`, is far smaller."""
+
+Reconnect = Callable[[], Awaitable[Link]]
+"""Opens a new link to the peer, or raises `OSError` when it cannot yet."""
+ResumeHandler = Callable[[FramedLink, Frame], None]
+"""Takes a new link whose first frame was `RESUME`, with that frame."""
+
+
+class _Attached:
+    """One link, and the two tasks that work it."""
+
+    __slots__ = ("io", "opened", "prefix", "reader", "writer")
+
+    def __init__(self, io: FramedLink, *, opened: bool, prefix: bytes = b"") -> None:
+        self.io = io
+        self.opened = asyncio.Event()
+        if opened:
+            self.opened.set()
+        # Written before anything else: the reply to a `RESUME`.
+        self.prefix = prefix
+        self.reader: asyncio.Task[None] | None = None
+        self.writer: asyncio.Task[None] | None = None
 
 
 class InboundCall:
@@ -254,11 +315,16 @@ class Connection:
         max_exports: int = DEFAULT_MAX_EXPORTS,
         stream_window: int = 256 * 1024,
         cancel_grace: float = DEFAULT_CANCEL_GRACE,
+        ack_delay: float = ACK_DELAY_SECONDS,
+        ack_bytes: int = ACK_BYTES,
+        ack_timeout: float = ACK_TIMEOUT_SECONDS,
+        resume_seconds: float = RESUME_SECONDS,
+        reconnect_delay: float = RECONNECT_DELAY_SECONDS,
     ) -> None:
-        self._opened = asyncio.Event()
         if isinstance(link, FramedLink):
-            self._opened.set()
-        self._io = link if isinstance(link, FramedLink) else FramedLink(link, max_frame=max_frame)
+            self._link: _Attached | None = _Attached(link, opened=True)
+        else:
+            self._link = _Attached(FramedLink(link, max_frame=max_frame), opened=False)
         self._max_frame = max_frame
         self.limits = limits
         self._send_buffer = send_buffer
@@ -277,38 +343,63 @@ class Connection:
         self._calls: dict[int, asyncio.Future[object]] = {}
         self._handlers: dict[int, InboundCall] = {}
 
+        # Counted frames sent and not yet known to have arrived, oldest first.
+        # The first `_cursor` of them have been written to the current link.
         self._outbox: deque[bytes] = deque()
+        self._cursor = 0
         self._queued = 0
+        self._acked = 0
         self._outbox_changed = asyncio.Event()
+        # Counted frames received, and how many of them the peer was told of.
+        self._received = 0
+        self._acked_sent = 0
+        self._unacked_bytes = 0
+        self._ack_due = False
+        self._ack_delay = ack_delay
+        self._ack_bytes = ack_bytes
+        self._ack_timeout = ack_timeout
+        self._ack_timer: asyncio.TimerHandle | None = None
+        self._ack_watch: asyncio.TimerHandle | None = None
 
-        self._reader: asyncio.Task[None] | None = None
-        self._writer: asyncio.Task[None] | None = None
+        self._resume_seconds = resume_seconds
+        self._reconnect_delay = reconnect_delay
+        self._reconnect: Reconnect | None = None
+        self._reconnector: asyncio.Task[None] | None = None
+        self._grace_timer: asyncio.TimerHandle | None = None
+        self._droppers: set[asyncio.Task[None]] = set()
+        self._started = False
+        self._writing = False
+        self._say_closed = False
+
         self._teardown: asyncio.Task[None] | None = None
         self._ended: BaseException | None = None
         self._closing = False
         self._done = asyncio.Event()
         self._end_callbacks: list[Callable[[Connection], None]] = []
         self._awaiting_hello = False
+        self._resume_handler: ResumeHandler | None = None
         self._hello_timer: asyncio.TimerHandle | None = None
+        self._greeting: asyncio.Event | None = None
         self._hello_seconds = 0.0
         self._close_after_reply = False
         self._closer: asyncio.Task[None] | None = None
-        self.grace_seconds = 0
+        self.grace_seconds: float = 0
         self.resume_token = b""
 
     # -- life -----------------------------------------------------------------
 
     def start(self) -> None:
         """Begin reading and writing. Call it once, inside the event loop."""
-        if self._reader is not None:
+        if self._started:
             raise RuntimeError("the connection was already started")
+        self._started = True
         self._loop = asyncio.get_running_loop()
         if self._awaiting_hello:
             self._hello_timer = self._loop.call_later(
                 self._hello_seconds, self.fail, ProtocolError("no hello in time")
             )
-        self._reader = asyncio.create_task(self._read_frames(), name="tau-wire-read")
-        self._writer = asyncio.create_task(self._write_frames(), name="tau-wire-write")
+        assert self._link is not None
+        self._work(self._link)
 
     @property
     def max_frame(self) -> int:
@@ -317,19 +408,33 @@ class Connection:
     def set_max_frame(self, max_frame: int) -> None:
         """Lower the frame bound to what the handshake settled."""
         self._max_frame = max_frame
-        self._io.decoder.max_frame = max_frame
+        if self._link is not None:
+            self._link.io.decoder.max_frame = max_frame
 
     def on_end(self, callback: Callable[[Connection], None]) -> None:
         """Have `callback` run when the connection ends, before it is cleaned up."""
         self._end_callbacks.append(callback)
 
-    def expect_hello(self, seconds: float) -> None:
-        """Before `start`: take nothing but the `hello` call first, and that soon."""
+    def expect_hello(self, seconds: float, *, on_resume: ResumeHandler | None = None) -> None:
+        """Before `start`: take nothing but the `hello` call first, and that soon.
+
+        With `on_resume`, a link that opens with `RESUME` instead is not this
+        connection's: the connection ends without closing the link, and the
+        link and the frame are given to `on_resume`.
+        """
         self._awaiting_hello = True
         self._hello_seconds = seconds
+        self._resume_handler = on_resume
+        # A peer not yet let in is not given the cost of decoding a large
+        # frame, nor of any frame after its first until it is let in.
+        self._greeting = asyncio.Event()
+        if self._link is not None:
+            self._link.io.decoder.max_frame = min(self._max_frame, HELLO_MAX_FRAME)
 
     def greeted(self) -> None:
-        """The handshake is done."""
+        """The handshake is done, or will not be."""
+        if self._greeting is not None:
+            self._greeting.set()
         if self._hello_timer is not None:
             self._hello_timer.cancel()
             self._hello_timer = None
@@ -347,12 +452,28 @@ class Connection:
         """Why the connection ended, once it has."""
         return self._ended
 
+    @property
+    def resumable(self) -> bool:
+        """Whether the connection outlives its link."""
+        return self.grace_seconds > 0 and bool(self.resume_token)
+
+    @property
+    def link_up(self) -> bool:
+        """Whether there is a link now. A resumable connection may have none."""
+        return self._link is not None and self._ended is None
+
+    @property
+    def unacknowledged_bytes(self) -> int:
+        """The size of the frames held for a resume, and of those not yet written."""
+        return self._queued
+
     async def aclose(self) -> None:
         """End the connection, after sending what is already queued.
 
         Returns when every handler has stopped and every target is closed.
         """
-        flushable = self._writer is not None and self._opened.is_set()
+        link = self._link
+        flushable = self._started and link is not None and link.opened.is_set()
         if self._ended is None and flushable and not self._closing:
             self._closing = True
             with contextlib.suppress(TimeoutError):
@@ -370,11 +491,19 @@ class Connection:
         """End the connection because the peer broke the protocol."""
         self._end(error)
 
-    def _end(self, reason: BaseException) -> None:
+    def _end(self, reason: BaseException, *, tell_peer: bool = True) -> None:
         if self._ended is not None:
             return
         self._ended = reason
+        # A peer that would wait out a grace period is told there is no need.
+        self._say_closed = tell_peer and self.resumable
         self.greeted()
+        self._stop_timers()
+        if self._grace_timer is not None:
+            self._grace_timer.cancel()
+            self._grace_timer = None
+        if self._reconnector is not None:
+            self._reconnector.cancel()
         for callback in self._end_callbacks:
             callback(self)
         self._end_callbacks.clear()
@@ -398,14 +527,169 @@ class Connection:
                 await asyncio.wait(self._closers)
             for target in self.exports.clear():
                 await _close_target(target)
-            await self._io.close()
-            workers = [task for task in (self._reader, self._writer) if task is not None]
-            for task in workers:
-                task.cancel()
-            if workers:
-                await asyncio.wait(workers)
+            link = self._link
+            if link is not None:
+                if self._say_closed and link.writer is not None:
+                    # The write task says so on its way out. Give it a moment.
+                    await asyncio.wait({link.writer}, timeout=CLOSE_FLUSH_SECONDS)
+                self._detach(close=True)
+            reconnector = self._reconnector
+            if reconnector is not None:
+                await asyncio.wait({reconnector})
+            while self._droppers:
+                await asyncio.wait(set(self._droppers))
+            self._outbox.clear()
         finally:
             self._done.set()
+
+    # -- the link -------------------------------------------------------------
+
+    def _work(self, link: _Attached) -> None:
+        link.reader = asyncio.create_task(self._read_frames(link), name="tau-wire-read")
+        link.writer = asyncio.create_task(self._write_frames(link), name="tau-wire-write")
+
+    def _stop_timers(self) -> None:
+        for timer in (self._ack_timer, self._ack_watch):
+            if timer is not None:
+                timer.cancel()
+        self._ack_timer = self._ack_watch = None
+        self._ack_due = False
+
+    def _detach(self, *, close: bool) -> None:
+        """Let go of the current link and stop the tasks that work it."""
+        link = self._link
+        assert link is not None
+        self._link = None
+        self._stop_timers()
+        current = asyncio.current_task()
+        tasks = [
+            task for task in (link.reader, link.writer) if task is not None and task is not current
+        ]
+        for task in tasks:
+            task.cancel()
+        dropper = asyncio.create_task(
+            _drop(link.io if close else None, tasks), name="tau-wire-drop"
+        )
+        self._droppers.add(dropper)
+        dropper.add_done_callback(self._droppers.discard)
+        self._outbox_changed.set()
+
+    def _lost(self, link: _Attached, why: str) -> None:
+        """The link failed. End with it, or wait for another."""
+        if self._link is not link or self._ended is not None:
+            return
+        self._detach(close=True)
+        if not self.resumable:
+            self._end(Disconnected(f"the link was lost: {why}"))
+            return
+        assert self._loop is not None
+        self._grace_timer = self._loop.call_later(self.grace_seconds, self._grace_over)
+        if self._reconnect is not None and self._reconnector is None:
+            self._reconnector = asyncio.create_task(
+                self._seek_link(self._reconnect), name="tau-wire-reconnect"
+            )
+
+    def _grace_over(self) -> None:
+        self._grace_timer = None
+        self._end(Disconnected("the link was lost and none came within the grace period"))
+
+    def make_resumable(
+        self, token: bytes, grace_seconds: float, reconnect: Reconnect | None = None
+    ) -> None:
+        """Record what the handshake settled about outliving the link.
+
+        `reconnect` is given on the side that opened the connection. Without
+        it that side waits out the grace period as the other does.
+        """
+        self.resume_token = token
+        self.grace_seconds = grace_seconds
+        self._reconnect = reconnect
+        if not self.resumable or self._ended is not None:
+            return
+        # What came and went before this moment was not being acknowledged.
+        self._received_some(0)
+        if self._cursor:
+            self._watch_for_ack()
+
+    def _room_to_resume_from(self, count: int) -> bool:
+        return self._acked <= count <= self._acked + len(self._outbox)
+
+    def resume_on(self, io: FramedLink, count: int) -> bool:
+        """The accepting side: take a new link that presented this connection's token.
+
+        `count` is how many counted frames the peer says it has received.
+        Returns False, and leaves everything as it was, when the connection
+        cannot carry on from there. A link still held is closed: there is
+        only ever one.
+        """
+        if self._ended is not None or not self.resumable or not self._room_to_resume_from(count):
+            return False
+        if self._link is not None:
+            self._detach(close=True)
+        reply = Frame(Kind.RESUME, payload=encode_payload(self._received))
+        self._resumed(io, count, prefix=pack_frame(reply, max_frame=self._max_frame))
+        return True
+
+    def _resumed(self, io: FramedLink, count: int, *, prefix: bytes = b"") -> None:
+        if self._grace_timer is not None:
+            self._grace_timer.cancel()
+            self._grace_timer = None
+        self._forget_sent(count - self._acked)
+        # The rest goes again, whole and in order.
+        self._cursor = 0
+        # The peer has just been told this side's count.
+        self._acked_sent = self._received
+        self._unacked_bytes = 0
+        io.decoder.max_frame = self._max_frame
+        self._link = _Attached(io, opened=True, prefix=prefix)
+        self._work(self._link)
+        self._outbox_changed.set()
+
+    async def _seek_link(self, reconnect: Reconnect) -> None:
+        """The opening side: get a new link and resume on it, until one works."""
+        delay = self._reconnect_delay
+        try:
+            while self._ended is None and self._link is None:
+                try:
+                    async with asyncio.timeout(self._resume_seconds):
+                        io = FramedLink(await reconnect(), max_frame=self._max_frame)
+                        try:
+                            count = await self._ask_to_resume(io)
+                        except BaseException:
+                            await io.close()
+                            raise
+                except (OSError, LinkLost, TimeoutError):
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, RECONNECT_DELAY_LIMIT_SECONDS)
+                    continue
+                except ProtocolError as error:
+                    self._end(error, tell_peer=False)
+                    return
+                except RemoteError as error:
+                    refusal = Disconnected(f"the peer would not resume: {error.message}")
+                    self._end(refusal, tell_peer=False)
+                    return
+                self._resumed(io, count)
+        finally:
+            self._reconnector = None
+
+    async def _ask_to_resume(self, io: FramedLink) -> int:
+        """Present the token on a new link and return the peer's count."""
+        await io.open()
+        ask = Frame(Kind.RESUME, payload=encode_payload([self.resume_token, self._received]))
+        await io.write(pack_frame(ask, max_frame=self._max_frame))
+        frame = await io.read_frame()
+        if frame.kind is Kind.ERROR:
+            error = _read_error(frame.payload, self.limits)
+            if isinstance(error, RemoteError):
+                raise error
+            raise ProtocolError("malformed refusal")
+        if frame.kind is not Kind.RESUME:
+            raise ProtocolError(f"{frame.kind.name} in answer to a resume")
+        count = decode_payload(frame.payload, self.limits)
+        if type(count) is not int or not self._room_to_resume_from(count):
+            raise ProtocolError("the peer resumed from a count it cannot have")
+        return count
 
     # -- writing --------------------------------------------------------------
 
@@ -419,7 +703,11 @@ class Connection:
         self._outbox_changed.set()
 
     async def _room(self) -> None:
-        """Wait until the send buffer has room, or raise `Disconnected`."""
+        """Wait until the send buffer has room, or raise `Disconnected`.
+
+        The buffer holds what is unacknowledged as well as what is unwritten,
+        so this waits through an outage too.
+        """
         while self._ended is None and self._queued > self._send_buffer:
             self._outbox_changed.clear()
             await self._outbox_changed.wait()
@@ -427,41 +715,149 @@ class Connection:
             raise Disconnected(str(self._ended))
 
     async def _flushed(self) -> None:
-        while self._ended is None and self._outbox:
+        """Wait until everything queued is written. Nothing is, with no link."""
+        while (
+            self._ended is None
+            and self._link is not None
+            and (self._writing or self._cursor < len(self._outbox))
+        ):
             self._outbox_changed.clear()
             await self._outbox_changed.wait()
 
-    async def _write_frames(self) -> None:
+    def _forget_sent(self, count: int) -> None:
+        """Drop the oldest `count` sent frames: the peer has them."""
+        for _ in range(count):
+            self._queued -= len(self._outbox.popleft())
+        self._acked += count
+        self._cursor = max(0, self._cursor - count)
+        self._outbox_changed.set()
+
+    def _watch_for_ack(self) -> None:
+        if self._ack_watch is None and self._link is not None:
+            assert self._loop is not None
+            self._ack_watch = self._loop.call_later(
+                self._ack_timeout, self._ack_overdue, self._link
+            )
+
+    def _ack_overdue(self, link: _Attached) -> None:
+        self._ack_watch = None
+        self._lost(link, "nothing sent was acknowledged in time")
+
+    def _on_ack(self, count: object) -> None:
+        if type(count) is not int or not self._acked <= count <= self._acked + self._cursor:
+            raise ProtocolError("an acknowledgement of frames that were not sent")
+        self._forget_sent(count - self._acked)
+        if self._ack_watch is not None:
+            self._ack_watch.cancel()
+            self._ack_watch = None
+        if self._cursor:
+            self._watch_for_ack()
+
+    async def _write_frames(self, link: _Attached) -> None:
+        io = link.io
         try:
-            await self._opened.wait()
+            await link.opened.wait()
+            if link.prefix:
+                await io.write(link.prefix)
             while self._ended is None:
-                while self._outbox:
-                    data = self._outbox[0]
-                    await self._io.write(data)
-                    self._outbox.popleft()
-                    self._queued -= len(data)
-                    self._outbox_changed.set()
-                self._outbox_changed.clear()
-                if not self._outbox and self._ended is None:
+                if self._ack_due:
+                    self._ack_due = False
+                    self._acked_sent = self._received
+                    self._unacked_bytes = 0
+                    if self._ack_timer is not None:
+                        self._ack_timer.cancel()
+                        self._ack_timer = None
+                    ack = Frame(Kind.ACK, payload=encode_payload(self._received))
+                    await io.write(pack_frame(ack))
+                elif self._cursor < len(self._outbox):
+                    data = self._outbox[self._cursor]
+                    self._cursor += 1
+                    self._writing = True
+                    try:
+                        await io.write(data)
+                    finally:
+                        self._writing = False
+                    if self.resumable:
+                        self._watch_for_ack()
+                        self._outbox_changed.set()
+                    else:
+                        # Nothing will ask for it again.
+                        self._forget_sent(1)
+                else:
+                    self._outbox_changed.clear()
                     await self._outbox_changed.wait()
+            if self._say_closed:
+                reason = str(self._ended)[:200]
+                said = Frame(
+                    Kind.ERROR, payload=encode_payload({"code": CLOSED, "message": reason})
+                )
+                await io.write(pack_frame(said))
         except LinkLost as error:
-            self._end(Disconnected(f"the link was lost: {error}"))
-        except ProtocolError as error:
-            self._end(error)
+            reader = link.reader
+            if self._link is link and self.resumable and reader is not None and not reader.done():
+                # The peer may have ended the connection and said so before it
+                # closed the link. What it said is still to be read.
+                assert self._loop is not None
+                self._loop.call_later(WRITE_FAILED_SECONDS, self._lost, link, str(error))
+            else:
+                self._lost(link, str(error))
+        except Exception as error:
+            # A bug here. Carrying on without a write task would leave every
+            # call waiting on frames that are never sent.
+            _log.error("the write task failed", exc_info=error)
+            self._end(Disconnected(f"the write task failed: {type(error).__name__}"))
 
     # -- reading --------------------------------------------------------------
 
-    async def _read_frames(self) -> None:
+    def _received_some(self, size: int) -> None:
+        """Note counted frames to acknowledge: soon, or now if they are many."""
+        if not self.resumable or self._received == self._acked_sent:
+            return
+        self._unacked_bytes += size
+        if self._unacked_bytes >= self._ack_bytes:
+            self._ack_due = True
+            self._outbox_changed.set()
+        elif self._ack_timer is None:
+            assert self._loop is not None
+            self._ack_timer = self._loop.call_later(self._ack_delay, self._ack_now)
+
+    def _ack_now(self) -> None:
+        self._ack_timer = None
+        if self._received > self._acked_sent:
+            self._ack_due = True
+            self._outbox_changed.set()
+
+    async def _read_frames(self, link: _Attached) -> None:
+        io = link.io
         try:
-            if not self._opened.is_set():
-                await self._io.open()
-                self._opened.set()
-            while self._ended is None:
-                self._on_frame(await self._io.read_frame())
+            if not link.opened.is_set():
+                await io.open()
+                link.opened.set()
+            while self._ended is None and self._link is link:
+                frame = await io.read_frame()
+                if (
+                    self._awaiting_hello
+                    and frame.kind is Kind.RESUME
+                    and self._resume_handler is not None
+                ):
+                    # The link belongs to an earlier connection, not this one.
+                    self._detach(close=False)
+                    self._end(Disconnected("the link resumed an earlier connection"))
+                    self._resume_handler(io, frame)
+                    return
+                self._on_frame(frame)
+                if self._greeting is not None and not self._greeting.is_set():
+                    # The first frame was the hello: nothing more is read
+                    # until its handler has let the peer in, or ended this.
+                    await self._greeting.wait()
         except LinkLost as error:
-            self._end(Disconnected(f"the link was lost: {error}"))
+            self._lost(link, str(error))
         except ProtocolError as error:
             self._end(error)
+        except Exception as error:
+            # A bug here, as for the write task.
+            _log.error("the read task failed", exc_info=error)
+            self._end(Disconnected(f"the read task failed: {type(error).__name__}"))
 
     def _on_frame(self, frame: Frame) -> None:
         kind = frame.kind
@@ -469,6 +865,10 @@ class Connection:
             if kind is not Kind.CALL or frame.capability_id != BOOTSTRAP_ID:
                 raise ProtocolError("the first frame must be the hello call")
             self._awaiting_hello = False
+        if kind.counted:
+            # Counted once it is whole, whatever comes of it.
+            self._received += 1
+            self._received_some(HEADER_SIZE + len(frame.payload))
         if kind is Kind.CALL:
             self._on_call(frame)
         elif kind is Kind.RETURN:
@@ -479,6 +879,13 @@ class Connection:
                 self.discard(result)
             else:
                 future.set_result(result)
+        elif kind is Kind.ACK:
+            self._on_ack(decode_payload(frame.payload, self.limits))
+        elif kind is Kind.ERROR and frame.correlation_id == 0:
+            # No call has that ID: this is the peer ending the connection.
+            error = _read_error(frame.payload, self.limits)
+            said = error.message if isinstance(error, RemoteError) else ""
+            self._end(Disconnected(f"the peer ended the connection: {said}"), tell_peer=False)
         elif kind is Kind.ERROR:
             error = _read_error(frame.payload, self.limits)
             if isinstance(error, RemoteError):
@@ -711,6 +1118,14 @@ class Connection:
         self._send(Frame(Kind.ERROR, frame.capability_id, frame.correlation_id, payload))
 
 
+async def _drop(io: FramedLink | None, tasks: list[asyncio.Task[None]]) -> None:
+    """Close a link the connection let go of, and see its tasks out."""
+    if io is not None:
+        await io.close()
+    if tasks:
+        await asyncio.wait(tasks)
+
+
 async def _close_target(target: Target) -> None:
     # One target that fails to close must not keep the rest open.
     with contextlib.suppress(Exception):
@@ -740,6 +1155,7 @@ __all__ = [
     "Connection",
     "InboundCall",
     "PendingCall",
+    "Reconnect",
     "Target",
     "current_call",
 ]

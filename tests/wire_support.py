@@ -64,3 +64,69 @@ async def eventually(condition: Callable[[], bool], *, timeout: float = 10.0) ->
     async with asyncio.timeout(timeout):
         while not condition():
             await asyncio.sleep(0.005)
+
+
+class FaultyLink:
+    """A link a test can break in the ways a real one breaks.
+
+    `mute` makes it half open: what is written goes nowhere and nothing more
+    is read, with no error on either side. `cut_after` lets that many more
+    bytes be written and then closes the link in the middle of the write.
+    `fail_writes` makes every write fail while reads go on.
+    """
+
+    def __init__(self, link: Link) -> None:
+        self.link = link
+        self.written = 0
+        self.closed = False
+        self._muted = False
+        self._failing = False
+        self._budget: int | None = None
+        self._never = asyncio.Event()
+
+    def mute(self) -> None:
+        self._muted = True
+
+    def cut_after(self, count: int) -> None:
+        self._budget = count
+
+    def fail_writes(self) -> None:
+        self._failing = True
+
+    async def read(self, limit: int) -> bytes:
+        if self._muted:
+            await self._never.wait()
+        reading = asyncio.ensure_future(self.link.read(limit))
+        waiting = asyncio.ensure_future(self._never.wait())
+        try:
+            await asyncio.wait({reading, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            if reading.done() and not self._muted:
+                return reading.result()
+            await self._never.wait()
+            return b""
+        finally:
+            for task in (reading, waiting):
+                task.cancel()
+
+    async def write(self, data: bytes) -> None:
+        if self._muted:
+            return
+        if self._failing:
+            raise BrokenPipeError("the peer is not reading")
+        if self._budget is not None and len(data) > self._budget:
+            await self.link.write(data[: self._budget])
+            self.written += self._budget
+            await self.link.close()
+            raise ConnectionResetError("cut in the middle of a write")
+        if self._budget is not None:
+            self._budget -= len(data)
+        self.written += len(data)
+        await self.link.write(data)
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._muted:
+            # A half-open link gives the peer no sign, even of this.
+            self._never.set()
+            return
+        await self.link.close()

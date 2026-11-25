@@ -9,25 +9,34 @@ receiver's own version byte for byte, or the call fails with
 `version_mismatch` and the connection closes. `source_version` makes a
 version from the sources of the packages that define the interfaces, so that
 a stale daemon is refused during development as well.
+
+`Welcome.resume_token` is what a later link presents, in a `RESUME` frame
+where `hello` would be, to carry on a connection whose link was lost. The
+`Acceptor` keeps the connections it greeted with a grace period by their
+tokens, and gives such a link to the one it belongs to.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import hmac
 import importlib.util
 import secrets
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from tau_wire.connection import Connection, current_call
+from tau_wire.connection import Connection, Reconnect, current_call
 from tau_wire.errors import ProtocolError, RemoteError
 from tau_wire.exports import RemoteRef
-from tau_wire.frames import DEFAULT_MAX_FRAME
+from tau_wire.frames import DEFAULT_MAX_FRAME, Frame, Kind, pack_frame
 from tau_wire.interface import InterfaceSpec, Served, interface
-from tau_wire.links import Link
+from tau_wire.links import FramedLink, Link, LinkLost
+from tau_wire.payload import decode_payload, encode_payload
 from tau_wire.schema import Capability, ValidationError
 
 MIN_MAX_FRAME = 4096
@@ -35,6 +44,7 @@ MAX_MAX_FRAME = 2**31 - 1
 DEFAULT_GRACE_SECONDS = 60
 MAX_GRACE_SECONDS = 24 * 60 * 60
 HANDSHAKE_SECONDS = 30.0
+REFUSAL_SECONDS = 1.0
 TOKEN_BYTES = 32
 MAX_AUTH_BYTES = 4096
 
@@ -103,8 +113,7 @@ class _Greeter:
             connection.close_after_reply()
             raise
         connection.set_max_frame(welcome.max_frame)
-        connection.grace_seconds = welcome.grace_seconds
-        connection.resume_token = welcome.resume_token
+        connection.make_resumable(welcome.resume_token, welcome.grace_seconds)
         connection.greeted()
         acceptor.greeted(connection)
         return welcome
@@ -165,12 +174,20 @@ class Acceptor:
         self.handshake_seconds = handshake_seconds
         self.options = options
         self.connections: set[Connection] = set()
+        # Every connection started and not yet gone, the ended ones still cleaning up too.
+        self._started: weakref.WeakSet[Connection] = weakref.WeakSet()
+        self._resumable: dict[bytes, Connection] = {}
+        self._resuming: set[asyncio.Task[None]] = set()
 
     async def accept(self, link: Link) -> Connection | None:
         """Start a connection on a new link and return it once it is running.
 
         The connection then lives until it ends; wait for that with its
-        `wait_closed`. Returns None for a link that did not start one.
+        `wait_closed`.
+
+        A link that turns out to resume an earlier connection is given to
+        that one, which carries on; the connection returned here then ends
+        at once, without having been greeted.
         """
         connection = Connection(
             link,
@@ -178,22 +195,67 @@ class Acceptor:
             max_frame=self.max_frame,
             **self.options,
         )
-        connection.expect_hello(self.handshake_seconds)
+        connection.expect_hello(self.handshake_seconds, on_resume=self._resume)
         self.connections.add(connection)
+        self._started.add(connection)
         connection.on_end(self._forget)
         connection.start()
         return connection
 
     def greeted(self, connection: Connection) -> None:
         """Called when a connection's handshake is done."""
+        if connection.resumable:
+            self._resumable[connection.resume_token] = connection
 
     def _forget(self, connection: Connection) -> None:
         self.connections.discard(connection)
+        self._resumable.pop(connection.resume_token, None)
+
+    def _resume(self, io: FramedLink, frame: Frame) -> None:
+        task = asyncio.create_task(self._resume_link(io, frame), name="tau-wire-resume")
+        self._resuming.add(task)
+        task.add_done_callback(self._resuming.discard)
+
+    def _holder(self, token: bytes) -> Connection | None:
+        """The connection a token was issued to. Every token is compared, in constant time."""
+        found = None
+        for held, connection in self._resumable.items():
+            if hmac.compare_digest(held, token):
+                found = connection
+        return found
+
+    async def _resume_link(self, io: FramedLink, frame: Frame) -> None:
+        """Give a link that opened with `RESUME` to its connection, or refuse it."""
+        try:
+            body = decode_payload(frame.payload)
+        except ProtocolError:
+            body = None
+        if (
+            type(body) is list
+            and len(body) == 2
+            and type(body[0]) is bytes
+            and type(body[1]) is int
+            and body[1] >= 0
+        ):
+            connection = self._holder(body[0])
+            if connection is not None and connection.resume_on(io, body[1]):
+                return
+        # One answer for an unknown token and an impossible count.
+        refusal = Frame(
+            Kind.ERROR,
+            payload=encode_payload({"code": "resume_refused", "message": "nothing to resume"}),
+        )
+        with contextlib.suppress(LinkLost, TimeoutError):
+            async with asyncio.timeout(REFUSAL_SECONDS):
+                await io.write(pack_frame(refusal))
+        await io.close()
 
     async def aclose(self) -> None:
-        """End every connection this acceptor started."""
-        for connection in list(self.connections):
+        """End every connection this acceptor started, and wait for each to clean up."""
+        for connection in list(self._started):
             await connection.aclose()
+        while self._resuming:
+            await asyncio.wait(set(self._resuming))
 
 
 async def connect[P](
@@ -204,10 +266,15 @@ async def connect[P](
     auth: bytes | None = None,
     max_frame: int = DEFAULT_MAX_FRAME,
     grace_seconds: int = 0,
+    reconnect: Reconnect | None = None,
     handshake_seconds: float = HANDSHAKE_SECONDS,
     **options: Any,
 ) -> tuple[Connection, P]:
     """Open a connection over a link and return it with its root capability.
+
+    With `grace_seconds` above zero the connection outlives its link for
+    that long, if the peer agrees; `reconnect` is then called for each new
+    link to resume on.
 
     Raises `RemoteError` when the peer refuses, with code `version_mismatch`
     when it is another build, and the transport errors when it is not there.
@@ -231,8 +298,7 @@ async def connect[P](
             root.release()
             raise ValidationError("the welcome does not fit the offer")
         connection.set_max_frame(welcome.max_frame)
-        connection.grace_seconds = welcome.grace_seconds
-        connection.resume_token = welcome.resume_token
+        connection.make_resumable(welcome.resume_token, welcome.grace_seconds, reconnect)
         return connection, want.stub(root)
     except BaseException:
         await connection.aclose()

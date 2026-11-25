@@ -6,7 +6,14 @@ nothing else of Tau's. Its one dependency outside the standard library is
 """
 
 from tau_wire.bootstrap import Acceptor, Hello, Welcome, connect, source_version
-from tau_wire.connection import Connection, InboundCall, PendingCall, Target, current_call
+from tau_wire.connection import (
+    Connection,
+    InboundCall,
+    PendingCall,
+    Reconnect,
+    Target,
+    current_call,
+)
 from tau_wire.errors import (
     CANCELLED,
     ERROR_CODES,
@@ -77,6 +84,7 @@ __all__ = [
     "LinkLost",
     "MemoryLink",
     "PendingCall",
+    "Reconnect",
     "ProtocolError",
     "RemoteCancelled",
     "RemoteError",
