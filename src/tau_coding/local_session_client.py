@@ -208,7 +208,7 @@ class LocalSessionClient:
         if name == "messages":
             return tuple(self._session.messages)
         if name == "sessions":
-            return _list_sessions(self._session, "all")
+            return list_sessions(self._session, "all")
         return _READERS[name](self._session)
 
     def snapshot(self) -> SessionSnapshot:
@@ -512,8 +512,10 @@ class LocalSessionClient:
     async def tree_choices(self) -> tuple[SessionTreeChoice, ...]:
         return tuple(await _settled(self._session.tree_choices()))
 
-    async def set_label(self, target_id: str, label: str | None) -> None:
-        await _settled(self._session.set_label(target_id, label))
+    async def set_label(self, target_id: str, label: str | None) -> float:
+        entry = await _settled(self._session.set_label(target_id, label))
+        await self.publish()
+        return float(entry.timestamp)
 
     async def branch_to_entry(
         self,
@@ -523,15 +525,14 @@ class LocalSessionClient:
         custom_instructions: str | None = None,
         replace_instructions: bool = False,
     ) -> SessionTreeBranchResult:
+        options: dict[str, Any] = {
+            "summarize": summarize,
+            "custom_instructions": custom_instructions,
+        }
+        if replace_instructions:
+            options["replace_instructions"] = True
         try:
-            result = await _settled(
-                self._session.branch_to_entry(
-                    entry_id,
-                    summarize=summarize,
-                    custom_instructions=custom_instructions,
-                    replace_instructions=replace_instructions,
-                )
-            )
+            result = await _settled(self._session.branch_to_entry(entry_id, **options))
             return cast(SessionTreeBranchResult, result)
         finally:
             await self.publish(transcript=True)
@@ -540,7 +541,7 @@ class LocalSessionClient:
         self,
         scope: SessionScope = "all",
     ) -> tuple[CodingSessionRecord, ...]:
-        return await asyncio.to_thread(_list_sessions, self._session, scope)
+        return await asyncio.to_thread(list_sessions, self._session, scope)
 
     async def archive_session(self, session_id: str) -> bool:
         return await self._manager_call("archive_session", session_id)
@@ -584,7 +585,7 @@ async def _close_stream(stream: Any) -> None:
         await aclose()
 
 
-def _list_sessions(session: Any, scope: SessionScope) -> tuple[CodingSessionRecord, ...]:
+def list_sessions(session: Any, scope: SessionScope) -> tuple[CodingSessionRecord, ...]:
     """Read the session index. Runs in a thread: the index is a file."""
     manager = getattr(session, "session_manager", None)
     if manager is None:

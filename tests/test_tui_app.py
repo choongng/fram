@@ -87,6 +87,7 @@ from tau_coding.extensions import (
     OpenAICompatibleTransport,
     ProviderModel,
 )
+from tau_coding.local_session_client import list_sessions
 from tau_coding.paths import TauPaths
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_config import (
@@ -148,7 +149,6 @@ from tau_coding.tui.app import (
     _render_activity_indicator,
     _resource_conflict_alert,
     _session_picker_label,
-    _session_records,
     _short_path,
     _terminal_command_prefix_span,
     _textual_theme_for_tau_theme,
@@ -8619,7 +8619,7 @@ def test_session_records_lists_local_directory_first_then_others() -> None:
     session = FakeSession()  # cwd == /workspace/project
     session.session_manager = _FakeSessionManager(records)
 
-    assert [record.id for record in _session_records(session)] == [
+    assert [record.id for record in list_sessions(session, "all")] == [
         "local-new",
         "local-old",
         "other-new",

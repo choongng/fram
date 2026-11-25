@@ -19,7 +19,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
 from functools import partial
-from inspect import isawaitable
 from io import StringIO
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal, Protocol, TypeVar, cast
@@ -594,11 +593,20 @@ class CompletionActionTarget(Protocol):
 class SessionCompletionRecord(Protocol):
     """Session metadata needed to render resume picker completions."""
 
-    id: str
-    title: str | None
-    model: str
-    cwd: Path
-    updated_at: float
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def title(self) -> str | None: ...
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def cwd(self) -> Path: ...
+
+    @property
+    def updated_at(self) -> float: ...
 
 
 PASTE_DISPLAY_THRESHOLD = 2_000
@@ -7227,7 +7235,7 @@ class TauTuiApp(App[None]):
     async def _refresh_open_session_picker(self, picker: SessionPickerScreen) -> None:
         """Load session indexes without blocking Textual's event loop."""
         try:
-            local_records = await asyncio.to_thread(_local_session_records, self.session)
+            local_records = await self.client.list_sessions("local")
         except Exception as exc:  # noqa: BLE001 - still attempt the global index
             if self.screen is picker:
                 self._notify(f"Could not load current project sessions: {exc}", severity="warning")
@@ -7237,13 +7245,16 @@ class TauTuiApp(App[None]):
             picker.update_records(local_records, loading_other_projects=True)
 
         try:
-            records = await asyncio.to_thread(_session_records, self.session)
-            archived_records = await asyncio.to_thread(_archived_session_records, self.session)
+            records = await self.client.list_sessions("all")
+            archived_records = await self.client.list_sessions("archived")
         except Exception as exc:  # noqa: BLE001 - keep local sessions usable
             if self.screen is picker:
                 picker.finish_loading()
                 self._notify(f"Could not load other projects: {exc}", severity="warning")
             return
+        # A state fed by events has no listing but the one it is given, and
+        # `/resume` completes its argument from it.
+        self.session_state.note_sessions(tuple(records))
         if await self._wait_for_open_session_picker(picker):
             picker.update_records(records, archived_records=archived_records)
 
@@ -7437,13 +7448,11 @@ class TauTuiApp(App[None]):
         self, record: SessionCompletionRecord, picker: SessionPickerScreen
     ) -> None:
         """Persist a session archive and update the open picker."""
-        manager = self.session.session_manager
-        archive = getattr(manager, "archive_session", None)
-        if not callable(archive):
+        if not self.session_state.can("archive_session"):
             self._notify("This session manager does not support archiving.", severity="warning")
             return
         try:
-            archived = await asyncio.to_thread(archive, record.id)
+            archived = await self.client.archive_session(record.id)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not archive session: {exc}", severity="error")
             return
@@ -7453,13 +7462,11 @@ class TauTuiApp(App[None]):
 
     async def _archive_session_project(self, cwd: Path, picker: SessionPickerScreen) -> None:
         """Persist a project archive and update the open picker."""
-        manager = self.session.session_manager
-        archive = getattr(manager, "archive_project", None)
-        if not callable(archive):
+        if not self.session_state.can("archive_project"):
             self._notify("This session manager does not support archiving.", severity="warning")
             return
         try:
-            archived = await asyncio.to_thread(archive, cwd)
+            archived = await self.client.archive_project(cwd)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not archive project: {exc}", severity="error")
             return
@@ -7471,13 +7478,11 @@ class TauTuiApp(App[None]):
         self, record: SessionCompletionRecord, picker: SessionPickerScreen
     ) -> None:
         """Persist a session restore and update the open picker."""
-        manager = self.session.session_manager
-        unarchive = getattr(manager, "unarchive_session", None)
-        if not callable(unarchive):
+        if not self.session_state.can("unarchive_session"):
             self._notify("This session manager does not support restoring.", severity="warning")
             return
         try:
-            restored = await asyncio.to_thread(unarchive, record.id)
+            restored = await self.client.unarchive_session(record.id)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not restore session: {exc}", severity="error")
             return
@@ -7487,13 +7492,11 @@ class TauTuiApp(App[None]):
 
     async def _unarchive_session_project(self, cwd: Path, picker: SessionPickerScreen) -> None:
         """Persist a project restore and update the open picker."""
-        manager = self.session.session_manager
-        unarchive = getattr(manager, "unarchive_project", None)
-        if not callable(unarchive):
+        if not self.session_state.can("unarchive_project"):
             self._notify("This session manager does not support restoring.", severity="warning")
             return
         try:
-            restored = await asyncio.to_thread(unarchive, cwd)
+            restored = await self.client.unarchive_project(cwd)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not restore project: {exc}", severity="error")
             return
@@ -7514,7 +7517,7 @@ class TauTuiApp(App[None]):
             return
         try:
             previous_cwd = Path(self.session_state.cwd).resolve()
-            resume_message = await self.session.resume(session_id)
+            resume_message = await self.client.resume(session_id)
             self._reload_session_themes()
             self.state.clear()
             self.state.set_skills(self.session_state.skills)
@@ -7531,12 +7534,11 @@ class TauTuiApp(App[None]):
         if self._is_agent_or_queue_active():
             self._notify(TREE_RUNNING_MESSAGE, severity="warning")
             return
-        tree_choices = getattr(self.session, "tree_choices", None)
-        if tree_choices is None:
+        if not self.session_state.can("tree_choices"):
             self._notify("Session tree is not available.", severity="warning")
             return
         try:
-            choices = tuple(await tree_choices())
+            choices = await self.client.tree_choices()
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
             self._notify(f"Error: {exc}", severity="error")
             return
@@ -7553,14 +7555,11 @@ class TauTuiApp(App[None]):
         )
 
     async def _set_tree_label(self, entry_id: str, label: str | None) -> float:
-        set_label = getattr(self.session, "set_label", None)
-        if set_label is None:
+        if not self.session_state.can("set_label"):
             raise RuntimeError("Session labels are not available.")
-        entry = set_label(entry_id, label)
-        if isawaitable(entry):
-            entry = await entry
+        timestamp = await self.client.set_label(entry_id, label)
         self._notify("Label cleared." if label is None else f"Label set to [{label}].")
-        return float(entry.timestamp)
+        return timestamp
 
     def _handle_tree_picker_result(self, result: TreePickerResult | None) -> None:
         if result is None:
@@ -7584,8 +7583,7 @@ class TauTuiApp(App[None]):
         if self._is_agent_or_queue_active():
             self._notify(TREE_RUNNING_MESSAGE, severity="warning")
             return
-        branch_to_entry = getattr(self.session, "branch_to_entry", None)
-        if branch_to_entry is None:
+        if not self.session_state.can("branch_to_entry"):
             self._notify("Session tree is not available.", severity="warning")
             return
         try:
@@ -7594,13 +7592,11 @@ class TauTuiApp(App[None]):
                 self.state.add_item("status", "Summarizing branch…")
                 self._refresh()
 
-            result = branch_to_entry(
+            result: object = await self.client.branch_to_entry(
                 entry_id,
                 summarize=summarize,
                 custom_instructions=custom_instructions,
             )
-            if isawaitable(result):
-                result = await result
             self.state.clear()
             self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
@@ -7619,12 +7615,11 @@ class TauTuiApp(App[None]):
 
     async def _new_session(self) -> None:
         self._cancel_active_prompt(notify=False, interrupt=True)
-        new_session = getattr(self.session, "new_session", None)
-        if new_session is None:
+        if not self.session_state.can("new_session"):
             self._notify("Session manager is not available.")
             return
         try:
-            await new_session()
+            await self.client.new_session()
             self._reload_session_themes()
             self.state.clear()
             self.state.set_skills(self.session_state.skills)
@@ -8766,51 +8761,8 @@ def _session_command_registry(session: SessionState) -> CommandRegistry:
 
 
 def _session_options(session: SessionState) -> tuple[CompletionOption, ...]:
-    records = cast("tuple[SessionCompletionRecord, ...]", session.sessions)
+    records = session.sessions
     return tuple(_session_option(record) for record in records)
-
-
-def _local_session_records(session: CodingSession) -> tuple[SessionCompletionRecord, ...]:
-    """Return only the current project's indexed sessions."""
-    manager = getattr(session, "session_manager", None)
-    if manager is None:
-        return ()
-    try:
-        records = manager.list_sessions(session.cwd)
-    except TypeError:
-        records = manager.list_sessions()
-    local_cwd = Path(session.cwd).resolve()
-    return tuple(record for record in records if Path(record.cwd).resolve() == local_cwd)
-
-
-def _archived_session_records(session: CodingSession) -> tuple[SessionCompletionRecord, ...]:
-    """Return archived session metadata for the picker's archived tab."""
-    manager = getattr(session, "session_manager", None)
-    list_archived = getattr(manager, "list_archived_sessions", None)
-    if not callable(list_archived):
-        return ()
-    return tuple(list_archived())
-
-
-def _session_records(session: CodingSession) -> tuple[SessionCompletionRecord, ...]:
-    """Return indexed sessions for resume, current directory first.
-
-    Sessions from the session's working directory are listed newest-first,
-    followed by sessions from every other directory (also newest-first), so a
-    session from another project is visible in the picker without leaving it.
-    """
-    manager = getattr(session, "session_manager", None)
-    if manager is None:
-        return ()
-    try:
-        records = list(manager.list_sessions())
-    except TypeError:
-        # Older managers only accept an explicit cwd argument.
-        records = list(manager.list_sessions(session.cwd))
-    local_cwd = Path(session.cwd).resolve()
-    local = [record for record in records if Path(record.cwd).resolve() == local_cwd]
-    other = [record for record in records if Path(record.cwd).resolve() != local_cwd]
-    return tuple(local) + tuple(other)
 
 
 def _session_option(record: SessionCompletionRecord) -> CompletionOption:

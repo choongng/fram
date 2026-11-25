@@ -340,7 +340,9 @@ class SessionClient(Protocol):
 
     async def tree_choices(self) -> tuple[SessionTreeChoice, ...]: ...
 
-    async def set_label(self, target_id: str, label: str | None) -> None: ...
+    async def set_label(self, target_id: str, label: str | None) -> float:
+        """Label an entry, or clear its label. Answers with when that was recorded."""
+        ...
 
     async def branch_to_entry(
         self,

@@ -384,6 +384,30 @@ async def test_set_provider_falls_back_for_a_session_with_no_say_in_persistence(
 
 
 @pytest.mark.anyio
+async def test_setting_a_label_sends_the_state_it_left(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+
+    @dataclass
+    class Entry:
+        timestamp: float
+
+    def set_label(target_id: str, label: str | None) -> Entry:
+        session.session_title = label  # type: ignore[attr-defined]
+        return Entry(timestamp=1.0)
+
+    session.set_label = set_label  # type: ignore[attr-defined]
+    client = LocalSessionClient(session)
+    changes: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(changes))
+
+    await client.set_label("e1", "named")
+    for change in changes.items:
+        state.apply(change)
+
+    assert state.session_title == "named"
+
+
+@pytest.mark.anyio
 async def test_sessions_are_listed_by_scope_and_archived_through_the_manager(
     tmp_path: Path,
 ) -> None:

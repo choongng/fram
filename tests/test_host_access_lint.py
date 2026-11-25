@@ -84,8 +84,6 @@ HOST_FILE_USES = {
     ("tau_coding/tui/app.py", "SessionPickerScreen._remove_records"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._restore_records"): ROW_31,
     ("tau_coding/tui/app.py", "TauTuiApp._resume_session"): ROW_31,
-    ("tau_coding/tui/app.py", "_session_records"): ROW_31,
-    ("tau_coding/tui/app.py", "_local_session_records"): ROW_31,
     ("tau_coding/tui/widgets.py", "_context_file_label"): ROW_31,
     # The transcript shortens a tool's path against `cwd`, and names a read of
     # a skill's file by the skill, by resolving both on the host.
