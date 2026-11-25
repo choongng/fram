@@ -48,6 +48,17 @@ def test_dependencies_match_upstream() -> None:
     assert fram["dependencies"] == upstream["dependencies"]
 
 
+def test_both_wheels_ship_every_package_under_src() -> None:
+    sources = sorted(path.name for path in (REPO / "src").iterdir() if path.is_dir())
+    assert "tau_wire" in sources
+    upstream = _pyproject(REPO / "pyproject.toml")["tool"]["hatch"]["build"]["targets"]["wheel"]  # type: ignore[index]
+    fram = _pyproject(PACKAGING / "pyproject.toml")["tool"]["hatch"]["build"]["targets"]["wheel"]  # type: ignore[index]
+
+    assert sorted(upstream["packages"]) == [f"src/{name}" for name in sources]
+    for name in sources:
+        assert fram["force-include"][f"../../src/{name}"] == name
+
+
 def test_fram_branding_is_a_complete_tau_branding() -> None:
     branding = Branding(**BRANDING)
     assert set(BRANDING) == set(Branding.__dataclass_fields__)

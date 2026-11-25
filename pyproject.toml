@@ -39,7 +39,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tau_ai", "src/tau_agent", "src/tau_exec", "src/tau_coding"]
+packages = ["src/tau_ai", "src/tau_agent", "src/tau_wire", "src/tau_exec", "src/tau_coding"]
 
 [tool.ruff]
 line-length = 100
@@ -58,7 +58,7 @@ indent-style = "space"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["tau_ai", "tau_agent", "tau_exec", "tau_coding"]
+packages = ["tau_ai", "tau_agent", "tau_wire", "tau_exec", "tau_coding"]
 
 [[tool.mypy.overrides]]
 module = "pygments.*"
