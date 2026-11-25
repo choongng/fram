@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import string
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -194,6 +195,7 @@ from tau_coding.session_export import (
     normalize_export_format,
 )
 from tau_coding.session_manager import (
+    CodingSessionRecord,
     InferenceProviderMode,
     SessionManager,
     normalize_session_name,
@@ -235,9 +237,20 @@ from tau_coding.tool_buffers import (
     output_file_name,
     read_first_line,
     read_source_path,
+    session_executor_state_dir,
     session_outputs_dir,
 )
-from tau_coding.tools import ImageSupportState, create_bash_tool, create_coding_tools
+from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxies
+from tau_coding.tools import (
+    ImageSupportState,
+    bash_default_timeout_seconds,
+    create_bash_tool,
+    model_hints_for,
+)
+from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec.builtin_tools import register_builtin_tools
+
+_logger = logging.getLogger(__name__)
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -291,6 +304,36 @@ async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
     # masquerade as rollback while the task's outcome still gets retrieved.
     with suppress(BaseException):
         task.result()
+
+
+async def _finish_adopted_workspace_close(workspace: Workspace) -> None:
+    """Close the workspace a replaced session made, without failing adoption."""
+    task = asyncio.create_task(workspace.aclose(), name="tau-adopted-workspace-close")
+    await _await_cleanup_completion(task)
+    with suppress(BaseException):
+        task.result()
+
+
+async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bool]:
+    """Return the workspace a session acts on and whether the session owns it.
+
+    A handle the caller passed, or one its executor hands out, is the caller's
+    to close. With neither, the session makes the local workspace over its
+    working directory and closes it when it ends. That workspace keeps its own
+    files beside the session file, or in a temporary directory when the session
+    has no file.
+    """
+    if config.workspace is not None:
+        return config.workspace, False
+    if config.executor is not None:
+        return await config.executor.workspace(), False
+    # Beside the session file, so the outputs it keeps, which the transcript's
+    # markers name, last as long as the transcript does.
+    session_path = _storage_path(config.storage)
+    return LocalWorkspace(
+        config.cwd,
+        state_dir=None if session_path is None else session_executor_state_dir(session_path),
+    ), True
 
 
 async def _finish_aborted_session_close(session: CodingSession) -> None:
@@ -441,6 +484,24 @@ class CodingSessionConfig:
     model: str
     storage: SessionStorage
     cwd: Path
+    executor: Executor | None = None
+    """Where this session's workspace tools run.
+
+    ``None`` (the default) runs them in this process, in a `LocalWorkspace`
+    rooted at `cwd`: `read`, `write`, `edit` and `bash`. A host that keeps the
+    workspace elsewhere passes the executor it connected to. The session then
+    offers the model the tools that executor publishes, takes its workspace
+    from it, and never closes it. `shell_command_prefix` is not applied to
+    such an executor's `bash`; whoever built the executor gave it its own.
+    """
+    workspace: Workspace | None = None
+    """The workspace handle this session's tool calls act on.
+
+    ``None`` (the default) asks `executor` for its workspace, or makes the
+    local one. A handle passed here stays the caller's to close. It is how a
+    host gives a session a workspace of its own (a fork, a worktree) on an
+    executor it shares with other sessions.
+    """
     system: str | None = None
     custom_system_prompt: str | None = None
     append_system_prompt: str | None = None
@@ -554,8 +615,14 @@ class CodingSession:
         extension_runtime: ExtensionRuntime | None = None,
         image_support: ImageSupportState | None = None,
         project_trust_resolution: ProjectTrustResolution | None = None,
+        workspace: Workspace | None = None,
+        owns_workspace: bool = False,
     ) -> None:
         self._config = config
+        # The handle every tool call of this session acts on. `load` resolves
+        # it from the config; a session built directly gets the local one.
+        self._workspace: Workspace = LocalWorkspace(config.cwd) if workspace is None else workspace
+        self._owns_workspace = owns_workspace or workspace is None
         self._state = state
         self._harness = harness
         self._extension_runtime = extension_runtime or ExtensionRuntime()
@@ -624,6 +691,8 @@ class CodingSession:
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
         self._prompt_cache_misses = PromptCacheMissDetector()
         self._recall_source = LateRecallSource()
+        self._model_hints_source = LateModelHints()
+        self._model_hints_source.bind(self.model_hints)
         self._text_call_nudge: UserMessage | None = None
         self._output_limit_nudges = OutputLimitNudges(
             queued=lambda: self._harness.queued_messages.follow_up
@@ -836,17 +905,20 @@ class CodingSession:
                 state = SessionState.from_entries(list(pending_initial_entries))
         assert config.provider is not None
         active_model = _runtime_model_for_state(config, state)
+        workspace, owns_workspace = await _session_workspace(config)
         image_support = ImageSupportState(
             supported=_configured_model_supports_images(config, active_model)
         )
         recall_source = LateRecallSource()
+        model_hints_source = LateModelHints()
         base_tools = (
             config.tools
             if config.tools is not None
-            else _default_tools(
-                cwd=config.cwd,
+            else await _default_tools(
+                executor=config.executor,
+                workspace=workspace,
                 shell_command_prefix=config.shell_command_prefix,
-                image_support=image_support,
+                hints=model_hints_source,
                 recall_source=recall_source,
             )
         )
@@ -915,11 +987,15 @@ class CodingSession:
             extension_runtime=extension_runtime,
             image_support=image_support,
             project_trust_resolution=trust_resolution,
+            workspace=workspace,
+            owns_workspace=owns_workspace,
         )
         harness.config.after_tool_call = session._after_tool_call
         harness.config.before_tool_call = session._refuse_unproductive_call
         session._recall_source = recall_source
         recall_source.bind(session.recall_branch)
+        session._model_hints_source = model_hints_source
+        model_hints_source.bind(session.model_hints)
         if config.owns_initial_provider:
             # Ownership starts before any repair/discovery work so every
             # failure path has exactly one closer for the candidate.
@@ -962,6 +1038,31 @@ class CodingSession:
     def cwd(self) -> Path:
         """Return the session working directory."""
         return self._config.cwd
+
+    @property
+    def workspace(self) -> Workspace:
+        """Return the workspace handle this session's tool calls act on."""
+        return self._workspace
+
+    def model_hints(self) -> ModelHints:
+        """Return what a tool call is told about the active model.
+
+        Read at each call, so a call made after the model changed is told
+        about the new one. A model whose image support is unknown is taken to
+        accept images, as `read` has always taken it. No provider reports a
+        size limit for one image, so none is passed and the executor's own
+        limit applies. Output over the size this session shows inline is cut
+        when it reaches the model, which is what makes a copy worth keeping.
+
+        The session's limit counts characters and the hint counts bytes. The
+        number is passed as it is: text is never fewer bytes than characters,
+        so every output the session cuts has a copy, and some text short of the
+        limit in characters but past it in bytes gets one it did not need.
+        """
+        return model_hints_for(
+            image_support=self._image_support,
+            keep_copy_over_bytes=self._buffer_limits().inline_chars,
+        )
 
     @property
     def model(self) -> str:
@@ -1580,6 +1681,20 @@ class CodingSession:
 
     async def _refuse_unproductive_call(self, call: ToolCall) -> tuple[bool, str | None]:
         """Refuse a tool call the guards reject; see `ToolCallGuards`."""
+        names = self._tool_guards.programs_to_look_up(call)
+        if names:
+            # The command would run in the workspace, so its programs are the
+            # ones that count, not this machine's.
+            try:
+                found = await self._workspace.which(names)
+            except Exception:
+                # The guard goes by what it last learned. A lookup that fails
+                # must not stop the call from being checked, or made.
+                _logger.warning("could not ask the workspace for %s", names, exc_info=True)
+            else:
+                self._tool_guards.learn_programs(
+                    {name: found.get(name) is not None for name in names}
+                )
         return self._tool_guards.check(call)
 
     def _buffer_result(
@@ -1607,6 +1722,9 @@ class CodingSession:
             first_line=first_line,
             source_path=source_path,
             output_name=output_name if buffer_dir is not None else None,
+            # A read's result names the file it read, which is the source
+            # path above and not a copy of this output.
+            kept_at=None if source_path is not None else result.kept_at,
         )
 
     def _output_window(self, tool_name: str) -> ToolOutputWindow:
@@ -3062,10 +3180,11 @@ class CodingSession:
         base_tools = (
             self._config.tools
             if self._config.tools is not None
-            else _default_tools(
-                cwd=self._config.cwd,
+            else await _default_tools(
+                executor=self._config.executor,
+                workspace=self._workspace,
                 shell_command_prefix=self._config.shell_command_prefix,
-                image_support=self._image_support,
+                hints=self._model_hints_source,
                 recall_source=self._recall_source,
             )
         )
@@ -3309,6 +3428,29 @@ class CodingSession:
             self._thinking_level = previous_thinking_level
             raise
 
+    def _refuse_resume_outside_host_workspace(self, record: CodingSessionRecord) -> None:
+        """Refuse to resume a session of another directory on a handle the host passed.
+
+        A session that makes its own workspace makes a new one for the resumed
+        session's directory. One given a workspace, or an executor, by its host
+        keeps that handle, so the resumed session's tools would run somewhere
+        other than where its transcript says they did.
+
+        The directories compared are the ones the two sessions were recorded
+        in. The handle's own root says nothing here: a workspace on another
+        machine has a root that is no path on this one.
+        """
+        if self._config.workspace is None and self._config.executor is None:
+            return
+        cwd = Path(self._config.cwd)
+        if cwd == record.cwd or cwd.resolve() == record.cwd.resolve():
+            return
+        raise ValueError(
+            f"Cannot resume session {record.id} here: it was recorded in {record.cwd}, "
+            f"and this session's workspace was passed in for {cwd}. Resume it from a "
+            f"session started in {record.cwd}."
+        )
+
     async def resume(self, session_id: str) -> str:
         """Replace this session's active state with another indexed session."""
         self._require_idle("resume")
@@ -3319,6 +3461,7 @@ class CodingSession:
         record = manager.get_session(session_id)
         if record is None:
             raise ValueError(f"Unknown session: {session_id}")
+        self._refuse_resume_outside_host_workspace(record)
 
         provider_name = self._provider_name
         runtime_provider_config = self._runtime_provider_config
@@ -3373,6 +3516,8 @@ class CodingSession:
                 model=model,
                 cwd=record.cwd,
                 storage=jsonl_session_storage(record.path),
+                executor=self._config.executor,
+                workspace=self._config.workspace,
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
@@ -3662,11 +3807,19 @@ class CodingSession:
         self._owned_providers.extend(replacement._owned_providers)
         replacement._owned_providers.clear()
         self._image_support = replacement._image_support
+        # The destination's handle replaces this session's. One this session
+        # made is closed below, which stops any command still running in it.
+        outgoing_workspace = self._workspace if self._owns_workspace else None
+        self._workspace = replacement._workspace
+        self._owns_workspace = replacement._owns_workspace
+        replacement._owns_workspace = False
         self._message_origins = replacement._message_origins
         # The adopted tools read history through the replacement's source;
         # point it at this session, which outlives the replacement object.
         self._recall_source = replacement._recall_source
         self._recall_source.bind(self.recall_branch)
+        self._model_hints_source = replacement._model_hints_source
+        self._model_hints_source.bind(self.model_hints)
         self._project_trust_resolution = replacement._project_trust_resolution
         self._project_trust_commit_pending = False
         self._session_start_pending = False
@@ -3676,6 +3829,8 @@ class CodingSession:
         # shielded owner and contain cancellation rather than reporting that
         # the requested destination failed to replace the source session.
         await _finish_adopted_runtime_close(old_runtime)
+        if outgoing_workspace is not None:
+            await _finish_adopted_workspace_close(outgoing_workspace)
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
@@ -3773,6 +3928,16 @@ class CodingSession:
             if error is None:
                 error = exc
 
+        # A workspace this session made is its own to close, which stops any
+        # command still running there. One it was handed is left alone.
+        if self._owns_workspace:
+            self._owns_workspace = False
+            try:
+                await self._workspace.aclose()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+
         # Remove each provider from the ownership ledger before its only close
         # attempt. One hostile provider cannot prevent later providers closing.
         providers = tuple(self._owned_providers)
@@ -3833,11 +3998,12 @@ class CodingSession:
             raise ValueError("Terminal command cannot be empty")
 
         bash_tool = create_bash_tool(
-            cwd=self.cwd,
+            workspace=self._workspace,
             shell_command_prefix=self._config.shell_command_prefix,
             # The user typed this and can interrupt it; only the model's calls
             # need a bound to get control back.
             default_timeout=None,
+            hints=self.model_hints,
         )
         result = self._buffer_result(
             await bash_tool.execute("terminal-command", {"command": normalized_command}),
@@ -5251,20 +5417,56 @@ def _summary_reply_text(text: str, *, stop_reason: str | None) -> str:
     return text
 
 
-def _default_tools(
+class LateModelHints:
+    """The model hints of a session, asked for by tools built before it exists.
+
+    A session's tool list is built before the session object is, so the
+    proxies of its executor's tools hold this and the session binds itself to
+    it once constructed. Each call then carries the hints of the model active
+    when it runs.
+    """
+
+    def __init__(self) -> None:
+        self._read: Callable[[], ModelHints] | None = None
+
+    def bind(self, read: Callable[[], ModelHints]) -> None:
+        self._read = read
+
+    def __call__(self) -> ModelHints:
+        return DEFAULT_MODEL_HINTS if self._read is None else self._read()
+
+
+async def _default_tools(
     *,
-    cwd: Path,
+    executor: Executor | None,
+    workspace: Workspace,
     shell_command_prefix: str | None,
-    image_support: ImageSupportState | None,
+    hints: Callable[[], ModelHints],
     recall_source: RecallSource,
 ) -> list[AgentTool]:
-    """The coding tools plus `history`, which reads this session's own file."""
-    return [
-        *create_coding_tools(
-            cwd=cwd,
+    """The workspace tools plus `history`, which reads this session's own file.
+
+    The workspace tools are whatever the session's executor publishes. A
+    session that was given no executor makes one in this process, over its
+    workspace, with `read`, `write`, `edit` and `bash` on it;
+    `shell_command_prefix` is for that `bash`, and an executor the caller
+    built was given its own. Either way each call acts on this session's
+    workspace and is told about the model active when it runs.
+    """
+    if executor is None:
+        local = LocalExecutor(workspace)
+        await register_builtin_tools(
+            local,
             shell_command_prefix=shell_command_prefix,
-            image_support=image_support,
-        ),
+            bash_default_timeout=bash_default_timeout_seconds(),
+        )
+        executor = local
+
+    async def session_workspace() -> Workspace:
+        return workspace
+
+    return [
+        *await executor_tool_proxies(executor, workspace=session_workspace, hints=hints),
         create_history_tool(recall_source),
     ]
 

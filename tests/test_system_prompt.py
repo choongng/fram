@@ -1,6 +1,7 @@
 from datetime import date
 from pathlib import Path
 
+from coding_tool_helpers import local_coding_tools
 from tau_agent import AgentTool, AgentToolResult
 from tau_coding import Skill
 from tau_coding.system_prompt import (
@@ -15,7 +16,6 @@ from tau_coding.system_prompt import (
     format_skills_for_prompt,
     skill_summary,
 )
-from tau_coding.tools import create_coding_tools
 
 
 async def _unused_executor(
@@ -29,7 +29,7 @@ async def _unused_executor(
 
 
 def test_default_prompt_includes_tools_guidelines_date_and_cwd(tmp_path: Path) -> None:
-    tools = create_coding_tools(cwd=tmp_path)
+    tools = local_coding_tools(tmp_path)
 
     prompt = build_system_prompt(
         BuildSystemPromptOptions(
@@ -69,7 +69,7 @@ def test_tool_without_prompt_snippet_is_hidden_from_available_tools() -> None:
 
 
 def test_guidelines_are_deduplicated(tmp_path: Path) -> None:
-    tools = create_coding_tools(cwd=tmp_path)
+    tools = local_coding_tools(tmp_path)
     duplicate = tools[0].prompt_guidelines[0]
 
     guidelines = collect_prompt_guidelines(tools, [duplicate])
@@ -85,7 +85,7 @@ def test_custom_prompt_replaces_default_but_keeps_append_context_and_date(tmp_pa
     prompt = build_system_prompt(
         BuildSystemPromptOptions(
             cwd=tmp_path,
-            tools=create_coding_tools(cwd=tmp_path),
+            tools=local_coding_tools(tmp_path),
             custom_prompt="Custom base.",
             append_system_prompt="Extra rules.",
             context_files=(ProjectContextFile(path="/repo/AGENTS.md", content="Follow rules."),),
@@ -132,7 +132,7 @@ def test_inspection_attributes_prompt_inputs_without_changing_text(tmp_path: Pat
     skill_path = tmp_path / "skills" / "review" / "SKILL.md"
     options = BuildSystemPromptOptions(
         cwd=tmp_path,
-        tools=create_coding_tools(cwd=tmp_path),
+        tools=local_coding_tools(tmp_path),
         custom_prompt="Custom base.",
         custom_prompt_source="/repo/.tau/SYSTEM.md",
         append_sections=(
@@ -169,7 +169,7 @@ def test_empty_custom_prompt_is_still_custom(tmp_path: Path) -> None:
     prompt = build_system_prompt(
         BuildSystemPromptOptions(
             cwd=tmp_path,
-            tools=create_coding_tools(cwd=tmp_path),
+            tools=local_coding_tools(tmp_path),
             custom_prompt="",
             append_system_prompt="Extra rules.",
             current_date=date(2026, 6, 17),
@@ -307,9 +307,7 @@ def test_skills_are_included_only_when_read_tool_is_available(tmp_path: Path) ->
         BuildSystemPromptOptions(cwd=tmp_path, tools=[no_read_tool], skills=[skill])
     )
     with_read = build_system_prompt(
-        BuildSystemPromptOptions(
-            cwd=tmp_path, tools=create_coding_tools(cwd=tmp_path), skills=[skill]
-        )
+        BuildSystemPromptOptions(cwd=tmp_path, tools=local_coding_tools(tmp_path), skills=[skill])
     )
 
     assert "<available_skills>" not in without_read

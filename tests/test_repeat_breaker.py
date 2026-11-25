@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig
 from tau_coding.guards import ToolCallGuards, call_key, command_heads
+from tau_exec import WsPath
+from tau_exec.testing import FakeWorkspace
 
 Args = dict[str, JSONValue]
 
@@ -309,6 +312,92 @@ async def test_refuses_a_tool_run_through_bash(
 
     assert ran == ["bash"]
     assert _results(session)[0].startswith("Not run: `look` is one of your tools")
+
+
+@pytest.mark.anyio
+async def test_whether_a_tool_name_is_a_program_is_the_workspaces_to_say(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # This machine has neither program. The workspace the command would run in
+    # has `look` and not `peek`.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    workspace = FakeWorkspace(programs={"look": "/usr/bin/look"})
+    ran: list[str] = []
+    tools = [_tool("bash", ran), _tool("look", []), _tool("peek", [])]
+    provider = FakeProvider(_turns([("bash", {"command": "look"}), ("bash", {"command": "peek"})]))
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            tools=tools,
+            workspace=workspace,
+        )
+    )
+
+    async for _ in session.prompt("Go."):
+        pass
+
+    assert ran == ["bash"]
+    assert _results(session)[1].startswith("Not run: `peek` is one of your tools")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_workspace_that_cannot_say_does_not_stop_the_call(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Unreachable(FakeWorkspace):
+        async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
+            raise RuntimeError("connection lost")
+
+    ran: list[str] = []
+    tools = [_tool("bash", ran), _tool("look", [])]
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider(_turns([("bash", {"command": "look"})])),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            tools=tools,
+            workspace=Unreachable(),
+        )
+    )
+
+    with caplog.at_level("WARNING", logger="tau_coding.session"):
+        async for _ in session.prompt("Go."):
+            pass
+
+    # Nothing was learned, so the command is left alone and runs.
+    assert ran == ["bash"]
+    assert "could not ask the workspace for ['look']" in caplog.text
+    await session.aclose()
+
+
+def test_a_tool_name_nobody_has_looked_up_is_left_alone() -> None:
+    tools = [_tool("bash", []), _tool("look", [])]
+    guards = ToolCallGuards(tools=lambda: tools, stop_run=lambda: None)
+    call = ToolCall(id="c", name="bash", arguments={"command": "cd /tmp && look"})
+
+    assert guards.programs_to_look_up(call) == ["look"]
+    assert guards.problem(call) is None
+
+    guards.learn_programs({"look": False})
+
+    assert "`look` is one of your tools" in (guards.problem(call) or "")
+    # The answer outlasts a run, and is asked for again: a program can be installed.
+    guards.reset()
+    assert "`look` is one of your tools" in (guards.problem(call) or "")
+    assert guards.programs_to_look_up(call) == ["look"]
+
+    guards.learn_programs({"look": True})
+
+    assert guards.problem(call) is None
+    # A program that was found is not asked about again.
+    assert guards.programs_to_look_up(call) == []
 
 
 @pytest.mark.parametrize("command", ["history | tail", "echo x | read v"])

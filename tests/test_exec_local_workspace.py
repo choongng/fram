@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 
@@ -21,9 +21,11 @@ from tau_coding.tools import create_edit_tool
 from tau_exec import (
     EditResult,
     ExecSpec,
+    FileStat,
     ListSink,
     LocalWorkspace,
     TextEdit,
+    ToolInputError,
     WorkspaceClosedError,
     WsPath,
     run,
@@ -875,3 +877,73 @@ async def test_a_closed_workspace_starts_no_command(tmp_path: Path) -> None:
     assert not (tmp_path / "started").exists()
     # Files are still there to be read: closing is about what keeps running.
     assert await workspace.list_dir(".") == []
+
+
+async def test_an_edit_waiting_behind_a_cancelled_one_sees_its_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    edit_now = local_module._edit
+
+    def edit_slowly(path: Path, edits: list[TextEdit]) -> EditResult:
+        sleep(0.2)
+        return edit_now(path, edits)
+
+    monkeypatch.setattr(local_module, "_edit", edit_slowly)
+    workspace = LocalWorkspace(tmp_path)
+
+    first = asyncio.ensure_future(workspace.edit_file("a.txt", [TextEdit("one", "two")]))
+    await asyncio.sleep(0.05)
+    second = asyncio.ensure_future(workspace.edit_file("a.txt", [TextEdit("two", "three")]))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    # The first edit could not be stopped, so it landed, and the lock was held
+    # until it had: the second found the text the first wrote.
+    assert (tmp_path / "a.txt").read_text() == "two\n"
+    await second
+    assert (tmp_path / "a.txt").read_text() == "three\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_write_or_an_edit_of_a_pipe_is_refused_before_it_is_opened(
+    tmp_path: Path,
+) -> None:
+    # Nothing reads the FIFO, so opening it to write would never return, and
+    # neither call is abandoned once it has begun.
+    os.mkfifo(tmp_path / "fifo")
+    workspace = LocalWorkspace(tmp_path)
+
+    with pytest.raises(OSError) as write_error:
+        await asyncio.wait_for(workspace.write_file("fifo", b"x"), 5)
+    with pytest.raises(ToolInputError) as edit_error:
+        await asyncio.wait_for(
+            workspace.edit_file("fifo", [TextEdit(old_text="a", new_text="b")]), 5
+        )
+
+    assert str(write_error.value) == f"[Errno 22] Not a regular file: '{tmp_path}/fifo'"
+    assert str(edit_error.value) == f"Could not edit file: {tmp_path}/fifo. Not a regular file."
+    await workspace.aclose()
+
+
+async def test_a_cancelled_write_has_landed_by_the_time_it_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_now = local_module._write
+
+    def write_slowly(path: Path, data: bytes, create_parents: bool) -> FileStat:
+        sleep(0.2)
+        return write_now(path, data, create_parents)
+
+    monkeypatch.setattr(local_module, "_write", write_slowly)
+    workspace = LocalWorkspace(tmp_path)
+
+    writing = asyncio.ensure_future(workspace.write_file("a.txt", b"written"))
+    await asyncio.sleep(0.05)
+    writing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await writing
+
+    assert (tmp_path / "a.txt").read_bytes() == b"written"

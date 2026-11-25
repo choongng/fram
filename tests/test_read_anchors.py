@@ -223,7 +223,7 @@ def test_row_prefixes_come_off_text_ending_in_a_newline() -> None:
     assert strip_row_prefixes("1#abc| a = 1\n2#def| b = 2\n") == "a = 1\nb = 2\n"
 
 
-def test_a_read_is_not_saved(tmp_path: Path) -> None:
+def test_a_read_is_saved_like_any_other_output(tmp_path: Path) -> None:
     buffer_tool_result(
         AgentToolResult(content=[TextContent(text="1#abc| small")]),
         output_window="head",
@@ -233,7 +233,7 @@ def test_a_read_is_not_saved(tmp_path: Path) -> None:
         output_name="read-c1.txt",
     )
 
-    assert list(tmp_path.iterdir()) == []
+    assert (tmp_path / "read-c1.txt").read_text() == "1#abc| small"
 
 
 def test_the_old_import_path_still_gives_the_same_objects() -> None:

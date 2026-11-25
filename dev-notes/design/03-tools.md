@@ -43,15 +43,9 @@ The agent loop executes tool calls and converts results into `ToolResultMessage`
 - `edit`
 - `bash`
 
-Use `create_coding_tools()` to register all of them:
-
-```python
-from tau_coding import create_coding_tools
-
-tools = create_coding_tools(cwd="/path/to/project")
-```
-
-Or create individual tools:
+A `CodingSession` offers them without being asked: they are the tools its
+executor publishes, and `session.tools` lists them. To build one outside a
+session, create it on its own:
 
 ```python
 from tau_coding import (
@@ -68,9 +62,8 @@ Relative paths passed to the tools are resolved against `cwd`. If `cwd` is omitt
 
 Reads a file from disk.
 
-Factory functions:
+Factory function:
 
-- `create_read_tool_definition()`
 - `create_read_tool()`
 
 ### Arguments
@@ -137,9 +130,8 @@ For supported images, `read` returns a short text message and stores image metad
 
 Creates or overwrites a complete UTF-8 text file.
 
-Factory functions:
+Factory function:
 
-- `create_write_tool_definition()`
 - `create_write_tool()`
 
 ### Arguments
@@ -186,9 +178,8 @@ Successful results include:
 
 Applies exact text replacements to one UTF-8 file.
 
-Factory functions:
+Factory function:
 
-- `create_edit_tool_definition()`
 - `create_edit_tool()`
 
 ### Arguments
@@ -259,9 +250,8 @@ Successful results include:
 
 Executes a shell command in the configured working directory.
 
-Factory functions:
+Factory function:
 
-- `create_bash_tool_definition()`
 - `create_bash_tool()`
 
 ### Arguments

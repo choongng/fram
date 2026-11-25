@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from coding_tool_helpers import local_coding_tools
 from pi_event_helpers import assistant_done, assistant_start
 from tau_agent import AgentTool, AgentToolResult, AssistantMessage, TextContent, ToolCall
 from tau_agent.messages import assistant_content
@@ -27,7 +28,6 @@ from tau_coding import (
 )
 from tau_coding.extensions.runtime import ExtensionRuntime
 from tau_coding.tool_buffers import INLINE_TOKENS_ENV, BufferLimits, buffer_tool_result
-from tau_coding.tools import create_coding_tools
 
 
 def _text(result: AgentToolResult) -> str:
@@ -123,7 +123,7 @@ def _results(provider: FakeProvider) -> dict[str, str]:
 
 def test_tools_keep_both_ends_unless_they_say_otherwise() -> None:
     assert _tool("plain", "").output_window == "ends"
-    windows = {tool.name: tool.output_window for tool in create_coding_tools()}
+    windows = {tool.name: tool.output_window for tool in local_coding_tools()}
     assert windows.pop("read") == "head"
     assert set(windows.values()) == {"ends"}
 

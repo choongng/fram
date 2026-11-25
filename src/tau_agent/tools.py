@@ -26,6 +26,10 @@ class AgentToolResult(WireModel):
     added_tool_names: list[str] | None = None
     # Runtime-only: skip automatic follow-up when every final batch result opts in.
     terminate: bool | None = None
+    # Runtime-only, never serialized: where the tool's own side kept the whole
+    # output, as a path the model's tools can read. Set by tools that run
+    # somewhere other than the loop, whose files the loop cannot name.
+    kept_at: str | None = Field(default=None, exclude=True)
 
     @model_validator(mode="before")
     @classmethod

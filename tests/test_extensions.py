@@ -1313,6 +1313,36 @@ async def test_tool_result_hook_transforms_result(tmp_path: Path) -> None:
     assert result.text == "redacted"
 
 
+async def test_a_hook_that_replaces_the_text_drops_the_executors_copy_of_it(
+    tmp_path: Path,
+) -> None:
+    async def kept(
+        tool_call_id: str, arguments: object, signal: object = None, on_update: object = None
+    ) -> AgentToolResult:
+        return AgentToolResult(content="secret", kept_at="/state/outputs/x-call-1.txt")
+
+    def tool(name: str) -> AgentTool:
+        return AgentTool(name=name, label=name, description="d", parameters={}, execute_fn=kept)
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "transform")
+    api.on(
+        "tool_result",
+        lambda event, context: (
+            ToolResultHookResult(content="redacted")
+            if event.tool_name == "redacted"
+            else ToolResultHookResult(details={"seen": True})
+        ),
+    )
+
+    redacted, annotated = runtime.compose_tools([tool("redacted"), tool("annotated")])
+
+    # The copy holds the text the hook took out, so a marker must not name it.
+    assert (await redacted.execute("call-1", {})).kept_at is None
+    # A hook that leaves the text alone leaves the copy that matches it.
+    assert (await annotated.execute("call-1", {})).kept_at == "/state/outputs/x-call-1.txt"
+
+
 async def test_raising_tool_result_hook_keeps_result(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "raiser")

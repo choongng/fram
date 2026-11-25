@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
     from tau_exec.executor import ToolExecute, ToolPrepare, ToolSpec
+    from tau_exec.workspace import Workspace
 
 AGENT_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -936,6 +937,17 @@ class ExtensionContext:
         """Return the session working directory."""
         self._generation.assert_active()
         return self._runtime.session_view.cwd
+
+    @property
+    def workspace(self) -> Workspace:
+        """Return the session's workspace: its files and the commands run in it.
+
+        Read a project file or run a command through this handle rather than
+        with `pathlib` or `subprocess` on `cwd`, so the extension keeps working
+        when the workspace is not a directory of this machine.
+        """
+        self._generation.assert_active()
+        return self._runtime.session_view.workspace
 
     @property
     def paths(self) -> TauPaths:

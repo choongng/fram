@@ -3,35 +3,42 @@ import base64
 import os
 import shlex
 import shutil
+import sys
+import tempfile
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 from PIL import Image
 
-import tau_coding.tools
+import tau_coding.tool_proxy
+import tau_exec.local
+import tau_exec.local_process
+from coding_tool_helpers import local_coding_tools
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
+from tau_agent.tools import ToolReportedError
 from tau_coding import (
     ImageSupportState,
-    ReadOperations,
     create_bash_tool,
-    create_bash_tool_definition,
-    create_coding_tools,
     create_edit_tool,
-    create_edit_tool_definition,
     create_read_tool,
-    create_read_tool_definition,
     create_write_tool,
 )
-from tau_coding.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_coding.tools import (
     BASH_TIMEOUT_ENV_VAR,
     DEFAULT_BASH_TIMEOUT_SECONDS,
     ToolInputError,
 )
+from tau_exec import EditResult, FileChunk, FileStat, LocalWorkspace, TextEdit, ToolSpec
+from tau_exec.edit_tool import EDIT_TOOL_SPEC, prepare_edit_arguments
+from tau_exec.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_exec.line_anchors import anchor_hash
+from tau_exec.read_tool import READ_TOOL_SPEC
+from tau_exec.testing import FAKE_ROOT, FakeWorkspace
+from tau_exec.write_tool import WRITE_TOOL_SPEC
 
 
 def image_bytes(format_name: str = "PNG", *, size: tuple[int, int] = (8, 6)) -> bytes:
@@ -59,8 +66,8 @@ class FakeCancellationToken:
 
 
 @pytest.mark.anyio
-async def test_create_coding_tools_returns_initial_tool_set(tmp_path: Path) -> None:
-    tools = create_coding_tools(cwd=tmp_path)
+async def test_the_builtin_tools_are_read_write_edit_and_bash(tmp_path: Path) -> None:
+    tools = local_coding_tools(tmp_path)
 
     assert [tool.name for tool in tools] == ["read", "write", "edit", "bash"]
     edit_tool = tools[2]
@@ -70,40 +77,34 @@ async def test_create_coding_tools_returns_initial_tool_set(tmp_path: Path) -> N
 
 
 def test_bash_tool_schema_offers_optional_display_description(tmp_path: Path) -> None:
-    definition = create_bash_tool_definition(cwd=tmp_path)
-    properties = definition.input_schema["properties"]
+    definition = create_bash_tool(cwd=tmp_path)
+    properties = definition.parameters["properties"]
 
     assert isinstance(properties, dict)
     assert properties["description"]["type"] == "string"
     assert "present-participle summary" in properties["description"]["description"]
-    assert definition.input_schema["required"] == ["command"]
-    assert argument_problems(definition.input_schema, {"command": "ls"}) == []
+    assert definition.parameters["required"] == ["command"]
+    assert argument_problems(definition.parameters, {"command": "ls"}) == []
 
 
-def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema(tmp_path: Path) -> None:
-    definition = create_edit_tool_definition(cwd=tmp_path)
-    prepare = definition.prepare_arguments
-    assert prepare is not None
-
+def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema() -> None:
     for arguments in (
         {"path": "a.txt", "oldText": "alpha", "newText": "A"},
         {"path": "a.txt", "edits": '[{"oldText": "alpha", "newText": "A"}]'},
     ):
-        prepared = prepare(arguments)
+        prepared = prepare_edit_arguments(arguments)
         assert prepared["edits"] == [{"oldText": "alpha", "newText": "A"}]
-        assert argument_problems(definition.input_schema, prepared) == []
+        assert argument_problems(EDIT_TOOL_SPEC.parameters, prepared) == []
 
 
-def test_tool_definitions_expose_pi_style_prompt_metadata(tmp_path: Path) -> None:
-    definition = create_edit_tool_definition(cwd=tmp_path)
+def test_tool_definitions_expose_pi_style_prompt_metadata() -> None:
+    assert EDIT_TOOL_SPEC.prompt_snippet is not None
+    assert EDIT_TOOL_SPEC.prompt_snippet.startswith("Make precise file edits")
+    assert len(EDIT_TOOL_SPEC.prompt_guidelines) == 4
 
-    assert definition.prompt_snippet.startswith("Make precise file edits")
-    assert len(definition.prompt_guidelines) == 4
 
-
-def test_read_tool_schema_defines_line_controls_as_integers(tmp_path: Path) -> None:
-    definition = create_read_tool_definition(cwd=tmp_path)
-    properties = definition.input_schema["properties"]
+def test_read_tool_schema_defines_line_controls_as_integers() -> None:
+    properties = READ_TOOL_SPEC.parameters["properties"]
 
     assert isinstance(properties, dict)
     assert properties["offset"]["type"] == "integer"
@@ -249,39 +250,48 @@ async def test_read_tool_reports_known_unsupported_image_variants(
     assert not any(isinstance(block, ImageContent) for block in result.content)
 
 
+class OversizedFileWorkspace(LocalWorkspace):
+    """A local workspace whose every file is reported as over the image size limit."""
+
+    def __init__(self, root: Path, *, content: bytes) -> None:
+        super().__init__(root)
+        self.content = content
+        self.reads: list[tuple[str, int | None]] = []
+
+    async def stat(self, path: str) -> FileStat | None:
+        found = await super().stat(path)
+        assert found is not None
+        return replace(found, size=DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1)
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
+        self.reads.append((path, limit))
+        data = self.content if limit is None else self.content[:limit]
+        return FileChunk(data=data, offset=0, total_size=len(self.content), eof=limit is None)
+
+
 @pytest.mark.anyio
 async def test_read_tool_rejects_oversized_image_from_prefix_before_full_read(
     tmp_path: Path,
 ) -> None:
-    def unexpected_full_read(path: Path) -> bytes:
-        raise AssertionError(f"unexpected full read: {path}")
-
-    source_size = DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=unexpected_full_read,
-        size_bytes=lambda path: source_size,
-        read_prefix=lambda path, limit: image_bytes()[:limit],
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+    (tmp_path / "huge.png").write_bytes(b"")
+    workspace = OversizedFileWorkspace(tmp_path, content=image_bytes())
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "huge.png"})
 
     assert "exceeding the 50.0MB processing limit" in result.text
     assert not any(isinstance(block, ImageContent) for block in result.content)
     assert result.details is not None
-    assert result.details["bytes"] == source_size
+    assert result.details["bytes"] == DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1
+    # Only the start of the file was read, to tell that it is an image.
+    assert workspace.reads == [(str(tmp_path / "huge.png"), 64 * 1024)]
 
 
 @pytest.mark.anyio
 async def test_read_tool_still_reads_large_text_files(tmp_path: Path) -> None:
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=lambda path: b"large text",
-        size_bytes=lambda path: DEFAULT_MAX_SOURCE_IMAGE_BYTES + 1,
-        read_prefix=lambda path, limit: b"large text"[:limit],
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+    (tmp_path / "large.txt").write_bytes(b"")
+    workspace = OversizedFileWorkspace(tmp_path, content=b"large text")
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "large.txt"})
 
@@ -289,18 +299,16 @@ async def test_read_tool_still_reads_large_text_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_read_tool_uses_pluggable_read_operations(tmp_path: Path) -> None:
-    reads: list[Path] = []
-    operations = ReadOperations(
-        validate_path=lambda path: None,
-        read_bytes=lambda path: reads.append(path) or b"remote text",
-    )
-    tool = create_read_tool(cwd=tmp_path, operations=operations)
+async def test_read_tool_reads_through_the_workspace_it_is_given() -> None:
+    workspace = FakeWorkspace()
+    await workspace.write_file("not-local.txt", b"remote text")
+    tool = create_read_tool(workspace=workspace)
 
     result = await tool.execute("test-call", {"path": "not-local.txt"})
 
     assert result.text == f"1#{anchor_hash('remote text')}| remote text"
-    assert reads == [tmp_path / "not-local.txt"]
+    assert result.details is not None
+    assert result.details["path"] == f"{FAKE_ROOT}/not-local.txt"
 
 
 @pytest.mark.anyio
@@ -405,35 +413,30 @@ async def test_bash_tool_disconnects_stdin_from_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     subprocess_options: dict[str, object] = {}
+    start_subprocess = asyncio.create_subprocess_shell
 
-    class FakeProcess:
-        returncode = 0
-
-        async def communicate(self) -> tuple[bytes, None]:
-            return b"", None
-
-    async def fake_create_subprocess_shell(
+    async def recording_create_subprocess_shell(
         command: str,
         **options: object,
-    ) -> FakeProcess:
-        del command
+    ) -> asyncio.subprocess.Process:
         subprocess_options.update(options)
-        return FakeProcess()
+        return await start_subprocess(command, **options)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_create_subprocess_shell)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", recording_create_subprocess_shell)
     tool = create_bash_tool(cwd=tmp_path)
 
-    await tool.execute("test-call", {"command": "python"})
+    result = await tool.execute("test-call", {"command": "cat"})
 
+    assert result.text == "(no output)"
     assert subprocess_options["stdin"] == asyncio.subprocess.DEVNULL
 
 
 @pytest.mark.anyio
-async def test_create_coding_tools_applies_shell_command_prefix(
+async def test_the_tool_set_applies_shell_command_prefix(
     tmp_path: Path,
 ) -> None:
-    tools = create_coding_tools(
-        cwd=tmp_path,
+    tools = local_coding_tools(
+        tmp_path,
         shell_command_prefix="shopt -s expand_aliases\nalias greet='printf coding-tool-alias'",
     )
     bash_tool = next(tool for tool in tools if tool.name == "bash")
@@ -479,7 +482,7 @@ async def test_bash_tool_runs_bash_so_bashisms_work(tmp_path: Path) -> None:
     )
 
     assert result.text.strip() == "1\nok"
-    assert "Execute a bash command" in create_bash_tool_definition(cwd=tmp_path).description
+    assert "Execute a bash command" in create_bash_tool(cwd=tmp_path).description
 
 
 @pytest.mark.anyio
@@ -488,10 +491,10 @@ async def test_bash_tool_falls_back_to_sh_and_says_so_without_bash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tau_coding.tools.shutil, "which", lambda name: None)
-    definition = create_bash_tool_definition(cwd=tmp_path)
+    monkeypatch.setattr(tau_exec.local_process.shutil, "which", lambda name: None)
+    definition = create_bash_tool(cwd=tmp_path)
 
-    result = await definition.to_agent_tool().execute("test-call", {"command": "printf ok"})
+    result = await definition.execute("test-call", {"command": "printf ok"})
 
     assert result.text == "ok"
     assert "not bash" in definition.description
@@ -537,15 +540,15 @@ async def test_bash_tool_explicit_timeout_overrides_default(tmp_path: Path) -> N
 
 
 def test_bash_tool_default_timeout_is_bounded_and_advertised(tmp_path: Path) -> None:
-    definition = create_bash_tool_definition(cwd=tmp_path)
-    timeout_schema = definition.input_schema["properties"]["timeout"]
+    definition = create_bash_tool(cwd=tmp_path)
+    timeout_schema = definition.parameters["properties"]["timeout"]
 
     assert DEFAULT_BASH_TIMEOUT_SECONDS > 0
     assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in timeout_schema["description"]
     assert "killed after" in definition.description
 
-    unbounded = create_bash_tool_definition(cwd=tmp_path, default_timeout=None)
-    assert "no default timeout" in unbounded.input_schema["properties"]["timeout"]["description"]
+    unbounded = create_bash_tool(cwd=tmp_path, default_timeout=None)
+    assert "no default timeout" in unbounded.parameters["properties"]["timeout"]["description"]
 
 
 @pytest.mark.anyio
@@ -556,16 +559,16 @@ async def test_bash_default_timeout_from_env(
         return next(tool for tool in tools if tool.name == "bash")
 
     monkeypatch.delenv(BASH_TIMEOUT_ENV_VAR, raising=False)
-    unset = bash_of(create_coding_tools(cwd=tmp_path))
+    unset = bash_of(local_coding_tools(tmp_path))
     assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in str(unset.parameters)
 
     for bad in ("", "soon", "0", "-3"):
         monkeypatch.setenv(BASH_TIMEOUT_ENV_VAR, bad)
-        fallback = bash_of(create_coding_tools(cwd=tmp_path))
+        fallback = bash_of(local_coding_tools(tmp_path))
         assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in str(fallback.parameters)
 
     monkeypatch.setenv(BASH_TIMEOUT_ENV_VAR, "0.05")
-    tool = bash_of(create_coding_tools(cwd=tmp_path))
+    tool = bash_of(local_coding_tools(tmp_path))
     start = monotonic()
     result = await tool.execute("test-call", {"command": "sleep 5"})
     assert monotonic() - start < 1.0
@@ -617,6 +620,67 @@ async def test_bash_tool_cancellation_kills_shell_children(tmp_path: Path) -> No
     assert result.details["cancelled"] is True
     assert "cancelled" in result.text
     assert duration < 0.5
+
+
+@pytest.mark.anyio
+async def test_bash_tool_returns_long_output_whole_for_the_session_to_buffer(
+    tmp_path: Path,
+) -> None:
+    # Output this long is kept by the workspace, so its state is put here.
+    workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
+    tool = create_bash_tool(workspace=workspace)
+
+    result = await tool.execute("test-call", {"command": "seq 1 100000"})
+
+    assert result.text.splitlines() == [str(n) for n in range(1, 100_001)]
+
+
+@pytest.mark.anyio
+async def test_a_bash_tool_built_on_its_own_leaves_no_copy_of_a_large_output_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = create_bash_tool(cwd=project)
+
+    result = await tool.execute(
+        "test-call", {"command": f"{shlex.quote(sys.executable)} -c \"print('x' * 200000)\""}
+    )
+
+    # Nothing closes the workspace such a tool makes, so it must write nothing
+    # of its own.
+    assert len(result.text) > 200_000
+    assert result.kept_at is None
+    assert list(temporary.iterdir()) == []
+    assert list(project.iterdir()) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    os.name != "posix" or shutil.which("setsid") is None, reason="needs the setsid program"
+)
+async def test_bash_tool_returns_partial_output_when_an_escaped_child_holds_the_pipe(
+    tmp_path: Path,
+) -> None:
+    # `setsid` takes the first sleep out of the command's process group, so the
+    # kill misses it and it keeps the output pipe open after the shell is gone.
+    tool = create_bash_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    task = asyncio.create_task(
+        tool.execute("test-call", {"command": "echo p; setsid sleep 3 & sleep 30"}, signal=token)
+    )
+    await asyncio.sleep(0.3)
+    token.cancel()
+    result = await task
+
+    assert result.text.startswith("p\n")
+    assert result.text.endswith("Command cancelled")
+    assert result.details is not None
+    assert result.details["cancelled"] is True
 
 
 @pytest.mark.anyio
@@ -689,3 +753,63 @@ async def test_non_string_path_still_says_must_be_a_string(tmp_path: Path) -> No
         await tool.execute("call-1", {"path": 3, "content": "abc"})
 
     assert "path must be a string" in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_read_that_cannot_finish_can_be_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing writes to the FIFO, so opening it never returns.
+    os.mkfifo(tmp_path / "fifo")
+    monkeypatch.setattr(tau_coding.tool_proxy, "CANCEL_GRACE_SECONDS", 0.02)
+    tool = create_read_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    running = asyncio.ensure_future(tool.execute("call", {"path": "fifo"}, token))
+    try:
+        await asyncio.sleep(0.05)
+        assert not running.done()
+        token.cancel()
+        with pytest.raises(ToolReportedError, match="^Operation aborted$"):
+            await asyncio.wait_for(running, 5)
+    finally:
+        # Let the thread that is opening the FIFO go, or the test run waits for it.
+        os.close(os.open(tmp_path / "fifo", os.O_WRONLY | os.O_NONBLOCK))
+
+    assert READ_TOOL_SPEC.abort_on_cancel is True
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_edit_finishes_and_returns_what_it_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    edit_now = tau_exec.local._edit
+
+    def edit_slowly(path: Path, edits: list[TextEdit]) -> EditResult:
+        sleep(0.3)
+        return edit_now(path, edits)
+
+    monkeypatch.setattr(tau_exec.local, "_edit", edit_slowly)
+    # Long past the point where a tool that may be aborted would have been.
+    monkeypatch.setattr(tau_coding.tool_proxy, "CANCEL_GRACE_SECONDS", 0.02)
+    tool = create_edit_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    running = asyncio.ensure_future(
+        tool.execute(
+            "call", {"path": "a.txt", "edits": [{"oldText": "one", "newText": "two"}]}, token
+        )
+    )
+    await asyncio.sleep(0.05)
+    token.cancel()
+    result = await running
+
+    assert result.text == f"Successfully replaced 1 block(s) in {tmp_path}/a.txt."
+    assert (tmp_path / "a.txt").read_text() == "two\n"
+
+
+@pytest.mark.parametrize("spec", [WRITE_TOOL_SPEC, EDIT_TOOL_SPEC])
+def test_the_tools_that_change_files_are_left_to_finish_when_cancelled(spec: ToolSpec) -> None:
+    assert spec.abort_on_cancel is False

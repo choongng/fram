@@ -21,7 +21,8 @@ Errors a caller may rely on, raised alike by every implementation:
 
 - `FileNotFoundError` when a path that must exist does not, or when a path
   starts with ``~`` and there is no such home directory (no home at all, or
-  ``~name`` for an unknown user);
+  ``~name`` for an unknown user). The second carries `NO_HOME_DIRECTORY` as
+  its message;
 - `IsADirectoryError` when a file operation is given a directory;
 - `NotADirectoryError` when a directory operation is given a file, or when a
   path runs through a file (``plain.txt/a/b``);
@@ -304,6 +305,11 @@ class ListSink[T]:
         self.error = error
 
 
+#: What the error for a ``~`` path with no home directory behind it says. It is
+#: the text a model has always been shown for one, so every workspace uses it.
+NO_HOME_DIRECTORY = "Could not determine home directory."
+
+
 class OutputStreamError(RuntimeError):
     """A command's output stream was ended with an error, so it is incomplete."""
 
@@ -348,6 +354,7 @@ def split_glob_pattern(pattern: str) -> tuple[list[str], bool]:
 
 
 __all__ = [
+    "NO_HOME_DIRECTORY",
     "EditResult",
     "ExecSpec",
     "ExecStatus",

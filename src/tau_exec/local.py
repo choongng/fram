@@ -13,6 +13,7 @@ any other, as it is by the tools.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import stat as stat_module
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +29,7 @@ from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
 from tau_exec.local_process import LocalProcess, resolve_shell, start_process
 from tau_exec.workspace import (
+    NO_HOME_DIRECTORY,
     EditResult,
     ExecSpec,
     FileChunk,
@@ -51,10 +54,14 @@ class LocalWorkspace:
 
         `state_dir` is where the executor keeps files of its own. Left out, it
         is a directory under the system's temporary directory, named after this
-        workspace and not created until something is written there.
+        workspace and not created until something is written there. Either
+        way it is created for this user alone to read. The temporary one is
+        removed when the workspace is closed; one the caller named is the
+        caller's to keep.
         """
         self._root = Path(root).expanduser().absolute()
         self._workspace_id = uuid.uuid4().hex
+        self._state_dir_is_temporary = state_dir is None
         self._state_dir = (
             Path(tempfile.gettempdir()) / f"tau-exec-{self._workspace_id}"
             if state_dir is None
@@ -99,12 +106,25 @@ class LocalWorkspace:
 
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
         resolved = self._resolve(path)
-        return await _locked_in_thread(resolved, lambda: _write(resolved, data, create_parents))
+        async with file_lock(resolved):
+            if create_parents and resolved.is_relative_to(self._state_dir):
+                await asyncio.to_thread(_make_private_dir, self._state_dir)
+            return await _to_thread_to_the_end(_write, resolved, data, create_parents)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         resolved = self._resolve(path)
-        changes = list(edits)
-        return await _locked_in_thread(resolved, lambda: _edit(resolved, changes))
+        if "\0" in str(resolved):
+            # A name no file can have. Said here because the lock looks the
+            # path up, and would fail on it first.
+            raise ToolInputError(f"Could not edit file: {resolved}. File not found.")
+        try:
+            lock = file_lock(resolved)
+        except (OSError, RuntimeError) as error:
+            # A link that leads back to itself: the lock follows links to find
+            # the file, and there is none.
+            raise ToolInputError(f"Could not edit file: {resolved}. File not found.") from error
+        async with lock:
+            return await _to_thread_to_the_end(_edit, resolved, list(edits))
 
     async def list_dir(self, path: str) -> Sequence[FileStat]:
         return await asyncio.to_thread(_list_dir, self._resolve(path))
@@ -145,9 +165,14 @@ class LocalWorkspace:
             raise WorkspaceClosedError(f"the workspace at {self._root} is closed")
 
     async def aclose(self) -> None:
-        """Stop the commands still running. No command starts here afterwards."""
+        """Stop the commands still running. No command starts here afterwards.
+
+        A state directory this workspace made for itself goes with it.
+        """
         self._closed = True
         await asyncio.gather(*(process.stop() for process in list(self._processes)))
+        if self._state_dir_is_temporary:
+            await asyncio.to_thread(shutil.rmtree, self._state_dir, ignore_errors=True)
 
     def _resolve(self, path: str) -> Path:
         """Expand ``~`` and anchor a relative path at the root, as the tools do.
@@ -160,8 +185,9 @@ class LocalWorkspace:
             expanded = Path(path).expanduser()
         except RuntimeError as error:
             # There is no home directory to expand to: this process has none,
-            # or the path names a user the system does not know.
-            raise FileNotFoundError(path) from error
+            # or the path names a user the system does not know. The message
+            # is the one the tools have always given a model for this.
+            raise FileNotFoundError(NO_HOME_DIRECTORY) from error
         return expanded if expanded.is_absolute() else self._root / expanded
 
     def _read_each(self, paths: Sequence[str], max_bytes_each: int) -> list[FileChunk | None]:
@@ -190,6 +216,30 @@ class LocalWorkspace:
             return None
         runnable = path.is_file() and os.access(path, os.X_OK)
         return WsPath(str(path)) if runnable else None
+
+
+async def _to_thread_to_the_end[**P, T](
+    work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Run `work` on a worker thread and return only once it has ended.
+
+    A thread cannot be stopped, so cancelling the wait for one leaves it
+    running. A write abandoned that way would still land, after the caller had
+    released the file's lock and let the next write in. So a cancellation is
+    held until the thread is done, and raised then.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(work, *args, **kwargs))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        while not running.done():
+            # Cancelled again while waiting: the thread is no nearer its end.
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({running})
+        if not running.cancelled():
+            # Its failure, if it had one, is lost to the cancellation.
+            running.exception()
+        raise
 
 
 def _home() -> WsPath | None:
@@ -223,6 +273,9 @@ def _stat(path: Path) -> FileStat | None:
         return _file_stat(path, path.stat())
     except OSError:
         pass
+    except ValueError:
+        # A name no file can have (it holds a NUL), so nothing is there.
+        return None
     # Nothing at the end of the path: it is missing, or its links lead nowhere
     # (a missing target, or a loop). A link is still something, and this is the
     # one case reported as a symlink. Any other failure is raised from here.
@@ -245,26 +298,14 @@ def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
     )
 
 
-async def _locked_in_thread[T](path: Path, work: Callable[[], T]) -> T:
-    """Run `work` in a thread, holding the lock for `path` until the thread ends.
+def _make_private_dir(directory: Path) -> None:
+    """Make the state directory, readable by this user only.
 
-    A thread cannot be stopped. Were a cancelled caller to give up the lock at
-    once, the next write or edit of the path would run beside the thread still
-    going, and one of the two would lose the other's change. So a cancellation
-    waits for the thread and is raised after it: the change has landed by then.
+    What is kept there can hold secrets a command printed, and the default
+    place for it is in the temporary directory every user shares. One that
+    already exists is left as its owner made it.
     """
-    async with file_lock(path):
-        running = asyncio.ensure_future(asyncio.to_thread(work))
-        cancelled = False
-        while not running.done():
-            try:
-                await asyncio.wait({running})
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            running.exception()  # retrieved, so a failure is not logged as lost
-            raise asyncio.CancelledError
-        return running.result()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
@@ -274,6 +315,10 @@ def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
         except FileExistsError as error:
             # A file stands where a parent directory is needed.
             raise NotADirectoryError(str(path.parent)) from error
+    if path.exists() and not path.is_file() and not path.is_dir():
+        # A pipe nobody reads, or a device, can hold a write for ever, and a
+        # write is not abandoned once begun. A directory fails by itself.
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
     path.write_bytes(data)
     return _file_stat(path, path.stat())
 
@@ -283,6 +328,9 @@ def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
         raise ToolInputError(f"Could not edit file: {path}. File not found.")
     if path.is_dir():
         raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
+    if not path.is_file():
+        # A pipe or a device: opening one can wait for ever.
+        raise ToolInputError(f"Could not edit file: {path}. Not a regular file.")
     # Read and written as text, as the `edit` tool does: Python's text mode
     # translates line endings on the way in, so a file with Windows line
     # endings is written back with the platform's own.

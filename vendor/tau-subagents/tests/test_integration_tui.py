@@ -34,7 +34,12 @@ from tau_coding.session import ModelChoice, TerminalCommandResult
 from tau_coding.session_stats import SessionStats
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import ProjectContextFile
-from tau_coding.tools import create_coding_tools
+from tau_coding.tools import (
+    create_bash_tool,
+    create_edit_tool,
+    create_read_tool,
+    create_write_tool,
+)
 from tau_coding.tui.app import PromptInput, TauTuiApp
 from tau_coding.tui.widgets import TranscriptMessageWidget, TranscriptView
 
@@ -89,7 +94,12 @@ class _FakeSession:
         )
         self.scoped_model_choices: tuple[ModelChoice, ...] = ()
         self.available_providers = ("openai",)
-        self.tools = tuple(create_coding_tools(cwd=cwd))
+        self.tools = (
+            create_read_tool(cwd=cwd),
+            create_write_tool(cwd=cwd),
+            create_edit_tool(cwd=cwd),
+            create_bash_tool(cwd=cwd),
+        )
         self.skills = (Skill(name="review", path=cwd / "review.md", content="Review"),)
         self.prompt_templates = ()
         self.context_files = (

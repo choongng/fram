@@ -68,6 +68,26 @@ def test_turn_lines_name_the_range_ask_calls_errors_and_files(tmp_path: Path) ->
     assert chapter.facts.tool_calls == {"bash": 2}
 
 
+def test_a_turn_line_does_not_name_the_saved_copy_of_a_read(tmp_path: Path) -> None:
+    (tmp_path / "read-c1.txt").write_text("1#abc| text")
+    call = ToolCall(id="c1", name="read", arguments={"path": "a.py"})
+    entries = [
+        MessageEntry(message=UserMessage(content="look at a.py")),
+        MessageEntry(message=AssistantMessage(content=assistant_content("ok", [call]))),
+        MessageEntry(
+            message=ToolResultMessage(tool_call_id="c1", tool_name="read", content="1#abc| text")
+        ),
+    ]
+    items = [NumberedEntry(1 + i, entry) for i, entry in enumerate(entries)]
+
+    chapter = build_chapter(items, outputs_dir=tmp_path)
+
+    assert chapter is not None
+    assert [child.text for child in chapter.children] == [
+        '#1-#3 user: "look at a.py" -> read `a.py`'
+    ]
+
+
 def test_a_long_chapter_is_grouped_into_sections_with_merged_facts() -> None:
     chapter = _chapter(range(SECTION_TURNS * 2 + 1))
 

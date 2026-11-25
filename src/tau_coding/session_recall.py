@@ -132,6 +132,18 @@ def render_entry(
     return f"{header}\n{body}".rstrip()
 
 
+def _saved_output(outputs_dir: Path | None, tool_name: str, call_id: str) -> Path | None:
+    """The saved output of a tool call that is worth pointing a model at, if any.
+
+    Every result is saved, a `read` included. A read's is not named: the file
+    it read is the better place to look, and the call can be made again.
+    """
+    if outputs_dir is None or tool_name == "read":
+        return None
+    path = outputs_dir / output_file_name(tool_name, call_id)
+    return path if path.exists() else None
+
+
 def _message_header_and_body(message: AgentMessage, *, outputs_dir: Path | None) -> tuple[str, str]:
     if isinstance(message, AssistantMessage):
         calls = [
@@ -144,10 +156,9 @@ def _message_header_and_body(message: AgentMessage, *, outputs_dir: Path | None)
         if message.is_error:
             header += " (error)"
         header += f" [call {message.tool_call_id}]"
-        if outputs_dir is not None:
-            path = outputs_dir / output_file_name(message.tool_name, message.tool_call_id)
-            if path.exists():
-                header += f" output: {path}"
+        path = _saved_output(outputs_dir, message.tool_name, message.tool_call_id)
+        if path is not None:
+            header += f" output: {path}"
         return header, message.text
     if isinstance(message, BashExecutionMessage):
         return f"user terminal command `{message.command}`", message.output
@@ -445,10 +456,9 @@ def index_turn_line(turn: Sequence[NumberedEntry], *, outputs_dir: Path | None) 
         result = results.get(call_id)
         if result is not None and result.is_error:
             part += " (error)"
-        if outputs_dir is not None and result is not None:
-            path = outputs_dir / output_file_name(name, call_id)
-            if path.exists():
-                part += f" [{path.name}]"
+        path = None if result is None else _saved_output(outputs_dir, name, call_id)
+        if path is not None:
+            part += f" [{path.name}]"
         parts.append(part)
     if len(calls) > INDEX_CALLS_PER_TURN:
         parts.append(f"+{len(calls) - INDEX_CALLS_PER_TURN} more calls")

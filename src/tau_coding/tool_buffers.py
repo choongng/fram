@@ -10,12 +10,15 @@ ceiling, for a tool that says its result is useless with a piece missing. A cut
 result starts with a line saying it was cut. The model pages the rest in with
 tools it already knows: `read` with `offset`/`limit`, or `grep` through `bash`.
 
-A session saves every tool result but a successful read's, small ones too, as
+A session saves every tool result, small ones too, as
 `<session>.outputs/<tool>-<call-id>.txt` (`output_file_name`), so old outputs
-stay greppable after they leave context. A read is left out because its file is
-already on disk. Output with no call to name it by (a
-user's terminal command) is named by a hash of its content, so the same output
-always gets the same path. See dev-notes/tool-result-buffers.md.
+stay greppable after they leave context. That file is the loop's record. The
+file a marker names is the one the model's own tools can open: the copy the
+tool's executor kept (`AgentToolResult.kept_at`) when there is one, and the
+loop's file otherwise. A read's marker names the file that was read. Output
+with no call to name it by (a user's terminal command) is saved only when it is
+oversized, named by a hash of its content, so the same output always gets the
+same path. See dev-notes/tool-result-buffers.md.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from pathlib import Path
 from tau_agent.messages import ImageContent, TextContent
 from tau_agent.tools import AgentToolResult, ToolOutputWindow
 from tau_coding.context_window import CHARS_PER_TOKEN
+from tau_exec.kept_output import output_file_name as output_file_name
 from tau_exec.line_anchors import row_line_number, strip_row_prefixes
 
 #: The inline limit is this fraction of the model's context window...
@@ -162,14 +166,13 @@ def session_outputs_dir(session_path: Path) -> Path:
     return session_path.with_name(f"{session_path.stem}.outputs")
 
 
-_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+def session_executor_state_dir(session_path: Path) -> Path:
+    """Where a session's own local executor keeps its files, beside the session file.
 
-
-def output_file_name(tool_name: str, tool_call_id: str) -> str:
-    """The file a tool call's output is saved as, derived from the call alone."""
-    tool = _UNSAFE_NAME_CHARS.sub("_", tool_name).strip("._") or "tool"
-    call = _UNSAFE_NAME_CHARS.sub("_", tool_call_id).strip("._") or "call"
-    return f"{tool}-{call}.txt"
+    Kept outputs go under it, and the markers in the transcript name them, so
+    it has to last as long as the session file does.
+    """
+    return session_path.with_name(f"{session_path.stem}.exec")
 
 
 def _user_tag() -> str:
@@ -186,6 +189,7 @@ def buffer_tool_result(
     first_line: int = 1,
     source_path: str | None = None,
     output_name: str | None = None,
+    kept_at: str | None = None,
 ) -> AgentToolResult:
     """Return `result` unchanged if it fits inline, else a window plus a buffer path.
 
@@ -196,20 +200,22 @@ def buffer_tool_result(
     `first_line` is the file line the text starts at (a read's offset), so the
     marker and outline of a head-windowed read name the file's own line numbers.
     A read is cut by characters only, never by `window_lines`, and between file
-    lines where it can. `source_path` is the file a read came from: nothing is
-    saved, because the file is already on disk, and the marker sends the model
-    back there.
+    lines where it can. `source_path` is the file a read came from, and the
+    marker sends the model back there.
 
     With `output_name`, the full text is saved as that file in `buffer_dir`
-    whatever its size, so every output stays on disk; without it, only an
-    oversized one is saved, under a content hash. A failed save never fails the
-    tool call: an inline result is returned as is.
+    whatever its size, so every output stays on disk. `kept_at` is the copy the
+    tool's executor kept, as a path there; the marker of a cut result names it
+    in place of the loop's own file, because it is the one the model's tools
+    can reach. Without `output_name`, an oversized result is saved under a
+    content hash.
+    A failed save never fails the tool call: an inline result is returned as is.
     """
     texts = [block.text for block in result.content if isinstance(block, TextContent)]
     text = "\n".join(texts)
     location: str | None = None
     failure = ""
-    if output_name is not None and source_path is None:
+    if output_name is not None:
         try:
             location = str(_write_output(_unused_path(buffer_dir / output_name), text))
         except OSError as exc:
@@ -225,6 +231,8 @@ def buffer_tool_result(
             location = str(_write_buffer(buffer_dir, text))
         except OSError as exc:
             failure = f"{type(exc).__name__}: {exc}"
+    if kept_at is not None:
+        location = kept_at
     # A newline that ends the output ends its last line; it does not start one.
     total_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
     if output_window == "head":

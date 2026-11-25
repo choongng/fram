@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -309,6 +310,68 @@ async def test_a_tool_that_swallows_its_cancellation_is_abandoned(
     assert [record.getMessage() for record in caplog.records] == [
         "abandoned call of tool `stubborn` failed: RuntimeError('failed after it was abandoned')"
     ]
+
+
+async def test_a_tool_that_is_left_to_finish_and_never_does_is_given_up_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(tool_proxy, "CANCEL_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr(tool_proxy, "UNABORTABLE_WARN_SECONDS", 0.05)
+    monkeypatch.setattr(tool_proxy, "UNABORTABLE_WAIT_SECONDS", 0.2)
+    executor = LocalExecutor(FakeWorkspace())
+    spec = ToolSpec(
+        name="stuck", label="Stuck", description="", parameters={}, abort_on_cancel=False
+    )
+    release = asyncio.Event()
+
+    async def stuck(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        # What a write that holds on through its caller's cancellation does.
+        while not release.is_set():
+            with suppress(asyncio.CancelledError):
+                await release.wait()
+        return ToolOutcome(content=[TextPart(text="done")])
+
+    executor.register_tool(spec, stuck)
+    tool = executor_tool_proxy(executor, spec)
+    token = _Token()
+    call = asyncio.ensure_future(tool.execute("call-1", {}, token))
+    await asyncio.sleep(0)
+    token.cancelled = True
+
+    with (
+        caplog.at_level("WARNING", logger="tau_coding.tool_proxy"),
+        pytest.raises(ToolReportedError) as caught,
+    ):
+        await asyncio.wait_for(call, timeout=5)
+
+    assert caught.value.result.text == (
+        "Operation aborted, but `stuck` had not finished 0.2 seconds later. "
+        "It may still complete: check what it changed before relying on it."
+    )
+    assert "tool `stuck` was cancelled 0.05 seconds ago and is still running" in caplog.text
+    release.set()
+    await asyncio.sleep(0.01)
+
+
+async def test_a_tool_that_is_left_to_finish_is_waited_for_past_the_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool_proxy, "CANCEL_GRACE_SECONDS", 0.01)
+    executor = LocalExecutor(FakeWorkspace())
+    spec = ToolSpec(name="slow", label="Slow", description="", parameters={}, abort_on_cancel=False)
+
+    async def slow(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        await asyncio.sleep(0.1)
+        return ToolOutcome(content=[TextPart(text="done")])
+
+    executor.register_tool(spec, slow)
+    tool = executor_tool_proxy(executor, spec)
+    token = _Token()
+    call = asyncio.ensure_future(tool.execute("call-1", {}, token))
+    await asyncio.sleep(0)
+    token.cancelled = True
+
+    assert (await asyncio.wait_for(call, timeout=5)).text == "done"
 
 
 async def test_cancelling_the_caller_of_a_proxy_cancels_the_tool_and_propagates() -> None:
