@@ -67,7 +67,7 @@ from tau_coding.codex_model_store import (
     save_codex_model_catalog,
 )
 from tau_coding.commands import CommandRegistry, CommandResult, create_default_command_registry
-from tau_coding.context import discover_project_context_with_diagnostics
+from tau_coding.context import read_project_context
 from tau_coding.context_window import (
     CHARS_PER_TOKEN,
     COMPACTION_SUMMARY_PREFIX,
@@ -137,7 +137,7 @@ from tau_coding.prompt_cache import PromptCacheMissDetector
 from tau_coding.prompt_templates import (
     PromptTemplate,
     expand_prompt_template_command,
-    load_prompt_templates_with_diagnostics,
+    read_prompt_templates,
 )
 from tau_coding.provider_config import (
     OpenAICodexProviderConfig,
@@ -185,7 +185,8 @@ from tau_coding.resources import (
     ResourceDiagnostic,
     ResourceError,
     TauResourcePaths,
-    discover_system_prompt_resources,
+    project_resources,
+    read_system_prompt_resources,
     resource_paths_with_cwd,
     resource_paths_with_project_trust,
 )
@@ -212,7 +213,7 @@ from tau_coding.session_recall import (
     with_compaction_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
-from tau_coding.skills import Skill, expand_skill_command, load_skills_with_diagnostics
+from tau_coding.skills import Skill, expand_skill_command, read_skills
 from tau_coding.system_prompt import (
     BuildSystemPromptOptions,
     ProjectContextFile,
@@ -800,8 +801,12 @@ class CodingSession:
                 include_user_dir=False,
             )
 
-        resources = _load_session_resources(
+        # The workspace holds the project, so it exists before anything of the
+        # project's is read.
+        workspace, owns_workspace = await _session_workspace(config)
+        resources = await _load_session_resources(
             resource_paths,
+            workspace,
             config.context_files,
             skills_enabled=config.skills_enabled,
             system_prompt_enabled=config.system is None,
@@ -905,7 +910,6 @@ class CodingSession:
                 state = SessionState.from_entries(list(pending_initial_entries))
         assert config.provider is not None
         active_model = _runtime_model_for_state(config, state)
-        workspace, owns_workspace = await _session_workspace(config)
         image_support = ImageSupportState(
             supported=_configured_model_supports_images(config, active_model)
         )
@@ -3156,8 +3160,9 @@ class CodingSession:
                 include_user_dir=False,
             )
 
-        resources = _load_session_resources(
+        resources = await _load_session_resources(
             staged_paths,
+            self._workspace,
             self._config.context_files,
             skills_enabled=self._config.skills_enabled,
             system_prompt_enabled=self._config.system is None,
@@ -6511,8 +6516,9 @@ def _runtime_provider_model_metadata(
     )
 
 
-def _load_session_resources(
+async def _load_session_resources(
     resource_paths: TauResourcePaths,
+    workspace: Workspace,
     explicit_context_files: tuple[ProjectContextFile, ...],
     *,
     skills_enabled: bool = True,
@@ -6520,22 +6526,32 @@ def _load_session_resources(
     custom_system_prompt_explicit: bool = False,
     extra_skill_dirs: Sequence[Path] = (),
 ) -> SessionResources:
+    """Read a session's resources: the user's from the host, the project's from `workspace`.
+
+    The project is the one at the workspace's root. It is read only when
+    `resource_paths` allows project resources, which is what project trust
+    decides.
+    """
+    project = (
+        await project_resources(workspace, dirname=resource_paths.project_dirname)
+        if resource_paths.project_resources_enabled
+        else None
+    )
     loaded_skills: list[Skill]
     skill_diagnostics: list[ResourceDiagnostic]
     if skills_enabled:
-        loaded_skills, skill_diagnostics = load_skills_with_diagnostics(
-            resource_paths, extra_skill_dirs=extra_skill_dirs
+        loaded_skills, skill_diagnostics = await read_skills(
+            resource_paths, project, extra_skill_dirs=extra_skill_dirs
         )
     else:
         loaded_skills, skill_diagnostics = [], []
-    loaded_prompt_templates, prompt_diagnostics = load_prompt_templates_with_diagnostics(
-        resource_paths
+    loaded_prompt_templates, prompt_diagnostics = await read_prompt_templates(
+        resource_paths, project
     )
-    discovered_context, context_diagnostics = discover_project_context_with_diagnostics(
-        resource_paths
-    )
-    system_prompts = discover_system_prompt_resources(
+    discovered_context, context_diagnostics = await read_project_context(resource_paths, project)
+    system_prompts = await read_system_prompt_resources(
         resource_paths,
+        project,
         custom_prompt_explicit=custom_system_prompt_explicit,
         enabled=system_prompt_enabled,
     )

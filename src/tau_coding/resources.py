@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
 from tau_agent.types import JSONValue
-from tau_coding.paths import TauPaths, project_dirname
+from tau_coding.paths import TauPaths
 from tau_coding.resource_files import (
     HostReader,
     ResourceDir,
@@ -65,7 +65,7 @@ class ProjectResources:
 
     reader: ResourceReader
     root: PurePath
-    dirname: str = field(default_factory=project_dirname)
+    dirname: str
 
     @property
     def tau_dir(self) -> PurePath:
@@ -93,17 +93,19 @@ class ProjectResources:
         return self.tau_dir / "themes"
 
 
-async def project_resources(
-    workspace: Workspace, *, dirname: str | None = None
-) -> ProjectResources:
-    """Return the resource locations of the project at a workspace's root."""
+async def project_resources(workspace: Workspace, *, dirname: str) -> ProjectResources:
+    """Return the resource locations of the project at a workspace's root.
+
+    `dirname` is the project's own resource folder (``.tau`` by default). It is
+    the caller's to give, and is the name project trust checked: see
+    `TauResourcePaths.project_dirname`.
+    """
     info = await workspace.info()
     reader = WorkspaceReader(workspace, info)
-    return ProjectResources(
-        reader=reader,
-        root=reader.path(info.root),
-        dirname=project_dirname() if dirname is None else dirname,
-    )
+    # The project is the directory a link at the root leads to: it is the one
+    # project trust looked at, and its parents are where instructions are found.
+    root = reader.path(reader.identity(reader.path(info.root)))
+    return ProjectResources(reader=reader, root=root, dirname=dirname)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,8 +228,17 @@ class TauResourcePaths:
         return ProjectResources(
             reader=HostReader(),
             root=self.cwd.expanduser(),
-            dirname=self._paths().project_dirname,
+            dirname=self.project_dirname,
         )
+
+    @property
+    def project_dirname(self) -> str:
+        """Return the name of a project's own resource folder (``.tau`` by default).
+
+        Project trust checks the folder of this name, so a project is read by
+        this name and no other.
+        """
+        return self._paths().project_dirname
 
     def _paths(self) -> TauPaths:
         agents_home = self.agents_root or Path.home() / ".agents"

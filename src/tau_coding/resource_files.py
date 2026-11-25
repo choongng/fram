@@ -111,6 +111,9 @@ class HostReader:
             return str(path)
 
 
+_HOST = HostReader()
+
+
 def _read_host_text(path: Path) -> ReadText:
     try:
         return path.read_text(encoding="utf-8")
@@ -123,16 +126,16 @@ def _read_host_text(path: Path) -> ReadText:
 class WorkspaceReader:
     """Reads files of a session's workspace, through the workspace."""
 
-    resolves_links = False
-
     def __init__(self, workspace: Workspace, info: WorkspaceInfo) -> None:
         self._workspace = workspace
         self._windows = info.platform == "win32"
         # A workspace in this process, or in one beside it, sees the host's
-        # files under the host's names. Anywhere else the same name is another
-        # file, so its paths are never taken for the host's.
+        # files under the host's names, so the host can say where its links
+        # lead, as it does for the user's own files. Anywhere else the same
+        # name is another file, so its paths are never taken for the host's.
         shares_host_files = info.placement in ("in_process", "local_process")
         self.namespace = "host" if shares_host_files else f"workspace:{info.workspace_id}"
+        self.resolves_links = shares_host_files
 
     def path(self, path: str | PurePath) -> PurePath:
         return PureWindowsPath(path) if self._windows else PurePosixPath(path)
@@ -180,7 +183,9 @@ class WorkspaceReader:
         return [stat is not None and stat.kind != "symlink" for stat in stats]
 
     def identity(self, path: PurePath) -> str:
-        # A workspace is not asked where its links lead.
+        if self.resolves_links:
+            return _HOST.identity(path)
+        # A workspace elsewhere is not asked where its links lead.
         return str(path)
 
     async def _read_whole(self, path: PurePath) -> ReadText:

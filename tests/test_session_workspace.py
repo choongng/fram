@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from tau_coding import (
     TauPaths,
     TauResourcePaths,
 )
-from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace, WorkspaceInfo
 from tau_exec.builtin_tools import register_bash_tool, register_read_tool
 from tau_exec.line_anchors import anchor_hash
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
@@ -44,6 +45,13 @@ def _config(tmp_path: Path, **overrides: object) -> CodingSessionConfig:
     }
     values.update(overrides)
     return CodingSessionConfig(**values)  # type: ignore[arg-type]
+
+
+class ElsewhereWorkspace(FakeWorkspace):
+    """A fake that says it is not on this machine, as a container's would."""
+
+    async def info(self) -> WorkspaceInfo:
+        return replace(await super().info(), placement="container", workspace_id="box-1")
 
 
 class ClosingRecorder(FakeWorkspace):
@@ -421,4 +429,171 @@ async def test_a_session_without_an_executor_offers_the_builtin_tools(tmp_path: 
     session = await CodingSession.load(_config(tmp_path))
 
     assert [tool.name for tool in session.tools] == ["read", "write", "edit", "bash", "history"]
+    await session.aclose()
+
+
+def _skill(description: str) -> str:
+    return f"---\ndescription: {description}\n---\nDo it.\n"
+
+
+async def test_a_sessions_project_resources_are_read_from_its_workspace(tmp_path: Path) -> None:
+    # The session's directory on this machine holds a project of its own. A
+    # session whose workspace is elsewhere must not take it for its project.
+    (tmp_path / "AGENTS.md").write_text("HOST-INSTRUCTIONS")
+    (tmp_path / ".tau" / "skills" / "host-skill").mkdir(parents=True)
+    (tmp_path / ".tau" / "skills" / "host-skill" / "SKILL.md").write_text(_skill("host"))
+    (tmp_path / ".tau" / "prompts").mkdir()
+    (tmp_path / ".tau" / "prompts" / "host-prompt.md").write_text("host")
+    (tmp_path / ".tau" / "APPEND_SYSTEM.md").write_text("HOST-APPEND")
+    # The user's own resources are on this machine wherever the workspace is.
+    (tmp_path / "home-tau" / "skills" / "user-skill").mkdir(parents=True)
+    (tmp_path / "home-tau" / "skills" / "user-skill" / "SKILL.md").write_text(_skill("user"))
+    (tmp_path / "home-tau" / "AGENTS.md").write_text("USER-INSTRUCTIONS")
+    workspace = ElsewhereWorkspace(
+        {
+            ".git/HEAD": "ref: refs/heads/main\n",
+            "AGENTS.md": "WORKSPACE-INSTRUCTIONS",
+            # The same instructions under a second name are given once.
+            ".tau/AGENTS.md": "WORKSPACE-INSTRUCTIONS",
+            ".tau/skills/ws-skill/SKILL.md": _skill("workspace"),
+            ".agents/skills/shared-skill/SKILL.md": _skill("shared"),
+            ".tau/prompts/ws-prompt.md": "From the workspace.",
+            ".tau/APPEND_SYSTEM.md": "WORKSPACE-APPEND",
+        }
+    )
+
+    session = await CodingSession.load(
+        _config(tmp_path, workspace=workspace, system=None, trust_override="approve")
+    )
+
+    assert [skill.name for skill in session.skills] == ["shared-skill", "user-skill", "ws-skill"]
+    assert [str(skill.path) for skill in session.skills] == [
+        f"{FAKE_ROOT}/.agents/skills/shared-skill/SKILL.md",
+        str(tmp_path / "home-tau" / "skills" / "user-skill" / "SKILL.md"),
+        f"{FAKE_ROOT}/.tau/skills/ws-skill/SKILL.md",
+    ]
+    assert [template.name for template in session.prompt_templates] == ["ws-prompt"]
+    assert [(file.path, file.content) for file in session.context_files] == [
+        (str(tmp_path / "home-tau" / "AGENTS.md"), "USER-INSTRUCTIONS"),
+        (f"{FAKE_ROOT}/AGENTS.md", "WORKSPACE-INSTRUCTIONS"),
+    ]
+    assert "WORKSPACE-APPEND" in session.system_prompt
+    assert "HOST-" not in session.system_prompt
+    await session.aclose()
+
+
+async def test_a_reload_reads_the_projects_resources_from_the_workspace_again(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace({"AGENTS.md": "FIRST"})
+    session = await CodingSession.load(
+        _config(tmp_path, workspace=workspace, system=None, trust_override="approve")
+    )
+    workspace.add_file("AGENTS.md", "SECOND")
+    workspace.add_file(".tau/skills/late/SKILL.md", _skill("added later"))
+
+    await session.reload()
+
+    assert [file.content for file in session.context_files] == ["SECOND"]
+    assert [skill.name for skill in session.skills] == ["late"]
+    await session.aclose()
+
+
+async def test_an_untrusted_project_in_the_workspace_is_not_read(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(
+        {"AGENTS.md": "WORKSPACE-INSTRUCTIONS", ".tau/skills/ws-skill/SKILL.md": _skill("ws")}
+    )
+
+    session = await CodingSession.load(
+        _config(tmp_path, workspace=workspace, system=None, trust_override="decline")
+    )
+
+    assert session.skills == ()
+    assert session.context_files == ()
+    await session.aclose()
+
+
+async def test_instructions_are_found_from_the_project_root_down_to_the_workspace_root(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace(
+        {
+            "/repo/pyproject.toml": "",
+            "/repo/AGENTS.md": "ROOT",
+            "/repo/pkg/AGENTS.md": "PACKAGE",
+            "/repo/pkg/sub/AGENTS.md": "HERE",
+            "/AGENTS.md": "ABOVE-THE-PROJECT",
+        },
+        root="/repo/pkg/sub",
+    )
+
+    session = await CodingSession.load(
+        _config(tmp_path, workspace=workspace, system=None, trust_override="approve")
+    )
+
+    assert [(file.path, file.content) for file in session.context_files] == [
+        ("/repo/AGENTS.md", "ROOT"),
+        ("/repo/pkg/AGENTS.md", "PACKAGE"),
+        ("/repo/pkg/sub/AGENTS.md", "HERE"),
+    ]
+    await session.aclose()
+
+
+async def test_a_workspace_rooted_at_a_link_reads_the_project_trust_looked_at(
+    tmp_path: Path,
+) -> None:
+    # Trust looks at the directory the link leads to; the instructions of the
+    # directory the link sits in are not that project's, and were not asked
+    # about.
+    outer = tmp_path / "outer"
+    (outer / ".git").mkdir(parents=True)
+    (outer / "AGENTS.md").write_text("OUTER-INSTRUCTIONS")
+    target = tmp_path / "target"
+    target.mkdir()
+    (outer / "link").symlink_to(target, target_is_directory=True)
+    workspace = LocalWorkspace(outer / "link")
+
+    session = await CodingSession.load(_config(tmp_path, workspace=workspace, system=None))
+
+    assert all("OUTER" not in file.content for file in session.context_files)
+    await session.aclose()
+    await workspace.aclose()
+
+
+async def test_a_local_project_folder_that_is_the_users_is_read_once(tmp_path: Path) -> None:
+    home_tau = tmp_path / "home-tau"
+    (home_tau / "skills" / "user-skill").mkdir(parents=True)
+    (home_tau / "skills" / "user-skill" / "SKILL.md").write_text(_skill("user"))
+    (home_tau / "APPEND_SYSTEM.md").write_text("USER-APPEND")
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / ".tau").symlink_to(home_tau, target_is_directory=True)
+
+    session = await CodingSession.load(
+        _config(tmp_path, cwd=project, system=None, trust_override="approve")
+    )
+
+    assert session.system_prompt.count("USER-APPEND") == 1
+    assert [skill.name for skill in session.skills] == ["user-skill"]
+    assert [str(skill.path) for skill in session.skills] == [
+        str(home_tau / "skills" / "user-skill" / "SKILL.md")
+    ]
+    await session.aclose()
+
+
+async def test_a_local_context_file_that_is_a_link_is_named_by_where_it_leads(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / "CLAUDE.md").write_text("INSTRUCTIONS")
+    (project / "AGENTS.md").symlink_to(project / "CLAUDE.md")
+
+    session = await CodingSession.load(
+        _config(tmp_path, cwd=project, system=None, trust_override="approve")
+    )
+
+    assert [(file.path, file.content) for file in session.context_files] == [
+        (str(project / "CLAUDE.md"), "INSTRUCTIONS")
+    ]
     await session.aclose()
