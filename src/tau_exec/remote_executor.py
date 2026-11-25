@@ -57,6 +57,8 @@ with `redact_errors=True` sends no words, and the text is "the call failed".
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -102,6 +104,8 @@ from tau_wire import (
     interface,
     to_wire,
 )
+
+_log = logging.getLogger(__name__)
 
 CANCEL_GRACE_SECONDS = 2 * KILL_GRACE_SECONDS + 0.5
 """How long a tool has to answer its cancel signal before its task is cancelled."""
@@ -160,12 +164,18 @@ class RemoteToolError(RemoteError):
         return self.message
 
 
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}\Z")
+"""What an exception type's name looks like. An executor's word is not shown otherwise."""
+
+
 def _error_raised(error: RemoteError) -> BaseException | None:
     known = error_raised(error)
     if known is not None or error.code != "failed":
         return known
-    if isinstance(error.data, Mapping) and isinstance(error.data.get("type"), str):
-        return RemoteToolError(error.code, error.message, error.data)
+    if isinstance(error.data, Mapping):
+        name = error.data.get("type")
+        if isinstance(name, str) and _TYPE_NAME.match(name):
+            return RemoteToolError(error.code, error.message, error.data)
     return None
 
 
@@ -414,8 +424,13 @@ class RemoteExecutor:
             return await self._call(tool, arguments, named, ctx)
         finally:
             if lent is not None:
-                # Whatever the executor kept of it is of no more use.
-                await asyncio.shield(lent.revoke())
+                # Whatever the executor kept of it is of no more use. It is
+                # refused from the first step of this, so a part of the loan
+                # that would not close is no reason to lose the tool's outcome.
+                try:
+                    await asyncio.shield(lent.revoke())
+                except Exception:
+                    _log.warning("a lent workspace was not closed cleanly", exc_info=True)
 
     async def _call(
         self, tool: str, arguments: Mapping[str, object], named: object, ctx: ToolCallContext

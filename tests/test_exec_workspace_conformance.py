@@ -128,12 +128,14 @@ def local_subject(tmp_path: Path) -> Subject:
     )
 
 
-async def remote_subject(served: Subject, link: str) -> Subject:
-    """The subject's workspace, reached over a connection on that kind of link."""
+async def over_a_connection(
+    served: Workspace, link: str
+) -> tuple[Workspace, Callable[[], Awaitable[None]]]:
+    """`served`, reached over a connection on that kind of link, and what takes it down."""
     near, far = memory_link_pair() if link == MEMORY else await socketpair_links()
     acceptor = Acceptor(
         version="test",
-        roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served.workspace), WORKSPACE)},
+        roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served), WORKSPACE)},
     )
     await acceptor.accept(far)
     connection, stub = await connect(near, version="test", want=WORKSPACE)
@@ -141,9 +143,15 @@ async def remote_subject(served: Subject, link: str) -> Subject:
     async def aclose() -> None:
         await connection.aclose()
         await acceptor.aclose()
-        await served.workspace.aclose()
+        await served.aclose()
 
-    return Subject(RemoteWorkspace(stub), served.known_program, served.add_program, aclose)
+    return RemoteWorkspace(stub), aclose
+
+
+async def remote_subject(served: Subject, link: str) -> Subject:
+    """The subject's workspace, reached over a connection on that kind of link."""
+    workspace, aclose = await over_a_connection(served.workspace, link)
+    return Subject(workspace, served.known_program, served.add_program, aclose)
 
 
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
@@ -183,6 +191,7 @@ def fake_repository(tmp_path: Path) -> Workspace:
     workspace = FakeWorkspace({"README.md": "hello\n"}, forkable=True)
     workspace.script(PRINT_HELLO, output="hello")
     workspace.script(RUN_FOREVER, output="started", hangs=True)
+    workspace.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd)
     return workspace
 
 
@@ -208,11 +217,24 @@ REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
 }
 
 
-@pytest.fixture(params=sorted(REPOSITORIES))
+@pytest.fixture(
+    params=[
+        *sorted(REPOSITORIES),
+        *(link + name for link in (REMOTE, MEMORY) for name in sorted(REPOSITORIES)),
+    ]
+)
 async def repository(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Workspace]:
-    made = REPOSITORIES[request.param](tmp_path)
-    yield made
-    await made.aclose()
+    name: str = request.param
+    link, _, kind = name.rpartition("-")
+    made = REPOSITORIES[kind](tmp_path)
+    if not link:
+        yield made
+        await made.aclose()
+        return
+    remote, aclose = await over_a_connection(made, link + "-")
+    yield remote
+    await remote.aclose()
+    await aclose()
 
 
 pytestmark = pytest.mark.anyio
@@ -1334,9 +1356,6 @@ async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
 async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> None:
     if "jobs" not in (await repository.info()).features:
         pytest.skip("this workspace does not run jobs here")
-    repository.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd) if isinstance(
-        repository, FakeWorkspace
-    ) else None
     fork = await repository.fork(kind="worktree", label="t1")
 
     job = await fork.start_job(JobSpec(label="in the fork", argv=JOB_PRINT_CWD_IN_FORK))

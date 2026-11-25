@@ -8,7 +8,9 @@ an exception keeps its type on the way across.
 
 from __future__ import annotations
 
+import asyncio
 import errno
+import gc
 import os
 import sys
 import time
@@ -22,12 +24,18 @@ import pytest
 
 from tau_exec import (
     ExecSpec,
+    ExecStatus,
+    ForkNotSavedError,
+    ForkResult,
+    JobInfo,
+    JobSpec,
     ListSink,
     LocalWorkspace,
     OutputStreamError,
     ToolInputError,
     Workspace,
     WorkspaceClosedError,
+    WsPath,
 )
 from tau_exec.remote import (
     OUTPUT_ITEM_BYTES,
@@ -40,7 +48,7 @@ from tau_exec.remote import (
     error_reply,
     wire_version,
 )
-from tau_exec.testing import FakeWorkspace
+from tau_exec.testing import FakeFork, FakeWorkspace
 from tau_wire import (
     Acceptor,
     Connection,
@@ -439,6 +447,8 @@ def raised(cls: type[Exception]) -> Exception:
             b"ab\xff\xfe".decode("utf-8")
         except UnicodeDecodeError as error:
             return error
+    if cls is ForkNotSavedError:
+        return ForkNotSavedError("what went wrong", kept_at=WsPath("/forks/t1"))
     return cls("what went wrong")
 
 
@@ -622,3 +632,471 @@ async def test_a_memory_link_serves_a_workspace_too() -> None:
         await client.aclose()
     await acceptor.aclose()
     await no_stray_tasks()
+
+
+# -- jobs and forks -----------------------------------------------------------
+
+RUNS_ON = ("serve",)
+PRINTS = ("print",)
+LOG = bytes(range(35))
+
+
+def with_jobs() -> FakeWorkspace:
+    fake = FakeWorkspace({"README.md": "hello\n"}, forkable=True)
+    fake.script(RUNS_ON, output="started", hangs=True)
+    fake.script(PRINTS, output=LOG)
+    return fake
+
+
+async def test_letting_go_of_a_job_leaves_it_running() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        before = len(far.server.exports)
+        job = await far.workspace.start_job(JobSpec(label="server", argv=RUNS_ON))
+        job_id = (await job.info()).id
+        assert len(far.server.exports) == before + 1
+
+        del job
+        gc.collect()
+        # The hold on it was given back, and nothing was done to the job.
+        await eventually(lambda: len(far.server.exports) == before)
+        assert [(info.id, info.status) for info in await far.workspace.list_jobs()] == [
+            (job_id, "running")
+        ]
+
+    # Neither closing the workspace nor the connection's end stopped it.
+    assert (await fake.jobs[0].info()).status == "running"
+
+
+async def test_cancelling_the_wait_for_a_job_leaves_it_running() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        job = await far.workspace.start_job(JobSpec(label="server", argv=RUNS_ON))
+        waiting = asyncio.ensure_future(job.wait())
+        await eventually(lambda: len(far.server._handlers) == 1)
+
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        assert (await job.info()).status == "running"
+        fake.jobs[0].finish(0)
+        done = await job.wait(timeout=5)
+        assert done is not None and done.status == "done"
+
+
+@pytest.mark.parametrize(
+    ("start", "max_bytes"),
+    [(None, 35), (None, 100), (None, 34), (None, 11), (0, 100), (0, 25), (3, 25), (30, 100)],
+)
+async def test_a_tail_in_pieces_is_the_tail_in_one(start: int | None, max_bytes: int) -> None:
+    fake = with_jobs()
+    async with remote(fake, piece_bytes=10) as far:
+        job = await far.workspace.start_job(JobSpec(label="noisy", argv=PRINTS))
+
+        chunk = await job.tail(start=start, max_bytes=max_bytes)
+
+    assert chunk == await fake.jobs[0].tail(start=start, max_bytes=max_bytes)
+
+
+async def test_a_connection_that_ends_discards_the_forks_made_over_it() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        kept = await far.workspace.fork(kind="worktree", label="kept")
+        await kept.write_file("new.txt", b"kept\n")
+        saved = await kept.conclude(description="done in time")
+        left = await far.workspace.fork(kind="worktree", label="left")
+        await left.write_file("new.txt", b"left open\n")
+        watch = await far.workspace.watch_jobs(ListSink[JobInfo]())
+        assert watch is not None
+
+    first, second = fake.forks
+    assert isinstance(first, FakeFork) and isinstance(second, FakeFork)
+    assert (saved.has_changes, first.concluded) == (True, saved)
+    assert (second.discarded, second.concluded) == (True, None)
+    # The watch went with the connection too.
+    assert not fake._job_watches
+    assert not fake.closed
+
+
+async def test_a_fork_asked_again_answers_as_it_did_even_when_closed() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        before = len(far.server.exports)
+        fork = await far.workspace.fork(kind="worktree", label="t1")
+        await fork.write_file("new.txt", b"dirty\n")
+        result = await fork.conclude(description="my task")
+        await fork.aclose()
+        # Given back: the other side serves what it did before the fork.
+        await eventually(lambda: len(far.server.exports) == before)
+
+        assert await fork.conclude(description="again") == result
+        await fork.discard()
+        assert await fork.conclude(description="and again") == result
+
+        unconcluded = await far.workspace.fork(kind="worktree", label="t2")
+        await unconcluded.aclose()
+        assert (await unconcluded.conclude(description="too late")).has_changes is False
+
+    assert [fork.discarded for fork in fake.forks] == [False, True]
+
+
+async def test_a_fork_that_was_not_saved_says_where_it_was_kept() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        fork = await far.workspace.fork(kind="worktree", label="t1")
+        made = fake.forks[0]
+        made.save_fails = True
+
+        with pytest.raises(ForkNotSavedError, match="told not to save") as raised:
+            await fork.conclude(description="my task")
+        with pytest.raises(ForkNotSavedError):
+            await fork.conclude(description="again")
+        await fork.discard()
+
+        assert raised.value.kept_at == (await made.info()).root
+        assert made.discarded is False
+
+
+def test_a_fork_not_saved_that_does_not_say_where_is_left_to_the_wire() -> None:
+    kept = ForkNotSavedError("git refused", kept_at="/forks/t1\udcff")  # type: ignore[arg-type]
+    reply = error_reply(kept)
+    assert reply is not None
+    back = error_raised(RemoteError(reply.code, reply.message, reply.data))
+    assert isinstance(back, ForkNotSavedError)
+    assert (str(back), back.kept_at) == ("git refused", "/forks/t1\udcff")
+
+    assert error_raised(RemoteError("failed", "git refused", {"type": "ForkNotSavedError"})) is None
+
+
+async def test_revoking_a_workspace_takes_back_its_forks_and_its_jobs() -> None:
+    fake = with_jobs()
+    served = WorkspaceServer(fake)
+    near, far = memory_link_pair()
+    acceptor = Acceptor(version="v", roots={WORKSPACE.name: lambda _: Served(served, WORKSPACE)})
+    await acceptor.accept(far)
+    client, stub = await connect(near, version="v", want=WORKSPACE)
+    workspace = RemoteWorkspace(stub)
+    fork = await workspace.fork(kind="worktree", label="t1")
+    job = await workspace.start_job(JobSpec(label="server", argv=RUNS_ON))
+    in_fork = await fork.start_job(JobSpec(label="in the fork", argv=RUNS_ON))
+
+    await served.revoke()
+
+    for refused in (
+        workspace.fork(kind="worktree", label="t2"),
+        workspace.start_job(JobSpec(label="x", argv=RUNS_ON)),
+        workspace.list_jobs(),
+        workspace.watch_jobs(ListSink[JobInfo]()),
+        fork.read_file("README.md"),
+        fork.conclude(description="too late"),
+        fork.discard(),
+        job.info(),
+        job.tail(max_bytes=10),
+        job.wait(timeout=0),
+        job.kill(),
+        in_fork.kill(),
+    ):
+        with pytest.raises(PermissionError, match="lent for one call"):
+            await refused
+    # The fork went with the loan. The jobs are nobody's, and run on.
+    assert fake.forks[0].discarded is True
+    assert [(await made.info()).status for made in fake.jobs] == ["running", "running"]
+    await client.aclose()
+    await acceptor.aclose()
+    await no_stray_tasks()
+
+
+@asynccontextmanager
+async def lent(
+    fake: Workspace, *, owned: bool = False
+) -> AsyncIterator[tuple[WorkspaceServer, RemoteWorkspace]]:
+    """A workspace served to a peer by a server the test can revoke."""
+    served = WorkspaceServer(fake, owned=owned)
+    near, far = memory_link_pair()
+    acceptor = Acceptor(version="v", roots={WORKSPACE.name: lambda _: Served(served, WORKSPACE)})
+    await acceptor.accept(far)
+    client, stub = await connect(near, version="v", want=WORKSPACE)
+    try:
+        yield served, RemoteWorkspace(stub)
+    finally:
+        await client.aclose()
+        await acceptor.aclose()
+        await no_stray_tasks()
+
+
+async def refused(*calls: Any) -> None:
+    for call in calls:
+        with pytest.raises(PermissionError, match="lent for one call"):
+            await call
+
+
+async def test_a_fork_that_is_over_serves_no_more_files() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        root = (await far.workspace.info()).root
+        discarded = await far.workspace.fork(kind="worktree", label="t1")
+        concluded = await far.workspace.fork(kind="worktree", label="t2")
+        await concluded.write_file("new.txt", b"kept\n")
+        await discarded.discard()
+        result = await concluded.conclude(description="done")
+
+        for fork in (discarded, concluded):
+            # Not its own files, and not the parent's by their full path.
+            for call in (
+                fork.read_file("README.md"),
+                fork.read_file(f"{root}/README.md"),
+                fork.write_file(f"{root}/README.md", b"through a dead fork\n"),
+                fork.info(),
+                fork.exec(ExecSpec(command="true"), ListSink()),
+                fork.start_job(JobSpec(label="late", argv=RUNS_ON)),
+                fork.fork(kind="worktree", label="deeper"),
+            ):
+                with pytest.raises(WorkspaceClosedError, match="concluded or discarded"):
+                    await call
+        # The two calls that end a fork still answer.
+        assert await concluded.conclude(description="again") == result
+        await discarded.discard()
+
+    assert (await fake.read_file("README.md")).data == b"hello\n"
+    assert fake.jobs == []
+
+
+async def test_revoking_reaches_a_fork_that_was_concluded_or_discarded() -> None:
+    fake = with_jobs()
+    async with lent(fake) as (served, workspace):
+        root = (await workspace.info()).root
+        discarded = await workspace.fork(kind="worktree", label="t1")
+        concluded = await workspace.fork(kind="worktree", label="t2")
+        jobs = [
+            await fork.start_job(JobSpec(label="in a fork", argv=RUNS_ON))
+            for fork in (discarded, concluded)
+        ]
+        await discarded.discard()
+        await concluded.conclude(description="done")
+
+        await served.revoke()
+
+        for fork in (discarded, concluded):
+            await refused(
+                fork.read_file(f"{root}/README.md"),
+                fork.write_file(f"{root}/README.md", b"after the loan\n"),
+                fork.start_job(JobSpec(label="late", argv=RUNS_ON)),
+            )
+        await refused(*(job.info() for job in jobs), *(job.kill() for job in jobs))
+    assert (await fake.read_file("README.md")).data == b"hello\n"
+    assert [(await job.info()).status for job in fake.jobs] == ["running", "running"]
+
+
+async def test_revoking_reaches_the_fork_of_a_fork_and_a_fork_let_go_of() -> None:
+    fake = with_jobs()
+    async with lent(fake) as (served, workspace):
+        child = await workspace.fork(kind="worktree", label="child")
+        grandchild = await child.fork(kind="worktree", label="grandchild")
+        deep_job = await grandchild.start_job(JobSpec(label="deep", argv=RUNS_ON))
+        gone = await workspace.fork(kind="worktree", label="gone")
+        orphan_job = await gone.start_job(JobSpec(label="orphan", argv=RUNS_ON))
+        # The peer gives the fork back and keeps the hold on its job.
+        await gone.aclose()
+        await eventually(lambda: len(served._forks) == 1)
+
+        await served.revoke()
+
+        await refused(
+            grandchild.read_file("README.md"),
+            grandchild.write_file("README.md", b"after the loan\n"),
+            grandchild.conclude(description="too late"),
+            grandchild.fork(kind="worktree", label="deeper"),
+            deep_job.info(),
+            deep_job.kill(),
+            orphan_job.info(),
+            orphan_job.kill(),
+            child.read_file("README.md"),
+        )
+    made = fake.forks[0]
+    assert isinstance(made, FakeFork)
+    deepest = made.forks[0]
+    assert isinstance(deepest, FakeFork)
+    assert (made.discarded, deepest.discarded, deepest.concluded) == (True, True, None)
+    assert [(await job.info()).status for job in fake.jobs] == ["running", "running"]
+
+
+async def test_a_fork_that_will_not_close_leaves_no_other_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = with_jobs()
+    async with lent(fake) as (served, workspace):
+        child = await workspace.fork(kind="worktree", label="child")
+        grandchild = await child.fork(kind="worktree", label="grandchild")
+        sibling = await workspace.fork(kind="worktree", label="sibling")
+        made, beside = fake.forks
+        assert isinstance(made, FakeFork) and isinstance(beside, FakeFork)
+        (deepest,) = made.forks
+
+        async def wont_close() -> None:
+            raise OSError("the worktree would not go")
+
+        deepest.aclose = wont_close  # type: ignore[method-assign]
+
+        # Not raised: the loan is over, and nobody could do anything about it.
+        await served.revoke()
+
+        await refused(
+            child.read_file("README.md"),
+            grandchild.read_file("README.md"),
+            sibling.read_file("README.md"),
+        )
+        # The fork above the one that failed is closed all the same, and none is kept.
+        assert (made.discarded, beside.discarded) == (True, True)
+        assert served._forks == set()
+    assert "the worktree would not go" in caplog.text
+
+
+class SlowWorkspace(FakeWorkspace):
+    """One whose `start_job` and `aclose` each wait until a test lets them go."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.entered = asyncio.Event()
+        self.go = asyncio.Event()
+        self.closing = asyncio.Event()
+        self.close_now = asyncio.Event()
+        self.close_now.set()
+
+    async def start_job(self, spec: JobSpec) -> Any:
+        self.entered.set()
+        await self.go.wait()
+        return await super().start_job(spec)
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await self.close_now.wait()
+        await super().aclose()
+
+
+async def test_a_job_started_while_the_workspace_is_revoked_gives_no_hold() -> None:
+    fake = SlowWorkspace()
+    fake.script(RUNS_ON, output="started", hangs=True)
+    async with lent(fake) as (served, workspace):
+        starting = asyncio.ensure_future(workspace.start_job(JobSpec(label="x", argv=RUNS_ON)))
+        await fake.entered.wait()
+
+        await served.revoke()
+        fake.go.set()
+
+        # The call was let in before the loan ended, and returns after it.
+        try:
+            job = await starting
+        except PermissionError:
+            return
+        await refused(job.info(), job.tail(max_bytes=10), job.wait(timeout=0), job.kill())
+    assert (await fake.jobs[0].info()).status == "running"
+
+
+async def test_nothing_is_served_while_a_workspace_is_being_revoked() -> None:
+    fake = SlowWorkspace({"a.txt": "hello"}, forkable=True)
+    fake.script(RUNS_ON, output="started", hangs=True)
+    fake.go.set()
+    async with lent(fake, owned=True) as (served, workspace):
+        fork = await workspace.fork(kind="worktree", label="t1")
+        job = await workspace.start_job(JobSpec(label="x", argv=RUNS_ON))
+        fake.close_now.clear()
+        revoking = asyncio.ensure_future(served.revoke())
+        await fake.closing.wait()
+        assert not revoking.done()
+
+        await refused(
+            workspace.read_file("a.txt"),
+            workspace.write_file("a.txt", b"during"),
+            workspace.fork(kind="worktree", label="t2"),
+            fork.read_file("a.txt"),
+            fork.conclude(description="during"),
+            job.kill(),
+        )
+        fake.close_now.set()
+        await revoking
+    assert (await fake.read_file("a.txt")).data == b"hello"
+    assert len(fake.forks) == 1
+
+
+class WontClose(FakeWorkspace):
+    async def aclose(self) -> None:
+        raise OSError("the workspace would not close")
+
+
+async def test_a_revoke_that_fails_has_still_taken_the_workspace_back() -> None:
+    fake = WontClose({"a.txt": "hello"})
+    async with lent(fake, owned=True) as (served, workspace):
+        with pytest.raises(OSError, match="would not close"):
+            await served.revoke()
+
+        await refused(workspace.read_file("a.txt"), workspace.write_file("a.txt", b"after"))
+    assert (await fake.read_file("a.txt")).data == b"hello"
+
+
+async def test_a_fork_that_was_discarded_is_not_asked_again() -> None:
+    fake = with_jobs()
+    async with remote(fake) as far:
+        fork = await far.workspace.fork(kind="worktree", label="t1")
+        await fork.discard()
+        sent = far.client._next_call_id
+
+        await fork.discard()
+        assert await fork.conclude(description="after") == ForkResult(has_changes=False)
+
+        assert far.client._next_call_id == sent
+
+
+class NeverEndingProcess:
+    async def wait(self) -> ExecStatus:
+        return ExecStatus(exit_code=0, timed_out=False, killed=False, duration_seconds=0.0)
+
+    async def kill(self, how: str = "kill") -> None:
+        return None
+
+
+class NeverEndingWorkspace:
+    """A far side whose commands finish and keep their output open, never ending it."""
+
+    def __init__(self) -> None:
+        self.kept: list[object] = []
+
+    async def exec(self, spec: ExecSpec, output: Any) -> Any:
+        # Held, so that letting go does not end it either.
+        self.kept.append(output)
+        await output.put(b"some of it")
+        return NeverEndingProcess()
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_a_kill_still_stops_the_wait_for_output_that_never_ends() -> None:
+    near, far = await socketpair_links()
+    served = NeverEndingWorkspace()
+    acceptor = Acceptor(
+        version=wire_version(), roots={WORKSPACE.name: lambda _: Served(served, WORKSPACE)}
+    )
+    server = await acceptor.accept(far)
+    assert server is not None
+    client, stub = await connect(near, version=wire_version(), want=WORKSPACE)
+    try:
+        workspace = RemoteWorkspace(stub)
+        output: ListSink[bytes] = ListSink()
+        process = await workspace.exec(ExecSpec(command="true"), output)
+        waiting = asyncio.ensure_future(process.wait())
+        await eventually(lambda: output.items == [b"some of it"])
+        await asyncio.sleep(0.2)
+        # The status is in, and the end of the output is waited for.
+        assert not waiting.done()
+
+        # As a tool does when it is cancelled: kill, and wait for the status.
+        await process.kill()
+        status = await asyncio.wait_for(waiting, 10)
+        assert status.exit_code == 0
+        assert not output.ended
+    finally:
+        await client.aclose()
+        await acceptor.aclose()
+        await server.wait_closed()
+        await no_stray_tasks()

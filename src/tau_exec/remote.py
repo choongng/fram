@@ -39,6 +39,23 @@ is up to the connection of the side that raised it (`redact_errors`): what
 it said, with the name of its type beside it, from a side that serves an
 executor, and the name alone from one that lends a workspace of its own.
 
+Jobs and forks
+--------------
+
+A job is a capability of its own: `start_job` returns one, and the caller
+reads, waits for and stops the job through it. Letting go of it leaves the job
+running, as it does locally. `watch_jobs` is a stream of `JobInfo` to the
+caller's sink, and the watch is stopped as a command is.
+
+A fork is a workspace served in its turn, with `conclude` and `discard`. It
+belongs to the `WorkspaceServer` it was made through: closing that, or losing
+its connection, discards a fork that was not concluded, as closing a local
+workspace does. On the wire a fork is a ``Workspace`` like any other, so it
+can be named wherever a workspace can, a tool call included.
+
+A workspace that was lent and then taken back (`WorkspaceServer.revoke`)
+takes its forks and its holds on jobs back with it.
+
 Paths
 -----
 
@@ -64,11 +81,14 @@ does any it could not read, with None.) The revision is what sees a file
 replaced by one of the same size and time, as `cp -p` and rsync leave it. A
 workspace that gives no revision is watched by size and time alone.
 `write_file` with more data than a frame holds is refused before it is sent.
+`RemoteJob.tail` reads a large window of a log in pieces too. A log only
+grows, so the pieces need no such check.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -82,8 +102,11 @@ from tau_exec.workspace import (
     ExecStatus,
     FileChunk,
     FileStat,
+    ForkDiscardedError,
     ForkedWorkspace,
     ForkKind,
+    ForkNotSavedError,
+    ForkResult,
     ForkUnavailableError,
     Job,
     JobInfo,
@@ -109,6 +132,8 @@ from tau_wire import (
     source_version,
 )
 
+_log = logging.getLogger(__name__)
+
 PIECE_BYTES = 4 * 1024 * 1024
 """The most one read asks for in a single call."""
 
@@ -131,6 +156,10 @@ TRAVELLING_ERRORS: tuple[type[Exception], ...] = (
     ValueError,
     WorkspaceClosedError,
     OutputStreamError,
+    ForkUnavailableError,
+    ForkNotSavedError,
+    ForkDiscardedError,
+    JobsUnavailableError,
 )
 """The exception types that keep their type across a connection."""
 
@@ -166,6 +195,8 @@ def error_reply(error: Exception) -> RemoteError | None:
             data["strerror"] = _text(error.strerror)
         if isinstance(error.filename, str):
             data["filename"] = _path_out(error.filename)
+    if isinstance(error, ForkNotSavedError):
+        data["kept_at"] = _path_out(error.kept_at)
     code = next((code for kind, code in _codes if isinstance(error, kind)), "failed")
     return RemoteError(code, _text(str(error)), data)
 
@@ -204,6 +235,11 @@ def error_raised(error: RemoteError) -> BaseException | None:
         ):
             return UnicodeDecodeError(encoding, b"", start, end, reason)
         return UnicodeDecodeError("utf-8", b"", 0, 1, error.message)
+    if cls is ForkNotSavedError:
+        kept_at = data.get("kept_at")
+        if not isinstance(kept_at, bytes):
+            return None
+        return ForkNotSavedError(error.message, kept_at=WsPath(_path_in(kept_at)))
     errno, strerror, filename = data.get("errno"), data.get("strerror"), data.get("filename")
     if issubclass(cls, OSError) and type(errno) is int and isinstance(strerror, str):
         # Built as the system builds them, so `errno` and `filename` are there.
@@ -221,24 +257,43 @@ declare_wire_form(WsPath, bytes, encode=_path_out, decode=_path_in)
 PROCESS: InterfaceSpec[Process] = interface(
     Process, methods=("wait", "kill"), to_error=error_reply, from_error=error_raised
 )
-WORKSPACE: InterfaceSpec[Workspace] = interface(
-    Workspace,
-    methods=(
-        "info",
-        "stat",
-        "read_file",
-        "read_files",
-        "write_file",
-        "edit_file",
-        "list_dir",
-        "glob",
-        "which",
-        "exec",
-        "aclose",
-    ),
+JOB: InterfaceSpec[Job] = interface(
+    Job, methods=("info", "tail", "wait", "kill"), to_error=error_reply, from_error=error_raised
+)
+_WORKSPACE_METHODS = (
+    "info",
+    "stat",
+    "read_file",
+    "read_files",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "glob",
+    "which",
+    "exec",
+    "fork",
+    "start_job",
+    "list_jobs",
+    "watch_jobs",
+    "aclose",
+)
+_PATH_PARAMETERS = {"path": WsPath, "paths": Sequence[WsPath], "root": WsPath | None}
+# Declared before `Workspace`, whose `fork` returns one. It goes by the same
+# name on the wire: a fork is a workspace wherever one is asked for.
+FORKED_WORKSPACE: InterfaceSpec[ForkedWorkspace] = interface(
+    ForkedWorkspace,
+    methods=(*_WORKSPACE_METHODS, "conclude", "discard"),
+    name="Workspace",
     to_error=error_reply,
     from_error=error_raised,
-    parameter_types={"path": WsPath, "paths": Sequence[WsPath], "root": WsPath | None},
+    parameter_types=_PATH_PARAMETERS,
+)
+WORKSPACE: InterfaceSpec[Workspace] = interface(
+    Workspace,
+    methods=_WORKSPACE_METHODS,
+    to_error=error_reply,
+    from_error=error_raised,
+    parameter_types=_PATH_PARAMETERS,
 )
 
 
@@ -298,17 +353,65 @@ class ProcessServer:
         self._on_done(self)
 
 
+class JobServer:
+    """Answers for one job. Letting go of it leaves the job running."""
+
+    def __init__(self, job: Job, loan: _Loan) -> None:
+        self.job = job
+        self._loan = loan
+
+    def _held(self) -> Job:
+        if self._loan.revoked:
+            raise PermissionError(REVOKED)
+        return self.job
+
+    async def info(self) -> JobInfo:
+        return await self._held().info()
+
+    async def tail(self, max_bytes: int, start: int | None = None) -> FileChunk:
+        return await self._held().tail(start=start, max_bytes=max_bytes)
+
+    async def wait(self, timeout: float | None = None) -> JobInfo | None:
+        return await self._held().wait(timeout=timeout)
+
+    async def kill(self, how: KillHow = "term") -> bool:
+        return await self._held().kill(how=how)
+
+
 REVOKED = "this workspace was lent for one call, and the call has ended"
 
 
-class _Revoked:
-    """What a revoked `WorkspaceServer` serves: every method refuses."""
+class _Loan:
+    """What `revoke` takes back, all at once.
+
+    A `WorkspaceServer` shares its loan with every fork made through it, with
+    the forks of those, and with every hold on a job any of them gave out.
+    Each of them looks here on every call, so one that the server no longer
+    knows of, a fork the peer let go of or a job started while `revoke` ran,
+    is refused like the rest.
+    """
+
+    def __init__(self) -> None:
+        self.revoked = False
+
+
+class _Refusing:
+    """A workspace whose every method raises: what a server that has stopped serves."""
+
+    def __init__(self, error: Callable[[], Exception]) -> None:
+        self._error = error
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[object]]:
         async def refuse(*args: object, **options: object) -> object:
-            raise PermissionError(REVOKED)
+            raise self._error()
 
         return refuse
+
+
+_REVOKED = cast(Workspace, _Refusing(lambda: PermissionError(REVOKED)))
+_FORK_OVER = cast(
+    Workspace, _Refusing(lambda: WorkspaceClosedError("the fork was concluded or discarded"))
+)
 
 
 class WorkspaceServer:
@@ -324,21 +427,40 @@ class WorkspaceServer:
     module's notes.
 
     `revoke` takes the workspace back from a peer that still holds the
-    capability: every call after it is refused with `PermissionError`.
+    capability. From the moment it is called, every call is refused with
+    `PermissionError`: on the workspace, on every fork made through it and
+    every fork of those, concluded or not, and on every hold on a job that
+    any of them gave out.
+
+    The forks made through it are its own. Closing it discards those not yet
+    concluded, whether or not it owns the workspace. Jobs are nobody's: they
+    run on.
     """
 
-    def __init__(self, workspace: Workspace, *, owned: bool = False) -> None:
-        self.workspace = workspace
+    def __init__(
+        self, workspace: Workspace, *, owned: bool = False, loan: _Loan | None = None
+    ) -> None:
+        self._workspace = workspace
         self._owned = owned
         self._processes: set[ProcessServer] = set()
+        # Every fork made here whose capability the peer still holds.
+        self._forks: set[ForkServer] = set()
         self._closed = False
-        self._revoked = False
+        self._loan = _Loan() if loan is None else loan
+
+    @property
+    def workspace(self) -> Workspace:
+        """The workspace served, or one that refuses every call once revoked."""
+        return _REVOKED if self._loan.revoked else self._workspace
 
     async def revoke(self) -> None:
-        """Stop serving: end the commands, and refuse every call from now on."""
-        self._revoked = True
+        """Stop serving: refuse every call from now on, and end what was started.
+
+        Nothing is served while this runs. The commands are stopped and the
+        forks discarded, the forks of forks first.
+        """
+        self._loan.revoked = True
         await self.aclose()
-        self.workspace = cast(Workspace, _Revoked())
 
     async def info(self) -> WorkspaceInfo:
         return await self.workspace.info()
@@ -389,18 +511,135 @@ class WorkspaceServer:
             self._refuse_when_closed()
         return served
 
+    async def fork(self, kind: ForkKind, label: str) -> ForkServer:
+        self._refuse_when_closed()
+        fork = await self.workspace.fork(kind=kind, label=label)
+        served = ForkServer(fork, self._forks.discard, self._loan)
+        self._forks.add(served)
+        if self._closed:
+            # Closed while the fork was being made: `aclose` did not see it.
+            await served.aclose()
+            self._refuse_when_closed()
+        return served
+
+    async def start_job(self, spec: JobSpec) -> JobServer:
+        self._refuse_when_closed()
+        job = await self.workspace.start_job(spec)
+        # A hold made while `revoke` ran is refused as the others are: it
+        # looks at the loan on every call.
+        return JobServer(job, self._loan)
+
+    async def list_jobs(self, limit: int = 50) -> Sequence[JobInfo]:
+        return await self.workspace.list_jobs(limit=limit)
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> ProcessServer:
+        try:
+            self._refuse_when_closed()
+            watch = await self.workspace.watch_jobs(events)
+        except BaseException:
+            # As for a command that did not start: the end gives the sink back.
+            with suppress(Exception):
+                await events.end("the watch did not start")
+            raise
+        served = ProcessServer(watch, self._processes.discard)
+        self._processes.add(served)
+        if self._closed:
+            await served.aclose()
+            self._refuse_when_closed()
+        return served
+
     def _refuse_when_closed(self) -> None:
-        if self._revoked:
+        if self._loan.revoked:
             raise PermissionError(REVOKED)
         if self._closed:
             raise WorkspaceClosedError("the workspace is closed")
 
     async def aclose(self) -> None:
+        """Stop the commands, close the forks, and close the workspace if owned.
+
+        A command or a fork that would not close is logged and does not stop
+        the rest: one fork's failure must not leave another's worktree behind,
+        nor this workspace open. Only this workspace's own failure is raised.
+        """
         self._closed = True
-        await asyncio.gather(*(process.aclose() for process in list(self._processes)))
-        if self._owned:
-            self._owned = False
-            await self.workspace.aclose()
+        try:
+            processes = list(self._processes)
+            forks = list(self._forks)
+            failed = await asyncio.gather(
+                *(process.aclose() for process in processes), return_exceptions=True
+            )
+            # Each closes its own forks before itself.
+            failed += await asyncio.gather(
+                *(fork.close_with_parent() for fork in forks), return_exceptions=True
+            )
+            for error in failed:
+                if isinstance(error, Exception):
+                    _log.warning("a served command or fork did not close", exc_info=error)
+        finally:
+            if self._owned:
+                self._owned = False
+                await self._workspace.aclose()
+
+
+class ForkServer(WorkspaceServer):
+    """Serves a fork to the connection it was made on.
+
+    The fork is this server's: closing it, which letting go of the capability
+    does, discards a fork that was not concluded.
+
+    Once `conclude` or `discard` has been called the fork is over, and
+    nothing but those two is served: a file call is refused with
+    `WorkspaceClosedError`, whatever the workspace underneath would have
+    done with a path. The server stays among its parent's forks until the
+    peer lets go of the capability, so that `revoke` reaches it till then.
+    """
+
+    def __init__(
+        self, fork: ForkedWorkspace, on_closed: Callable[[ForkServer], object], loan: _Loan
+    ) -> None:
+        super().__init__(fork, owned=True, loan=loan)
+        self._fork = fork
+        self._on_closed = on_closed
+        self._over = False
+        self._discarded_by_parent = False
+
+    @property
+    def workspace(self) -> Workspace:
+        if self._loan.revoked:
+            return _REVOKED
+        return _FORK_OVER if self._over else self._workspace
+
+    async def conclude(self, description: str) -> ForkResult:
+        if self._loan.revoked:
+            raise PermissionError(REVOKED)
+        self._over = True
+        if self._discarded_by_parent:
+            raise ForkDiscardedError("the fork was discarded when its parent was closed")
+        return await self._fork.conclude(description=description)
+
+    async def discard(self) -> None:
+        if self._loan.revoked:
+            raise PermissionError(REVOKED)
+        self._over = True
+        if not self._discarded_by_parent:
+            await self._fork.discard()
+
+    async def close_with_parent(self) -> None:
+        """Close the fork because its parent is closing, which discards it.
+
+        A `conclude` asked after this raises `ForkDiscardedError`, as it
+        does on a local fork whose parent was closed.
+        """
+        if not self._over:
+            self._discarded_by_parent = True
+            self._over = True
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        try:
+            await super().aclose()
+        finally:
+            self._on_closed(self)
 
 
 # -- the calling side ---------------------------------------------------------
@@ -411,15 +650,15 @@ def _state(stat: FileStat) -> tuple[int, int, str | None]:
     return stat.size, stat.mtime_ns, stat.revision
 
 
-class _Relay:
-    """Stands between the connection and a caller's output sink.
+class _Relay[T]:
+    """Stands between the connection and a caller's sink.
 
     It holds the stream back until `exec` has returned, drops it when `exec`
     failed, and remembers the error of a `put` the caller's sink refused, so
     that `RemoteProcess.wait` can raise it as a local workspace's does.
     """
 
-    def __init__(self, output: Sink[bytes]) -> None:
+    def __init__(self, output: Sink[T]) -> None:
         self._output = output
         self._settled = asyncio.Event()
         self._dropped = False
@@ -435,7 +674,7 @@ class _Relay:
         self._dropped = True
         self._settled.set()
 
-    async def put(self, item: bytes) -> None:
+    async def put(self, item: T) -> None:
         await self._settled.wait()
         if self._dropped:
             return
@@ -467,7 +706,7 @@ async def _settle(result: object) -> None:
 class RemoteProcess:
     """A command running in a remote workspace."""
 
-    def __init__(self, process: Process, relay: _Relay) -> None:
+    def __init__(self, process: Process, relay: _Relay[bytes]) -> None:
         self._process = process
         self._relay = relay
         self._status: ExecStatus | None = None
@@ -489,6 +728,67 @@ class RemoteProcess:
         await self._process.kill(how=how)
 
 
+class RemoteWatch:
+    """A watch on the jobs of a remote workspace."""
+
+    def __init__(self, watch: Process, relay: _Relay[JobInfo]) -> None:
+        self._watch = watch
+        self._relay = relay
+        self._status: ExecStatus | None = None
+        self._killed = asyncio.Event()
+
+    async def wait(self) -> ExecStatus:
+        if self._status is None:
+            # Cancelling this cancels the call, which stops the watch.
+            self._status = await self._watch.wait()
+        await stream_end([self._relay.ended], self._killed)
+        if self._relay.failure is not None:
+            # The sink refused an item, here, and this side stopped the watch
+            # for it. A watch says so as a failure, not as having been killed.
+            return replace(self._status, exit_code=1, killed=False)
+        return self._status
+
+    async def kill(self, *, how: KillHow = "kill") -> None:
+        self._killed.set()
+        await self._watch.kill(how=how)
+
+
+class RemoteJob:
+    """A job of a remote workspace."""
+
+    def __init__(self, job: Job, *, piece_bytes: int = PIECE_BYTES) -> None:
+        self._job = job
+        self._piece_bytes = piece_bytes
+
+    async def info(self) -> JobInfo:
+        return await self._job.info()
+
+    async def tail(self, *, start: int | None = None, max_bytes: int) -> FileChunk:
+        piece = self._piece_bytes
+        if max_bytes <= piece:
+            return await self._job.tail(start=start, max_bytes=max_bytes)
+        if start is None:
+            # The last `max_bytes` of the log as it is now.
+            start = max(0, (await self._job.info()).log_size - max_bytes)
+        first = await self._job.tail(start=start, max_bytes=piece)
+        parts, chunk = [first.data], first
+        read = len(first.data)
+        while chunk.data and not chunk.eof and read < max_bytes:
+            chunk = await self._job.tail(
+                start=first.offset + read, max_bytes=min(piece, max_bytes - read)
+            )
+            parts.append(chunk.data)
+            read += len(chunk.data)
+        return FileChunk(b"".join(parts), first.offset, chunk.total_size, chunk.eof)
+
+    async def wait(self, *, timeout: float | None = None) -> JobInfo | None:
+        # Cancelling this cancels the call. The job runs on.
+        return await self._job.wait(timeout=timeout)
+
+    async def kill(self, *, how: KillHow = "term") -> bool:
+        return await self._job.kill(how=how)
+
+
 class RemoteWorkspace:
     """A `Workspace` served over a connection.
 
@@ -501,7 +801,7 @@ class RemoteWorkspace:
     def __init__(self, stub: Workspace, *, piece_bytes: int = PIECE_BYTES) -> None:
         self._stub = stub
         self._piece_bytes = piece_bytes
-        self._running: set[RemoteProcess] = set()
+        self._running: set[RemoteProcess | RemoteWatch] = set()
         self._closed = False
 
     @property
@@ -510,10 +810,7 @@ class RemoteWorkspace:
         return self._stub
 
     async def info(self) -> WorkspaceInfo:
-        info = await self._stub.info()
-        # Jobs and forks do not cross the wire yet, so this workspace offers neither.
-        carried = (name for name in info.features if name != "jobs" and name[:5] != "fork:")
-        return replace(info, features=frozenset(carried))
+        return await self._stub.info()
 
     async def stat(self, path: str) -> FileStat | None:
         return await self._stub.stat(path)
@@ -595,8 +892,7 @@ class RemoteWorkspace:
         return await self._stub.which(names)
 
     async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
-        if self._closed:
-            raise WorkspaceClosedError("the workspace is closed")
+        self._refuse_when_closed()
         relay = _Relay(output)
         try:
             served = await self._stub.exec(spec, relay)
@@ -613,16 +909,36 @@ class RemoteWorkspace:
         return process
 
     async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
-        raise ForkUnavailableError(f"a remote workspace has no {kind!r} fork yet")
+        self._refuse_when_closed()
+        fork = await self._stub.fork(kind=kind, label=label)
+        return RemoteForkedWorkspace(fork, piece_bytes=self._piece_bytes)
 
     async def start_job(self, spec: JobSpec) -> Job:
-        raise JobsUnavailableError("a remote workspace runs no jobs yet")
+        self._refuse_when_closed()
+        return RemoteJob(await self._stub.start_job(spec), piece_bytes=self._piece_bytes)
 
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
-        raise JobsUnavailableError("a remote workspace runs no jobs yet")
+        return await self._stub.list_jobs(limit=limit)
 
     async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
-        raise JobsUnavailableError("a remote workspace runs no jobs yet")
+        self._refuse_when_closed()
+        relay = _Relay(events)
+        try:
+            served = await self._stub.watch_jobs(relay)
+        except BaseException:
+            relay.drop()
+            raise
+        watch = RemoteWatch(served, relay)
+        self._running.add(watch)
+        relay.on_end = lambda: self._running.discard(watch)
+        # The far side is not told that the sink refused, so it is stopped.
+        relay.on_failure = served.kill
+        relay.start()
+        return watch
+
+    def _refuse_when_closed(self) -> None:
+        if self._closed:
+            raise WorkspaceClosedError("the workspace is closed")
 
     async def aclose(self) -> None:
         if self._closed:
@@ -633,12 +949,53 @@ class RemoteWorkspace:
             await self._stub.aclose()
 
 
+class RemoteForkedWorkspace(RemoteWorkspace):
+    """A fork of a remote workspace, on the far side with it.
+
+    The first of `conclude` and `discard` decides, as it does locally, and
+    what it decided is kept here: asked again, this answers without a call,
+    and so can answer after the fork was closed.
+    """
+
+    def __init__(self, stub: ForkedWorkspace, *, piece_bytes: int = PIECE_BYTES) -> None:
+        super().__init__(stub, piece_bytes=piece_bytes)
+        self._fork = stub
+        self._outcome: ForkResult | ForkNotSavedError | ForkDiscardedError | None = None
+
+    async def conclude(self, *, description: str) -> ForkResult:
+        if self._outcome is None:
+            if self._closed:
+                # Closed without a conclusion, which discarded it.
+                self._outcome = ForkResult(has_changes=False)
+            else:
+                try:
+                    self._outcome = await self._fork.conclude(description=description)
+                except (ForkNotSavedError, ForkDiscardedError) as error:
+                    self._outcome = error
+        if isinstance(self._outcome, (ForkNotSavedError, ForkDiscardedError)):
+            raise self._outcome
+        return self._outcome
+
+    async def discard(self) -> None:
+        if self._outcome is None:
+            if not self._closed:
+                await self._fork.discard()
+            self._outcome = ForkResult(has_changes=False)
+
+
 __all__ = [
+    "FORKED_WORKSPACE",
+    "JOB",
     "PROCESS",
     "TRAVELLING_ERRORS",
     "WORKSPACE",
+    "ForkServer",
+    "JobServer",
     "ProcessServer",
+    "RemoteForkedWorkspace",
+    "RemoteJob",
     "RemoteProcess",
+    "RemoteWatch",
     "RemoteWorkspace",
     "WorkspaceServer",
     "error_raised",
