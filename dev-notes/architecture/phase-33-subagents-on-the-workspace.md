@@ -252,7 +252,8 @@ Part 1:
   `memory.user_memory_dir`, `project_memory_path` and `cap_memory_text`;
   `schedule_store.legacy_store_path`, `parse_store`, `adopt_legacy_store`,
   `start_empty_store` and `carry_over_legacy_store`; `memory.MEMORY_CUT_SUFFIX`;
-  `jobs_tool.JobActions.is_own`; `extension.project_types_section`.
+  `jobs_tool.JobActions.is_own`; `extension.project_types_section` and
+  `SPAWNER_SOURCE_ID`.
 
 ## Decisions made on the way
 
@@ -633,6 +634,17 @@ Part 1:
   dies. The file stays where it is afterwards. Where `fcntl` is missing there is
   no lock between processes. The store's directory is made `0o700` when this
   code makes it, and an existing directory's mode is not changed.
+- **A child that can spawn is told the project's agent types.** A child session
+  is built in `_execute` and no `session_start` is emitted for it, so the
+  section was never written for a child with its own prompt. `_execute` sets it
+  on the child's runtime, under the owner `tau-subagents:spawner`, from the
+  child's workspace. A fork and a child in append mode carry the parent's prompt
+  and so its section; a child at the nesting limit has no `agent` tool and gets
+  none.
+- **`/reload` keeps a section set at session start.** This was a core bug: the
+  reload published the prompt it had staged over the one a `session_start`
+  handler had asked for. It is fixed in `CodingSession.reload`, which builds the
+  prompt again after publication when the new runtime's sections changed.
 - **Read errors.** The project's `subagents.json` is read with the same
   tolerance as the agent types: a workspace that raises `OSError` or
   `ValueError` leaves the user's settings in force. (This replaces "raises in

@@ -1805,6 +1805,9 @@ loop process; an executor-placed tool has no way to read it and no need to).
   a cwd" is **not met** in P0b. It is deferred to P2a, where row 31 replaces the
   transcript's host path. `job_run.py`, the `tau-job` command, passes a `cwd` it
   was given on its command line and runs on the machine that holds the registry.
+- **A child session that can spawn** is given the "Project agent types" section
+  when it is built, from its own workspace, because no `session_start` is
+  emitted for a child.
 
 ### 10.3 Tool output, and host files the model is told to read
 
