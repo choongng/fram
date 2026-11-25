@@ -1,0 +1,382 @@
+"""What a frontend holds in place of a coding session.
+
+A frontend that runs beside its session can call the session directly. One that
+runs somewhere else cannot, and has only what a connection carries: calls it
+makes, their answers, and events sent back. `SessionClient` is that surface,
+written as a plain Python interface so the same frontend code runs against a
+session in its own process (`LocalSessionClient`) and, later, against one
+reached over a wire.
+
+Three rules follow from the wire, and the interface keeps them now so that
+adding the wire changes no caller:
+
+* every call is `async`, because an answer may have to travel;
+* what a call takes and returns is data, or a `Sink` the answer is streamed
+  to; and
+* nothing is read from the session synchronously. A frontend that needs the
+  model's name while it renders reads it from a `SessionState` it keeps
+  itself, which the client feeds with `SessionStateChanged` events.
+
+Two members are not data and are marked as such: `workspace`, which is a
+capability of its own with its own remote form, and `frontend_host`, which
+exists only while frontend extension code runs in the session's process.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+
+from tau_agent.messages import AgentMessage, AssistantMessage
+from tau_agent.tools import AgentTool, AgentToolResult
+from tau_agent.types import JSONValue
+from tau_coding.commands import CommandRegistry, CommandResult
+from tau_coding.events import QueueUpdateEvent
+from tau_coding.extensions.api import UiBridge
+from tau_coding.prompt_templates import PromptTemplate
+from tau_coding.session_manager import CodingSessionRecord
+from tau_coding.session_stats import SessionStats
+from tau_coding.session_types import (
+    ModelChoice,
+    QueuePromptResult,
+    SessionTreeBranchResult,
+    SessionTreeChoice,
+    TerminalCommandResult,
+)
+from tau_coding.skills import Skill
+from tau_coding.system_prompt import ProjectContextFile
+from tau_exec import Sink, Workspace
+
+if TYPE_CHECKING:
+    from tau_coding.project_trust import ProjectTrustResolution
+    from tau_coding.reload import CodingReloadSummary
+    from tau_coding.resources import ResourceDiagnostic
+
+StreamingBehavior = Literal["steer", "follow_up"]
+PromptSource = Literal["interactive", "extension"]
+
+#: Calls a session may lack. A client lists the ones its session answers in
+#: `SessionSnapshot.capabilities`, and a frontend asks before offering a
+#: control that needs one, as it asks a workspace for its features.
+OPTIONAL_CALLS: frozenset[str] = frozenset(
+    {
+        "abandon_settle_hooks",
+        "branch_to_entry",
+        "cancel",
+        "cycle_scoped_model",
+        "cycle_thinking_level",
+        "new_session",
+        "pop_latest_follow_up_message",
+        "pop_latest_steering_message",
+        "queue_follow_up_message",
+        "refresh_model_catalogs",
+        "run_terminal_command",
+        "sessions",
+        "archive_project",
+        "archive_session",
+        "unarchive_project",
+        "unarchive_session",
+        "set_label",
+        "set_thinking_level",
+        "toggle_scoped_model",
+        "tree_choices",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    """Everything a frontend reads from a session, as of one moment.
+
+    The transcript is not here. It is long, changes with every event of a
+    run, and a frontend builds it from those events; it is sent whole only
+    when it is replaced (`TranscriptReplaced`).
+    """
+
+    cwd: Path
+    session_id: str | None = None
+    session_title: str | None = None
+    provider_name: str = ""
+    model: str = ""
+    thinking_level: str | None = None
+    #: `None` when the session does not say which levels its model has.
+    available_thinking_levels: tuple[str, ...] | None = None
+    available_models: tuple[str, ...] = ()
+    available_providers: tuple[str, ...] = ()
+    available_model_choices: tuple[ModelChoice, ...] = ()
+    scoped_model_choices: tuple[ModelChoice, ...] = ()
+    has_stale_active_model: bool = False
+    has_pending_selection: bool = False
+    is_running: bool = False
+    #: `None` when the session does not say; a frontend then goes by
+    #: `is_running`.
+    can_queue_messages: bool | None = None
+    #: The queued messages, or `None` for a session that keeps no queue.
+    queue: QueueUpdateEvent | None = None
+    tools: tuple[AgentTool, ...] = ()
+    extension_tool_sources: Mapping[str, str] | None = None
+    extension_names: tuple[str, ...] = ()
+    skills: tuple[Skill, ...] = ()
+    prompt_templates: tuple[PromptTemplate, ...] = ()
+    context_files: tuple[ProjectContextFile, ...] = ()
+    system_prompt_files: tuple[Path, ...] = ()
+    context_token_estimate: int = 0
+    has_provider_context_usage: bool = False
+    auto_compact_token_threshold: int | None = None
+    context_window_tokens: int = 0
+    session_stats: SessionStats = SessionStats()
+    command_registry: CommandRegistry | None = None
+    resource_diagnostics: tuple[ResourceDiagnostic, ...] = ()
+    #: Where custom themes are looked for, or `None` when the session does not
+    #: say and the frontend must work it out from `cwd` and the trust decision.
+    theme_dirs: tuple[Path, ...] | None = None
+    project_trust_resolution: ProjectTrustResolution | None = None
+    last_diagnostic_log_path: Path | None = None
+    capabilities: frozenset[str] = frozenset()
+
+
+SNAPSHOT_FIELDS: tuple[str, ...] = tuple(field.name for field in fields(SessionSnapshot))
+
+
+@dataclass(frozen=True, slots=True)
+class SessionStateChanged:
+    """The session's state is now `snapshot`."""
+
+    snapshot: SessionSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptReplaced:
+    """The conversation is now `messages`: after a resume, a branch, a compaction."""
+
+    messages: tuple[AgentMessage, ...]
+
+
+SessionEvent = SessionStateChanged | TranscriptReplaced
+
+
+@dataclass(frozen=True, slots=True)
+class SessionAttachment:
+    """What `SessionClient.attach` answers with: the state to start from."""
+
+    snapshot: SessionSnapshot
+    messages: tuple[AgentMessage, ...]
+
+
+#: Which sessions `SessionClient.list_sessions` answers with: those of the
+#: session's own directory, every indexed one with those first, or the archive.
+SessionScope = Literal["local", "all", "archived"]
+
+
+TurnRequestedCallback = Callable[[str, str | None, dict[str, JSONValue] | None], None]
+
+
+class FrontendHost(Protocol):
+    """The session's extension runtime, as a frontend in its process sees it.
+
+    Extension widgets, renderers and key handlers are objects of the
+    frontend's toolkit and cannot be sent anywhere. While frontend extension
+    code is loaded by the session's own runtime, a frontend in that process
+    binds to it through this. A client whose session is elsewhere has no
+    host; see `SessionClient.frontend_host`.
+    """
+
+    @property
+    def local_backend_registry(self) -> Any:
+        """The local model backends the runtime's extensions registered."""
+        ...
+
+    def set_ui_bridge(self, ui: UiBridge) -> None: ...
+
+    def set_turn_requested_callback(self, callback: TurnRequestedCallback | None) -> None: ...
+
+    def render_custom_message(
+        self,
+        custom_type: str,
+        content: str,
+        details: Mapping[str, JSONValue] | None,
+        expanded: bool,
+    ) -> str | None: ...
+
+    def render_tool_call(self, name: str, arguments: Mapping[str, JSONValue]) -> str | None: ...
+
+    def render_tool_result(
+        self, tool_name: str, result: AgentToolResult, expanded: bool
+    ) -> str | None: ...
+
+    def record_ui_failure(self, extension: str, context: str, exc: BaseException) -> None: ...
+
+
+@runtime_checkable
+class SessionClient(Protocol):
+    """A coding session, as a frontend holds it."""
+
+    # -- state ---------------------------------------------------------------
+
+    async def attach(self, events: Sink[SessionEvent]) -> SessionAttachment:
+        """Start sending this session's state to `events`; answer with it as it is."""
+        ...
+
+    async def detach(self, events: Sink[SessionEvent]) -> None:
+        """Stop sending to `events`, and end it."""
+        ...
+
+    @property
+    def workspace(self) -> Workspace | None:
+        """The files the session works on, or `None` when it has no workspace."""
+        ...
+
+    @property
+    def frontend_host(self) -> FrontendHost | None:
+        """The extension runtime to bind to, or `None` when it is out of reach."""
+        ...
+
+    # -- running -------------------------------------------------------------
+
+    async def emit_pending_session_start(self) -> None: ...
+
+    async def prompt(
+        self,
+        content: str,
+        events: Sink[Any],
+        *,
+        streaming_behavior: StreamingBehavior | None = None,
+        source: PromptSource = "interactive",
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
+        prepared: bool = False,
+    ) -> None:
+        """Run a turn, putting each of its events to `events`.
+
+        Returns when the run is over and `events` has been ended. The state
+        the run left, and the conversation, are sent to attached sinks before
+        `events` is ended. A `put` that raises stops the delivery: the run is
+        closed and the error is raised from here. Cancelling the task that
+        awaits this cancels the run.
+        """
+        ...
+
+    async def queue_prompt(
+        self,
+        content: str,
+        *,
+        streaming_behavior: StreamingBehavior,
+        source: PromptSource = "interactive",
+        prepared: bool = False,
+    ) -> QueuePromptResult: ...
+
+    async def queue_follow_up_message(self, content: str) -> None: ...
+
+    async def pop_latest_follow_up_message(self) -> str | None: ...
+
+    async def pop_latest_steering_message(self) -> str | None: ...
+
+    def cancel(self) -> None:
+        """Ask the running turn to stop. Returns at once, with no answer.
+
+        Not awaited, unlike every other call: an interrupt has to take effect
+        in the order the user made it, ahead of what the frontend does next,
+        and a frontend has nothing to learn from its answer.
+        """
+        ...
+
+    def abandon_settle_hooks(self) -> None:
+        """Give up the settle hooks of an interrupted run. As `cancel`."""
+        ...
+
+    async def will_auto_retry(self, message: AssistantMessage) -> bool: ...
+
+    async def run_terminal_command(
+        self, command: str, *, add_to_context: bool
+    ) -> TerminalCommandResult: ...
+
+    # -- commands and resources ----------------------------------------------
+
+    async def handle_command(self, text: str) -> CommandResult:
+        """Run a slash command. The result's message is already worked out."""
+        ...
+
+    async def reload(self) -> CodingReloadSummary: ...
+
+    async def compact(self, instructions: str | None = None) -> str: ...
+
+    async def export(
+        self, destination: Path | None = None, *, format: str | None = None
+    ) -> Path: ...
+
+    async def set_session_name(self, name: str) -> str: ...
+
+    # -- model ---------------------------------------------------------------
+
+    async def select_model(self, choice: ModelChoice) -> None: ...
+
+    async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None: ...
+
+    async def reload_provider_settings(self) -> None: ...
+
+    async def refresh_model_catalogs(self) -> None: ...
+
+    async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]: ...
+
+    async def cycle_scoped_model(self, *, reverse: bool = False) -> None: ...
+
+    async def set_thinking_level(self, level: str) -> None: ...
+
+    async def cycle_thinking_level(self) -> None: ...
+
+    # -- sessions ------------------------------------------------------------
+
+    async def new_session(self) -> str: ...
+
+    async def resume(self, session_id: str) -> str: ...
+
+    async def tree_choices(self) -> tuple[SessionTreeChoice, ...]: ...
+
+    async def set_label(self, target_id: str, label: str | None) -> None: ...
+
+    async def branch_to_entry(
+        self,
+        entry_id: str,
+        *,
+        summarize: bool = False,
+        custom_instructions: str | None = None,
+        replace_instructions: bool = False,
+    ) -> SessionTreeBranchResult: ...
+
+    async def list_sessions(
+        self, scope: SessionScope = "all"
+    ) -> tuple[CodingSessionRecord, ...]: ...
+
+    async def archive_session(self, session_id: str) -> bool: ...
+
+    async def unarchive_session(self, session_id: str) -> bool: ...
+
+    async def archive_project(self, cwd: Path) -> bool: ...
+
+    async def unarchive_project(self, cwd: Path) -> bool: ...
+
+    async def aclose(self) -> None: ...
+
+
+#: What an in-process client lets a `SessionState` do in place of waiting for
+#: an event: read one field of the session as it is now.
+SessionLook = Callable[[str], object]
+
+__all__ = [
+    "OPTIONAL_CALLS",
+    "SNAPSHOT_FIELDS",
+    "FrontendHost",
+    "PromptSource",
+    "SessionAttachment",
+    "SessionClient",
+    "SessionEvent",
+    "SessionLook",
+    "SessionScope",
+    "SessionSnapshot",
+    "SessionStateChanged",
+    "StreamingBehavior",
+    "TranscriptReplaced",
+    "TurnRequestedCallback",
+]

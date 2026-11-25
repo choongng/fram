@@ -1,0 +1,437 @@
+"""`SessionClient`, the state a frontend keeps of it, and the in-process client."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import isolate_home
+from pi_event_helpers import assistant_done, assistant_start
+from tau_agent.session import JsonlSessionStorage
+from tau_ai import FakeProvider
+from tau_coding.commands import CommandResult
+from tau_coding.local_session_client import LocalSessionClient, local_session_client
+from tau_coding.session import CodingSession, CodingSessionConfig
+from tau_coding.session_client import (
+    OPTIONAL_CALLS,
+    SessionClient,
+    SessionEvent,
+    SessionStateChanged,
+    TranscriptReplaced,
+)
+from tau_coding.session_state import SessionState
+from tau_coding.session_stats import SessionStats
+from tau_coding.session_types import ModelChoice
+
+
+class _Collector[T]:
+    """A sink that keeps what it was given."""
+
+    def __init__(self) -> None:
+        self.items: list[T] = []
+        self.ended: list[str | None] = []
+
+    async def put(self, item: T) -> None:
+        self.items.append(item)
+
+    async def end(self, error: str | None = None) -> None:
+        self.ended.append(error)
+
+
+@dataclass
+class _Record:
+    id: str
+    cwd: Path
+
+
+class _Manager:
+    def __init__(self, records: list[_Record]) -> None:
+        self.records = records
+        self.archived: list[str] = []
+
+    def list_sessions(self) -> list[_Record]:
+        return list(self.records)
+
+    def archive_session(self, session_id: str) -> bool:
+        self.archived.append(session_id)
+        return True
+
+
+@dataclass
+class _Session:
+    """As little of a session as a frontend's test double has."""
+
+    cwd: Path
+    model: str = "small"
+    provider_name: str = "acme"
+    available_models: tuple[str, ...] = ("small", "large")
+    available_providers: tuple[str, ...] = ("acme",)
+    tools: tuple[Any, ...] = ()
+    extension_names: tuple[str, ...] = ()
+    skills: tuple[Any, ...] = ()
+    prompt_templates: tuple[Any, ...] = ()
+    context_files: tuple[Any, ...] = ()
+    system_prompt_files: tuple[Path, ...] = ()
+    context_token_estimate: int = 0
+    has_provider_context_usage: bool = False
+    auto_compact_token_threshold: int | None = None
+    context_window_tokens: int = 1000
+    session_stats: SessionStats = field(default_factory=SessionStats)
+    messages: tuple[Any, ...] = ()
+    is_running: bool = False
+    events: tuple[Any, ...] = ()
+    closed: list[str] = field(default_factory=list)
+    prompts: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    async def prompt(self, content: str, **options: Any) -> AsyncIterator[Any]:
+        self.prompts.append((content, options))
+        try:
+            for event in self.events:
+                self.is_running = True
+                yield event
+        finally:
+            self.is_running = False
+            self.closed.append(content)
+
+    def set_model(self, model: str) -> None:
+        self.model = model
+
+    def set_provider(self, provider_name: str) -> None:
+        self.provider_name = provider_name
+
+    def handle_command(self, text: str) -> CommandResult:
+        async def later() -> str | None:
+            return f"ran {text}"
+
+        return CommandResult(handled=True, pending_message=later())
+
+    async def resume(self, session_id: str) -> str:
+        self.messages = (session_id,)
+        return f"Resumed {session_id}"
+
+
+def test_local_client_is_a_session_client(tmp_path: Path) -> None:
+    client = LocalSessionClient(_Session(tmp_path))
+
+    assert isinstance(client, SessionClient)
+    assert local_session_client(client) is client
+    assert local_session_client(client.session).session is client.session
+
+
+def test_snapshot_reads_what_the_session_has_and_defaults_the_rest(tmp_path: Path) -> None:
+    snapshot = LocalSessionClient(_Session(tmp_path)).snapshot()
+
+    assert snapshot.cwd == tmp_path
+    assert snapshot.model == "small"
+    assert snapshot.available_model_choices == (
+        ModelChoice("acme", "small"),
+        ModelChoice("acme", "large"),
+    )
+    assert snapshot.available_thinking_levels is None
+    assert snapshot.thinking_level is None
+    assert snapshot.can_queue_messages is None
+    assert snapshot.queue is None
+    assert snapshot.theme_dirs is None
+    assert snapshot.capabilities == frozenset()
+
+
+def test_capabilities_name_the_optional_calls_a_session_answers(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+    session.cancel = lambda: None  # type: ignore[attr-defined]
+    session.preview_thinking_level = lambda level: level  # type: ignore[attr-defined]
+    session.session_manager = _Manager([])  # type: ignore[attr-defined]
+
+    capabilities = LocalSessionClient(session).snapshot().capabilities
+
+    assert capabilities == {"cancel", "set_thinking_level", "sessions", "archive_session"}
+    assert capabilities <= OPTIONAL_CALLS
+
+
+def test_a_looked_at_state_is_never_stale(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+    state = LocalSessionClient(session).open_state()
+
+    assert (state.model, state.is_running, state.can("cancel")) == ("small", False, False)
+    session.model = "large"
+    session.is_running = True
+    session.cancel = lambda: None  # type: ignore[attr-defined]
+    session.messages = ("m",)
+
+    assert (state.model, state.is_running, state.can("cancel")) == ("large", True, True)
+    assert state.messages == ("m",)
+
+
+def test_a_state_needs_somewhere_to_read_from() -> None:
+    with pytest.raises(ValueError, match="attachment"):
+        SessionState()
+
+
+@pytest.mark.anyio
+async def test_an_attached_state_follows_the_clients_events(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+    client = LocalSessionClient(session)
+    events: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(events))
+
+    session.model = "elsewhere"
+    assert state.model == "small"  # nothing told it yet
+
+    await client.select_model(ModelChoice("other", "large"))
+    for event in events.items:
+        state.apply(event)
+
+    assert [type(event) for event in events.items] == [SessionStateChanged]
+    assert (state.provider_name, state.model) == ("other", "large")
+
+    await client.select_model(ModelChoice("other", "large"))
+    assert len(events.items) == 1  # unchanged state is not sent again
+
+    await client.resume("s2")
+    state.apply(events.items[-1])
+    assert isinstance(events.items[-1], TranscriptReplaced)
+    assert state.messages == ("s2",)
+
+    await client.detach(events)
+    await client.select_model(ModelChoice("acme", "small"))
+    assert events.ended == [None]
+    assert len(events.items) == 2
+
+
+@pytest.mark.anyio
+async def test_a_change_no_call_made_reaches_a_sink_that_attached_earlier(
+    tmp_path: Path,
+) -> None:
+    session = _Session(tmp_path)
+    client = LocalSessionClient(session)
+    earlier: _Collector[SessionEvent] = _Collector()
+    earlier_state = SessionState(await client.attach(earlier))
+
+    session.model = "large"  # changed outside any call of the client
+    later: _Collector[SessionEvent] = _Collector()
+    await client.attach(later)
+    await client.publish()
+    for change in earlier.items:
+        earlier_state.apply(change)
+
+    assert earlier_state.model == "large"
+    assert later.items == []
+
+
+@pytest.mark.anyio
+async def test_prompt_puts_the_runs_events_to_the_sink_and_ends_it(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a", "b"))
+    client = LocalSessionClient(session)
+    events: _Collector[Any] = _Collector()
+
+    await client.prompt("hello", events, custom_type="note")
+
+    assert events.items == ["a", "b"]
+    assert events.ended == [None]
+    assert session.closed == ["hello"]
+    assert session.prompts == [
+        ("hello", {"source": "interactive", "custom_type": "note", "details": None})
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_state_sees_the_run_before_the_sink_sees_its_events(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a",))
+    client = LocalSessionClient(session)
+    changes: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(changes))
+    seen: list[bool] = []
+
+    class Watching(_Collector[Any]):
+        async def put(self, item: Any) -> None:
+            for change in changes.items:
+                state.apply(change)
+            seen.append(state.is_running)
+
+    await client.prompt("hello", Watching())
+    for change in changes.items:
+        state.apply(change)
+
+    assert seen == [True]
+    assert state.is_running is False
+
+
+@pytest.mark.anyio
+async def test_the_end_of_a_run_sends_the_conversation_as_it_was_left(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a",))
+    client = LocalSessionClient(session)
+    changes: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(changes))
+
+    class Interrupted(_Collector[Any]):
+        async def put(self, item: Any) -> None:
+            # What a stopped compaction does: the run leaves other turns behind.
+            session.messages = ("kept",)
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.prompt("hello", Interrupted())
+    for change in changes.items:
+        state.apply(change)
+
+    assert changes.items[-1] == TranscriptReplaced(("kept",))
+    assert state.messages == ("kept",)
+
+
+@pytest.mark.anyio
+async def test_a_runs_end_comes_after_the_state_it_left(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a",))
+    client = LocalSessionClient(session)
+    changes: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(changes))
+    seen: list[tuple[bool, Any]] = []
+
+    class Watching(_Collector[Any]):
+        async def end(self, error: str | None = None) -> None:
+            for change in changes.items:
+                state.apply(change)
+            seen.append((state.is_running, type(changes.items[-1])))
+
+    await client.prompt("hello", Watching())
+
+    assert seen == [(False, TranscriptReplaced)]
+
+
+@pytest.mark.anyio
+async def test_a_put_that_raises_stops_the_run_and_is_raised(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a", "b"))
+    client = LocalSessionClient(session)
+
+    class Refusing(_Collector[Any]):
+        async def put(self, item: Any) -> None:
+            raise RuntimeError("enough")
+
+    events = Refusing()
+    with pytest.raises(RuntimeError, match="enough"):
+        await client.prompt("hello", events)
+
+    assert session.closed == ["hello"]
+    assert events.ended == ["RuntimeError: enough"]
+
+
+@pytest.mark.anyio
+async def test_a_sink_detached_while_its_put_fails_does_not_stop_the_others(
+    tmp_path: Path,
+) -> None:
+    session = _Session(tmp_path)
+    client = LocalSessionClient(session)
+
+    class DetachingThenFailing(_Collector[SessionEvent]):
+        async def put(self, item: SessionEvent) -> None:
+            await client.detach(self)
+            raise RuntimeError("gone")
+
+    failing = DetachingThenFailing()
+    later: _Collector[SessionEvent] = _Collector()
+    await client.attach(failing)
+    await client.attach(later)
+
+    await client.select_model(ModelChoice("other", "large"))
+
+    assert failing.ended == [None]
+    assert [type(event) for event in later.items] == [SessionStateChanged]
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_prompt_closes_the_run(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a", "b"))
+    client = LocalSessionClient(session)
+    reached = asyncio.Event()
+
+    class Stalling(_Collector[Any]):
+        async def put(self, item: Any) -> None:
+            reached.set()
+            await asyncio.Event().wait()
+
+    events = Stalling()
+    task = asyncio.ensure_future(client.prompt("hello", events))
+    await reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert session.closed == ["hello"]
+    assert events.ended == ["CancelledError: "]
+
+
+@pytest.mark.anyio
+async def test_handle_command_answers_with_the_message_worked_out(tmp_path: Path) -> None:
+    result = await LocalSessionClient(_Session(tmp_path)).handle_command("/x")
+
+    assert result.message == "ran /x"
+    assert result.pending_message is None
+
+
+@pytest.mark.anyio
+async def test_set_provider_falls_back_for_a_session_with_no_say_in_persistence(
+    tmp_path: Path,
+) -> None:
+    session = _Session(tmp_path)
+    client = LocalSessionClient(session)
+
+    await client.set_provider("other", persist_default=False)
+
+    assert session.provider_name == "other"
+
+
+@pytest.mark.anyio
+async def test_sessions_are_listed_by_scope_and_archived_through_the_manager(
+    tmp_path: Path,
+) -> None:
+    session = _Session(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    manager = _Manager([_Record("far", elsewhere), _Record("near", tmp_path)])
+    session.session_manager = manager  # type: ignore[attr-defined]
+    client = LocalSessionClient(session)
+
+    assert [record.id for record in await client.list_sessions("local")] == ["near"]
+    assert [record.id for record in await client.list_sessions("all")] == ["near", "far"]
+    assert await client.list_sessions("archived") == ()
+    assert await client.archive_session("near") is True
+    assert manager.archived == ["near"]
+
+
+@pytest.mark.anyio
+async def test_a_coding_session_runs_through_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    provider = FakeProvider([[assistant_start(), assistant_done({"content": "hi there"})]])
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+        )
+    )
+    client = LocalSessionClient(session)
+    changes: _Collector[SessionEvent] = _Collector()
+    attachment = await client.attach(changes)
+    state = SessionState(attachment)
+    events: _Collector[Any] = _Collector()
+
+    await client.prompt("hello", events)
+    for change in changes.items:
+        state.apply(change)
+
+    assert attachment.messages == ()
+    assert attachment.snapshot.capabilities >= {"cancel", "tree_choices", "new_session"}
+    assert events.ended == [None]
+    assert [event.type for event in events.items][-1] == "agent_settled"
+    assert state.is_running is False
+    assert state.session_stats.turn_count == 1
+    assert client.workspace is session.workspace
+    assert client.frontend_host is session.extension_runtime
+    await client.aclose()
+    assert changes.ended == [None]
