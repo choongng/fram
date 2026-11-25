@@ -102,7 +102,11 @@ from .prompts import (
     sub_agent_role,
 )
 from .schedule import SubagentScheduler
-from .schedule_store import ScheduleStore, resolve_store_path
+from .schedule_store import (
+    ScheduleStore,
+    carry_over_legacy_store,
+    resolve_store_path,
+)
 from .settings import SubagentSettings, load_subagent_settings, load_user_settings
 from .tool_log import (
     RECENT_TOOLS_KEPT,
@@ -2180,17 +2184,31 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
             with contextlib.suppress(Exception):
                 await watcher.stop()
 
-    def start_scheduler() -> None:
+    async def start_scheduler() -> None:
         # Session-scoped: the store is built once the session id is available
         # (mirrors pi, which constructs it in session_start). Scheduling is
-        # non-essential — swallow failures so an unwritable .tau/ can't break
-        # the rest of the extension.
+        # non-essential — swallow failures so an unwritable Tau home can't
+        # break the rest of the extension.
         try:
             session_id = tau.context.session_id
             if not session_id:
                 return  # id not yet available — retry on the next session_start
-            store = ScheduleStore(resolve_store_path(tau.context.cwd, session_id))
-            scheduler.start(store)
+            path = resolve_store_path(session_id)
+            # Schedules this session made while the store was in the project
+            # come with it, the first time it starts after the move, if the
+            # user trusts the project. That start settles it either way.
+            left_behind = await carry_over_legacy_store(
+                tau.context.workspace,
+                session_id,
+                path,
+                trusted=tau.context.project_trusted,
+            )
+            if left_behind:
+                with contextlib.suppress(Exception):
+                    tau.notify(left_behind, "warning")
+            store = await asyncio.to_thread(ScheduleStore, path)
+            if not scheduler.is_active():
+                scheduler.start(store)
         except Exception:  # noqa: BLE001 - scheduling must never break the session
             pass
 
@@ -2208,7 +2226,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
     async def on_session_start(event: SessionStartEvent, context) -> None:  # noqa: ANN001
         del event, context
         if not scheduler.is_active():
-            start_scheduler()
+            await start_scheduler()
         # The same age-out for finished jobs the transcripts get below: what
         # goes out is the retention setting, and the sweep is part of opening
         # the registry rather than a second pass over it.

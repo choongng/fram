@@ -610,10 +610,19 @@ timestamp). Scheduled spawns are always background, bypass the concurrency
 queue, and deliver the normal completion notification; `schedule` is
 incompatible with `resume`, `inherit_context`, and `run_in_background:
 false`, matching pi. Jobs persist per session in
-`<cwd>/.tau/subagent-schedules/<session_id>.json` (PID-locked, atomic);
+`~/.tau/subagent-schedules/<session_id>.json` (PID-locked, atomic);
 missed fires are skipped, past one-shots are disabled. Manage jobs via
 `/agents → Scheduled jobs` (list + cancel). Times are naive local time —
 across a DST transition a fire can land up to an hour off.
+
+The store is in the Tau home and not in the project, unlike pi's: a schedule
+is a prompt the session runs later, so it is kept where nothing running in the
+project can write one. It used to be at
+`<cwd>/.tau/subagent-schedules/<session_id>.json`. A session that still has a
+store there gets its schedules carried over the first time it starts, as long
+as it has no store in the Tau home yet and its workspace is the Tau process
+itself. The old file is left where it is and is never read again; delete it
+when you like.
 
 ## Inheriting the parent conversation (`inherit_context`)
 

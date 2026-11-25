@@ -92,11 +92,6 @@ def project_tau_dirname() -> str:
     return os.environ.get("TAU_PROJECT_DIRNAME", "").strip() or ".tau"
 
 
-def project_tau_dir(cwd: Path) -> Path:
-    """Return the project's Tau folder under a directory of this machine."""
-    return cwd / project_tau_dirname()
-
-
 def transcripts_root(home: Path | None = None) -> Path:
     """Return the durable transcript root under the Tau home.
 
