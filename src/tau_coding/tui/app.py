@@ -568,11 +568,11 @@ class CompletionActionTarget(Protocol):
 
     def action_open_session_picker(self) -> None: ...
 
-    def action_cycle_thinking(self) -> None: ...
+    async def action_cycle_thinking(self) -> None: ...
 
-    def action_cycle_model(self) -> None: ...
+    async def action_cycle_model(self) -> None: ...
 
-    def action_cycle_model_reverse(self) -> None: ...
+    async def action_cycle_model_reverse(self) -> None: ...
 
     def action_toggle_tool_results(self) -> None: ...
 
@@ -717,17 +717,17 @@ class PromptInput(TextArea):
         """Open the app-level session picker."""
         self._completion_target().action_open_session_picker()
 
-    def action_cycle_thinking(self) -> None:
+    async def action_cycle_thinking(self) -> None:
         """Cycle the app-level thinking mode."""
-        self._completion_target().action_cycle_thinking()
+        await self._completion_target().action_cycle_thinking()
 
-    def action_cycle_model(self) -> None:
+    async def action_cycle_model(self) -> None:
         """Cycle the app-level scoped model forward."""
-        self._completion_target().action_cycle_model()
+        await self._completion_target().action_cycle_model()
 
-    def action_cycle_model_reverse(self) -> None:
+    async def action_cycle_model_reverse(self) -> None:
         """Cycle the app-level scoped model backward."""
-        self._completion_target().action_cycle_model_reverse()
+        await self._completion_target().action_cycle_model_reverse()
 
     def action_toggle_tool_results(self) -> None:
         """Toggle app-level tool result display."""
@@ -927,13 +927,13 @@ class PromptInput(TextArea):
             self._completion_target().action_open_session_picker()
         elif _is_thinking_cycle_key(event.key, keybindings.thinking_cycle):
             event.stop()
-            self._completion_target().action_cycle_thinking()
+            await self._completion_target().action_cycle_thinking()
         elif event.key == keybindings.model_cycle:
             event.stop()
-            self._completion_target().action_cycle_model()
+            await self._completion_target().action_cycle_model()
         elif event.key == keybindings.model_cycle_reverse:
             event.stop()
-            self._completion_target().action_cycle_model_reverse()
+            await self._completion_target().action_cycle_model_reverse()
         elif event.key == keybindings.toggle_tool_results:
             event.stop()
             self._completion_target().action_toggle_tool_results()
@@ -3254,7 +3254,7 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         current_model: str,
         provider_name: str,
         theme: TuiTheme,
-        on_toggle_scoped: Callable[[ModelChoice], Sequence[ModelChoice]] | None = None,
+        on_toggle_scoped: Callable[[ModelChoice], Awaitable[Sequence[ModelChoice]]] | None = None,
         picker_kind: Literal["model", "scoped"] = "model",
         initial_thinking_level: str | None = None,
     ) -> None:
@@ -3311,12 +3311,12 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         self.search_value = event.value
         self._refresh_model_list()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Select the highlighted model from the search field."""
         if event.input.id != "model-picker-search":
             return
         event.stop()
-        self._select_visible_choice()
+        await self._select_visible_choice()
 
     def _reset_model_list_index(self) -> None:
         """Move selection to the current model or first visible row."""
@@ -3331,7 +3331,7 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         except ValueError:
             model_list.highlighted = 0
 
-    def on_key(self, event: Key) -> None:
+    async def on_key(self, event: Key) -> None:
         """Route model picker keys to the list."""
         if event.key == "up":
             event.stop()
@@ -3341,15 +3341,15 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_accept_model()
+            await self.action_accept_model()
         elif event.key in {"tab", "ctrl+i"}:
             event.stop()
             self.action_toggle_mode()
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+    async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Handle the selected row."""
         event.stop()
-        self._select_visible_choice()
+        await self._select_visible_choice()
 
     def action_cursor_up(self) -> None:
         """Move to the previous model."""
@@ -3359,16 +3359,16 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         """Move to the next model."""
         self.query_one("#model-picker-list", OptionList).action_cursor_down()
 
-    def action_accept_model(self) -> None:
+    async def action_accept_model(self) -> None:
         """Select the highlighted model."""
-        self._select_visible_choice()
+        await self._select_visible_choice()
 
     def action_toggle_mode(self) -> None:
         """Toggle between all models and scoped models."""
         self.mode = "scoped" if self.mode == "all" else "all"
         self._refresh_model_list()
 
-    def action_toggle_scoped(self) -> None:
+    async def action_toggle_scoped(self) -> None:
         """Add or remove the highlighted model from scoped models."""
         if self.on_toggle_scoped is None or not self.visible_choices:
             return
@@ -3377,7 +3377,7 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         if index is None:
             return
         choice = self.visible_choices[index]
-        self.scoped_choices = tuple(dict.fromkeys(self.on_toggle_scoped(choice)))
+        self.scoped_choices = tuple(dict.fromkeys(await self.on_toggle_scoped(choice)))
         self._refresh_model_list()
 
     def action_cancel(self) -> None:
@@ -3415,7 +3415,7 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         self.choices = updated
         self._refresh_model_list()
 
-    def _select_visible_choice(self) -> None:
+    async def _select_visible_choice(self) -> None:
         if not self.visible_choices:
             return
         model_list = self.query_one("#model-picker-list", OptionList)
@@ -3424,7 +3424,7 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
             return
         choice = self.visible_choices[index]
         if self.picker_kind == "scoped":
-            self.action_toggle_scoped()
+            await self.action_toggle_scoped()
             return
         if choice in self.unavailable_choices:
             return
@@ -5423,7 +5423,7 @@ class TauTuiApp(App[None]):
             if command.logout_picker_requested:
                 self._open_logout_picker()
             if command.logout_provider is not None:
-                self._logout(command.logout_provider)
+                await self._logout(command.logout_provider)
             if command.model_selection_model is not None:
                 self.run_worker(
                     self._switch_model(
@@ -7339,41 +7339,23 @@ class TauTuiApp(App[None]):
         prompt.move_cursor(_text_end_location(prompt.text))
         prompt.focus()
 
-    def action_cycle_thinking(self) -> None:
+    async def action_cycle_thinking(self) -> None:
         """Cycle the active thinking mode."""
-        preview = getattr(self.session, "preview_cycle_thinking_level", None)
-        if preview is not None:
-            try:
-                preview()
-            except Exception as exc:  # noqa: BLE001 - report invalid selections
-                self._notify(f"Could not change thinking mode: {exc}", severity="error")
-                return
-            self._refresh_chrome()
-            return
-        self.run_worker(self._cycle_thinking_level(), exclusive=False)
+        await self._cycle_thinking_level()
 
-    def action_cycle_model(self) -> None:
+    async def action_cycle_model(self) -> None:
         """Cycle forward through scoped models."""
-        self._cycle_model(reverse=False)
+        await self._cycle_model(reverse=False)
 
-    def action_cycle_model_reverse(self) -> None:
+    async def action_cycle_model_reverse(self) -> None:
         """Cycle backward through scoped models."""
-        self._cycle_model(reverse=True)
+        await self._cycle_model(reverse=True)
 
-    def _cycle_model(self, *, reverse: bool) -> None:
+    async def _cycle_model(self, *, reverse: bool) -> None:
         if self.state.running:
             self._notify(f"{BRANDING.product_name} is already working. Press Escape to cancel.")
             return
-        preview = getattr(self.session, "preview_cycle_scoped_model", None)
-        if preview is not None:
-            try:
-                preview(reverse=reverse)
-            except Exception as exc:  # noqa: BLE001 - report invalid selections
-                self._notify(f"Could not switch scoped model: {exc}", severity="error")
-                return
-            self._refresh_chrome()
-            return
-        self.run_worker(self._cycle_scoped_model(reverse=reverse), exclusive=False)
+        await self._cycle_scoped_model(reverse=reverse)
 
     def action_toggle_tool_results(self) -> None:
         """Toggle inline tool result details without rebuilding unrelated history."""
@@ -7740,7 +7722,7 @@ class TauTuiApp(App[None]):
             callback=self._handle_custom_provider_login_result,
         )
 
-    def _handle_custom_provider_login_result(
+    async def _handle_custom_provider_login_result(
         self,
         result: CustomProviderLoginResult | _LoginFlowAction | None,
     ) -> None:
@@ -7774,11 +7756,8 @@ class TauTuiApp(App[None]):
             settings = load_provider_settings()
             updated = upsert_openai_compatible_provider(settings, provider, set_default=False)
             save_provider_settings(updated)
-            self.session.reload_provider_settings()
-            try:
-                self.session.set_provider(provider.name, persist_default=False)
-            except TypeError:
-                self.session.set_provider(provider.name)
+            await self.client.reload_provider_settings()
+            await self.client.set_provider(provider.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save custom provider: {exc}", severity="error")
             return
@@ -7821,7 +7800,7 @@ class TauTuiApp(App[None]):
             callback=lambda api_key: self._handle_api_key_login_navigation_result(entry, api_key),
         )
 
-    def _handle_api_key_login_navigation_result(
+    async def _handle_api_key_login_navigation_result(
         self,
         entry: ProviderCatalogEntry,
         result: str | _LoginFlowAction | None,
@@ -7829,9 +7808,9 @@ class TauTuiApp(App[None]):
         if result is _LoginFlowAction.BACK:
             self._open_login_picker()
         else:
-            self._handle_login_result(entry, result)
+            await self._handle_login_result(entry, result)
 
-    def _handle_login_result(self, entry: ProviderCatalogEntry, api_key: str | None) -> None:
+    async def _handle_login_result(self, entry: ProviderCatalogEntry, api_key: str | None) -> None:
         if api_key is None:
             return
         if entry.credential_name is None:
@@ -7844,18 +7823,15 @@ class TauTuiApp(App[None]):
             FileCredentialStore().set(entry.credential_name, api_key)
             provider = provider_config_from_catalog_entry(entry.name)
             upsert_saved_provider(provider, set_default=False)
-            self.session.reload_provider_settings()
-            try:
-                self.session.set_provider(entry.name, persist_default=False)
-            except TypeError:
-                self.session.set_provider(entry.name)
+            await self.client.reload_provider_settings()
+            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
             return
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()
 
-    def _handle_oauth_login_navigation_result(
+    async def _handle_oauth_login_navigation_result(
         self,
         entry: ProviderCatalogEntry,
         result: OAuthCredential | _LoginFlowAction | None,
@@ -7863,9 +7839,9 @@ class TauTuiApp(App[None]):
         if result is _LoginFlowAction.BACK:
             self._open_login_picker()
         else:
-            self._handle_oauth_login_result(entry, result)
+            await self._handle_oauth_login_result(entry, result)
 
-    def _handle_oauth_login_result(
+    async def _handle_oauth_login_result(
         self,
         entry: ProviderCatalogEntry,
         credential: OAuthCredential | None,
@@ -7882,11 +7858,8 @@ class TauTuiApp(App[None]):
             FileCredentialStore().set_oauth(entry.credential_name, credential)
             provider = provider_config_from_catalog_entry(entry.name)
             upsert_saved_provider(provider, set_default=False)
-            self.session.reload_provider_settings()
-            try:
-                self.session.set_provider(entry.name, persist_default=False)
-            except TypeError:
-                self.session.set_provider(entry.name)
+            await self.client.reload_provider_settings()
+            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
             return
@@ -7907,11 +7880,13 @@ class TauTuiApp(App[None]):
             callback=self._handle_logout_provider_result,
         )
 
-    def _handle_logout_provider_result(self, provider_name: str | _LoginFlowAction | None) -> None:
+    async def _handle_logout_provider_result(
+        self, provider_name: str | _LoginFlowAction | None
+    ) -> None:
         if isinstance(provider_name, str):
-            self._logout(provider_name)
+            await self._logout(provider_name)
 
-    def _logout(self, provider_name: str) -> None:
+    async def _logout(self, provider_name: str) -> None:
         entry = builtin_provider_entry(provider_name)
         if entry is None:
             self._notify(f"Unknown provider: {provider_name}", severity="error")
@@ -7927,7 +7902,7 @@ class TauTuiApp(App[None]):
 
         try:
             credential_store.delete(entry.credential_name)
-            self.session.reload_provider_settings()
+            await self.client.reload_provider_settings()
         except Exception as exc:  # noqa: BLE001 - surface logout failures in the TUI
             self._notify(f"Could not log out: {exc}", severity="error")
             return
@@ -8044,11 +8019,10 @@ class TauTuiApp(App[None]):
             )
 
     async def _refresh_open_model_picker(self, picker: ModelPickerScreen) -> None:
-        refresh = getattr(self.session, "refresh_model_catalogs", None)
-        if not callable(refresh):
+        if not self.session_state.can("refresh_model_catalogs"):
             return
         try:
-            await refresh()
+            await self.client.refresh_model_catalogs()
         except Exception as error:
             if self.screen is picker:
                 self._notify(f"Could not refresh model catalogs: {error}", severity="warning")
@@ -8083,13 +8057,12 @@ class TauTuiApp(App[None]):
             picker, callback=lambda choice: self._handle_scoped_models_picker_result(picker, choice)
         )
 
-    def _toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
-        toggle_scoped_model = getattr(self.session, "toggle_scoped_model", None)
-        if toggle_scoped_model is None:
+    async def _toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
+        if not self.session_state.can("toggle_scoped_model"):
             self._notify("Scoped model controls are not available.", severity="warning")
             return self.session_state.scoped_model_choices
         try:
-            return tuple(toggle_scoped_model(choice))
+            return await self.client.toggle_scoped_model(choice)
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
             self._notify(f"Could not update scoped models: {exc}", severity="error")
             return self.session_state.scoped_model_choices
@@ -8117,21 +8090,7 @@ class TauTuiApp(App[None]):
 
     async def _switch_model(self, choice: ModelChoice) -> None:
         try:
-            select = getattr(self.session, "preview_model_choice", None)
-            if select is None:
-                select = getattr(self.session, "select_provider_model", None)
-            if select is not None:
-                result = select(choice)
-                if isawaitable(result):
-                    await result
-            else:
-                set_model_choice = getattr(self.session, "set_model_choice", None)
-                if set_model_choice is None:
-                    if choice.provider_name != self.session_state.provider_name:
-                        self.session.set_provider(choice.provider_name)
-                    self.session.set_model(choice.model)
-                else:
-                    set_model_choice(choice)
+            await self.client.select_model(choice)
         except Exception as exc:  # noqa: BLE001 - surface model switch failures in the TUI
             self._notify(f"Could not switch model: {exc}", severity="error")
             return
@@ -8153,44 +8112,33 @@ class TauTuiApp(App[None]):
         self._set_tui_theme(theme)
 
     async def _set_thinking_level(self, level: str) -> None:
-        setter = getattr(self.session, "preview_thinking_level", None)
-        if setter is None:
-            setter = getattr(self.session, "set_thinking_level", None)
-        if setter is None:
+        if not self.session_state.can("set_thinking_level"):
             self._notify("Thinking controls are not available.", severity="warning")
             return
         try:
-            result = setter(level)
-            if isawaitable(result):
-                await result
+            await self.client.set_thinking_level(level)
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
             self._notify(f"Could not change thinking mode: {exc}", severity="error")
             return
         self._refresh_chrome()
 
     async def _cycle_thinking_level(self) -> None:
-        cycler = getattr(self.session, "cycle_thinking_level", None)
-        if cycler is None:
+        if not self.session_state.can("cycle_thinking_level"):
             self._notify("Thinking controls are not available.", severity="warning")
             return
         try:
-            result = cycler()
-            if isawaitable(result):
-                await result
+            await self.client.cycle_thinking_level()
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
             self._notify(f"Could not change thinking mode: {exc}", severity="error")
             return
         self._refresh_chrome()
 
     async def _cycle_scoped_model(self, *, reverse: bool = False) -> None:
-        cycler = getattr(self.session, "cycle_scoped_model", None)
-        if cycler is None:
+        if not self.session_state.can("cycle_scoped_model"):
             self._notify("Scoped model controls are not available.", severity="warning")
             return
         try:
-            result = cycler(reverse=reverse)
-            if isawaitable(result):
-                result = await result
+            await self.client.cycle_scoped_model(reverse=reverse)
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
             self._notify(f"Could not switch scoped model: {exc}", severity="error")
             return

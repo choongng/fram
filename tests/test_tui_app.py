@@ -11312,7 +11312,7 @@ async def test_tui_login_custom_provider_writes_catalog_and_preferences(
     app = TauTuiApp(session)
 
     async with app.run_test():
-        app._handle_custom_provider_login_result(
+        await app._handle_custom_provider_login_result(
             CustomProviderLoginResult(
                 provider_name="nebius",
                 display_name="Nebius AI Studio",
@@ -11381,7 +11381,7 @@ async def test_tui_login_preserves_existing_scoped_models_and_providers(
     assert entry is not None
 
     async with app.run_test():
-        app._handle_login_result(entry, "stored-openrouter-key")
+        await app._handle_login_result(entry, "stored-openrouter-key")
 
     saved = tui_app.load_provider_settings()
     assert saved.default_provider == "local"
@@ -11405,7 +11405,7 @@ async def test_tui_login_provider_does_not_change_default_startup_provider(
     assert entry is not None
 
     async with app.run_test():
-        app._handle_login_result(entry, "stored-openrouter-key")
+        await app._handle_login_result(entry, "stored-openrouter-key")
 
     assert session.provider_reload_count == 1
     assert session.provider_name == "openrouter"
