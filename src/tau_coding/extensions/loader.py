@@ -160,14 +160,19 @@ def discover_extensions(
 
     if include_resource_dirs:
         directories: list[tuple[Path, ExtensionSource]] = []
+        user_directory = paths.root / "extensions"
         if (
             include_project_dir
             and paths.project_dir is not None
             and paths.project_resources_enabled
+            # Run from the home directory, the project's directory is the
+            # user's own. Its extensions are the user's, with all three entry
+            # points, and are never loaded as a project's.
+            and not _same_directory(paths.project_dir / "extensions", user_directory)
         ):
             directories.append((paths.project_dir / "extensions", "project"))
         if include_user_dir:
-            directories.append((paths.root / "extensions", "user"))
+            directories.append((user_directory, "user"))
         seen_directories: set[Path] = set()
         for directory, source in directories:
             resolved_directory = directory.expanduser().resolve()
@@ -283,6 +288,10 @@ def _discover_packages() -> Iterator[DiscoveredExtension]:
             source="package",
             entry_point=entry_point,
         )
+
+
+def _same_directory(first: Path, second: Path) -> bool:
+    return first.expanduser().resolve() == second.expanduser().resolve()
 
 
 def _discover_in_dir(

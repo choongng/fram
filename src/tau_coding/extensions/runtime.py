@@ -567,6 +567,29 @@ class ExtensionRuntime:
             return
         entry_points = _entry_points(extension)
         legacy = not entry_points and extension.setup is not None
+        if extension.source == "project" and not legacy:
+            # Code that lives in the workspace runs where the workspace is, and
+            # nowhere else: the loop and the frontend never execute it.
+            refused = [label for label, _ in entry_points if label != "setup_executor"]
+            entry_points = [entry for entry in entry_points if entry[0] == "setup_executor"]
+            if refused:
+                names = " and ".join(f"`{label}`" for label in refused)
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=extension.name,
+                        path=extension.path,
+                        message=(
+                            f"{names} not called: a project extension runs only"
+                            " where the workspace is, so it may define"
+                            " `setup_executor` and nothing else. Move the rest to"
+                            " a user extension."
+                        ),
+                        severity="error" if not entry_points else "warning",
+                    )
+                )
+                if not entry_points:
+                    return
         api_type = ExtensionAPI if legacy else LoopAPI
         api = api_type(
             self,

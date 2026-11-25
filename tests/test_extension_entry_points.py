@@ -780,3 +780,83 @@ def test_a_loop_tool_is_registered_as_it_was_given(tmp_path: Path) -> None:
     assert isinstance(tool, AgentTool)
     assert tool.description == "A loop tool of the same name."
     assert runtime.diagnostics == ()
+
+
+PROJECT_EXTENSION = (
+    COUNT_TOOL
+    + """
+CALLED = []
+
+
+def setup_loop(api):
+    CALLED.append("loop")
+    api.add_prompt_guideline("From the workspace.")
+
+
+def setup_frontend(api):
+    CALLED.append("frontend")
+"""
+)
+
+
+async def test_a_project_extension_runs_only_its_executor_entry_point(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    directory = paths.cwd / ".tau" / "extensions"
+    directory.mkdir(parents=True)
+    (directory / "local.py").write_text(PROJECT_EXTENSION, encoding="utf-8")
+    (directory / "hooks_only.py").write_text("def setup_loop(api): ...\n", encoding="utf-8")
+    runtime = ExtensionRuntime(built_in_extensions=())
+
+    runtime.load(paths, include_project_dir=True)
+
+    # Its tool is published; nothing it asked of the loop or frontend happened.
+    assert runtime.extension_names == ("local",)
+    assert [spec.name for spec in await runtime.executor.tool_specs()] == ["count"]
+    assert runtime.prompt_guidelines == ()
+    [module] = [m for name, m in sys.modules.items() if name.startswith("tau_extension_local")]
+    assert module.CALLED == []
+    assert sorted((d.name, d.severity, d.message) for d in runtime.diagnostics) == [
+        (
+            "hooks_only",
+            "error",
+            "`setup_loop` not called: a project extension runs only where the workspace"
+            " is, so it may define `setup_executor` and nothing else. Move the rest to a"
+            " user extension.",
+        ),
+        (
+            "local",
+            "warning",
+            "`setup_loop` and `setup_frontend` not called: a project extension runs only"
+            " where the workspace is, so it may define `setup_executor` and nothing else."
+            " Move the rest to a user extension.",
+        ),
+    ]
+
+
+async def test_the_same_extension_in_the_user_directory_runs_all_three(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path, local=PROJECT_EXTENSION)
+
+    assert runtime.prompt_guidelines == ("From the workspace.",)
+    assert runtime.diagnostics == ()
+
+
+def test_run_from_home_the_user_directory_is_not_loaded_as_a_projects(tmp_path: Path) -> None:
+    # With the home directory as the working directory, the project's
+    # extensions directory and the user's are one and the same.
+    home = tmp_path / "home"
+    paths = TauResourcePaths(root=home / ".tau", cwd=home, agents_root=home / ".agents")
+    assert paths.project_dir == paths.root
+    directory = paths.root / "extensions"
+    directory.mkdir(parents=True)
+    (directory / "local.py").write_text(PROJECT_EXTENSION, encoding="utf-8")
+
+    loaded = load_extensions(paths, include_project_dir=True)
+
+    assert [(extension.name, extension.source) for extension in loaded.extensions] == [
+        ("local", "user")
+    ]
+    assert loaded.diagnostics == ()
+    runtime = ExtensionRuntime(built_in_extensions=())
+    runtime.load(paths, include_project_dir=True)
+    assert runtime.prompt_guidelines == ("From the workspace.",)
+    assert runtime.diagnostics == ()

@@ -190,7 +190,9 @@ class RecordingSession:
 def test_discovers_user_extensions_and_skips_project_by_default(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(_user_extensions_dir(paths), "user_ext", "def setup_loop(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "proj_ext", "def setup_loop(tau):\n    pass\n")
+    _write_extension(
+        _project_extensions_dir(paths), "proj_ext", "def setup_executor(tau):\n    pass\n"
+    )
 
     discovered, diagnostics = discover_extensions(paths)
 
@@ -201,7 +203,9 @@ def test_discovers_user_extensions_and_skips_project_by_default(tmp_path: Path) 
 def test_project_extensions_load_first_when_enabled(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(_user_extensions_dir(paths), "ext_a", "def setup_loop(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "ext_b", "def setup_loop(tau):\n    pass\n")
+    _write_extension(
+        _project_extensions_dir(paths), "ext_b", "def setup_executor(tau):\n    pass\n"
+    )
 
     discovered, _ = discover_extensions(paths, include_project_dir=True)
 
@@ -218,7 +222,7 @@ def test_project_extensions_follow_tau_project_dirname(
         paths.cwd / ".fram" / "extensions", "fram_ext", "def setup_loop(tau):\n    pass\n"
     )
     _write_extension(
-        paths.cwd / ".tau" / "extensions", "tau_ext", "def setup_loop(tau):\n    pass\n"
+        paths.cwd / ".tau" / "extensions", "tau_ext", "def setup_executor(tau):\n    pass\n"
     )
 
     discovered, _ = discover_extensions(paths, include_project_dir=True)
@@ -229,7 +233,7 @@ def test_project_extensions_follow_tau_project_dirname(
 def test_duplicate_extension_names_prefer_first_loaded(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(_user_extensions_dir(paths), "dup", "def setup_loop(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "dup", "def setup_loop(tau):\n    pass\n")
+    _write_extension(_project_extensions_dir(paths), "dup", "def setup_executor(tau):\n    pass\n")
 
     discovered, diagnostics = discover_extensions(paths, include_project_dir=True)
 
@@ -654,7 +658,7 @@ def test_built_ins_load_once_before_user_explicit_and_project_sources(tmp_path: 
         tmp_path / "explicit", "explicit_ext", "def setup_loop(tau):\n    pass\n"
     )
     _write_extension(
-        _project_extensions_dir(paths), "project_ext", "def setup_loop(tau):\n    pass\n"
+        _project_extensions_dir(paths), "project_ext", "def setup_executor(tau):\n    pass\n"
     )
     runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in(setup_apis),))
 
@@ -3777,7 +3781,7 @@ async def test_session_reload_keeps_extension_skill_dir(tmp_path: Path) -> None:
     await session.aclose()
 
 
-async def test_session_loads_skills_from_project_extension(tmp_path: Path) -> None:
+async def test_a_project_extension_cannot_bring_skills_to_a_session(tmp_path: Path) -> None:
     plugin = _skill_plugin(tmp_path)
     config = _session_config(tmp_path, FakeProvider([]))
     assert config.resource_paths is not None and config.resource_paths.cwd is not None
@@ -3789,11 +3793,12 @@ async def test_session_loads_skills_from_project_extension(tmp_path: Path) -> No
     session = await CodingSession.load(
         replace(config, trust_override="approve", project_extensions_enabled=True)
     )
-    assert "release-notes" in {skill.name for skill in session.skills}
 
-    await session.reload()
-
-    assert "release-notes" in {skill.name for skill in session.skills}
+    # Skills are the loop's, and a project extension's `setup_loop` never runs.
+    assert "release-notes" not in {skill.name for skill in session.skills}
+    [diagnostic] = session.extension_runtime.diagnostics
+    assert (diagnostic.name, diagnostic.severity) == ("project_skills", "error")
+    assert diagnostic.message.startswith("`setup_loop` not called: a project extension")
     await session.aclose()
 
 
