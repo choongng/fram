@@ -8,39 +8,70 @@ slash commands, and process-local provider definitions; observe the agent event
 stream; and intercept tool calls, tool results, and user input. The design
 follows Pi's extension system, adapted to Python.
 
+An extension is written in up to three parts, one for each place its code runs:
+beside the model's loop, where the files and commands are, and where the session
+is drawn. Each part is a function the module defines, and a module defines only
+the ones it needs.
+
 ## Quick start
 
 Create `~/.tau/extensions/greet.py`:
 
 ```python
-from tau_agent.messages import TextContent
-from tau_agent.tools import AgentTool, AgentToolResult
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+GREET = ToolSpec(
+    name="greet",
+    label="Greet",
+    description="Greet someone.",
+    parameters={
+        "type": "object",
+        "properties": {"who": {"type": "string"}},
+    },
+    prompt_snippet="Greet someone by name.",
+)
 
 
-async def run_greet(tool_call_id, arguments, signal=None, on_update=None):
-    return AgentToolResult(
-        content=[TextContent(text=f"Hello, {arguments.get('who', 'world')}!")],
-    )
+async def run_greet(arguments, ctx):
+    return ToolOutcome(content=[TextPart(f"Hello, {arguments.get('who', 'world')}!")])
 
 
-def setup(tau):
-    tau.register_tool(
-        AgentTool(
-            name="greet",
-            label="Greet",
-            description="Greet someone.",
-            parameters={
-                "type": "object",
-                "properties": {"who": {"type": "string"}},
-            },
-            execute_fn=run_greet,
-            prompt_snippet="Greet someone by name.",
-        )
-    )
+def setup_executor(tau):
+    tau.register_tool(GREET, run_greet)
 ```
 
-Start `tau` and the model can call `greet`. Every extension is a module
-defining `setup(tau)`, which runs once at startup with the extension API.
+Start `tau` and the model can call `greet`. `setup_executor(tau)` is one of the
+three entry points; Tau calls it once at startup with an API object.
+
+## The three entry points
+
+| Entry point | Runs | Its API offers |
+|---|---|---|
+| `setup_executor(api)` | where the workspace is: the files and the commands | `register_tool` for tools that act on the workspace |
+| `setup_loop(api)` | beside the model's loop | hooks and events, prompt sections, providers, commands, skills, tools that need the session, messages, dialogs |
+| `setup_frontend(api)` | where the session is drawn | message and tool renderers, the sidebar, component widgets, dialogs |
+
+Today all three run in one process. They are kept apart so that an executor can
+run in a container or on another machine, and a frontend in another process,
+without an extension being rewritten. Two rules follow from that:
+
+- Each entry point gets its own API object, with only what belongs to its place.
+  Asking one for something another offers raises an error that names the entry
+  point to use: calling `register_message_renderer` in `setup_loop` says to
+  define `setup_frontend(api)` and call it there.
+- The parts of one extension do not share Python objects. `setup_loop` and
+  `setup_frontend` talk over the [event bus](#extension-to-extension-events), in
+  plain data: the loop part emits, the frontend part listens.
+
+A module needs at least one entry point, and each must be a plain `def`, not an
+`async def`. Tau calls them in the order `setup_executor`, `setup_loop`,
+`setup_frontend`, so the loop sees the executor's tools and the frontend sees
+everything it may draw. An extension loads whole or not at all: if any entry
+point raises, what the earlier ones registered is removed and the failure is
+reported as a diagnostic.
+
+Coming from an extension that defines `setup(tau)`? See [Porting from
+`setup()`](#porting-from-setup).
 
 ## Install an extension
 
@@ -83,17 +114,22 @@ with your user permissions, so review the source before installation.
 | Location | Loaded |
 |---|---|
 | `~/.tau/extensions/` | by default |
-| `<project>/.tau/extensions/` | only after project approval **and** `--project-extensions` |
+| `<project>/.tau/extensions/` | only after project approval **and** `--project-extensions`; `setup_executor` only |
 | any file or directory | with `tau -e PATH` (repeatable) |
 | an installed Python package | by default, when it declares a `tau_coding.extensions` entry point |
+
+A file named with `-e` is loaded as you named it, with all three entry points,
+even when it sits inside `<project>/.tau/extensions/`: `-e` paths load before
+the project's trust is settled, and the project directory then skips the file as
+a duplicate.
 
 ### Trusted built-in extensions
 
 Tau may bundle product capabilities as `BuiltInExtension` declarations. A
-built-in is not a special provider or command branch: its synchronous
-`setup(tau)` receives the normal extension API and registers tools, commands,
-process-local providers, hooks, or later extension capabilities through the
-same runtime.
+built-in is not a special provider or command branch: its declaration names the
+same entry points (`setup_loop`, `setup_executor`, `setup_frontend`), which
+receive the normal API objects and register tools, commands, process-local
+providers, hooks, or later extension capabilities through the same runtime.
 
 Built-ins load once per staged runtime, before user, explicit, and trusted
 project sources. They still load with `--no-extensions`, because that flag turns
@@ -139,12 +175,17 @@ repo root when a manifest declares the entry.
 
 A Python distribution installed in Tau's environment can ship an extension by
 declaring an entry point in the `tau_coding.extensions` group. The entry point's
-name is the extension's name, and it points at the `setup` function:
+name is the extension's name, and its value is the module that defines
+`setup_loop`, `setup_executor` and `setup_frontend`:
 
 ```toml
 [project.entry-points."tau_coding.extensions"]
-my_ext = "my_ext.extension:setup"
+my_ext = "my_ext.extension"
 ```
+
+The value names a module, never a function. A declaration such as
+`my_ext = "my_ext.extension:setup"` is refused with a diagnostic that says what
+to declare instead.
 
 Package extensions count as user extensions: they load by default, and
 `--no-extensions` turns them off. They load after user, explicit and built-in
@@ -155,8 +196,20 @@ To skip installed extensions without uninstalling them, list their names in
 `TAU_DISABLE_PACKAGE_EXTENSIONS`, separated by commas.
 
 The module imports under its own package name, like any installed package, so
-`/reload` re-runs its `setup` but does not re-import its code. Their source is
-`package` and their source ID `package:<module>:<function>`.
+`/reload` re-runs its entry points but does not re-import its code. Their source
+is `package` and their source ID `package:<module>`.
+
+### Project extensions
+
+An extension under `<project>/.tau/extensions/` is code that lives in the
+workspace, so it runs only where the workspace is. Tau calls its
+`setup_executor` and nothing else: it can publish tools, and a tool's
+`prompt_snippet` and `prompt_guidelines` reach the system prompt with it. Its
+`setup_loop` and `setup_frontend` are never called, and a diagnostic names them,
+as a warning when the extension's tools did load and as an error when it defines
+nothing else. Hooks, commands, providers, prompt sections, skills and anything
+drawn belong in a user extension (`~/.tau/extensions/`), a `tau -e` path or an
+installed package.
 
 Before a project decision, built-in, user-global, and explicit `-e` extensions
 may handle the `project_trust` event. The event contains canonical cwd, mode,
@@ -171,7 +224,7 @@ conflicts (extension names, tool names, command names) the first registration
 wins. `--no-extensions` disables directory and package discovery (explicit `-e`
 paths and trusted built-ins still load). `/reload` awaits
 `session_shutdown(reason="reload")` on the outgoing extension generation, clears
-its UI, re-imports every extension and re-runs `setup`, then awaits
+its UI, re-imports every extension and re-runs its entry points, then awaits
 `session_start(reason="reload")` on the new generation. Use those lifecycle
 hooks to stop and restart background work and to remount UI.
 
@@ -179,11 +232,18 @@ hooks to stop and restart background work and to remount UI.
 > Project extensions are therefore off by default. Trust approval and
 > `--project-extensions` are both required. Project trust is not a process,
 > filesystem, network, credential, tool, model, or prompt-injection sandbox.
+> While the executor runs in Tau's own process, which is the only arrangement
+> today, a project extension's `setup_executor` runs on your machine with your
+> permissions, and project trust is what guards it.
 
 ## The extension API
 
 ```python
-def setup(tau):
+def setup_executor(tau):                     # ExecutorAPI
+    tau.register_tool(spec, execute)         # tau_exec.ToolSpec + async function
+
+
+def setup_loop(tau):                         # LoopAPI
     # registration
     tau.register_tool(agent_tool)            # tau_agent.tools.AgentTool
     tau.register_provider(dynamic_provider)  # process-local
@@ -192,11 +252,9 @@ def setup(tau):
     tau.add_prompt_section("Review procedure", "Read the diff, then run tests.")
     tau.register_skill_dir(Path(__file__).parent / "skills")  # load skills from disk
     tau.on("event_name", handler)            # or @tau.on("event_name")
+    tau.events.on("channel", handler)        # the bus; tau.events.emit(...) sends
 
-    # message rendering (register in setup; send once running)
-    tau.register_message_renderer("my-ext:status", render_status)
-
-    # actions — valid once the session is bound, not during setup
+    # actions — valid once the session is bound, not during setup_loop
     tau.send_user_message("text", deliver_as="follow_up")  # or "steer"
     tau.send_custom_message("text", custom_type="my-ext:status", details={...})
     await tau.append_entry("my-ext:records", {"key": "value"})
@@ -219,16 +277,24 @@ def setup(tau):
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
 
-    # host-framed sidebar sections (see "Sidebar sections" below)
-    sidebar = getattr(tau.context.ui, "sidebar", None)
-    if sidebar is not None and sidebar.supported:
-        sidebar.set_section("status", title="Status", content=["[green]ready[/green]"])
-
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
     await tau.context.ui.confirm("Title", "message")   # -> bool
     await tau.context.ui.input("Title", "placeholder") # -> str | None
     tau.context.ui.notify("message", "info")           # same as tau.notify
+
+
+def setup_frontend(tau):                     # FrontendAPI
+    tau.register_message_renderer("my-ext:status", render_status)
+    tau.register_tool_renderer("greet", render_call=..., render_result=...)
+    tau.events.on("channel", handler)        # listens; a frontend does not emit
+
+    # host-framed sidebar sections, drawn from a bus handler once the
+    # session has started (see "Sidebar sections" below)
+    if tau.ui.sidebar.supported:
+        tau.ui.sidebar.set_section("status", title="Status", content=["[green]ready[/green]"])
+    tau.ui.components                        # see "Component widgets" below
+    await tau.ui.select("Title", ["a", "b"])  # the same dialogs as the loop's
 ```
 
 `context.available_providers` and `context.available_model_choices` expose the
@@ -248,10 +314,11 @@ Tau may replace after an exhausted retryable pre-output failure. Other providers
 reject the operation. The current resolved route is available as
 `context.inference_provider`.
 
-`setup` must be a plain `def` (not `async def`). Event handlers may be sync
-or async and always receive `(event, context)`; the context is freshly created
-for each dispatch. Action methods raise `ExtensionError` if called before the session
-is bound — register handlers in `setup` and act on events instead.
+An entry point must be a plain `def` (not `async def`). Event handlers may be
+sync or async and always receive `(event, context)`; the context is freshly
+created for each dispatch. Action methods raise `ExtensionError` if called
+before the session is bound — register handlers in `setup_loop` and act on
+events instead.
 
 #### Resolved filesystem paths
 
@@ -311,7 +378,7 @@ fields are the seam for that:
 An extension can pair a provider layer with a provider-neutral local backend:
 
 ```python
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(provider)
     tau.register_local_backend(backend)
 ```
@@ -393,13 +460,41 @@ management and Hugging Face model mutations remain outside this phase.
 
 ### Tools
 
-`register_tool` takes a plain `tau_agent.tools.AgentTool`: a name, label,
-description, a hand-written JSON-schema `parameters` mapping, and an async
-`execute_fn(tool_call_id, arguments, signal=None, on_update=None)`. Give the tool a
-`prompt_snippet` to list it in the system prompt's "Available tools"
-section, and `prompt_guidelines` for usage guidance tied to the tool.
-Registering a tool with a built-in's name (`read`, `write`, `edit`,
-`bash`) replaces the built-in.
+A tool is registered in one of two places, by what it needs.
+
+**A tool that acts on the workspace** (reads or writes files, runs commands) is
+registered from `setup_executor`. `register_tool(spec, execute)` takes a
+`tau_exec.ToolSpec`: a name, label, description and a hand-written JSON-schema
+`parameters` mapping. `execute(arguments, ctx)` is an async function that
+returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
+
+- `ctx.workspace` is the calling session's workspace. Read files and run
+  commands through it (`read_file`, `write_file`, `edit_file`, `list_dir`,
+  `glob`, `exec`) and not through `open` or `subprocess`, so the tool keeps
+  working when the workspace is not on the machine the loop runs on.
+- `ctx.tool_call_id` identifies the call.
+- `ctx.cancel` is set when the user interrupts; a long tool should stop and
+  return what it has.
+- `ctx.updates` is `None`, or a sink for progress:
+  `await ctx.updates.put(ToolOutcome(...))` becomes a `tool_execution_update`
+  event and drives the TUI's live progress line.
+
+To report a failure to the model, return `ToolOutcome(..., is_error=True)` with
+the explanation as its text, or raise. Raise `tau_exec.ToolInputError` for
+arguments the tool cannot accept.
+
+**A tool that needs the session** (it starts child sessions, reads the
+transcript, opens a dialog, sends a message) is registered from `setup_loop`.
+There `register_tool` takes a plain `tau_agent.tools.AgentTool` with an async
+`execute_fn(tool_call_id, arguments, signal=None, on_update=None)` that returns
+an `AgentToolResult`. An `execute_fn` that accepts `on_update` receives a
+callback taking an `AgentToolResult` for progress.
+
+Either way, give the tool a `prompt_snippet` to list it in the system prompt's
+"Available tools" section, and `prompt_guidelines` for usage guidance tied to
+the tool. Registering a tool with a built-in's name (`read`, `write`, `edit`,
+`bash`) replaces the built-in. Between extensions, the first registration of a
+name wins.
 
 Before a tool runs, the agent loop checks the call's arguments against
 `parameters`. A call that does not fit is not run: the model gets one error
@@ -408,21 +503,37 @@ listing every problem (missing required keys, wrong types, values outside an
 of each. The check covers `type`, `required`, `properties`,
 `additionalProperties`, `enum` and `items`, and ignores other keywords. An empty
 `parameters` mapping is not checked, and an optional argument sent as `null`
-counts as not sent. Nothing is coerced. To accept other shapes, set
-`prepare_arguments` to a function that rewrites the arguments into the declared
-shape; the loop checks its result and passes that to `execute_fn`.
-
-A long-running tool can stream progress: an executor that additionally
-uses `on_update` receives a callback accepting an `AgentToolResult`; each call becomes a
-`tool_execution_update` event and drives the TUI's live progress line.
-Executors without the parameter are unaffected.
+counts as not sent. Nothing is coerced. To accept other shapes, pass
+`prepare_arguments` (a keyword of the executor's `register_tool`, a field of
+`AgentTool`): a function that rewrites the arguments into the declared shape.
+The loop checks its result and passes that to the tool. It may be async.
 
 By default the TUI shows an unrecognized tool call as `name {arguments}`
-(truncated). Give the tool a `render_call` — `(arguments) -> str | None` —
-to render a friendly one-line invocation instead (Pi's `renderCall`): for
-example a subagent tool showing its `description` argument rather than the
-raw JSON. Return `None` to fall back to the generic line. Renderer errors
-are swallowed (diagnosed once per tool) and never crash the UI.
+(truncated). How a tool's row is drawn is the frontend's business, so it is
+registered from `setup_frontend`, by the tool's name:
+
+```python
+def setup_frontend(tau):
+    tau.register_tool_renderer(
+        "greet",
+        render_call=lambda arguments: f"▸ greet {arguments.get('who', 'world')}",
+    )
+```
+
+`render_call(arguments) -> str | None` renders a friendly one-line invocation
+(Pi's `renderCall`): for example a subagent tool showing its `description`
+argument rather than the raw JSON. `render_result(result, expanded=...)` returns
+the Rich markup shown for the result. Either may return `None` to fall back to
+the generic formatting. The tool may come from the extension's own
+`setup_executor` or `setup_loop`, or be registered later, for example from a
+`session_start` handler: who draws a row is decided when the row is drawn. An
+extension draws the rows of its own tools only, so a renderer for a tool that
+another extension registered is ignored, with a diagnostic the first time that
+row is drawn. A project extension has no `setup_frontend`, so its tools are
+always drawn with the generic formatting. Renderer errors are swallowed
+(diagnosed once per tool) and never crash the UI. An `AgentTool` that sets
+`render_call` or `render_result` itself has them dropped, with a diagnostic that
+points here.
 
 A result too large to show whole is saved to a file and cut to a window (see
 [Large tool results](context.md#large-tool-results)). Set `output_window` to say
@@ -430,9 +541,8 @@ which part is worth keeping: `"ends"` (the default) keeps the start and the end
 around a marker, `"head"` the start, `"tail"` the end, and `"whole"` all of it.
 Use `"whole"` for a result that is useless with a piece missing, such as a
 sub-agent's final report. Tau still cuts a `"whole"` result larger than 1/8 of
-the context window, so keep such results short. `output_window` is new in this
-version; an extension that must also load on an older Tau should pass it only
-when `AgentTool` has the field.
+the context window, so keep such results short. `ToolSpec` and `AgentTool` both
+have the field.
 
 While a tool is executing, the TUI animates its row: a braille spinner
 stands in for the line's leading marker (`→ ` / `▸ `) and, after the first
@@ -451,7 +561,7 @@ as a level-two Markdown heading. Bodies may contain paragraphs, lists, and code
 blocks without being forced into a guideline bullet:
 
 ````python
-def setup(tau):
+def setup_loop(tau):
     tau.add_prompt_section(
         "Review procedure",
         """Read the complete diff before editing.
@@ -474,12 +584,14 @@ A custom tool can submit the final answer and skip the automatic follow-up model
 response by returning `terminate=True`:
 
 ```python
-return AgentToolResult(
-    content="Results submitted.",
+return ToolOutcome(
+    content=[TextPart("Results submitted.")],
     details={"summary": "All checks passed", "actionItems": ["Ship it"]},
     terminate=True,
 )
 ```
+
+A loop tool's `AgentToolResult` takes the same `details` and `terminate`.
 
 Validate and accept the submission before returning this flag. If submission
 fails, raise a tool error instead so the model can correct it. The caller can
@@ -524,16 +636,16 @@ marketplace plugin) is reused without editing its layout.
 from pathlib import Path
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_skill_dir(Path(__file__).parent / "skills")
 ```
 
 Contributed skills load at the lowest precedence, so a skill in `~/.tau/skills/`
 or the project's `.tau/skills/` overrides a same-named skill from a plugin. The
-path must exist when `setup` runs; a missing or non-directory path is ignored
-with a diagnostic. Contributions are de-duplicated by resolved path and owned by
-the registering extension, so failed setup, `/reload`, and generation retirement
-drop them. Skills become available to `/skill:<name>` and the
+path must exist when `setup_loop` runs; a missing or non-directory path is
+ignored with a diagnostic. Contributions are de-duplicated by resolved path and
+owned by the registering extension, so failed setup, `/reload`, and generation
+retirement drop them. Skills become available to `/skill:<name>` and the
 `<available_skills>` index on the next load or `/reload`.
 
 ### Commands
@@ -545,8 +657,9 @@ Extension commands appear in the TUI autocomplete automatically.
 
 ### UI dialogs
 
-`tau.context.ui` gives extensions host-provided interactive dialogs (Pi's
-`ctx.ui`). All three dialog methods are `async`:
+`tau.context.ui` gives the loop part of an extension host-provided interactive
+dialogs (Pi's `ctx.ui`); the frontend part has the same three on `tau.ui`. All
+three dialog methods are `async`:
 
 ```python
 choice = await tau.context.ui.select("Deploy to", ["staging", "prod"])
@@ -584,55 +697,64 @@ def _handler(args, context):
     asyncio.get_running_loop().create_task(_menu())
     return None  # any returned text opens a modal the user must dismiss first
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_command("menu", _handler)
 ```
 
 The task runs on the same event loop as the session, so awaiting the dialog
-there is safe. (A tool executor, which is already `async`, can `await
-tau.context.ui...` directly.)
+there is safe. (A loop tool's `execute_fn`, which is already `async`, can
+`await tau.context.ui...` directly. An executor tool has no dialogs.)
 
 ### Sidebar sections
 
-`tau.context.ui.sidebar` lets an extension contribute a section to Tau's
-interactive session sidebar without querying private widget IDs or importing
-`TauTuiApp`. Register sections from `session_start`, after the frontend bridge
-is attached:
+`tau.ui.sidebar`, in `setup_frontend`, lets an extension contribute a section to
+Tau's interactive session sidebar without querying private widget IDs or
+importing `TauTuiApp`. The frontend part draws; what it draws usually comes from
+the loop part, over the event bus:
 
 ```python
-def setup(tau):
-    turn_count = 0
+TURNS = "my-ext:turns"
 
-    def show(context):
-        sidebar = getattr(context.ui, "sidebar", None)
-        if sidebar is not None and sidebar.supported:
-            sidebar.set_section(
-                "turns",
-                title="extension status",
-                content=[f"[green]{turn_count}[/green] completed turns"],
-            )
+
+def setup_loop(tau):
+    turn_count = 0
 
     @tau.on("session_start")
     def started(event, context):
-        show(context)
+        tau.events.emit(TURNS, turn_count)
 
     @tau.on("turn_end")
     def finished(event, context):
         nonlocal turn_count
         turn_count += 1
-        show(context)  # replacing the same key updates it in place
+        tau.events.emit(TURNS, turn_count)
 
     @tau.on("session_shutdown")
     def stopped(event, context):
-        sidebar = getattr(context.ui, "sidebar", None)
-        if sidebar is not None:
+        tau.events.emit(TURNS, None)
+
+
+def setup_frontend(tau):
+    def show(turn_count):
+        sidebar = tau.ui.sidebar
+        if turn_count is None:
             sidebar.remove_section("turns")
+        elif sidebar.supported:
+            sidebar.set_section(
+                "turns",
+                title="extension status",
+                content=[f"[green]{turn_count}[/green] completed turns"],
+            )  # replacing the same key updates it in place
+
+    tau.events.on(TURNS, show)
 ```
 
-- Feature-detect the `sidebar` attribute with `getattr` when supporting older
-  Tau versions. On current Tau, `sidebar.supported` is `False` in
-  print/headless mode and when `sidebar_position` is `"off"`; calls are safe
-  no-ops without a visible sidebar.
+- A frontend has no lifecycle hooks of its own. `session_start` fires in the
+  loop once the frontend is attached, so emitting from it, as above, is how the
+  frontend part learns that it can draw.
+- `sidebar.supported` is `False` in print/headless mode and when
+  `sidebar_position` is `"off"`; calls are safe no-ops without a visible
+  sidebar.
 - `set_section(key, *, title, content)` adds or replaces this extension's key.
   Keys are isolated by extension, so two extensions may both use `"status"`.
   Updating a key preserves its position; removing and re-adding it places it
@@ -661,15 +783,20 @@ See `examples/extensions/sidebar_status.py` for a complete example.
 > slot widgets) when they are enough — they work in every frontend, including
 > print mode; reach for widgets when the extension needs live, interactive UI.
 
-`tau.context.ui.components` (a `ComponentBridge`) hosts extension widgets.
-Always gate on `supports_components` first — it is `False` in print mode and on
-any host without this seam, where every call below is a safe no-op:
+`tau.ui.components` (a `ComponentBridge`), in `setup_frontend`, hosts extension
+widgets. Always gate on `supports_components` first — it is `False` in print
+mode and on any host without this seam, where every call below is a safe no-op.
+The example mounts from a bus handler because the frontend bridge is attached by
+the time the loop's `session_start` fires, not when `setup_frontend` runs:
 
 ```python
-def setup(tau):
-    components = tau.context.ui.components
+def setup_frontend(tau):
+    tau.events.on("my-ext:started", lambda _data: mount(tau.ui.components))
+
+
+def mount(components):
     if not components.supports_components:
-        return  # print mode / older host: stay widget-less but functional
+        return  # print mode: stay widget-less but functional
 
     # A persistent widget above or below the prompt. The factory runs on the UI
     # thread and receives the live theme.
@@ -723,7 +850,7 @@ The host is defensive: a factory that raises, a widget that crashes in
 `render`/`on_mount`, or a throwing interceptor is isolated (quarantined and
 diagnosed) so a broken component never takes the TUI down. All mounted widgets
 are force-cleared on session rebind (`/resume`, `/new`) and teardown; also clear
-your own on `session_shutdown`.
+your own when the loop part reports `session_shutdown` over the bus.
 
 ### Events
 
@@ -778,7 +905,7 @@ carries a Unix-millisecond `timestamp`. The runtime increments the index after
 from tau_coding.extensions import TurnEndEvent, TurnStartEvent
 
 
-def setup(tau):
+def setup_loop(tau):
     @tau.on("turn_start")
     def on_turn_start(event: TurnStartEvent, context):
         context.api.notify(
@@ -824,14 +951,20 @@ All other handler failures are contained: they are recorded as diagnostics
 ### Extension-to-extension events
 
 `tau.events` is a bus shared by every loaded extension (Pi's `pi.events`), for
-one extension to tell another something without importing it:
+one extension to tell another something without importing it, and for the loop
+part of an extension to tell its own frontend part what to show:
 
 ```python
-def setup(tau):
+def setup_loop(tau):
     unsubscribe = tau.events.on("my-ext:job_done", lambda data: tau.notify(str(data)))
     ...
     tau.events.emit("my-ext:job_done", {"id": "job-1"})
 ```
+
+In `setup_loop`, `tau.events` has `on` and `emit`. In `setup_frontend` it has
+`on` only: a frontend listens. Send plain data (strings, numbers, lists, dicts),
+not live objects, so that the two parts keep working when they are no longer in
+one process.
 
 Channels are plain strings, prefixed by convention with the emitting extension's
 name. `emit` is synchronous and fire-and-forget: handlers run in subscription
@@ -858,7 +991,8 @@ raises for an unknown entry ID.
 ### Custom message rendering
 
 To format an injected message instead of showing it as raw text, register a
-renderer in `setup` and send with `send_custom_message`:
+renderer in `setup_frontend` and send with `send_custom_message` from the loop
+part:
 
 ```python
 from tau_coding.extensions import CustomMessageView, MessageRenderOptions
@@ -870,10 +1004,10 @@ def render_status(view: CustomMessageView, options: MessageRenderOptions) -> str
         line += f"\n[dim]{view.details}[/dim]"
     return line  # a Rich-markup string, never a widget
 
-def setup(tau):
+def setup_frontend(tau):
     tau.register_message_renderer("my-ext:status", render_status)
 
-# once the session is running:
+# in the loop part, once the session is running:
 tau.send_custom_message(
     "build finished",
     custom_type="my-ext:status",
@@ -928,9 +1062,9 @@ Two rules keep all three shapes loadable:
   want the extension to load on older Tau versions rather than fail at
   import time.
 
-**Testing an extension.** Load it through the real runtime rather than
-importing your modules directly — that exercises discovery, the synthetic
-package import, and `setup` registration exactly as a session does:
+**Testing an extension.** Load it through the real runtime rather than importing
+your modules directly — that exercises discovery, the synthetic package import,
+and what each entry point registers exactly as a session does:
 
 ```python
 from tau_coding import TauResourcePaths
@@ -957,13 +1091,17 @@ runtime only sees the former.
 
 See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/examples/extensions):
 
-- **`ask_user_question.py`** — lets the agent ask one multiple-choice question through the host UI.
-- **`hello_tool.py`** — minimal custom tool.
-- **`structured_output.py`** — validated final submission with `terminate=True`.
-- **`permission_gate.py`** — blocks dangerous bash commands with the
-  `tool_call` hook.
-- **`sidebar_status.py`** — adds and updates a host-framed sidebar section.
-- **`prompt_section.py`** — appends a labeled multi-line system-prompt section.
+- **`ask_user_question.py`** — lets the agent ask one multiple-choice question
+  through the host UI (a loop tool, `setup_loop`).
+- **`hello_tool.py`** — minimal custom tool (`setup_executor`).
+- **`structured_output.py`** — validated final submission with `terminate=True`
+  (`setup_executor`).
+- **`permission_gate.py`** — blocks dangerous bash commands with the `tool_call`
+  hook (`setup_loop`).
+- **`sidebar_status.py`** — adds and updates a host-framed sidebar section
+  (`setup_loop` counts, `setup_frontend` draws).
+- **`prompt_section.py`** — appends a labeled multi-line system-prompt section
+  (`setup_loop`).
 
 A larger, real-world extension lives in its own repository:
 [rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents)
@@ -980,6 +1118,76 @@ git clone git@github.com:rian-dolphin/tau-subagents.git
 tau -e ./tau-subagents
 # then: "Use a subagent to summarize this repository's architecture."
 ```
+
+## Porting from `setup()`
+
+Earlier versions of Tau called one function, `setup(tau)`, and handed it one
+object that could do everything. `setup()` is no longer an entry point. A module
+that defines only `setup()` is not loaded, and the diagnostic says so.
+
+To port an extension, move each line of `setup()` to the entry point that offers
+it:
+
+| In `setup(tau)` | Now |
+|---|---|
+| `tau.register_tool(AgentTool(...))`, for a tool that reads or writes files or runs commands | `setup_executor`: `tau.register_tool(ToolSpec(...), execute)` |
+| `tau.register_tool(AgentTool(...))`, for a tool that needs the session | `setup_loop`, unchanged |
+| `AgentTool(render_call=..., render_result=...)` | `setup_frontend`: `tau.register_tool_renderer(name, render_call=..., render_result=...)` |
+| `tau.on`, `tau.register_command`, `tau.register_provider`, `tau.register_local_backend`, `tau.add_prompt_guideline`, `tau.add_prompt_section`, `tau.register_skill_dir`, `tau.send_*`, `tau.append_entry`, `tau.set_label`, `tau.notify`, `tau.context` | `setup_loop`, unchanged |
+| `tau.context.ui.select`, `confirm`, `input` | `setup_loop`, unchanged |
+| `tau.register_message_renderer(...)` | `setup_frontend`, unchanged |
+| `tau.context.ui.sidebar` | `setup_frontend`: `tau.ui.sidebar` |
+| `tau.context.ui.components` | `setup_frontend`: `tau.ui.components` |
+| `tau.events` | `setup_loop` (`on` and `emit`) and `setup_frontend` (`on`) |
+
+An extension that only registers hooks, commands or prompt text ports by
+renaming `setup` to `setup_loop`.
+
+Turning an `AgentTool` into an executor tool is a change of signature:
+
+```python
+# before
+async def run(tool_call_id, arguments, signal=None, on_update=None):
+    return AgentToolResult(content=[TextContent(text="done")], details={...})
+
+# after
+async def run(arguments, ctx):
+    return ToolOutcome(content=[TextPart("done")], details={...})
+```
+
+`tool_call_id` is `ctx.tool_call_id`, `signal` is `ctx.cancel`, and `on_update`
+is `ctx.updates`. The fields of `AgentTool` other than `execute_fn`,
+`prepare_arguments` and the two renderers have the same names on `ToolSpec`; a
+preparer is passed to `register_tool` as its `prepare_arguments` keyword.
+Replace `open`, `pathlib` and `subprocess` with calls on `ctx.workspace`.
+
+Some names change with the split. `ExtensionAPI` is now `LoopAPI`, and importing
+the old name fails with a pointer here. A loop's `api.ui` is a `LoopUi`, which
+has the dialogs; `ExtensionUi`, which adds the sidebar and components, is the
+frontend's. `BuiltInExtension.setup_with_context` is now
+`setup_loop_with_context`.
+
+Three things do not port line for line:
+
+- **A frontend has no `tau.on`.** Where `setup()` drew from a `session_start` or
+  `turn_end` handler, keep the handler in `setup_loop`, have it emit on the bus,
+  and draw from a bus handler in `setup_frontend` ([Sidebar
+  sections](#sidebar-sections) shows the whole pattern).
+- **The parts do not share closures.** State that `setup()` kept in local
+  variables for both a hook and a widget now belongs to one part, and reaches
+  the other as plain data over the bus.
+- **A project extension keeps only its tools.** Under
+  `<project>/.tau/extensions/`, only `setup_executor` is called ([Project
+  extensions](#project-extensions)).
+
+For an installed package, change the entry point from the function to its
+module: `my_ext = "my_ext.extension:setup"` becomes
+`my_ext = "my_ext.extension"`. A `BuiltInExtension(name, setup=...)` declaration
+becomes `BuiltInExtension(name, setup_loop=..., setup_frontend=...)`.
+
+An extension that must also load on a Tau from before this change can define
+`setup()` beside the new entry points. This Tau never calls it; the older one
+calls nothing else.
 
 ## Not yet supported
 

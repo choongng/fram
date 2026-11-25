@@ -5,6 +5,43 @@ and process-local provider definitions; observe lifecycle events; intercept tool
 calls and results; show UI dialogs and sidebar sections; and customize message
 rendering.
 
+## Entry points
+
+An extension module defines at least one of three plain (not `async`) functions.
+Tau calls each once, in this order, with its own API object:
+
+- `setup_executor(tau)` runs where the workspace is. Its `ExecutorAPI` has
+  `register_tool(spec, execute, *, prepare_arguments=None)` and nothing else.
+  `spec` is a `tau_exec.ToolSpec`; `execute(arguments, ctx)` is async and
+  returns a `tau_exec.ToolOutcome`. Reach files and commands through
+  `ctx.workspace`, never `open` or `subprocess`. `ctx.cancel` is the interrupt
+  signal and `ctx.updates` the progress sink (or `None`).
+- `setup_loop(tau)` runs beside the model's loop. Its `LoopAPI` has hooks
+  (`on`), commands, providers, local backends, prompt guidelines and sections,
+  skill directories, `send_*`, `append_entry`, `set_label`, `notify`, `context`
+  (with the dialogs on `context.ui`), the event bus (`events.on` and
+  `events.emit`), and `register_tool(AgentTool)` for a tool that needs the
+  session.
+- `setup_frontend(tau)` runs where the session is drawn. Its `FrontendAPI` has
+  `register_message_renderer`,
+  `register_tool_renderer(name, render_call=..., render_result=...)`, `ui`
+  (dialogs, `ui.sidebar`, `ui.components`) and `events.on`. It has no lifecycle
+  hooks: the loop part emits on the bus and the frontend part listens.
+
+Asking an API for what another offers raises an error naming the entry point to
+use. The parts must not share Python objects; pass plain data over `tau.events`.
+If any entry point raises, the whole extension is rolled back.
+
+`setup(tau)` is no longer an entry point, and a module that defines only it is
+not loaded. To port one: rename `setup` to `setup_loop`; move
+`register_message_renderer`, `context.ui.sidebar` (now `tau.ui.sidebar`) and
+`context.ui.components` (now `tau.ui.components`) to `setup_frontend`; move an
+`AgentTool`'s `render_call` and `render_result` to `tau.register_tool_renderer`
+in `setup_frontend`; and turn a tool that acts on files or runs commands into a
+`ToolSpec` registered from `setup_executor`. The published guide has the full
+table under "Porting from `setup()`":
+<https://twotimespi.dev/guides/extensions/>.
+
 For Hugging Face-specific routing extensions, `set_inference_provider(<provider>)` selects a fixed route while `set_inference_provider(None)` restores recoverable automatic routing. Read both `context.inference_provider` (current route) and `context.inference_provider_mode` (`automatic` or `fixed`) when presenting route status.
 
 Once a session is bound, `context.available_providers` returns the provider IDs
@@ -30,8 +67,15 @@ Installed examples are under `examples/extensions/` next to these docs. Read the
 ## Locations
 
 - `~/.tau/extensions/`: discovered by default.
-- `<project>/.tau/extensions/`: requires project approval and `--project-extensions`.
-- `tau -e PATH`: explicitly load a file or directory.
+- `<project>/.tau/extensions/`: requires project approval and
+  `--project-extensions`. Only `setup_executor` is called for a project
+  extension; its `setup_loop` and `setup_frontend` are refused with a
+  diagnostic.
+- `tau -e PATH`: explicitly load a file or directory, with all three entry
+  points, even a file inside the project extensions directory.
+- An installed package: declare `name = "package.module"` in the
+  `tau_coding.extensions` entry-point group. The value names the module, never a
+  function.
 
 ## System-prompt contributions
 
@@ -56,7 +100,7 @@ its layout.
 
 Contributed skills load at the lowest precedence, so a user or project skill
 overrides a same-named skill from a plugin. The directory must exist when
-`setup` runs; a missing or non-directory path is ignored with a warning
+`setup_loop` runs; a missing or non-directory path is ignored with a warning
 diagnostic. Contributions are de-duplicated by resolved path and source-owned,
 so failed setup, reload, and runtime retirement remove them. Skills surface in
 the `<available_skills>` index and `/skill:<name>` on the next load or
@@ -81,9 +125,10 @@ dependencies or provide package remove/update commands yet.
 ## Trusted built-in sources
 
 Tau can declare product capabilities as `BuiltInExtension` values in
-`tau_coding.built_in_extensions`. These call the same synchronous `setup(tau)`
-and use the same tool, command, provider, hook, and lifecycle APIs as filesystem
-extensions. Generic loading never branches on a capability's name.
+`tau_coding.built_in_extensions`. A declaration names the same synchronous entry
+points (`setup_loop`, `setup_executor`, `setup_frontend`), which use the same
+tool, command, provider, hook, and lifecycle APIs as filesystem extensions.
+Generic loading never branches on a capability's name.
 
 Built-ins are trusted because their code ships inside the installed Tau package;
 they are not discovered from the cwd. They load before user, explicit, and
@@ -101,11 +146,11 @@ provider work. Built-ins do not create protected project inputs or a trust promp
 They can only observe or decide an already-required trust flow through the same
 explicit `project_trust` hook available to eligible pre-trust extensions.
 
-An extension defines `setup(tau)`. Built-in, user, and explicit extensions may
-handle `project_trust` before protected loading; first decisive result wins.
-Project extensions cannot approve themselves. They execute arbitrary Python and
-remain disabled without both approval and the explicit code opt-in. Trust is not
-a process/filesystem/network/tool/model sandbox.
+Built-in, user, and explicit extensions may handle `project_trust` (from
+`setup_loop`) before protected loading; first decisive result wins. Project
+extensions cannot approve themselves. They execute arbitrary Python and remain
+disabled without both approval and the explicit code opt-in. Trust is not a
+process/filesystem/network/tool/model sandbox.
 
 ## Resolved filesystem paths
 
@@ -128,12 +173,13 @@ generation is stale: even reading `context.paths` raises `ExtensionError`. Read
 ## Extension-to-extension events
 
 `tau.events.on(channel, handler)` and `tau.events.emit(channel, data)` form a
-bus shared by every loaded extension (Pi's `pi.events`). Prefix channels with
-the emitting extension's name. `emit` is synchronous and fire-and-forget; async
-handlers are scheduled, failures become diagnostics, and subscriptions end with
-their extension on reload. `on` returns an unsubscribe call. An emitter that
-must still load on older Tau builds can guard with
-`getattr(tau, "events", None)`.
+bus shared by every loaded extension (Pi's `pi.events`), and the way an
+extension's loop part tells its frontend part what to show. A frontend has `on`
+only. Prefix channels with the emitting extension's name. `emit` is synchronous
+and fire-and-forget; async handlers are scheduled, failures become diagnostics,
+and subscriptions end with their extension on reload. `on` returns an
+unsubscribe call. An emitter that must still load on older Tau builds can guard
+with `getattr(tau, "events", None)`.
 
 ## Building child sessions
 
@@ -211,7 +257,7 @@ no router vocabulary or mutation logic enters extension core.
 Extensions can pair a provider layer with a provider-neutral local backend:
 
 ```python
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(provider)
     tau.register_local_backend(backend)
 ```
@@ -232,13 +278,15 @@ reports that the command is interactive-only.
 
 ## Final submissions
 
-A custom tool may return `AgentToolResult(..., details=structured_result,
-terminate=True)` after successfully accepting a final submission. As in Pi, this
-skips the automatic follow-up model call only when every final result in the
-nonempty batch explicitly terminates. All sibling tools finish; mixed batches
-continue. Queued steering/follow-ups still receive responses. Progress flags do
-not count; final post-hook results do. `terminate` is runtime-only metadata, not
-part of the transcript's `ToolResultMessage`, and is not cancellation.
+A custom tool may return
+`ToolOutcome(..., details=structured_result, terminate=True)` (or, for a loop
+tool, an `AgentToolResult` with the same fields) after successfully accepting a
+final submission. As in Pi, this skips the automatic follow-up model call only
+when every final result in the nonempty batch explicitly terminates. All sibling
+tools finish; mixed batches continue. Queued steering/follow-ups still receive
+responses. Progress flags do not count; final post-hook results do. `terminate`
+is runtime-only metadata, not part of the transcript's `ToolResultMessage`, and
+is not cancellation.
 
 There is no special built-in terminate tool. See the complete
 `examples/extensions/structured_output.py` example and
@@ -255,9 +303,14 @@ harness's `finish_turn` callback instead; see `architecture.md` and
 1. Read this document and the closest installed example under `examples/extensions/` completely before implementing.
 2. In a Tau checkout, also read `website/content/guides/extensions.md` and the relevant public extension API implementation.
 3. Confirm the requested capability exists in the extension API before inventing a workaround.
-4. Define `setup(tau)` and use documented registration APIs; do not reach into private session or Textual internals. For sidebar status, feature-detect `context.ui.sidebar`, check `sidebar.supported`, and call `set_section(...)` from `session_start` or another runtime event.
+4. Define the entry points the extension needs (`setup_executor`, `setup_loop`,
+   `setup_frontend`) and use documented registration APIs; do not reach into
+   private session or Textual internals. For sidebar status, emit from
+   `session_start` or another runtime event in `setup_loop`, and in
+   `setup_frontend` listen on the bus, check `tau.ui.sidebar.supported`, and
+   call `set_section(...)`.
 5. Keep extension behavior out of `tau_agent`; extensions belong to `tau_coding`. Use `tau_agent` types for portable messages and tools, and keep Textual behind Tau's UI adapter APIs.
 6. Put user extensions in `~/.tau/extensions/`. Project extensions require explicit trust through `--project-extensions`; never enable one from an untrusted repository. Use `tau -e PATH` for isolated testing.
-7. Test through the real extension runtime so discovery, imports, and `setup` registration are exercised. For Tau core changes, add deterministic tests with fake providers/tools and cover reload and lifecycle behavior when applicable.
+7. Test through the real extension runtime so discovery, imports, and entry-point registration are exercised. For Tau core changes, add deterministic tests with fake providers/tools and cover reload and lifecycle behavior when applicable.
 8. Run focused tests followed by the repository's full pytest, Ruff, formatting, and mypy checks.
 9. Update `website/content/guides/extensions.md` and add a development note for user-facing architectural changes.
