@@ -92,6 +92,8 @@ class LoadedExtension:
     setup_loop: Callable[..., object] | None = None
     setup_executor: Callable[..., object] | None = None
     setup_frontend: Callable[..., object] | None = None
+    package_dir: Path | None = None
+    """The directory a package extension's entry file was imported as, if any."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +523,7 @@ def _loaded(
         setup_loop=entry_points.get(LOOP_ENTRY_ATTRIBUTE),
         setup_executor=entry_points.get(EXECUTOR_ENTRY_ATTRIBUTE),
         setup_frontend=entry_points.get(FRONTEND_ENTRY_ATTRIBUTE),
+        package_dir=entry.package_dir if path is not None else None,
     )
 
 

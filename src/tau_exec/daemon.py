@@ -53,6 +53,7 @@ from typing import Any, Protocol
 from tau_exec.bash_tool import DEFAULT_BASH_TIMEOUT_SECONDS
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.executor import LocalExecutor
+from tau_exec.extension_host import ExtensionGeneration, ExtensionGenerationCalls
 from tau_exec.local import LocalWorkspace
 from tau_exec.local_jobs import WATCH_SECONDS
 from tau_exec.remote import wire_version
@@ -99,6 +100,10 @@ class ExecutorHostCalls(Protocol):
 
     async def executor(self) -> ExecutorCalls: ...
 
+    async def extensions(self) -> ExtensionGenerationCalls:
+        """Start a generation of extensions, over this workspace."""
+        ...
+
     async def aclose(self) -> None:
         """Close the workspace, stopping every command still running in it."""
         ...
@@ -111,7 +116,7 @@ class DaemonCalls(Protocol):
 
 
 EXECUTOR_HOST: InterfaceSpec[ExecutorHostCalls] = interface(
-    ExecutorHostCalls, methods=("executor", "aclose"), name="ExecutorHost"
+    ExecutorHostCalls, methods=("executor", "extensions", "aclose"), name="ExecutorHost"
 )
 DAEMON: InterfaceSpec[DaemonCalls] = interface(DaemonCalls, methods=("open",), name="Daemon")
 
@@ -126,6 +131,10 @@ class ExecutorHost:
 
     async def executor(self) -> ExecutorServer:
         return self._executor
+
+    async def extensions(self) -> ExtensionGeneration:
+        """A generation, which the loop lets go of when it reloads or ends."""
+        return ExtensionGeneration(self.workspace)
 
     async def aclose(self) -> None:
         """Runs when the loop closes the host, lets go of it, or its connection ends."""

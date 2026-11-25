@@ -42,6 +42,7 @@ from typing import IO, Any, cast
 
 from tau_exec.daemon import DAEMON, ExecutorHostCalls, WorkspaceOptions
 from tau_exec.executor import Executor, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec.extension_host import ExtensionGenerationCalls, ExtensionOutcome, ExtensionRequest
 from tau_exec.remote import RemoteWorkspace, wire_version
 from tau_exec.remote_executor import RemoteExecutor
 from tau_exec.workspace import Workspace
@@ -172,6 +173,35 @@ class LocalProcessExecutor:
             raise ExecutorProcessGone(self._daemon.describe_exit()) from error
 
 
+class RemoteExtensions:
+    """A generation of extensions loaded in the daemon, and the executor of their tools.
+
+    Closing it, which a reload or the session's end does, withdraws the
+    tools and forgets the extensions' modules in the daemon.
+    """
+
+    def __init__(
+        self, generation: ExtensionGenerationCalls, executor: LocalProcessExecutor
+    ) -> None:
+        self._generation = generation
+        self.executor: Executor = executor
+        self._executor = executor
+        self._closed = False
+
+    async def load(self, request: ExtensionRequest) -> ExtensionOutcome:
+        """Load one extension, running its `setup_executor` in the daemon."""
+        async with self._executor._translated():
+            return await self._generation.load(request)
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._executor.aclose()
+        with contextlib.suppress(WireError):
+            await self._generation.aclose()
+
+
 class _GoneStub:
     """The workspace capability, whose calls say so when the daemon has gone.
 
@@ -241,6 +271,13 @@ class LocalProcessWorkspace(RemoteWorkspace):
 
     def describe_exit(self) -> str:
         return self._daemon.describe_exit()
+
+    async def open_extensions(self) -> RemoteExtensions:
+        """Start a generation of extensions in the daemon, over this workspace."""
+        async with self._executor._translated():
+            generation = await self._host.extensions()
+            remote = RemoteExecutor(await generation.executor())
+        return RemoteExtensions(generation, LocalProcessExecutor(remote, self._daemon))
 
     async def aclose(self) -> None:
         if self._shut:
@@ -423,5 +460,6 @@ __all__ = [
     "LaunchError",
     "LocalProcessExecutor",
     "LocalProcessWorkspace",
+    "RemoteExtensions",
     "launch_local_process",
 ]

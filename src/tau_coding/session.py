@@ -804,6 +804,10 @@ class CodingSession:
             durable_providers=(
                 config.provider_settings.providers if config.provider_settings else ()
             ),
+            # The workspace's process is not known yet: see below.
+            defer_executor_setup=(
+                config.workspace is None and config.workspace_placement == "local_process"
+            ),
         )
         extension_runtime.load(
             unfiltered_resource_paths,
@@ -860,6 +864,10 @@ class CodingSession:
                 include_project_dir=True,
                 include_user_dir=False,
             )
+        # `setup_executor` runs where the workspace is.
+        await extension_runtime.attach_executor_host(
+            workspace if isinstance(workspace, LocalProcessWorkspace) else None
+        )
 
         resources = await _load_session_resources(
             resource_paths,
@@ -3245,6 +3253,7 @@ class CodingSession:
                     agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
                 )
             ),
+            defer_executor_setup=isinstance(self._workspace, LocalProcessWorkspace),
         )
         staged_runtime.load(
             unfiltered_paths,
@@ -3288,6 +3297,9 @@ class CodingSession:
                 include_project_dir=True,
                 include_user_dir=False,
             )
+        await staged_runtime.attach_executor_host(
+            self._workspace if isinstance(self._workspace, LocalProcessWorkspace) else None
+        )
 
         resources = await _load_session_resources(
             staged_paths,

@@ -95,6 +95,8 @@ from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
 from tau_exec.executor import Executor, ToolExecute, ToolPrepare
+from tau_exec.extension_host import SHIPPED_SOURCE_BYTES, ExtensionRequest, ShippedFile
+from tau_exec.launcher import RemoteExtensions
 
 # Host callback that delivers a message through the frontend's serialized run
 # path when the session is idle. Carries the same presentation metadata as a
@@ -256,6 +258,74 @@ def _entry_points(extension: LoadedExtension) -> list[tuple[str, Callable[..., o
     return [(label, entry_point) for label, entry_point in declared if entry_point is not None]
 
 
+class ExecutorExtensionHost(Protocol):
+    """Where a runtime that defers `setup_executor` has it run: the executor process."""
+
+    async def open_extensions(self) -> RemoteExtensions: ...
+
+
+def _executor_request(extension: LoadedExtension, skipped: list[str]) -> ExtensionRequest | str:
+    """How the executor process finds `extension`'s `setup_executor`, or why it cannot.
+
+    One imported from a file has a module name only this process knows, so
+    its source is sent: the file alone, or for a package every file under its
+    directory. A file of a package that is not a regular file (a broken link,
+    a pipe) or cannot be read is left out, and named in `skipped`. Only the
+    source is sent, so a single-file extension that opens a file beside its
+    own does not find it there. Any other extension is named by module, which
+    the executor process, in this environment, imports as this one did.
+    """
+    setup = extension.setup_executor
+    if extension.path is not None:
+        root = extension.package_dir
+        if root is None:
+            files = [extension.path]
+            root = extension.path.parent
+        else:
+            files = sorted(_source_files(root))
+        shipped: list[ShippedFile] = []
+        size = 0
+        for file in files:
+            try:
+                if not file.is_file():
+                    raise OSError("not a regular file")
+                data = file.read_bytes()
+            except OSError as error:
+                if file == extension.path:
+                    return f"its source could not be read: {error}"
+                skipped.append(file.relative_to(root).as_posix())
+                continue
+            size += len(data)
+            if size > SHIPPED_SOURCE_BYTES:
+                return f"its source is over {SHIPPED_SOURCE_BYTES} bytes"
+            shipped.append(ShippedFile(file.relative_to(root).as_posix(), data))
+        return ExtensionRequest(
+            name=extension.name,
+            source_id=extension.source_id,
+            files=tuple(shipped),
+            entry=extension.path.relative_to(root).as_posix(),
+            package=extension.package_dir is not None,
+        )
+    module = getattr(setup, "__module__", None)
+    qualname = getattr(setup, "__qualname__", None)
+    if not module or not qualname or "<locals>" in qualname:
+        return "it is not a module-level function, which the executor process can import"
+    return ExtensionRequest(
+        name=extension.name, source_id=extension.source_id, module=module, attribute=qualname
+    )
+
+
+def _source_files(root: Path) -> Iterator[Path]:
+    """The files of a package extension, leaving out caches and hidden directories."""
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [
+            name for name in subdirectories if not name.startswith(".") and name != "__pycache__"
+        ]
+        for name in files:
+            if not name.startswith(".") and not name.endswith(".pyc"):
+                yield Path(directory, name)
+
+
 def _call_with_context[API: LoopAPI](
     setup: Callable[[API, BuiltInExtensionContext], None],
     runtime: ExtensionRuntime,
@@ -285,8 +355,13 @@ class ExtensionRuntime:
         paths: TauPaths | None = None,
         built_in_credentials: CredentialStore | None = None,
         built_in_http_client: httpx.AsyncClient | None = None,
+        defer_executor_setup: bool = False,
     ) -> None:
         self._generation = ExtensionGeneration()
+        # With the workspace in an executor process, `setup_executor` runs
+        # there, once that process is known: see `attach_executor_host`.
+        self._defer_executor_setup = defer_executor_setup
+        self._pending_executor_setups: list[tuple[LoadedExtension, RegisteredExtension]] = []
         self._built_in_extensions = tuple(
             built_in_extension_registry.BUILT_IN_EXTENSIONS
             if built_in_extensions is None
@@ -345,7 +420,7 @@ class ExtensionRuntime:
         # own workspace serves only a call made with no session bound.
         self._workspace_root: Path | None = None
         self._executor: LocalExecutor | None = None
-        self._workspaces: list[LocalWorkspace] = []
+        self._workspaces: list[LocalWorkspace | RemoteExtensions] = []
         self._closing_workspaces: set[asyncio.Task[None]] = set()
         # The shared event bus (``tau.events``): (owner, channel, handler), in
         # subscription order, and the tasks its async handlers are running.
@@ -443,6 +518,7 @@ class ExtensionRuntime:
         self._message_renderers.clear()
         self._tool_renderers.clear()
         self._executor = None
+        self._pending_executor_setups.clear()
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
         self._cancel_bus_tasks()
@@ -486,6 +562,8 @@ class ExtensionRuntime:
 
     def _close_workspaces_in_background(self) -> None:
         """Close the outgoing generation's workspaces, which stops their commands.
+
+        Extensions loaded in the executor process are let go of the same way.
 
         A reload is not awaited, so the closing runs as tasks that `aclose`
         waits for. With no event loop running there is nothing a workspace
@@ -551,6 +629,7 @@ class ExtensionRuntime:
         self._message_renderers.clear()
         self._tool_renderers.clear()
         self._executor = None
+        self._pending_executor_setups.clear()
         self._close_workspaces_in_background()
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
@@ -607,15 +686,19 @@ class ExtensionRuntime:
         self._extensions.append(registered)
         # The executor's tools are published first, so that the loop's setup
         # sees them, and the frontend last, when everything it may draw exists.
+        # Deferred, they are published after every extension's other setup.
+        deferred = self._defer_executor_setup and extension.setup_executor is not None
         steps: list[tuple[str, Callable[[], object]]] = []
         for label, entry_point in entry_points:
+            if deferred and label == "setup_executor":
+                continue
             entry_api: LoopAPI | ExecutorAPI | FrontendAPI = api
             if label == "setup_executor":
                 entry_api = ExecutorAPI(self, extension.name, self._generation, source_id=source_id)
             elif label == "setup_frontend":
                 entry_api = FrontendAPI(self, extension.name, self._generation, source_id=source_id)
             steps.append((label, partial(entry_point, entry_api)))
-        if not steps:
+        if not entry_points:
             self._extensions.remove(registered)
             self._load_diagnostics.append(
                 ResourceDiagnostic(
@@ -631,24 +714,132 @@ class ExtensionRuntime:
             try:
                 step()
             except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
-                # An extension loads whole or not at all: what its earlier
-                # entry points registered goes with the one that failed.
-                self._extensions.remove(registered)
-                self._remove_registrations(source_id)
-                self._load_diagnostics.append(
-                    ResourceDiagnostic(
-                        kind="extension",
-                        name=extension.name,
-                        path=extension.path,
-                        message=(
-                            f"built-in {label} failed: {exc!r}"
-                            if extension.source == "built-in"
-                            else f"{label} failed: {exc!r}"
-                        ),
-                        severity="error",
-                    )
-                )
+                self._setup_failed(extension, registered, f"{label} failed: {exc!r}")
                 return
+        if deferred:
+            self._pending_executor_setups.append((extension, registered))
+
+    def _setup_failed(
+        self, extension: LoadedExtension, registered: RegisteredExtension, why: str
+    ) -> None:
+        """Unload an extension one of whose entry points failed, and say why.
+
+        An extension loads whole or not at all: what its other entry points
+        registered goes with the one that failed.
+        """
+        if registered in self._extensions:
+            self._extensions.remove(registered)
+        self._remove_registrations(extension.source_id)
+        self._load_diagnostics.append(
+            ResourceDiagnostic(
+                kind="extension",
+                name=extension.name,
+                path=extension.path,
+                message=f"built-in {why}" if extension.source == "built-in" else why,
+                severity="error",
+            )
+        )
+
+    async def attach_executor_host(self, host: ExecutorExtensionHost | None) -> None:
+        """Run the deferred `setup_executor`s, in `host`'s process or, without one, here.
+
+        In the executor process each extension's code is loaded afresh (see
+        `tau_exec.extension_host`); the loop is offered a proxy for each tool
+        it publishes. An extension whose `setup_executor` fails there, or
+        cannot be loaded there, is unloaded here too.
+        """
+        pending, self._pending_executor_setups = self._pending_executor_setups, []
+        pending = [entry for entry in pending if entry[1] in self._extensions]
+        if host is None:
+            for extension, registered in pending:
+                assert extension.setup_executor is not None
+                api = ExecutorAPI(
+                    self, extension.name, self._generation, source_id=extension.source_id
+                )
+                try:
+                    extension.setup_executor(api)
+                except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+                    self._setup_failed(extension, registered, f"setup_executor failed: {exc!r}")
+            return
+        if not pending:
+            return
+        loaded: list[tuple[LoadedExtension, RegisteredExtension, tuple[str, ...]]] = []
+        try:
+            remote = await host.open_extensions()
+            self._workspaces.append(remote)
+            for extension, registered in pending:
+                skipped: list[str] = []
+                request = _executor_request(extension, skipped)
+                if skipped:
+                    self._load_diagnostics.append(
+                        ResourceDiagnostic(
+                            kind="extension",
+                            name=extension.name,
+                            path=extension.package_dir,
+                            message=(
+                                "not sent to the executor process, being no regular"
+                                f" file or unreadable: {', '.join(skipped)}"
+                            ),
+                        )
+                    )
+                if isinstance(request, str):
+                    self._setup_failed(
+                        extension,
+                        registered,
+                        f"setup_executor could not run in the executor process: {request}",
+                    )
+                    continue
+                outcome = await remote.load(request)
+                for note in outcome.notes:
+                    self._load_diagnostics.append(
+                        ResourceDiagnostic(
+                            kind="extension",
+                            name=extension.name,
+                            message=note.message,
+                            severity=note.severity,
+                        )
+                    )
+                if outcome.unloadable is not None:
+                    self._setup_failed(
+                        extension,
+                        registered,
+                        "setup_executor could not run in the executor process:"
+                        f" {outcome.unloadable}",
+                    )
+                elif outcome.failed is not None:
+                    self._setup_failed(
+                        extension, registered, f"setup_executor failed: {outcome.failed}"
+                    )
+                else:
+                    loaded.append((extension, registered, outcome.tools))
+            specs = {spec.name: spec for spec in await remote.executor.tool_specs()}
+        except Exception as gone:  # noqa: BLE001 - extensions are an isolation boundary
+            # The daemon gone (`ExecutorProcessGone`), or a failure it could
+            # not report as one extension's: none of them is loaded there, and
+            # the session goes on without them.
+            for extension, registered in pending:
+                if registered in self._extensions:
+                    self._setup_failed(
+                        extension,
+                        registered,
+                        f"setup_executor could not run in the executor process: {gone}",
+                    )
+            return
+        executor = remote.executor
+        for extension, _, tools in loaded:
+            for name in tools:
+                if self._tool_name_taken(extension.name, name):
+                    continue
+                self._tools[name] = RegisteredExtensionTool(
+                    extension=extension.name,
+                    source_id=extension.source_id,
+                    tool=executor_tool_proxy(
+                        executor,
+                        specs[name],
+                        workspace=lambda: self._call_workspace(executor),
+                        hints=self._call_hints,
+                    ),
+                )
 
     def _remove_registrations(self, source_id: str) -> None:
         if self._executor is not None:
@@ -782,7 +973,7 @@ class ExtensionRuntime:
             executor_execute=execute,
         )
 
-    async def _call_workspace(self, executor: LocalExecutor) -> Workspace:
+    async def _call_workspace(self, executor: Executor) -> Workspace:
         """Return the handle a call of an executor tool acts on.
 
         It is the bound session's, read at each call: the session that offers
