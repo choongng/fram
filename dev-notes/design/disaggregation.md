@@ -442,14 +442,17 @@ class ToolCallContext:
     tool_call_id: str
     hints: ModelHints
     updates: Sink[ToolOutcome] | None  # partial results
+    cancel: CancelSignal  # set to ask for a partial outcome (see below)
 
 
 @dataclass(frozen=True, slots=True)
 class ToolOutcome:
     content: Sequence[TextPart | ImagePart]  # the full output, never windowed
-    details: Mapping[str, object] | None
-    is_error: bool
+    details: JSONValue  # as AgentToolResult.details
+    is_error: bool  # the tool ran and reports a failure
     kept_at: WsPath | None  # the executor's own copy, if it kept one
+    terminate: bool  # as AgentToolResult.terminate
+    added_tool_names: tuple[str, ...]  # as AgentToolResult.added_tool_names
 
 
 class Executor(Protocol):
@@ -467,7 +470,27 @@ class Executor(Protocol):
 
 `LocalExecutor` is the in-process implementation: `call_tool` is a function
 call. `RemoteExecutor` (P1) is the stub over the wire. Cancelling the task that
-awaits `call_tool` cancels the tool, by the wire's ordinary rule (section 7.7).
+awaits `call_tool` cancels the tool, by the wire's ordinary rule (section 7.7),
+and no outcome comes back.
+
+**Stopping a call and keeping what it did.** `ToolCallContext.cancel` is a
+`CancelSignal`: a flag that goes from unset to set once, with `set()`,
+`is_set()` and an awaitable `wait()`. A caller that wants the tool's partial
+result sets it and keeps awaiting `call_tool`. A tool that watches the signal
+(`bash` kills its command and returns the output so far) returns an ordinary
+`ToolOutcome`; a tool that does not watch it simply runs on, and the caller
+falls back to cancelling the task. In process the proxy sets the signal from the
+loop's own cancellation token. Over the wire the signal is not a capability: the
+`CANCEL` frame of section 7.7 sets it on the receiving side, and the handler
+task is cancelled only if the call has not replied within the grace period.
+
+**How a call fails.** A tool that ran and has a failure to report returns
+`ToolOutcome(is_error=True)`, with the report as its content. A tool raises
+`ToolInputError` for arguments it cannot honour and anything else only for a
+bug. The proxy turns an outcome into the tool's result, a `ToolInputError` into
+an error result carrying its message, and re-raises the rest; on the wire these
+are a `RETURN`, an `ERROR` with code `bad_arguments`, and an `ERROR` with code
+`failed` (section 7.8).
 
 **What the loop does with a spec.** For each spec, for each session, the loop
 builds one `AgentTool` whose `execute_fn` calls `call_tool` with that session's
@@ -831,7 +854,10 @@ finalization wants the second.
 On the receiving side, `CANCEL` cancels the handler task. The handler's own
 `finally` blocks do the cleanup (kill the process tree), and the reply is
 `ERROR` with code `cancelled`. A `CANCEL` for a call that has already replied is
-ignored; the two frames crossed.
+ignored; the two frames crossed. `call_tool` is the one exception: there
+`CANCEL` first sets the call's `CancelSignal` (section 6.3), the handler has the
+grace period to reply with a partial `ToolOutcome`, and only then is its task
+cancelled.
 
 ### 7.8 Errors
 

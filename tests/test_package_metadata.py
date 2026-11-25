@@ -20,6 +20,7 @@ EXEC_PACKAGE_WHEEL_PATHS = {
     "tau_exec/__init__.py",
     "tau_exec/edits.py",
     "tau_exec/errors.py",
+    "tau_exec/executor.py",
     "tau_exec/line_anchors.py",
     "tau_exec/local.py",
     "tau_exec/local_process.py",
