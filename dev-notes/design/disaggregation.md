@@ -585,6 +585,7 @@ class Workspace(Protocol):  # additions in P0b
     async def reclaim_job(self, token: bytes) -> Job: ...
     async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]: ...
     async def watch_jobs(self, events: Sink[JobInfo]) -> Process: ...
+    async def sweep_jobs(self, *, older_than: float) -> int: ...  # added in P0b
 ```
 
 The rule for lifetimes is in two parts.
@@ -634,6 +635,95 @@ before any of it is committed to the wire. The open risks:
   arbitrary commands there, so this grants nothing new, but it does mean tokens
   are not the only way to find a job. In a multi-loop executor, listing must be
   filtered by owner.
+
+**Verdict (P0b): keep, with one addition.** The prototype was built in
+`LocalWorkspace` and `FakeWorkspace` and the jobs tool was moved onto it. It
+goes to the wire as specified above, with `sweep_jobs` added.
+
+What it cost. In `tau_exec`, about 190 lines for `persist`, `reclaim_job`, the
+close rule and the sweep, and about 215 lines of tests, most of them conformance
+cases run against both implementations. In the extension API, 26 lines for a
+reader of an extension's own session entries (`tau.context.entries`), without
+which a stored token cannot be found again. In the extension, about 100 changed
+lines in `jobs_tool.py`, and the store of live handles that part 1 needed to
+survive a `/reload` was deleted. No call was restructured to fit, and no second
+type asked to be persistent.
+
+What was built, and where it differs from the text above:
+
+- **The token is the job id, as bytes.** `LocalWorkspace.reclaim_job` validates
+  it as an id and looks it up in the registry, so it reclaims any job the
+  registry holds, persisted or not, started by this process or by `tau-job` from
+  a shell. That is the "ambient listing" risk made explicit: in a local
+  workspace the id is the capability. `FakeWorkspace` does the same, and a
+  conformance case pins it, so that the two do not differ on a job that was not
+  persisted.
+- **Reclaim over the wire (P1) must be stricter than this.** `list_jobs`
+  publishes every id, so an id cannot be the secret. A wire executor must refuse
+  to reclaim a job whose record does not say `persisted`, and must check either
+  that the caller is the recorded owner or that the token carries random bytes
+  the executor issued for that job. Both facts are recorded in the manifest from
+  P0b on (below), so P1 adds the check and the bytes, not the record.
+- **Tokens kept in entries follow the branch and are exported.** An entry
+  written with `append_entry` belongs to the branch it was written on, so a
+  `/tree` to an earlier point leaves the token behind, and an HTML export of the
+  session contains it. Neither matters while the token is a published id. Both
+  matter once it is a secret (P1): the token then needs a store that is not the
+  transcript, or the export must leave such entries out. For the same reason the
+  jobs tool takes its "(this session)" mark from the job's owner and not from
+  its entries.
+- **`JobNotFoundError`** (a `LookupError`) is what `reclaim_job` raises for a
+  token that names nothing, including a job that was swept.
+- **The close rule.** `aclose` sends `TERM` to each job the workspace started
+  and did not persist, waits up to two seconds (`jobs_close_grace` on
+  `LocalWorkspace`), then sends `KILL`. A reclaimed `Job` is never ended by a
+  close: it is persistent by construction. A fork's jobs are its parent's
+  registry's, and end with the workspace that started them.
+- **The sweep is a method of the interface.** `sweep_jobs(older_than=seconds)`
+  forgets jobs that ended longer ago than that and returns the count. A job that
+  is still running is kept at any age. The text above left the sweep inside the
+  executor; the extension's retention setting (`jobsRetentionDays`) needs a way
+  to ask for it, and a method costs less than a policy object. An executor may
+  also sweep by its own rule.
+- **Persistence and the owner are recorded in the manifest.** `persist` writes
+  `persisted: true` and removes the job from its workspace's list of jobs to
+  end. The owner is `JobSpec.owner` as the job was started with: the jobs tool
+  passes the session id. `JobInfo` carries both. The local close rule reads the
+  flag, so a job persisted through another handle is spared. Local reclaim
+  checks neither.
+- **The close rule runs only in a close.** The "Default" paragraph above says a
+  loop that crashes leaves nothing running. That is true of a connection, whose
+  end the executor sees. It is not true of `LocalWorkspace`: a loop that is
+  killed never calls `aclose`, and its unpersisted jobs run on to their caps.
+  Section 14 lists it as a known gap.
+- **`KILL` is sent to the job's process group after the grace, whatever the
+  job's status,** because a leader that died on `TERM` may have left a child
+  that ignores it. A close that was cancelled may be called again and ends what
+  is left.
+- **What the sweep leaves alone.** Anything in the registry that is not a
+  directory named like a job id, every symbolic link, and any job with no end
+  recorded that was written to in the last hour, whatever `older_than` says.
+- **The jobs tool persists every job it starts** and writes
+  `{"id": ..., "token": <hex>}` as a `subagents:job` entry. A job is reclaimed
+  when it is asked for, not at session start, with the recorded token where
+  there is one and the id otherwise, so a job from another session or from
+  `tau-job` is reached as well. The "started by this session" restriction of
+  part 1 is gone.
+
+How the open risks stand:
+
+- *Orphans.* The sweep exists. The cap is still not required: a job of the jobs
+  tool may be started without one, as before. Requiring a deadline of a
+  persisted job is left to the first hostile-sandbox executor (P2b), which is
+  where the text places the refusal.
+- *Two lifetime rules.* One type and one verb, and it stayed that way. The cost
+  shows in one place: a caller that wants a job to run on must remember to call
+  `persist`. The jobs tool was given the call in the commit that added the close
+  rule, or its jobs would have ended with their session.
+- *Executor restarts.* Unchanged from part 1: liveness after a restart is the
+  `pid_ticks` check.
+- *Sleeping sandboxes* and *ambient listing* are untouched by the prototype and
+  remain for P4 and P1.
 
 ### 6.5 Forks
 
@@ -1445,6 +1535,24 @@ with a diagnostic.
 This departs from the project-directory layout the extension inherited for Pi
 parity. The divergence decision (D12, section 9.4) allows it.
 
+**As built (P0b).** The store is `<Tau home>/subagent-schedules/<session>.json`,
+with a lock file beside it that is locked with `flock`, in a directory made
+`0o700`. Carrying over is done in this order so that it may be repeated and may
+be interrupted: nothing happens if the new store exists; the old file is read
+through the workspace (16 MB at most) and parsed; under the store's lock, and
+after a second look for the new store, the schedules are written to a temporary
+file, synced, and renamed into place. The old file is never changed or removed,
+so a crash at any point loses nothing and the next start tries again; "never
+read again" holds because the new store then exists. An old store that cannot be
+read or parsed, one found in a split placement, and one in a project that is not
+trusted are each reported to the user as a warning at session start and left
+alone. Project trust is required because the old file is a prompt the loop would
+run, and `in_process` placement alone does not make a planted file the user's.
+The first start of a session writes a store whatever it found, empty when
+nothing was adopted, so the old location is read on one start only and the
+warning is given once. A project trusted afterwards does not have its old
+schedules brought in.
+
 ### 9.4 Permanent divergence of the vendored copy
 
 Today `vendor/tau-subagents/` is a squashed `git subtree` of a branch of the
@@ -1667,6 +1775,36 @@ are converted.
 
 Unchanged: `external.py` (9.1) and `nesting.py` (the depth is a property of the
 loop process; an executor-placed tool has no way to read it and no need to).
+
+**Where P0b part 2 was built differently.**
+
+- **Rows 10 to 12: what is read where.** The user's files stay host paths under
+  the Tau home. The project's are read with `read_files` and `list_dir`, by a
+  path relative to the workspace root (`.tau/agents`, `.tau/subagents.json`,
+  `.tau/agent-memory*/`), each capped at 1 MB. All three loaders are coroutines.
+- **Row 10: a project memory directory is not created.** The interface has no
+  `mkdir`, and `write_file` makes parent directories, so the child is told the
+  path and its first write makes it. The path it is told is absolute, under the
+  workspace's root. A memory directory that is a symbolic link is refused in
+  every scope, checked for the project scopes by listing the parent.
+- **Row 11: project agent types leave the tool description.** The description is
+  built while the extension loads, before a session is bound and so before there
+  is a workspace to read. It lists the built-in and the user's types. The
+  project's are read at each session start and put in a prompt section, "Project
+  agent types". This removed the `Path.cwd()` read of row 16.
+- **Row 12: settings are loaded once per session,** at session start or at the
+  first tool call, whichever comes first. Before that the user's settings alone
+  apply. Project trust is checked as before. A workspace that cannot be read
+  leaves the user's settings in force.
+- **Row 14** is as section 9.3 now records.
+- **Row 16 and the exit criterion.** The vendored source has no `subprocess` and
+  no `os.kill`: the schedule store's pid lock became `flock`. `context.cwd` is
+  still read in three places, all for row 31 (P2a): to name a transcript's
+  folder under the Tau home, to record the cwd in the transcript's header, and
+  as the directory of a child session that has no fork. So "no `Path` built from
+  a cwd" is **not met** in P0b. It is deferred to P2a, where row 31 replaces the
+  transcript's host path. `job_run.py`, the `tau-job` command, passes a `cwd` it
+  was given on its command line and runs on the machine that holds the registry.
 
 ### 10.3 Tool output, and host files the model is told to read
 
@@ -2146,6 +2284,13 @@ change, or drop) is added to this note, with what the prototype cost.
 9. Schedule store moved to the Tau home, with the one-time migration (row 14).
 10. Decision on divergence (9.4) recorded; guards removed if diverging.
 11. Verdict on persistent capabilities; dev-note.
+
+As landed, commit 7 is four: the close rule with `persist` and `reclaim_job`;
+`sweep_jobs`; a reader of an extension's own session entries, which the design
+had not listed and reclaim cannot do without; and the jobs tool on all three.
+One fix rode along after commit 10: `/agents` raised a `NameError` wherever it
+opened its menu, in this copy and upstream. The record of the phase is [the
+phase-33 note](../architecture/phase-33-subagents-on-the-workspace.md).
 
 ### P1: the wire
 
@@ -2654,7 +2799,10 @@ and is recorded in section 3 (D13 to D26). What is still open:
 5. **`fork(kind="sandbox")`** (6.5), evaluated after P2b.
 6. **Persistent capabilities** (6.4): P0b ends with a verdict, and "drop" is an
    acceptable one. Dropping would mean background jobs die with the connection
-   in split placements, a grace period after its link is lost.
+   in split placements, a grace period after its link is lost. *Settled: keep,
+   with `sweep_jobs` added (section 6.4). The persistent flag and the owner are
+   recorded. What P1 still owes is a token with random bytes, and a reclaim that
+   requires the flag and checks the owner or the bytes.*
 7. **Credentials for a sandboxed loop** (11.7).
 8. **Future work listed in 8.7**: local MCP servers, prompt contributions and
    event subscriptions from the executor. Not designed; checked for conflicts
@@ -2662,6 +2810,13 @@ and is recorded in section 3 (D13 to D26). What is still open:
 
 Risks:
 
+- **A crashed loop leaves unpersisted jobs running** (6.4). Known gap, P0b. The
+  close rule is code that runs in `aclose`; a loop that is killed, or a process
+  that exits without closing its workspace, ends nothing, and each job runs to
+  its cap or for ever if it has none. A wire executor closes the gap for split
+  placements, since it sees the connection end. For `in_process` it needs the
+  job's supervisor to watch a pipe from the loop and end the job when the pipe
+  closes, unless the job was persisted. That is not built.
 - **`cbor2` on hostile bytes** (7.11). Its built-in tag handling and its
   recursion run before our validation. The mitigations are the frame bound and
   the fuzz suite, not a restricted decoder.

@@ -627,6 +627,23 @@ time, so queued background runs see the conversation as of the tool call.
 Compaction summaries appear as `[User]` turns (Tau folds them into user
 messages during replay) rather than pi's `[Summary]:` framing.
 
+## Background jobs
+
+The `jobs` tool starts a command that is not tied to the turn that started
+it (`action: "spawn"`), and `list`, `log`, `wait` and `kill` follow it.
+`/jobs` prints the same list, and `/jobs <id>` a job's state and the end of
+its log. From a shell, `tau-job` reads and writes the same registry, which
+is under the Tau home (`~/.tau/jobs/`, or `TAU_JOBS_DIR`).
+
+A job outlives the session that started it. The tool asks the workspace to
+keep each job (`Job.persist()`) and writes the token it gets back into the
+session, so any later session can reach the job again: every action takes
+the id of any job in the list, whichever session or shell started it. The
+list marks the rows this session started. A finished job's record is kept
+for `jobsRetentionDays` and then forgotten at a session start; a job that is
+still running is never forgotten. Give a long job a time cap: nothing else
+stops one that nobody is following.
+
 ## Settings
 
 Settings are read from two JSON files and shallow-merged, project overriding
