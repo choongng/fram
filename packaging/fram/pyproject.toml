@@ -46,7 +46,7 @@ fram = "fram.branding:BRANDING"
 # src/tau_coding/extensions/loader.py). The name matches the one Tau gives a
 # tau-subagents checkout, so a checkout loaded with -e replaces this copy.
 [project.entry-points."tau_coding.extensions"]
-tau_subagents = "tau_subagents.extension:setup"
+tau_subagents = "tau_subagents.extension"
 
 [tool.hatch.version]
 path = "src/fram/__init__.py"

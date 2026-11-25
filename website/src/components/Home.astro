@@ -1,28 +1,27 @@
 ---
 import { Code } from "astro:components";
 import { site } from "../data";
-const toolCode = `from tau_agent.messages import TextContent
-from tau_agent.tools import AgentTool, AgentToolResult
+const toolCode = `from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+HELLO = ToolSpec(
+    name="hello",
+    label="hello",
+    description="Greet someone by name.",
+    parameters={
+        "type": "object",
+        "properties": {"who": {"type": "string"}},
+    },
+)
 
 
-async def _run_hello(tool_call_id, arguments,
-                     signal=None, on_update=None):
+async def _run_hello(arguments, ctx):
     who = str(arguments.get("who", "world"))
-    return AgentToolResult(
-        content=[TextContent(text=f"Hello, {who}!")])
+    return ToolOutcome(
+        content=[TextPart(f"Hello, {who}!")])
 
 
-def setup(tau):
-    tau.register_tool(AgentTool(
-        name="hello",
-        label="hello",
-        description="Greet someone by name.",
-        parameters={
-            "type": "object",
-            "properties": {"who": {"type": "string"}},
-        },
-        execute_fn=_run_hello,
-    ))`;
+def setup_executor(tau):
+    tau.register_tool(HELLO, _run_hello)`;
 
 const frontendCode = `async for event in session.prompt(text):
     match event.type:

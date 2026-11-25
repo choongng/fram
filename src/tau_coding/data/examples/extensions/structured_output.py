@@ -7,61 +7,52 @@ The result lives in the tool message's details; this example writes no external 
 
 from collections.abc import Mapping
 
-from tau_agent.messages import TextContent
-from tau_agent.tools import AgentTool, AgentToolResult, ToolCancellationToken, ToolUpdateCallback
-from tau_agent.types import JSONValue
-from tau_coding.extensions import ExtensionAPI
+from tau_coding.extensions import ExecutorAPI
+from tau_exec import TextPart, ToolCallContext, ToolInputError, ToolOutcome, ToolSpec
+
+STRUCTURED_OUTPUT = ToolSpec(
+    name="structured_output",
+    label="Structured output",
+    description="Submit a final structured answer. Call this alone as your last action.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "headline": {"type": "string"},
+            "summary": {"type": "string"},
+            "actionItems": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["headline", "summary", "actionItems"],
+    },
+    prompt_snippet="Submit a final structured answer.",
+    prompt_guidelines=(
+        "For structured output, call structured_output alone as your final action.",
+    ),
+)
 
 
-async def _submit(
-    tool_call_id: str,
-    arguments: Mapping[str, JSONValue],
-    signal: ToolCancellationToken | None = None,
-    on_update: ToolUpdateCallback | None = None,
-) -> AgentToolResult:
-    del tool_call_id, signal, on_update
+async def _submit(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+    del ctx
     # Tool parameters describe the model-facing schema. Validate inputs before
     # accepting a submission: failures must remain non-terminating tool errors.
     headline = arguments.get("headline")
     summary = arguments.get("summary")
     action_items = arguments.get("actionItems")
     if not isinstance(headline, str) or not isinstance(summary, str):
-        raise ValueError("headline and summary must be strings")
+        raise ToolInputError("headline and summary must be strings")
     if not isinstance(action_items, list) or not all(
         isinstance(item, str) for item in action_items
     ):
-        raise ValueError("actionItems must be a list of strings")
-    return AgentToolResult(
+        raise ToolInputError("actionItems must be a list of strings")
+    return ToolOutcome(
         content=[
-            TextContent(
-                text=f"{headline}\n\n{summary}" + "".join(f"\n- {item}" for item in action_items)
-            )
+            TextPart(f"{headline}\n\n{summary}" + "".join(f"\n- {item}" for item in action_items))
         ],
         details={"headline": headline, "summary": summary, "actionItems": action_items},
+        # The turn ends here: the model is not called again to read the result.
         terminate=True,
     )
 
 
-def setup(tau: ExtensionAPI) -> None:
+def setup_executor(tau: ExecutorAPI) -> None:
     """Register a final-answer tool; the name itself has no special meaning."""
-    tau.register_tool(
-        AgentTool(
-            name="structured_output",
-            label="Structured output",
-            description="Submit a final structured answer. Call this alone as your last action.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "headline": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "actionItems": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["headline", "summary", "actionItems"],
-            },
-            execute_fn=_submit,
-            prompt_snippet="Submit a final structured answer.",
-            prompt_guidelines=(
-                "For structured output, call structured_output alone as your final action.",
-            ),
-        )
-    )
+    tau.register_tool(STRUCTURED_OUTPUT, _submit)

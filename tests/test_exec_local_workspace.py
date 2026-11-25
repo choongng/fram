@@ -18,7 +18,16 @@ import pytest
 import tau_exec.local as local_module
 import tau_exec.local_process
 from tau_coding.tools import create_edit_tool
-from tau_exec import EditResult, ExecSpec, ListSink, LocalWorkspace, TextEdit, WsPath, run
+from tau_exec import (
+    EditResult,
+    ExecSpec,
+    ListSink,
+    LocalWorkspace,
+    TextEdit,
+    WorkspaceClosedError,
+    WsPath,
+    run,
+)
 from tau_exec.local_process import LocalProcess
 
 pytestmark = pytest.mark.anyio
@@ -854,3 +863,15 @@ async def test_no_shell_is_called_bash_where_bash_is_not_looked_for(
     monkeypatch.setattr(tau_exec.local_process.os, "name", "nt")
 
     assert tau_exec.local_process.resolve_shell() == (None, False)
+
+
+async def test_a_closed_workspace_starts_no_command(tmp_path: Path) -> None:
+    workspace = LocalWorkspace(tmp_path)
+    await workspace.aclose()
+
+    with pytest.raises(WorkspaceClosedError, match="is closed"):
+        await workspace.exec(ExecSpec(command="touch started"), ListSink())
+
+    assert not (tmp_path / "started").exists()
+    # Files are still there to be read: closing is about what keeps running.
+    assert await workspace.list_dir(".") == []

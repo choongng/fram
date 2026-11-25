@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
 from tau_agent.messages import AgentMessage, ToolResultMessage
-from tau_agent.tools import AgentTool, AgentToolResult
+from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from tau_coding.project_trust import ProjectTrustResolution
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
+    from tau_exec.executor import ToolExecute, ToolPrepare, ToolSpec
 
 AGENT_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -344,10 +345,18 @@ class ExtensionError(RuntimeError):
     """Raised when an extension misuses the API (e.g. actions before binding)."""
 
 
+class WrongEntryPointError(ExtensionError, AttributeError):
+    """Raised when an API object is asked for what another entry point offers.
+
+    It is an `AttributeError` as well, so `getattr(api, name, None)` and
+    `hasattr` answer as they would for any missing attribute.
+    """
+
+
 _STALE_MESSAGE = (
     "extension instance is stale after reload: state captured before /reload"
     " (a saved `tau` API object, context, or ui handle) must not be reused;"
-    " the reloaded extension received a fresh API in its new setup()"
+    " the reloaded extension received fresh API objects at its entry points"
 )
 
 
@@ -355,7 +364,7 @@ class ExtensionGeneration:
     """Liveness token for one extension load generation.
 
     Ports Pi's ``assertActive``/``invalidate`` staleness guard: every
-    :class:`ExtensionAPI` method and every :class:`ExtensionContext`/
+    :class:`LoopAPI` method and every :class:`ExtensionContext`/
     :class:`ExtensionUi` read checks this token before touching the runtime,
     so state captured before a `/reload` fails loudly instead of silently
     acting against the new registration set. Only reload invalidates; session
@@ -780,14 +789,20 @@ class ExtensionCommandContext:
 
     name: str
     args: str
-    api: ExtensionAPI
+    api: LoopAPI
 
 
-class ExtensionUi:
-    """Interactive UI facade exposed to extensions as `context.ui`.
+_FRONTEND_ONLY_UI = frozenset({"sidebar", "components"})
 
-    Mirrors Pi's `ctx.ui`: async `select`/`confirm`/`input` dialogs plus a
-    synchronous `notify`. Every call delegates to the host UI bridge, which
+
+class LoopUi:
+    """What the loop may ask of the person: `context.ui` in `setup_loop` code.
+
+    Mirrors the dialog half of Pi's `ctx.ui`: async `select`/`confirm`/`input`
+    plus a synchronous `notify`. A dialog is a question with a plain answer, so
+    it can be put to a frontend that runs somewhere else. Widgets, the sidebar
+    and key interceptors cannot, and belong to `setup_frontend` (see
+    :class:`ExtensionUi`). Every call delegates to the host UI bridge, which
     returns the Pi no-op defaults when no interactive frontend is attached.
     Every member (trivial reads included, matching Pi) asserts the owning
     load generation is still active and raises :class:`ExtensionError` when
@@ -803,7 +818,15 @@ class ExtensionUi:
     ) -> None:
         self._runtime = runtime
         self._generation = generation if generation is not None else ExtensionGeneration()
-        self._sidebar = ExtensionSidebar(runtime, extension_name, self._generation)
+        self._extension_name = extension_name
+
+    def __getattr__(self, name: str) -> object:
+        if name in _FRONTEND_ONLY_UI:
+            raise WrongEntryPointError(
+                f"`ui.{name}` belongs to the frontend: define `setup_frontend(api)` "
+                f"and use `api.ui.{name}` there"
+            )
+        raise AttributeError(name)
 
     @property
     def has_ui(self) -> bool:
@@ -844,6 +867,30 @@ class ExtensionUi:
         self._generation.assert_active()
         return await self._runtime.ui.input(title, placeholder, timeout=timeout)
 
+    def notify(self, message: str, level: NotifyLevel = "info") -> None:
+        """Show a notification in the UI, if one is attached."""
+        self._generation.assert_active()
+        self._runtime.ui.notify(message, level)
+
+
+class ExtensionUi(LoopUi):
+    """The frontend's UI facade: `api.ui` in `setup_frontend` code.
+
+    Adds what only a frontend can host to the dialogs of :class:`LoopUi`: the
+    sidebar, and through `components` slot widgets, main views and key
+    interceptors.
+    """
+
+    def __init__(
+        self,
+        runtime: ExtensionRuntime,
+        generation: ExtensionGeneration | None = None,
+        *,
+        extension_name: str = "",
+    ) -> None:
+        super().__init__(runtime, generation, extension_name=extension_name)
+        self._sidebar = ExtensionSidebar(runtime, extension_name, self._generation)
+
     @property
     def sidebar(self) -> ExtensionSidebar:
         """Return this extension's host-framed sidebar capability."""
@@ -857,16 +904,11 @@ class ExtensionUi:
         Straight pass-through to the installed UI bridge, which implements the
         :class:`ComponentBridge` members (the TUI hosts real widgets; the
         print-mode bridges are no-ops with ``supports_components == False``).
-        Gate widget work on ``context.ui.components.supports_components``.
+        Gate widget work on ``api.ui.components.supports_components``.
         A stale facade raises here, before the bridge is ever reachable.
         """
         self._generation.assert_active()
         return cast("ComponentBridge", self._runtime.ui)
-
-    def notify(self, message: str, level: NotifyLevel = "info") -> None:
-        """Show a notification in the UI, if one is attached."""
-        self._generation.assert_active()
-        self._runtime.ui.notify(message, level)
 
 
 class ExtensionContext:
@@ -887,7 +929,7 @@ class ExtensionContext:
     ) -> None:
         self._runtime = runtime
         self._generation = generation if generation is not None else ExtensionGeneration()
-        self._ui = ExtensionUi(runtime, self._generation, extension_name=extension_name)
+        self._ui = LoopUi(runtime, self._generation, extension_name=extension_name)
 
     @property
     def cwd(self) -> Path:
@@ -1022,8 +1064,8 @@ class ExtensionContext:
         return self._runtime.ui.has_ui
 
     @property
-    def ui(self) -> ExtensionUi:
-        """Return the interactive UI facade (Pi's `ctx.ui`).
+    def ui(self) -> LoopUi:
+        """Return the dialog facade (the dialog half of Pi's `ctx.ui`).
 
         Use `await context.ui.select/confirm/input(...)` to drive dialogs.
         Because command handlers are sync (see the docs), a `/command` that
@@ -1068,12 +1110,55 @@ class ExtensionEvents:
         return self._runtime.bus_on(self._source_id, channel, handler)
 
 
-class ExtensionAPI:
-    """The object handed to each extension's `setup(tau)` entry point.
+def _wrong_entry_point(api: str, name: str, home: Mapping[str, str]) -> Exception:
+    """Return the error for `name` asked of an API object that does not offer it."""
+    entry_point = home.get(name)
+    if entry_point is None:
+        return AttributeError(f"{api} has no attribute {name!r}")
+    return WrongEntryPointError(
+        f"`{name}` is not available in {api}: define `{entry_point}(api)` and call it there"
+    )
+
+
+# Where each registration lives, so that asking the wrong API object for one
+# says which entry point has it.
+_FRONTEND_NAMES = dict.fromkeys(
+    ("register_message_renderer", "register_tool_renderer", "ui"), "setup_frontend"
+)
+_LOOP_NAMES = dict.fromkeys(
+    (
+        "context",
+        "on",
+        "register_command",
+        "register_provider",
+        "update_provider",
+        "register_local_backend",
+        "add_prompt_guideline",
+        "add_prompt_section",
+        "set_prompt_section",
+        "add_compaction_instructions",
+        "register_skill_dir",
+        "send_user_message",
+        "send_custom_message",
+        "append_entry",
+        "set_label",
+        "set_inference_provider",
+    ),
+    "setup_loop",
+)
+
+
+class LoopAPI:
+    """The object handed to an extension's `setup_loop(api)` entry point.
+
+    It holds everything that decides what the model is sent and what the
+    session records: lifecycle hooks, prompt sections, providers, commands,
+    tools that run in the loop's own process, and the shared event bus. It has
+    no widgets and no renderers; those belong to `setup_frontend`.
 
     Every method and property asserts the load generation first (Pi's
     ``assertActive`` parity): after `/reload` replaces the registration set,
-    a `tau` object captured by the previous instance raises
+    an API object captured by the previous instance raises
     :class:`ExtensionError` on any use instead of silently acting against
     the new world.
     """
@@ -1096,6 +1181,9 @@ class ExtensionAPI:
             extension_name=extension_name,
         )
         self._events = ExtensionEvents(runtime, self._source_id, self._generation)
+
+    def __getattr__(self, name: str) -> object:
+        raise _wrong_entry_point("setup_loop", name, _FRONTEND_NAMES)
 
     @property
     def name(self) -> str:
@@ -1121,7 +1209,14 @@ class ExtensionAPI:
         return self._runtime.session_view.set_inference_provider(route)
 
     def register_tool(self, tool: AgentTool) -> None:
-        """Register an agent tool (first registration per name wins)."""
+        """Register a tool that runs in the loop's process (first per name wins).
+
+        This is the place for a tool that needs the session: one that reads the
+        transcript, queues a message, or starts a child agent. A tool that acts
+        on the workspace belongs to `setup_executor`. How the tool's row is
+        drawn is the frontend's business: register `render_call` and
+        `render_result` with `setup_frontend`'s `register_tool_renderer`.
+        """
         self._generation.assert_active()
         self._runtime.register_tool(self._source_id, self._extension_name, tool)
 
@@ -1240,23 +1335,6 @@ class ExtensionAPI:
         self._generation.assert_active()
         self._runtime.send_user_message(content, deliver_as=deliver_as)
 
-    def register_message_renderer(
-        self,
-        custom_type: str,
-        renderer: MessageRenderer,
-    ) -> None:
-        """Register a renderer for custom messages with this ``custom_type``.
-
-        Ports Pi's ``registerMessageRenderer``: the first registration per
-        ``custom_type`` wins. The renderer receives a :class:`CustomMessageView`
-        and :class:`MessageRenderOptions` and returns a Rich-markup string; it
-        must not return a Textual widget (that keeps extensions TUI-free).
-        """
-        self._generation.assert_active()
-        self._runtime.register_message_renderer(
-            self._source_id, self._extension_name, custom_type, renderer
-        )
-
     def send_custom_message(
         self,
         content: str,
@@ -1299,6 +1377,177 @@ class ExtensionAPI:
         self._runtime.ui.notify(message, level)
 
 
+class ExecutorAPI:
+    """The object handed to an extension's `setup_executor(api)` entry point.
+
+    An executor owns a workspace and the tools that act on it. All this API
+    offers is `register_tool`: nothing about the session, the model or the
+    screen is reachable from here, because the executor may run on another
+    machine from all three.
+    """
+
+    def __init__(
+        self,
+        runtime: ExtensionRuntime,
+        extension_name: str,
+        generation: ExtensionGeneration,
+        *,
+        source_id: str,
+    ) -> None:
+        self._runtime = runtime
+        self._extension_name = extension_name
+        self._source_id = source_id
+        self._generation = generation
+
+    def __getattr__(self, name: str) -> object:
+        raise _wrong_entry_point("setup_executor", name, _LOOP_NAMES | _FRONTEND_NAMES)
+
+    @property
+    def name(self) -> str:
+        """Return this extension's name."""
+        self._generation.assert_active()
+        return self._extension_name
+
+    def register_tool(
+        self,
+        spec: ToolSpec,
+        execute: ToolExecute,
+        *,
+        prepare_arguments: ToolPrepare | None = None,
+    ) -> None:
+        """Publish a tool that acts on the workspace (first per name wins).
+
+        `spec` is what the model is told about the tool. `execute(arguments,
+        ctx)` runs one call and returns a `ToolOutcome`; `ctx.workspace` is the
+        calling session's workspace, and every file read or command run should
+        go through it. `prepare_arguments`, when given, rewrites a model's raw
+        arguments into the shape the schema describes before they are checked.
+        `spec.has_prepare` is set to match, so an author need not set it.
+        """
+        self._generation.assert_active()
+        self._runtime.register_executor_tool(
+            self._source_id,
+            self._extension_name,
+            spec,
+            execute,
+            prepare_arguments=prepare_arguments,
+        )
+
+
+class FrontendEvents:
+    """The shared event bus as a frontend sees it: it listens and does not emit."""
+
+    def __init__(
+        self,
+        runtime: ExtensionRuntime,
+        source_id: str,
+        generation: ExtensionGeneration,
+    ) -> None:
+        self._runtime = runtime
+        self._source_id = source_id
+        self._generation = generation
+
+    def on(self, channel: str, handler: BusHandler) -> Callable[[], None]:
+        """Subscribe ``handler(data)`` to ``channel``; returns a call that unsubscribes."""
+        self._generation.assert_active()
+        return self._runtime.bus_on(self._source_id, channel, handler)
+
+    def __getattr__(self, name: str) -> object:
+        # Reached only for a name this object lacks: `emit` is the loop's.
+        raise _wrong_entry_point("setup_frontend", f"events.{name}", {"events.emit": "setup_loop"})
+
+
+class FrontendAPI:
+    """The object handed to an extension's `setup_frontend(api)` entry point.
+
+    It holds everything that draws: renderers for custom messages and for a
+    tool's row, and through `ui` the sidebar, slot widgets, main views and key
+    interceptors. It cannot change the session. A frontend learns what the
+    session is doing by listening on the event bus, where the extension's
+    `setup_loop` half publishes what the frontend should show.
+    """
+
+    def __init__(
+        self,
+        runtime: ExtensionRuntime,
+        extension_name: str,
+        generation: ExtensionGeneration,
+        *,
+        source_id: str,
+    ) -> None:
+        self._runtime = runtime
+        self._extension_name = extension_name
+        self._source_id = source_id
+        self._generation = generation
+        self._ui = ExtensionUi(runtime, generation, extension_name=extension_name)
+        self._events = FrontendEvents(runtime, source_id, generation)
+
+    def __getattr__(self, name: str) -> object:
+        raise _wrong_entry_point("setup_frontend", name, _LOOP_NAMES)
+
+    @property
+    def name(self) -> str:
+        """Return this extension's name."""
+        self._generation.assert_active()
+        return self._extension_name
+
+    @property
+    def ui(self) -> ExtensionUi:
+        """Return the UI facade: dialogs, the sidebar, and `components`."""
+        self._generation.assert_active()
+        return self._ui
+
+    @property
+    def events(self) -> FrontendEvents:
+        """Return the event bus, to listen on."""
+        self._generation.assert_active()
+        return self._events
+
+    def register_message_renderer(
+        self,
+        custom_type: str,
+        renderer: MessageRenderer,
+    ) -> None:
+        """Register a renderer for custom messages with this ``custom_type``.
+
+        Ports Pi's ``registerMessageRenderer``: the first registration per
+        ``custom_type`` wins. The renderer receives a :class:`CustomMessageView`
+        and :class:`MessageRenderOptions` and returns a Rich-markup string; it
+        must not return a Textual widget (that keeps extensions TUI-free).
+        """
+        self._generation.assert_active()
+        self._runtime.register_message_renderer(
+            self._source_id, self._extension_name, custom_type, renderer
+        )
+
+    def register_tool_renderer(
+        self,
+        tool_name: str,
+        *,
+        render_call: ToolCallRenderer | None = None,
+        render_result: ToolResultRenderer | None = None,
+    ) -> None:
+        """Register how the row of the tool named ``tool_name`` is drawn.
+
+        ``render_call(arguments)`` returns the line shown for a call, and
+        ``render_result(result, expanded=...)`` the markup shown for its
+        result. Either may return ``None`` to fall back to the generic
+        formatting. The renderer is found by the tool's name, so the tool may
+        be registered by this extension's `setup_loop` or `setup_executor`, now
+        or later. An extension draws the rows of its own tools only: a
+        renderer for a tool another extension owns is ignored, with a
+        diagnostic the first time the row is drawn.
+        """
+        self._generation.assert_active()
+        self._runtime.register_tool_renderer(
+            self._source_id,
+            self._extension_name,
+            tool_name,
+            render_call=render_call,
+            render_result=render_result,
+        )
+
+
 @dataclass(slots=True)
 class RegisteredExtension:
     """Book-keeping for one loaded extension inside the runtime."""
@@ -1306,7 +1555,7 @@ class RegisteredExtension:
     name: str
     source_id: str
     path: Path | None
-    api: ExtensionAPI
+    api: LoopAPI
     source: Literal["built-in", "user", "explicit", "project", "package"] = "explicit"
     hidden: bool = False
     handlers: dict[str, list[ExtensionHandler]] = field(default_factory=dict)

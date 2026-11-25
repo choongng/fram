@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import os
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from inspect import isawaitable
 from pathlib import Path
@@ -23,7 +23,10 @@ from tau_agent.messages import AgentMessage, TextContent
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
+    ToolCallRenderer,
     ToolCancellationToken,
+    ToolReportedError,
+    ToolResultRenderer,
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
@@ -42,15 +45,17 @@ from tau_coding.extensions.api import (
     LIFECYCLE_EVENT_TYPES,
     BusHandler,
     CustomMessageView,
-    ExtensionAPI,
+    ExecutorAPI,
     ExtensionCommandContext,
     ExtensionCommandHandler,
     ExtensionContext,
     ExtensionError,
     ExtensionGeneration,
     ExtensionHandler,
+    FrontendAPI,
     InputEvent,
     InputHookResult,
+    LoopAPI,
     MessageRenderer,
     MessageRenderOptions,
     NullUiBridge,
@@ -87,6 +92,9 @@ from tau_coding.project_trust import (
 from tau_coding.provider_config import ProviderConfig
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.system_prompt import PromptSection
+from tau_coding.tool_proxy import executor_tool_proxy
+from tau_exec import LocalExecutor, LocalWorkspace, ToolSpec
+from tau_exec.executor import ToolExecute, ToolPrepare
 
 # Host callback that delivers a message through the frontend's serialized run
 # path when the session is idle. Carries the same presentation metadata as a
@@ -194,11 +202,27 @@ class ExtensionCommand:
 
 @dataclass(frozen=True, slots=True)
 class RegisteredExtensionTool:
-    """A tool registered by an extension."""
+    """An extension tool with its owning extension name.
+
+    `tool` is what the loop calls. For a tool registered by `setup_executor`
+    it is a proxy for the tool the executor runs, and `executor_execute` is the
+    function the executor was given, which is what withdraws the tool again.
+    """
 
     extension: str
     source_id: str
     tool: AgentTool
+    executor_execute: ToolExecute | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredToolRenderer:
+    """How one tool's row is drawn, and the extension that said so."""
+
+    extension: str
+    source_id: str
+    render_call: ToolCallRenderer | None
+    render_result: ToolResultRenderer | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +232,25 @@ class InputHookOutcome:
     handled: bool
     text: str
     message: str | None = None
+
+
+def _entry_points(extension: LoadedExtension) -> list[tuple[str, Callable[..., object]]]:
+    """Return the entry points `extension` defines, in the order they are called."""
+    declared = (
+        ("setup_executor", extension.setup_executor),
+        ("setup_loop", extension.setup_loop),
+        ("setup_frontend", extension.setup_frontend),
+    )
+    return [(label, entry_point) for label, entry_point in declared if entry_point is not None]
+
+
+def _call_with_context[API: LoopAPI](
+    setup: Callable[[API, BuiltInExtensionContext], None],
+    runtime: ExtensionRuntime,
+    api: API,
+) -> None:
+    """Call a built-in's contextual setup with the runtime's trusted dependencies."""
+    setup(api, runtime._built_in_context)
 
 
 class ExtensionRuntime:
@@ -281,7 +324,16 @@ class ExtensionRuntime:
         self._compaction_instructions: list[tuple[str, str, str]] = []
         self._skill_dirs: list[tuple[str, str, Path]] = []
         self._message_renderers: dict[str, tuple[str, str, MessageRenderer]] = {}
+        # Keyed by tool name and registering extension: which of them draws
+        # a row is decided when the row is drawn, by who owns the tool then.
+        self._tool_renderers: dict[tuple[str, str], RegisteredToolRenderer] = {}
         self._renderer_failures_reported: set[str] = set()
+        # Where `setup_executor` tools are published. One executor serves one
+        # load generation; it is made when the first such tool registers.
+        self._workspace_root: Path | None = None
+        self._executor: LocalExecutor | None = None
+        self._workspaces: list[LocalWorkspace] = []
+        self._closing_workspaces: set[asyncio.Task[None]] = set()
         # The shared event bus (``tau.events``): (owner, channel, handler), in
         # subscription order, and the tasks its async handlers are running.
         self._bus_handlers: list[tuple[str, str, BusHandler]] = []
@@ -313,6 +365,8 @@ class ExtensionRuntime:
             home=paths.root,
             agents_home=paths.agents_root or Path.home() / ".agents",
         )
+        if paths.cwd is not None:
+            self._workspace_root = paths.cwd
         self._load_built_ins()
         result = load_extensions(
             paths,
@@ -331,25 +385,19 @@ class ExtensionRuntime:
             return
         self._built_ins_loaded = True
         for declaration in self._built_in_extensions:
-            setup = declaration.setup
-            if declaration.setup_with_context is not None:
-
-                def setup_with_runtime_context(
-                    api: ExtensionAPI,
-                    declaration: BuiltInExtension = declaration,
-                ) -> None:
-                    assert declaration.setup_with_context is not None
-                    declaration.setup_with_context(api, self._built_in_context)
-
-                setup = setup_with_runtime_context
+            setup_loop = declaration.setup_loop
+            if declaration.setup_loop_with_context is not None:
+                setup_loop = partial(_call_with_context, declaration.setup_loop_with_context, self)
             self._setup_extension(
                 LoadedExtension(
                     name=declaration.name,
                     path=None,
                     source_id=declaration.source_id,
-                    setup=setup,
                     source="built-in",
                     hidden=declaration.hidden,
+                    setup_loop=setup_loop,
+                    setup_executor=declaration.setup_executor,
+                    setup_frontend=declaration.setup_frontend,
                 )
             )
 
@@ -380,6 +428,8 @@ class ExtensionRuntime:
         self._compaction_instructions.clear()
         self._skill_dirs.clear()
         self._message_renderers.clear()
+        self._tool_renderers.clear()
+        self._executor = None
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
         self._cancel_bus_tasks()
@@ -394,10 +444,15 @@ class ExtensionRuntime:
             *self._retired_local_backend_registries,
             self._local_backend_registry,
         )
+        workspaces, self._workspaces = self._workspaces, []
         try:
-            _, provider_results = await asyncio.gather(
+            _, provider_results, _, _ = await asyncio.gather(
                 asyncio.gather(*(registry.aclose() for registry in backend_registries)),
                 asyncio.gather(*(registry.aclose() for registry in provider_registries)),
+                asyncio.gather(
+                    *(workspace.aclose() for workspace in workspaces), return_exceptions=True
+                ),
+                asyncio.gather(*self._closing_workspaces, return_exceptions=True),
             )
             self._retired_provider_registries = [
                 registry
@@ -415,6 +470,28 @@ class ExtensionRuntime:
             if self._harness_unsubscribe is not None:
                 self._harness_unsubscribe()
                 self._harness_unsubscribe = None
+
+    def _close_workspaces_in_background(self) -> None:
+        """Close the outgoing generation's workspaces, which stops their commands.
+
+        A reload is not awaited, so the closing runs as tasks that `aclose`
+        waits for. With no event loop running there is nothing a workspace
+        could have started, and they are left for `aclose`.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        workspaces, self._workspaces = self._workspaces, []
+        for workspace in workspaces:
+            task = loop.create_task(workspace.aclose())
+            self._closing_workspaces.add(task)
+            task.add_done_callback(self._workspace_closed)
+
+    def _workspace_closed(self, task: asyncio.Task[None]) -> None:
+        self._closing_workspaces.discard(task)
+        if not task.cancelled():
+            task.exception()  # retrieved, so a failed close is not logged as lost
 
     def reset_for_reload(self) -> None:
         """Drop all registrations and imported modules ahead of a re-load.
@@ -459,6 +536,9 @@ class ExtensionRuntime:
         self._compaction_instructions.clear()
         self._skill_dirs.clear()
         self._message_renderers.clear()
+        self._tool_renderers.clear()
+        self._executor = None
+        self._close_workspaces_in_background()
         self._renderer_failures_reported.clear()
         self._bus_handlers.clear()
         self._cancel_bus_tasks()
@@ -478,12 +558,31 @@ class ExtensionRuntime:
                 )
             )
             return
-        api = ExtensionAPI(
-            self,
-            extension.name,
-            self._generation,
-            source_id=source_id,
-        )
+        entry_points = _entry_points(extension)
+        if extension.source == "project":
+            # Code that lives in the workspace runs where the workspace is, and
+            # nowhere else: the loop and the frontend never execute it.
+            refused = [label for label, _ in entry_points if label != "setup_executor"]
+            entry_points = [entry for entry in entry_points if entry[0] == "setup_executor"]
+            if refused:
+                names = " and ".join(f"`{label}`" for label in refused)
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=extension.name,
+                        path=extension.path,
+                        message=(
+                            f"{names} not called: a project extension runs only"
+                            " where the workspace is, so it may define"
+                            " `setup_executor` and nothing else. Move the rest to"
+                            " a user extension."
+                        ),
+                        severity="error" if not entry_points else "warning",
+                    )
+                )
+                if not entry_points:
+                    return
+        api = LoopAPI(self, extension.name, self._generation, source_id=source_id)
         registered = RegisteredExtension(
             name=extension.name,
             source_id=source_id,
@@ -493,26 +592,64 @@ class ExtensionRuntime:
             hidden=extension.hidden,
         )
         self._extensions.append(registered)
-        try:
-            extension.setup(api)
-        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+        # The executor's tools are published first, so that the loop's setup
+        # sees them, and the frontend last, when everything it may draw exists.
+        steps: list[tuple[str, Callable[[], object]]] = []
+        for label, entry_point in entry_points:
+            entry_api: LoopAPI | ExecutorAPI | FrontendAPI = api
+            if label == "setup_executor":
+                entry_api = ExecutorAPI(self, extension.name, self._generation, source_id=source_id)
+            elif label == "setup_frontend":
+                entry_api = FrontendAPI(self, extension.name, self._generation, source_id=source_id)
+            steps.append((label, partial(entry_point, entry_api)))
+        if not steps:
             self._extensions.remove(registered)
-            self._remove_registrations(source_id)
             self._load_diagnostics.append(
                 ResourceDiagnostic(
                     kind="extension",
                     name=extension.name,
                     path=extension.path,
-                    message=(
-                        f"built-in setup failed: {exc!r}"
-                        if extension.source == "built-in"
-                        else f"setup failed: {exc!r}"
-                    ),
+                    message="extension defines no entry point",
                     severity="error",
                 )
             )
+            return
+        for label, step in steps:
+            try:
+                step()
+            except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+                # An extension loads whole or not at all: what its earlier
+                # entry points registered goes with the one that failed.
+                self._extensions.remove(registered)
+                self._remove_registrations(source_id)
+                self._load_diagnostics.append(
+                    ResourceDiagnostic(
+                        kind="extension",
+                        name=extension.name,
+                        path=extension.path,
+                        message=(
+                            f"built-in {label} failed: {exc!r}"
+                            if extension.source == "built-in"
+                            else f"{label} failed: {exc!r}"
+                        ),
+                        severity="error",
+                    )
+                )
+                return
 
     def _remove_registrations(self, source_id: str) -> None:
+        if self._executor is not None:
+            for name, registration in self._tools.items():
+                if (
+                    registration.source_id == source_id
+                    and registration.executor_execute is not None
+                ):
+                    self._executor.unregister_tool(name, registration.executor_execute)
+        self._tool_renderers = {
+            key: renderer
+            for key, renderer in self._tool_renderers.items()
+            if renderer.source_id != source_id
+        }
         self._tools = {
             name: registration
             for name, registration in self._tools.items()
@@ -552,7 +689,7 @@ class ExtensionRuntime:
         self._provider_registry.unregister_source(source_id)
         self._local_backend_registry.unregister_source(source_id)
 
-    # -- registration (called through ExtensionAPI) -------------------------
+    # -- registration (called through LoopAPI) -------------------------
 
     def register_provider(self, source_id: str, provider: DynamicProvider) -> None:
         """Register or atomically replace one exact extension source layer."""
@@ -567,25 +704,171 @@ class ExtensionRuntime:
         self._local_backend_registry.register(source_id, backend)
 
     def register_tool(self, source_id: str, extension_name: str, tool: AgentTool) -> None:
-        """Register an extension tool; first registration per name wins."""
-        existing = self._tools.get(tool.name)
+        """Register a loop-placed extension tool; first registration per name wins."""
+        if self._tool_name_taken(extension_name, tool.name):
+            return
+        if tool.render_call is not None or tool.render_result is not None:
+            # Drawing belongs to the frontend, which may not be this process.
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=(
+                        f"tool `{tool.name}` sets `render_call`/`render_result`, which"
+                        " `setup_loop` ignores; register them in `setup_frontend` with"
+                        " `api.register_tool_renderer`"
+                    ),
+                )
+            )
+            tool = replace(tool, render_call=None, render_result=None)
+        self._tools[tool.name] = RegisteredExtensionTool(
+            extension=extension_name,
+            source_id=source_id,
+            tool=tool,
+        )
+
+    def register_executor_tool(
+        self,
+        source_id: str,
+        extension_name: str,
+        spec: ToolSpec,
+        execute: ToolExecute,
+        *,
+        prepare_arguments: ToolPrepare | None = None,
+    ) -> None:
+        """Publish a tool on the executor and offer the loop a proxy for it.
+
+        First registration per name wins, across both kinds of tool.
+        """
+        if self._tool_name_taken(extension_name, spec.name):
+            return
+        spec = replace(spec, has_prepare=prepare_arguments is not None)
+        executor = self.executor
+        try:
+            executor.register_tool(spec, execute, prepare_arguments=prepare_arguments)
+        except ValueError as exc:
+            # The executor is strict about a name it already has. Here that is
+            # one extension's clash, which must not stop the others loading.
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=f"tool `{spec.name}` not registered: {exc}",
+                )
+            )
+            return
+        self._tools[spec.name] = RegisteredExtensionTool(
+            extension=extension_name,
+            source_id=source_id,
+            tool=executor_tool_proxy(executor, spec),
+            executor_execute=execute,
+        )
+
+    def _tool_name_taken(self, extension_name: str, tool_name: str) -> bool:
+        """Report a tool name that is already registered; return whether it is."""
+        existing = self._tools.get(tool_name)
+        if existing is None:
+            return False
+        self._load_diagnostics.append(
+            ResourceDiagnostic(
+                kind="extension",
+                name=extension_name,
+                message=(
+                    f"tool `{tool_name}` already registered by extension"
+                    f" `{existing.extension}`; ignoring duplicate"
+                ),
+            )
+        )
+        return True
+
+    @property
+    def executor(self) -> LocalExecutor:
+        """Return the executor that runs this generation's `setup_executor` tools.
+
+        It is in this process, over the session's working directory.
+        """
+        if self._executor is None:
+            workspace = LocalWorkspace(self._workspace_root or Path.cwd())
+            self._workspaces.append(workspace)
+            self._executor = LocalExecutor(workspace)
+        return self._executor
+
+    def register_tool_renderer(
+        self,
+        source_id: str,
+        extension_name: str,
+        tool_name: str,
+        *,
+        render_call: ToolCallRenderer | None = None,
+        render_result: ToolResultRenderer | None = None,
+    ) -> None:
+        """Register how a tool's row is drawn.
+
+        A tool's row is drawn by the extension that registered the tool, as it
+        was when the renderers were fields of the tool. Ownership is decided
+        when a row is drawn, not here, so a renderer may be registered before
+        its tool, and for a tool a `session_start` handler registers later.
+        An extension's own second renderer for a name is a duplicate.
+        """
+        normalized = tool_name.strip()
+        if not normalized:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message="empty tool name for tool renderer ignored",
+                )
+            )
+            return
+        existing = self._tool_renderers.get((normalized, source_id))
         if existing is not None:
             self._load_diagnostics.append(
                 ResourceDiagnostic(
                     kind="extension",
                     name=extension_name,
                     message=(
-                        f"tool `{tool.name}` already registered by extension"
-                        f" `{existing.extension}`; ignoring duplicate"
+                        f"tool renderer for `{normalized}` already registered by"
+                        f" extension `{existing.extension}`; ignoring duplicate"
                     ),
                 )
             )
             return
-        self._tools[tool.name] = RegisteredExtensionTool(
+        self._tool_renderers[normalized, source_id] = RegisteredToolRenderer(
             extension=extension_name,
             source_id=source_id,
-            tool=tool,
+            render_call=render_call,
+            render_result=render_result,
         )
+
+    def _tool_renderer(self, tool_name: str) -> RegisteredToolRenderer | None:
+        """Return the renderers for a tool's row and the extension to blame for them.
+
+        They are the ones registered by the extension that owns the tool. A
+        renderer another extension registered for the name loses, and is
+        diagnosed the first time the row is drawn.
+        """
+        owner = self._tools.get(tool_name)
+        if owner is None:
+            return None
+        for (name, source_id), renderer in self._tool_renderers.items():
+            if name != tool_name or source_id == owner.source_id:
+                continue
+            reported = f"renderer_owner:{name}:{source_id}"
+            if reported in self._renderer_failures_reported:
+                continue
+            self._renderer_failures_reported.add(reported)
+            self._runtime_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=renderer.extension,
+                    message=(
+                        f"tool renderer for `{name}` ignored: the tool belongs to"
+                        f" extension `{owner.extension}`; an extension draws the rows"
+                        " of its own tools"
+                    ),
+                )
+            )
+        return self._tool_renderers.get((tool_name, owner.source_id))
 
     def register_command(
         self,
@@ -761,11 +1044,11 @@ class ExtensionRuntime:
         generic invocation formatting. Failures are diagnosed once per tool
         name (render paths re-run on every redraw).
         """
-        registered = self._tools.get(name)
-        if registered is None or registered.tool.render_call is None:
+        registered = self._tool_renderer(name)
+        if registered is None or registered.render_call is None:
             return None
         try:
-            line = registered.tool.render_call(arguments)
+            line = registered.render_call(arguments)
         except Exception as exc:  # noqa: BLE001 - a renderer must never crash the frontend
             if name not in self._renderer_failures_reported:
                 self._renderer_failures_reported.add(name)
@@ -793,12 +1076,12 @@ class ExtensionRuntime:
         its generic result formatting. Failures are diagnosed once per tool
         name (render paths re-run on every redraw).
         """
-        registered = self._tools.get(tool_name)
-        if registered is None or registered.tool.render_result is None:
+        registered = self._tool_renderer(tool_name)
+        if registered is None or registered.render_result is None:
             return None
         failure_key = f"render_result:{tool_name}"
         try:
-            markup = registered.tool.render_result(result, expanded=expanded)
+            markup = registered.render_result(result, expanded=expanded)
         except Exception as exc:  # noqa: BLE001 - a renderer must never crash the frontend
             if failure_key not in self._renderer_failures_reported:
                 self._renderer_failures_reported.add(failure_key)
@@ -880,7 +1163,7 @@ class ExtensionRuntime:
     def register_skill_dir(self, source_id: str, extension_name: str, path: str | Path) -> None:
         """Register a skills directory contributed by an extension.
 
-        See ``ExtensionAPI.register_skill_dir`` for what ``path`` holds and how
+        See ``LoopAPI.register_skill_dir`` for what ``path`` holds and how
         its skills rank. Contributions are deduplicated by resolved path and
         owned by the registering source so failed setup and retirement clean
         them up.
@@ -1005,7 +1288,7 @@ class ExtensionRuntime:
         if self._session is None:
             raise ExtensionError(
                 "extension API used before the session was bound; "
-                "register handlers in setup() and act on events instead"
+                "register handlers in setup_loop() and act on events instead"
             )
         return self._session
 
@@ -1103,7 +1386,7 @@ class ExtensionRuntime:
         """Return extension-contributed skill directories in registration order."""
         return tuple(skill_dir for _, _, skill_dir in self._skill_dirs)
 
-    # -- actions (called through ExtensionAPI) --------------------------------
+    # -- actions (called through LoopAPI) --------------------------------
 
     def send_user_message(self, content: str, *, deliver_as: str = "follow_up") -> None:
         """Deliver a user message into the active run, or start one when idle."""
@@ -1190,12 +1473,21 @@ class ExtensionRuntime:
             effective_arguments = (
                 call_outcome.arguments if call_outcome.arguments is not None else arguments
             )
-            result = await tool.execute(
-                tool_call_id,
-                effective_arguments,
-                signal=signal,
-                on_update=on_update,
-            )
+            try:
+                result = await tool.execute(
+                    tool_call_id,
+                    effective_arguments,
+                    signal=signal,
+                    on_update=on_update,
+                )
+            except ToolReportedError as reported:
+                # A failure that comes as a whole result is shown to the
+                # result hooks like any other result, and stays a failure.
+                raise ToolReportedError(
+                    await self._run_tool_result_hooks(
+                        tool.name, effective_arguments, reported.result
+                    )
+                ) from None
             return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
 
         return AgentTool(
@@ -1454,7 +1746,7 @@ class ExtensionRuntime:
             extension_name=self._extension_display_name(source_id),
         )
 
-    def _api_for(self, source_id: str) -> ExtensionAPI:
+    def _api_for(self, source_id: str) -> LoopAPI:
         extension = self._extension_by_source(source_id)
         if extension is None:
             raise ExtensionError(f"unknown extension source: {source_id}")

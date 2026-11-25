@@ -37,6 +37,7 @@ from tau_exec.workspace import (
     Sink,
     TextEdit,
     Workspace,
+    WorkspaceClosedError,
     WorkspaceInfo,
     WsPath,
     split_glob_pattern,
@@ -289,7 +290,7 @@ class FakeWorkspace:
 
     async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
         if self.closed:
-            raise RuntimeError("the workspace is closed")
+            raise WorkspaceClosedError("the fake workspace is closed")
         self.exec_calls.append(spec)
         cwd = self._root if spec.cwd is None else self._absolute(spec.cwd)
         cwd_key = self._locate(cwd)

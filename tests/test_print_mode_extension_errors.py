@@ -95,7 +95,7 @@ def test_print_mode_writes_each_failed_extension_to_stderr(
     assert "no_such_module_for_this_test" in import_line
     assert str(broken) in import_line
     [setup_line] = [line for line in errors if " nosetup:" in line]
-    assert "does not define a callable" in setup_line
+    assert "defines no entry point" in setup_line
     assert str(no_setup) in setup_line
 
 

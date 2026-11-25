@@ -13,6 +13,11 @@ subagents extension.
 This design was revised after an adversarial review; the notable v1 rulings
 are called out inline as **Ruling:** notes.
 
+The single `setup(tau)` entry point and the `ExtensionAPI` object described
+below have since been replaced by three entry points, each with its own API. See
+[Phase 30: three extension entry points](phase-30-extension-entry-points.md).
+The rest of this note still describes the runtime.
+
 ## Goals
 
 - Load extensions from user and project directories with the same discovery

@@ -53,7 +53,7 @@ from tau_agent.provider_events import (
 )
 from tau_agent.tool_arguments import argument_problems, invalid_arguments_message
 from tau_agent.tool_history import repair_tool_history
-from tau_agent.tools import AgentTool, AgentToolResult
+from tau_agent.tools import AgentTool, AgentToolResult, ToolReportedError
 from tau_agent.turns import AgentTurnContext, AgentTurnDecision, FinishTurn
 from tau_agent.types import JSONValue
 
@@ -679,6 +679,9 @@ async def _run_tool(
         return result, False, updates
     except asyncio.CancelledError:
         raise
+    except ToolReportedError as reported:
+        # The tool's own account of its failure, kept whole.
+        return reported.result, True, updates
     except Exception as exc:  # noqa: BLE001 - tools are an isolation boundary
         return _error_result(str(exc)), True, updates
     finally:

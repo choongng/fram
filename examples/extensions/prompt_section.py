@@ -1,9 +1,9 @@
 """Append structured, always-on instructions to Tau's system prompt."""
 
-from tau_coding.extensions import ExtensionAPI
+from tau_coding.extensions import LoopAPI
 
 
-def setup(tau: ExtensionAPI) -> None:
+def setup_loop(tau: LoopAPI) -> None:
     """Add a labeled procedure while this extension generation is active."""
     tau.add_prompt_section(
         "Review procedure",

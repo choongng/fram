@@ -169,7 +169,7 @@ async def _run(tool_call_id, arguments, signal=None, on_update=None):
     return AgentToolResult(content="saved")
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_tool(
         AgentTool(
             name="save_note",

@@ -16,7 +16,7 @@ from tau_coding.resources import TauResourcePaths
 
 def test_install_local_extension_file_is_discovered(tmp_path: Path) -> None:
     source = tmp_path / "hello.py"
-    source.write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    source.write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     extensions_dir = tmp_path / "home" / "extensions"
 
     destination = install_extension(str(source), extensions_dir=extensions_dir)
@@ -32,7 +32,7 @@ def test_install_local_package_copies_manifest_layout(tmp_path: Path) -> None:
     source = tmp_path / "my-extension"
     entry = source / "src" / "my_extension" / "extension.py"
     entry.parent.mkdir(parents=True)
-    entry.write_text("from . import helper\n\ndef setup(tau):\n    pass\n", encoding="utf-8")
+    entry.write_text("from . import helper\n\ndef setup_loop(tau):\n    pass\n", encoding="utf-8")
     (entry.parent / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
     (source / "pyproject.toml").write_text(
         '[tool.tau]\nextensions = ["src/my_extension/extension.py"]\n',
@@ -56,7 +56,7 @@ def test_install_rejects_directory_that_would_not_be_auto_discovered(
     source = tmp_path / "nested-only"
     entry = source / nested_entry
     entry.parent.mkdir(parents=True)
-    entry.write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    entry.write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
 
     with pytest.raises(ExtensionInstallError, match="extension.py"):
         install_extension(str(source), extensions_dir=tmp_path / "extensions")
@@ -166,7 +166,7 @@ def test_install_git_source_clones_and_checks_out_ref(tmp_path: Path) -> None:
             destination = Path(command[-1])
             destination.mkdir()
             (destination / "extension.py").write_text(
-                "def setup(tau):\n    pass\n", encoding="utf-8"
+                "def setup_loop(tau):\n    pass\n", encoding="utf-8"
             )
         return subprocess.CompletedProcess(command, 0, "", "")
 

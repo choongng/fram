@@ -25,6 +25,7 @@ from tau_exec import (
     TextEdit,
     ToolInputError,
     Workspace,
+    WorkspaceClosedError,
     WsPath,
     run,
 )
@@ -775,7 +776,7 @@ async def test_aclose_stops_commands_still_running(workspace: Workspace) -> None
 async def test_exec_after_aclose_refuses_to_start(workspace: Workspace) -> None:
     await workspace.aclose()
 
-    with pytest.raises(RuntimeError, match="closed"):
+    with pytest.raises(WorkspaceClosedError, match="closed"):
         await workspace.exec(ExecSpec(command=RUN_FOREVER), ListSink())
 
 

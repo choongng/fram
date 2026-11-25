@@ -35,14 +35,18 @@ from .state import (
 )
 
 if TYPE_CHECKING:
-    from tau_coding.extensions.api import ExtensionAPI
+    from tau_coding.extensions.api import LoopAPI
 
 
-def setup(
-    tau: ExtensionAPI,
+def setup_loop(
+    tau: LoopAPI,
     context: BuiltInExtensionContext | None = None,
 ) -> None:
-    """Register the trusted provider and provider-neutral local backend."""
+    """Register the trusted provider and provider-neutral local backend.
+
+    Which model answers is the loop's business, so this is the extension's
+    only entry point: it publishes no workspace tool and draws nothing.
+    """
     dependencies = context or BuiltInExtensionContext(
         paths=TauPaths(),
         credential_store=FileCredentialStore(credentials_path(TauPaths())),
@@ -83,5 +87,5 @@ __all__ = [
     "LlamaCppStateStore",
     "LlamaCppStoredModel",
     "normalize_llama_cpp_endpoint",
-    "setup",
+    "setup_loop",
 ]

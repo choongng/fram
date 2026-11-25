@@ -308,6 +308,14 @@ class OutputStreamError(RuntimeError):
     """A command's output stream was ended with an error, so it is incomplete."""
 
 
+class WorkspaceClosedError(RuntimeError):
+    """A command was started in a workspace that has been closed.
+
+    Closing a workspace stops its commands. One started afterwards would have
+    nothing left to stop it.
+    """
+
+
 async def run(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, ExecStatus]:
     """Run a command to its end and return its whole output with its status.
 
@@ -349,6 +357,7 @@ __all__ = [
     "KillHow",
     "ListSink",
     "OutputStreamError",
+    "WorkspaceClosedError",
     "Placement",
     "Process",
     "Sink",

@@ -105,7 +105,7 @@ from tau_coding.extensions import (
 )
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(DynamicProvider(
         id="local",
         display_name="Local",
@@ -1234,7 +1234,7 @@ async def test_setup_failure_removes_provider_layers(tmp_path: Path) -> None:
 from tau_coding.extensions import DynamicProvider, OpenAICompatibleTransport
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(DynamicProvider(
         id="temporary",
         display_name="Temporary",
@@ -1249,7 +1249,7 @@ def setup(tau):
     runtime.load(paths, extra_paths=(extension,), include_resource_dirs=False)
 
     assert runtime.provider_registry.effective("temporary") is None
-    assert any("setup failed" in diagnostic.message for diagnostic in runtime.diagnostics)
+    assert any("setup_loop failed" in diagnostic.message for diagnostic in runtime.diagnostics)
 
 
 async def test_same_name_extension_paths_shadow_and_restore_exact_provider_layer(
@@ -1316,7 +1316,7 @@ async def test_same_name_failed_setup_preserves_first_exact_provider_layer(
     assert runtime.extension_names == ("shared",)
     assert runtime.provider_registry.effective("local").definition is first_definition  # type: ignore[union-attr]
     assert len(runtime.provider_registry.layers("local")) == 1
-    assert any("setup failed" in diagnostic.message for diagnostic in runtime.diagnostics)
+    assert any("setup_loop failed" in diagnostic.message for diagnostic in runtime.diagnostics)
 
 
 async def test_reloading_same_exact_extension_source_keeps_first_registration(
@@ -1365,7 +1365,7 @@ async def test_extension_api_registers_provider_and_reload_retires_generation(
 from tau_coding.extensions import DynamicProvider, OpenAICompatibleTransport
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(DynamicProvider(
         id="dynamic",
         display_name="Dynamic",

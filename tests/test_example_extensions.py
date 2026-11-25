@@ -7,12 +7,13 @@ mocking the extension API, these load the real files through the real
 for how extension authors can test their own extensions.
 """
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import pytest
 
-from tau_agent.messages import TextContent
+from tau_agent.events import AgentEvent, TurnEndEvent
+from tau_agent.messages import AssistantMessage, TextContent
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_coding import TauResourcePaths
 from tau_coding.extensions import ExtensionRuntime, NullUiBridge
@@ -20,6 +21,9 @@ from tau_coding.extensions import ExtensionRuntime, NullUiBridge
 pytestmark = pytest.mark.anyio
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "extensions"
+PACKAGED_EXAMPLES_DIR = (
+    Path(__file__).resolve().parent.parent / "src/tau_coding/data/examples/extensions"
+)
 
 
 @pytest.fixture
@@ -40,6 +44,16 @@ def _runtime_with_examples(tmp_path: Path, *names: str) -> ExtensionRuntime:
     )
     assert not [diag for diag in runtime.diagnostics if diag.severity == "error"]
     return runtime
+
+
+@pytest.mark.parametrize(
+    "name", sorted(path.name for path in PACKAGED_EXAMPLES_DIR.glob("*.py")) or ["none found"]
+)
+def test_a_packaged_example_is_a_copy_of_its_source(name: str) -> None:
+    # The wheel ships copies of some examples, and a copy must not drift.
+    assert (PACKAGED_EXAMPLES_DIR / name).read_text(encoding="utf-8") == (
+        EXAMPLES_DIR / name
+    ).read_text(encoding="utf-8")
 
 
 def _fake_tool(name: str) -> tuple[AgentTool, list[dict[str, object]]]:
@@ -224,3 +238,45 @@ async def test_permission_gate_ignores_other_tools(tmp_path: Path) -> None:
 
     assert result.text == "ran"
     assert len(executed) == 1
+
+
+# -- sidebar_status.py ---------------------------------------------------------
+
+
+class SidebarUiBridge(NullUiBridge):
+    def __init__(self) -> None:
+        self.sections: dict[str, list[str]] = {}
+
+    @property
+    def supports_sidebar(self) -> bool:
+        return True
+
+    def set_sidebar_section(self, extension_name, key, *, title, content, **options):  # noqa: ANN001, ANN003, ANN201
+        del extension_name, title, options
+        self.sections[key] = list(content)
+
+    def remove_sidebar_section(self, extension_name, key):  # noqa: ANN001, ANN201
+        del extension_name
+        self.sections.pop(key, None)
+
+
+async def test_sidebar_status_draws_the_count_the_loop_half_publishes(tmp_path: Path) -> None:
+    runtime = _runtime_with_examples(tmp_path, "sidebar_status.py")
+    bridge = SidebarUiBridge()
+    runtime.set_ui_bridge(bridge)
+
+    await runtime.emit_session_start("startup")
+    assert bridge.sections == {"turns": ["[green]0[/green] completed turns"]}
+
+    # A turn ends in the harness; the loop half counts it and the frontend
+    # half redraws from what the loop half published.
+    listeners: list[Callable[[AgentEvent], Awaitable[None]]] = []
+    runtime.attach_harness_listener(lambda listener: (listeners.append(listener), lambda: None)[1])
+    [turn_ended] = listeners
+    for _ in range(2):
+        await turn_ended(TurnEndEvent(message=AssistantMessage(content="done", model="fake")))
+    assert bridge.sections == {"turns": ["[green]2[/green] completed turns"]}
+
+    await runtime.emit_session_shutdown("quit")
+    assert bridge.sections == {}
+    assert runtime.diagnostics == ()

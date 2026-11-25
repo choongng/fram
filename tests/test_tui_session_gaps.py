@@ -38,7 +38,7 @@ from tau_coding import (
     TauResourcePaths,
 )
 from tau_coding import session as coding_session_module
-from tau_coding.extensions import ExtensionAPI, InputHookResult
+from tau_coding.extensions import InputHookResult, LoopAPI
 from tau_coding.extensions.loader import LoadedExtension
 from tau_coding.tui.app import PromptInput, TauTuiApp
 
@@ -105,21 +105,21 @@ async def _load_session(
     )
 
 
-def _extension_api(session: CodingSession) -> ExtensionAPI:
+def _extension_api(session: CodingSession) -> LoopAPI:
     """Register an empty extension with the session and return its API."""
-    captured: list[ExtensionAPI] = []
+    captured: list[LoopAPI] = []
     session.extension_runtime._setup_extension(  # noqa: SLF001 - test seam
         LoadedExtension(
             name="probe",
             path=Path("/virtual/probe.py"),
             source_id="extension:test:probe",
-            setup=captured.append,
+            setup_loop=captured.append,
         )
     )
     return captured[0]
 
 
-def _count_input_hooks(api: ExtensionAPI) -> list[str]:
+def _count_input_hooks(api: LoopAPI) -> list[str]:
     """Record every text the session's `input` hooks are run on."""
     hooked: list[str] = []
 
