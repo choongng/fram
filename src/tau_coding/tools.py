@@ -31,14 +31,6 @@ from tau_agent.tools import (
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
-from tau_coding.image_processing import (
-    DEFAULT_MAX_SOURCE_IMAGE_BYTES,
-    ImageProcessingFailure,
-    detect_image_family_mime_type,
-    detect_supported_image_mime_type,
-    process_image,
-    unsupported_image_reason,
-)
 from tau_exec.edits import (
     apply_edits_to_normalized_content,
     detect_line_ending,
@@ -50,6 +42,14 @@ from tau_exec.edits import (
     strip_bom,
 )
 from tau_exec.errors import ToolInputError as ToolInputError
+from tau_exec.image_processing import (
+    DEFAULT_MAX_SOURCE_IMAGE_BYTES,
+    ImageProcessingFailure,
+    detect_image_family_mime_type,
+    detect_supported_image_mime_type,
+    process_image,
+    unsupported_image_reason,
+)
 from tau_exec.line_anchors import WRAP_WIDTH, line_rows
 
 DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024

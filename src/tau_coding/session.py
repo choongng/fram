@@ -239,7 +239,7 @@ from tau_coding.tool_buffers import (
     session_outputs_dir,
 )
 from tau_coding.tools import ImageSupportState, create_bash_tool, create_coding_tools
-from tau_exec import Executor, LocalWorkspace, Workspace
+from tau_exec import Executor, LocalWorkspace, ModelHints, Workspace
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -1016,6 +1016,22 @@ class CodingSession:
     def workspace(self) -> Workspace:
         """Return the workspace handle this session's tool calls act on."""
         return self._workspace
+
+    def model_hints(self) -> ModelHints:
+        """Return what a tool call is told about the active model.
+
+        Read at each call, so a call made after the model changed is told
+        about the new one. A model whose image support is unknown is taken to
+        accept images, as `read` has always taken it. No provider reports a
+        size limit for one image, so none is passed and the executor's own
+        limit applies. Output over the size this session shows inline is cut
+        when it reaches the model, which is what makes a copy worth keeping.
+        """
+        return ModelHints(
+            accepts_images=self._image_support.supported is not False,
+            max_image_bytes=None,
+            keep_copy_over_bytes=self._buffer_limits().inline_chars,
+        )
 
     @property
     def model(self) -> str:

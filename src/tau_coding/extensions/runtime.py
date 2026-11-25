@@ -92,8 +92,8 @@ from tau_coding.project_trust import (
 from tau_coding.provider_config import ProviderConfig
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.system_prompt import PromptSection
-from tau_coding.tool_proxy import executor_tool_proxy
-from tau_exec import LocalExecutor, LocalWorkspace, ToolSpec, Workspace
+from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
 from tau_exec.executor import ToolExecute, ToolPrepare
 
 # Host callback that delivers a message through the frontend's serialized run
@@ -121,6 +121,8 @@ class BoundSession(Protocol):
 
     @property
     def workspace(self) -> Workspace: ...
+
+    def model_hints(self) -> ModelHints: ...
 
     @property
     def model(self) -> str: ...
@@ -765,7 +767,10 @@ class ExtensionRuntime:
             extension=extension_name,
             source_id=source_id,
             tool=executor_tool_proxy(
-                executor, spec, workspace=lambda: self._call_workspace(executor)
+                executor,
+                spec,
+                workspace=lambda: self._call_workspace(executor),
+                hints=self._call_hints,
             ),
             executor_execute=execute,
         )
@@ -783,6 +788,11 @@ class ExtensionRuntime:
         if workspace is not None:
             return workspace
         return await executor.workspace()
+
+    def _call_hints(self) -> ModelHints:
+        """Return what a call is told about the bound session's active model."""
+        hints: Callable[[], ModelHints] | None = getattr(self._session, "model_hints", None)
+        return DEFAULT_MODEL_HINTS if hints is None else hints()
 
     def _tool_name_taken(self, extension_name: str, tool_name: str) -> bool:
         """Report a tool name that is already registered; return whether it is."""

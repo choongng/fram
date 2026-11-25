@@ -1,10 +1,12 @@
+import ast
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
-import tau_coding.image_processing as image_processing
-from tau_coding.image_processing import (
+import tau_exec.image_processing as image_processing
+from tau_exec.image_processing import (
     ImageProcessingFailure,
     ProcessedImage,
     detect_supported_image_mime_type,
@@ -144,3 +146,27 @@ def test_decode_failure_returns_safe_failure() -> None:
 
     assert isinstance(result, ImageProcessingFailure)
     assert "could not decode a valid image" in result.message
+
+
+def test_the_old_import_path_still_gives_the_same_objects() -> None:
+    import tau_coding.image_processing as old
+    import tau_exec.image_processing as new
+
+    assert old.__all__
+    for name in old.__all__:
+        assert getattr(old, name) is getattr(new, name)
+    # Every public name the module itself defines: its functions, classes,
+    # constants and type aliases, and nothing it only imports.
+    defined: set[str] = set()
+    for node in ast.parse(Path(new.__file__).read_text()).body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            defined.add(node.name)
+        elif isinstance(node, ast.TypeAlias):
+            defined.add(node.name.id)
+        elif isinstance(node, ast.Assign):
+            defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+    public = {name for name in defined if not name.startswith("_")}
+    assert "PngKind" in public
+    assert public == set(old.__all__)

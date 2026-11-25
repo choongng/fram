@@ -25,12 +25,12 @@ from tau_coding import (
     create_read_tool_definition,
     create_write_tool,
 )
-from tau_coding.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_coding.tools import (
     BASH_TIMEOUT_ENV_VAR,
     DEFAULT_BASH_TIMEOUT_SECONDS,
     ToolInputError,
 )
+from tau_exec.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_exec.line_anchors import anchor_hash
 
 

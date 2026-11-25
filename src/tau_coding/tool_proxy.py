@@ -50,8 +50,8 @@ from tau_exec import (
 )
 from tau_exec.local_process import KILL_GRACE_SECONDS
 
-#: The hints a call carries until the session supplies the model's own.
-#: Deciding them per call from the active model is a later step of the plan.
+#: The hints a call carries when no session supplies its model's own: a proxy
+#: built for a test, or an extension tool called with no session bound.
 DEFAULT_MODEL_HINTS = ModelHints(
     accepts_images=True,
     max_image_bytes=None,

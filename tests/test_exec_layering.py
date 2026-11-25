@@ -22,8 +22,11 @@ import tau_exec
 
 PACKAGE_DIR = Path(tau_exec.__file__).resolve().parent
 
-# Third-party packages `tau_exec` may import. None yet.
-DECLARED_DEPENDENCIES: frozenset[str] = frozenset()
+# Third-party packages `tau_exec` may import, by the name they are imported
+# under. Pillow (`PIL`) is there for `tau_exec.image_processing`: the `read`
+# tool shrinks an image where the file is, so the bytes that travel to the loop
+# are the ones a model is sent.
+DECLARED_DEPENDENCIES: frozenset[str] = frozenset({"PIL"})
 ALLOWED_ROOTS = sys.stdlib_module_names | DECLARED_DEPENDENCIES | {"tau_exec"}
 
 
@@ -38,7 +41,7 @@ def imported_roots(source: str) -> set[str]:
     return roots
 
 
-def test_tau_exec_imports_only_the_standard_library_and_itself() -> None:
+def test_tau_exec_imports_only_the_standard_library_its_dependencies_and_itself() -> None:
     modules = sorted(PACKAGE_DIR.rglob("*.py"))
     assert modules, "found no modules under tau_exec"
 

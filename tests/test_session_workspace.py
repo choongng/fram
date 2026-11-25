@@ -15,7 +15,7 @@ from tau_coding import (
     TauPaths,
     TauResourcePaths,
 )
-from tau_exec import LocalExecutor, LocalWorkspace, Workspace
+from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
 pytestmark = pytest.mark.anyio
@@ -57,7 +57,11 @@ from tau_exec import TextPart, ToolOutcome, ToolSpec
 SEEN = []
 
 
+HINTS = []
+
+
 async def where(arguments, ctx):
+    HINTS.append(ctx.hints)
     return ToolOutcome(content=[TextPart((await ctx.workspace.info()).root)])
 
 
@@ -76,6 +80,7 @@ def setup_executor(api):
 def setup_loop(api):
     api.on("session_start", lambda event, ctx: SEEN.append(ctx.workspace))
     api.events.on("seen", lambda sink: sink.extend(SEEN))
+    api.events.on("hints", lambda sink: sink.extend(HINTS))
 """
 
 
@@ -294,4 +299,24 @@ async def test_a_host_workspace_is_not_carried_to_a_session_of_another_directory
     await session.resume(same_record.id)
     assert session.session_id == same_record.id
     assert session.workspace is workspace
+    await session.aclose()
+
+
+async def test_a_tool_call_is_told_about_the_model_active_when_it_runs(tmp_path: Path) -> None:
+    session = await CodingSession.load(
+        _config(_with_where_extension(tmp_path), tool_result_inline_tokens=100)
+    )
+    where = _tool(session, "where")
+
+    await where.execute("call-1", {})
+    session._image_support.supported = False  # what a switch to a text-only model does
+    await where.execute("call-2", {})
+
+    hints: list[ModelHints] = []
+    session.extension_runtime.bus_emit("hints", hints)
+    # 100 tokens inline at four characters a token.
+    assert hints == [
+        ModelHints(accepts_images=True, max_image_bytes=None, keep_copy_over_bytes=400),
+        ModelHints(accepts_images=False, max_image_bytes=None, keep_copy_over_bytes=400),
+    ]
     await session.aclose()
