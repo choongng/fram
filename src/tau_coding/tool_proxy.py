@@ -69,8 +69,11 @@ _logger = logging.getLogger(__name__)
 _CANCEL_POLL_SECONDS = 0.05
 
 #: How long a tool has, once its cancel signal is set, to answer with what it
-#: has before its task is cancelled. It is the grace a killed process gets.
-CANCEL_GRACE_SECONDS = KILL_GRACE_SECONDS
+#: has before its task is cancelled. A command that is killed can take two
+#: periods of `KILL_GRACE_SECONDS` to end (see `LocalProcess`), when a process
+#: that left its group holds its output open. This is longer than that, so
+#: `bash` still gets to return what the command printed.
+CANCEL_GRACE_SECONDS = 2 * KILL_GRACE_SECONDS + 0.5
 
 #: How long a cancelled call of a tool that is left to finish
 #: (`abort_on_cancel=False`) may run before a warning is logged.
@@ -110,6 +113,9 @@ def executor_tool_proxy(
             hints=hints(),
             updates=None if on_update is None else _UpdateSink(on_update),
         )
+        if signal is not None and signal.is_cancelled():
+            # Cancelled before it began: the tool starts with its signal set.
+            ctx.cancel.set()
         call = asyncio.ensure_future(executor.call_tool(spec.name, arguments, ctx))
         watcher = (
             None

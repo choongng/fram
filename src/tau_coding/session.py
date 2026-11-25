@@ -246,10 +246,7 @@ from tau_coding.tools import (
     model_hints_for,
 )
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
-from tau_exec.builtin_tools import register_edit_tool, register_read_tool, register_write_tool
-from tau_exec.edit_tool import EDIT_TOOL_SPEC
-from tau_exec.read_tool import READ_TOOL_SPEC
-from tau_exec.write_tool import WRITE_TOOL_SPEC
+from tau_exec.builtin_tools import register_builtin_tools
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -903,8 +900,7 @@ class CodingSession:
         base_tools = (
             config.tools
             if config.tools is not None
-            else _default_tools(
-                cwd=config.cwd,
+            else await _default_tools(
                 workspace=workspace,
                 shell_command_prefix=config.shell_command_prefix,
                 hints=model_hints_source,
@@ -3147,8 +3143,7 @@ class CodingSession:
         base_tools = (
             self._config.tools
             if self._config.tools is not None
-            else _default_tools(
-                cwd=self._config.cwd,
+            else await _default_tools(
                 workspace=self._workspace,
                 shell_command_prefix=self._config.shell_command_prefix,
                 hints=self._model_hints_source,
@@ -3965,7 +3960,7 @@ class CodingSession:
             raise ValueError("Terminal command cannot be empty")
 
         bash_tool = create_bash_tool(
-            cwd=self.cwd,
+            workspace=self._workspace,
             shell_command_prefix=self._config.shell_command_prefix,
             # The user typed this and can interrupt it; only the model's calls
             # need a bound to get control back.
@@ -5402,9 +5397,8 @@ class LateModelHints:
         return DEFAULT_MODEL_HINTS if self._read is None else self._read()
 
 
-def _default_tools(
+async def _default_tools(
     *,
-    cwd: Path,
     workspace: Workspace,
     shell_command_prefix: str | None,
     hints: Callable[[], ModelHints],
@@ -5412,24 +5406,18 @@ def _default_tools(
 ) -> list[AgentTool]:
     """The coding tools plus `history`, which reads this session's own file.
 
-    `read`, `write` and `edit` are tools the session's executor publishes, so
-    they act on the session's workspace and are told about the model at each
-    call.
+    `read`, `write`, `edit` and `bash` are tools the session's executor
+    publishes, so they act on the session's workspace and are told about the
+    model at each call.
     """
     executor = LocalExecutor(workspace)
-    register_read_tool(executor)
-    register_write_tool(executor)
-    register_edit_tool(executor)
+    await register_builtin_tools(
+        executor,
+        shell_command_prefix=shell_command_prefix,
+        bash_default_timeout=bash_default_timeout_seconds(),
+    )
     return [
-        *(
-            executor_tool_proxy(executor, spec, hints=hints)
-            for spec in (READ_TOOL_SPEC, WRITE_TOOL_SPEC, EDIT_TOOL_SPEC)
-        ),
-        create_bash_tool(
-            cwd=cwd,
-            shell_command_prefix=shell_command_prefix,
-            default_timeout=bash_default_timeout_seconds(),
-        ),
+        *(executor_tool_proxy(executor, spec, hints=hints) for spec in await executor.tool_specs()),
         create_history_tool(recall_source),
     ]
 

@@ -1,0 +1,245 @@
+"""The `bash` tool: run a shell command in the workspace and return its output.
+
+The command runs through `Workspace.exec`, under the shell the workspace
+resolved: bash where there is one, the system shell otherwise, and `cmd.exe`
+on Windows. Standard input is disconnected, which keeps an interactive program
+from competing with a frontend for the terminal, and standard output and
+standard error come back as one stream, decoded as UTF-8 as it arrives.
+
+The optional `timeout` argument must be positive. Without it the command gets
+the tool's default, and a default of `None` leaves it unbounded. A command that
+runs out of time is killed with everything it started, and so is one whose
+call is cancelled; either way the result carries what was printed until then,
+followed by a line that says what happened.
+
+Output is returned whole. Shortening an oversized result for the model, and
+saving the whole of it, is the loop's business.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import contextlib
+from collections.abc import Mapping
+from time import monotonic
+
+from tau_exec.errors import ToolInputError
+from tau_exec.executor import (
+    CancelSignal,
+    TextPart,
+    ToolCallContext,
+    ToolExecute,
+    ToolOutcome,
+    ToolSpec,
+)
+from tau_exec.text_output import append_status_block
+from tau_exec.tool_args import optional_float_arg, str_arg
+from tau_exec.workspace import ExecSpec, ExecStatus, Workspace, WorkspaceInfo
+
+#: Seconds a model-issued bash command may run when the call names no timeout.
+#: Long enough for a test suite or a build; short enough that a command that
+#: never ends hands control back instead of holding the turn forever.
+DEFAULT_BASH_TIMEOUT_SECONDS = 600.0
+#: What `bash` returns for a command that printed nothing.
+NO_OUTPUT = "(no output)"
+
+
+def described_as_bash(info: WorkspaceInfo) -> bool:
+    """Return whether the tool tells the model its commands run under bash.
+
+    It does wherever bash was found. On Windows it does too, though commands
+    run under `cmd.exe` there, because that is how the tool has always been
+    worded on Windows.
+    """
+    return info.shell_is_bash or info.platform == "win32"
+
+
+def bash_tool_spec(
+    *, runs_bash: bool = True, default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS
+) -> ToolSpec:
+    """Return the spec of a `bash` tool with this shell and default timeout."""
+    return ToolSpec(
+        name="bash",
+        label="bash",
+        description=(
+            (
+                "Execute a bash command in the current working directory. "
+                if runs_bash
+                else "Execute a shell command in the current working directory. It runs "
+                "under the system shell, not bash, so avoid bash-only syntax. "
+            )
+            + "Returns stdout and stderr. "
+            "In a session, long output is shortened to its end and the full output is saved "
+            "to a file named in the result. Optionally provide a timeout in seconds"
+            + (
+                f"; without one the command is killed after {default_timeout:g} seconds."
+                if default_timeout is not None
+                else "."
+            )
+        ),
+        prompt_snippet=(
+            "Execute bash commands (ls, grep, find, etc.)"
+            if runs_bash
+            else "Execute shell commands (ls, grep, find, etc.)"
+        ),
+        prompt_guidelines=(
+            "When using bash, include a brief present-participle description of the "
+            "command's purpose (for example, 'Running tests').",
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Bash command to execute"
+                    if runs_bash
+                    else "Shell command to execute",
+                },
+                "description": {
+                    "type": "string",
+                    "description": (
+                        "Brief present-participle summary of the command's purpose, such as "
+                        "'Running tests' or 'Validating and committing changes'"
+                    ),
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": (
+                        f"Timeout in seconds (optional, default {default_timeout:g})"
+                        if default_timeout is not None
+                        else "Timeout in seconds (optional, no default timeout)"
+                    ),
+                },
+            },
+            # `description` only labels the call, so a call without it still runs.
+            "required": ["command"],
+        },
+    )
+
+
+def bash_tool(
+    *,
+    shell_command_prefix: str | None = None,
+    default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
+) -> ToolExecute:
+    """Return the function that runs one `bash` call.
+
+    `shell_command_prefix`, when given, is put on a line of its own before
+    every command. A call that names no timeout gets `default_timeout`.
+    """
+    prefix = shell_command_prefix.strip() if shell_command_prefix else None
+    if default_timeout is not None and default_timeout <= 0:
+        raise ValueError("default_timeout must be greater than 0")
+
+    async def bash(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        command = str_arg(arguments, "command")
+        shell_command = command if prefix is None else f"{prefix}\n{command}"
+        timeout = optional_float_arg(arguments, "timeout")
+        if timeout is not None and timeout <= 0:
+            raise ToolInputError("timeout must be greater than 0")
+        timeout_defaulted = timeout is None and default_timeout is not None
+        if timeout is None:
+            timeout = default_timeout
+        if ctx.cancel.is_set():
+            raise ToolInputError("Command cancelled")
+
+        start = monotonic()
+        output, status, cancelled = await _run(
+            ctx.workspace, ExecSpec(command=shell_command, timeout=timeout), ctx.cancel
+        )
+        # A cancelled command was killed by this call, not by its timeout.
+        timed_out = status.timed_out and not cancelled
+        text = output or NO_OUTPUT
+        note: str | None = None
+        if timed_out:
+            note = (
+                f"Command timed out after {timeout:g} seconds" if timeout else "Command timed out"
+            )
+            if timeout_defaulted:
+                note += (
+                    " (the default; pass a larger `timeout` if the command"
+                    " is expected to run longer)"
+                )
+        elif cancelled:
+            note = "Command cancelled"
+        elif status.exit_code not in (0, None):
+            note = f"Command exited with code {status.exit_code}"
+        if note:
+            text = append_status_block(text, note)
+
+        return ToolOutcome(
+            content=[TextPart(text)],
+            details={
+                "command": command,
+                "exit_code": status.exit_code,
+                "timed_out": timed_out,
+                "timeout_seconds": timeout,
+                "cancelled": cancelled,
+                "duration_seconds": round(monotonic() - start, 3),
+                "shell_command_prefix_applied": prefix is not None,
+            },
+        )
+
+    return bash
+
+
+async def _run(
+    workspace: Workspace, spec: ExecSpec, cancel: CancelSignal
+) -> tuple[str, ExecStatus, bool]:
+    """Run a command to its end, or until `cancel` is set.
+
+    Returns what it printed, how it ended, and whether it was cancelled. A
+    command that is cancelled is killed, and what it had printed is kept.
+    Cancelling the task that awaits this kills the command too.
+    """
+    sink = _TextSink()
+    process = await workspace.exec(spec, sink)
+    finished = asyncio.ensure_future(process.wait())
+    cancel_asked = asyncio.ensure_future(cancel.wait())
+    try:
+        await asyncio.wait({finished, cancel_asked}, return_when=asyncio.FIRST_COMPLETED)
+        cancelled = not finished.done()
+        if cancelled:
+            await process.kill()
+        status = await finished
+    finally:
+        cancel_asked.cancel()
+        if not finished.done():
+            # Giving up on the wait is what stops the command.
+            finished.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await finished
+    return sink.text(), status, cancelled
+
+
+class _TextSink:
+    """Collects a command's output as text, decoding it as it arrives.
+
+    A chunk can end in the middle of a character. The decoder keeps the bytes
+    of an unfinished one until the rest arrives, and a byte that is not UTF-8
+    becomes the replacement character.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._parts: list[str] = []
+
+    async def put(self, item: bytes) -> None:
+        self._parts.append(self._decoder.decode(item))
+
+    async def end(self, error: str | None = None) -> None:
+        del error
+        self._parts.append(self._decoder.decode(b"", final=True))
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+__all__ = [
+    "DEFAULT_BASH_TIMEOUT_SECONDS",
+    "NO_OUTPUT",
+    "bash_tool",
+    "bash_tool_spec",
+    "described_as_bash",
+]

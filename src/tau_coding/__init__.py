@@ -160,9 +160,7 @@ from tau_coding.thinking import (
 )
 from tau_coding.tools import (
     ImageSupportState,
-    ToolDefinition,
     create_bash_tool,
-    create_bash_tool_definition,
     create_coding_tools,
     create_edit_tool,
     create_read_tool,
@@ -222,7 +220,6 @@ __all__ = [
     "SlashCommand",
     "TauPaths",
     "TauResourcePaths",
-    "ToolDefinition",
     "TranscriptRenderer",
     "ThinkingLevel",
     "ThinkingParameter",
@@ -236,7 +233,6 @@ __all__ = [
     "CredentialStoreError",
     "expand_prompt_template_command",
     "create_bash_tool",
-    "create_bash_tool_definition",
     "create_coding_tools",
     "create_edit_tool",
     "create_default_command_registry",

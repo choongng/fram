@@ -12,15 +12,14 @@ import pytest
 from PIL import Image
 
 import tau_coding.tool_proxy
-import tau_coding.tools
 import tau_exec.local
+import tau_exec.local_process
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
 from tau_agent.tools import ToolReportedError
 from tau_coding import (
     ImageSupportState,
     create_bash_tool,
-    create_bash_tool_definition,
     create_coding_tools,
     create_edit_tool,
     create_read_tool,
@@ -76,14 +75,14 @@ async def test_create_coding_tools_returns_initial_tool_set(tmp_path: Path) -> N
 
 
 def test_bash_tool_schema_offers_optional_display_description(tmp_path: Path) -> None:
-    definition = create_bash_tool_definition(cwd=tmp_path)
-    properties = definition.input_schema["properties"]
+    definition = create_bash_tool(cwd=tmp_path)
+    properties = definition.parameters["properties"]
 
     assert isinstance(properties, dict)
     assert properties["description"]["type"] == "string"
     assert "present-participle summary" in properties["description"]["description"]
-    assert definition.input_schema["required"] == ["command"]
-    assert argument_problems(definition.input_schema, {"command": "ls"}) == []
+    assert definition.parameters["required"] == ["command"]
+    assert argument_problems(definition.parameters, {"command": "ls"}) == []
 
 
 def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema() -> None:
@@ -412,26 +411,21 @@ async def test_bash_tool_disconnects_stdin_from_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     subprocess_options: dict[str, object] = {}
+    start_subprocess = asyncio.create_subprocess_shell
 
-    class FakeProcess:
-        returncode = 0
-
-        async def communicate(self) -> tuple[bytes, None]:
-            return b"", None
-
-    async def fake_create_subprocess_shell(
+    async def recording_create_subprocess_shell(
         command: str,
         **options: object,
-    ) -> FakeProcess:
-        del command
+    ) -> asyncio.subprocess.Process:
         subprocess_options.update(options)
-        return FakeProcess()
+        return await start_subprocess(command, **options)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_create_subprocess_shell)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", recording_create_subprocess_shell)
     tool = create_bash_tool(cwd=tmp_path)
 
-    await tool.execute("test-call", {"command": "python"})
+    result = await tool.execute("test-call", {"command": "cat"})
 
+    assert result.text == "(no output)"
     assert subprocess_options["stdin"] == asyncio.subprocess.DEVNULL
 
 
@@ -486,7 +480,7 @@ async def test_bash_tool_runs_bash_so_bashisms_work(tmp_path: Path) -> None:
     )
 
     assert result.text.strip() == "1\nok"
-    assert "Execute a bash command" in create_bash_tool_definition(cwd=tmp_path).description
+    assert "Execute a bash command" in create_bash_tool(cwd=tmp_path).description
 
 
 @pytest.mark.anyio
@@ -495,10 +489,10 @@ async def test_bash_tool_falls_back_to_sh_and_says_so_without_bash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tau_coding.tools.shutil, "which", lambda name: None)
-    definition = create_bash_tool_definition(cwd=tmp_path)
+    monkeypatch.setattr(tau_exec.local_process.shutil, "which", lambda name: None)
+    definition = create_bash_tool(cwd=tmp_path)
 
-    result = await definition.to_agent_tool().execute("test-call", {"command": "printf ok"})
+    result = await definition.execute("test-call", {"command": "printf ok"})
 
     assert result.text == "ok"
     assert "not bash" in definition.description
@@ -544,15 +538,15 @@ async def test_bash_tool_explicit_timeout_overrides_default(tmp_path: Path) -> N
 
 
 def test_bash_tool_default_timeout_is_bounded_and_advertised(tmp_path: Path) -> None:
-    definition = create_bash_tool_definition(cwd=tmp_path)
-    timeout_schema = definition.input_schema["properties"]["timeout"]
+    definition = create_bash_tool(cwd=tmp_path)
+    timeout_schema = definition.parameters["properties"]["timeout"]
 
     assert DEFAULT_BASH_TIMEOUT_SECONDS > 0
     assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in timeout_schema["description"]
     assert "killed after" in definition.description
 
-    unbounded = create_bash_tool_definition(cwd=tmp_path, default_timeout=None)
-    assert "no default timeout" in unbounded.input_schema["properties"]["timeout"]["description"]
+    unbounded = create_bash_tool(cwd=tmp_path, default_timeout=None)
+    assert "no default timeout" in unbounded.parameters["properties"]["timeout"]["description"]
 
 
 @pytest.mark.anyio
@@ -624,6 +618,31 @@ async def test_bash_tool_cancellation_kills_shell_children(tmp_path: Path) -> No
     assert result.details["cancelled"] is True
     assert "cancelled" in result.text
     assert duration < 0.5
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    os.name != "posix" or shutil.which("setsid") is None, reason="needs the setsid program"
+)
+async def test_bash_tool_returns_partial_output_when_an_escaped_child_holds_the_pipe(
+    tmp_path: Path,
+) -> None:
+    # `setsid` takes the first sleep out of the command's process group, so the
+    # kill misses it and it keeps the output pipe open after the shell is gone.
+    tool = create_bash_tool(cwd=tmp_path)
+    token = FakeCancellationToken()
+
+    task = asyncio.create_task(
+        tool.execute("test-call", {"command": "echo p; setsid sleep 3 & sleep 30"}, signal=token)
+    )
+    await asyncio.sleep(0.3)
+    token.cancel()
+    result = await task
+
+    assert result.text.startswith("p\n")
+    assert result.text.endswith("Command cancelled")
+    assert result.details is not None
+    assert result.details["cancelled"] is True
 
 
 @pytest.mark.anyio

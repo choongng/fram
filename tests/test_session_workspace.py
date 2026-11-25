@@ -373,3 +373,26 @@ async def test_write_and_edit_change_the_sessions_workspace(tmp_path: Path) -> N
     assert (await workspace.read_file("notes.txt")).data == b"beta\n"
     assert not (tmp_path / "notes.txt").exists()
     await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_bash_and_the_users_shell_commands_run_in_the_sessions_workspace(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace()
+    workspace.script("make", output="built\n", exit_code=2)
+    workspace.script("ls", output="notes.txt\n")
+    session = await CodingSession.load(_config(tmp_path, workspace=workspace))
+
+    ran = await _tool(session, "bash").execute("call-1", {"command": "make", "timeout": 5})
+    typed = await session.run_terminal_command("ls", add_to_context=False)
+
+    assert ran.text == "built\n\n\nCommand exited with code 2"
+    assert typed.output == "notes.txt\n"
+    assert typed.ok
+    # The model's command is bounded; the one the user typed is not.
+    assert [(spec.command, spec.timeout) for spec in workspace.exec_calls] == [
+        ("make", 5.0),
+        ("ls", None),
+    ]
+    await session.aclose()
