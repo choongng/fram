@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
@@ -51,6 +51,7 @@ from tau_exec.workspace import (
     NO_HOME_DIRECTORY,
     EditResult,
     ExecSpec,
+    FileChangedError,
     FileChunk,
     FileKind,
     FileStat,
@@ -167,6 +168,12 @@ class LocalWorkspace:
             if create_parents and resolved.is_relative_to(self._state_dir):
                 await asyncio.to_thread(_make_private_dir, self._state_dir)
             return await _to_thread_to_the_end(_write, resolved, data, create_parents)
+
+    async def replace_file(self, path: str, data: bytes, *, expected: bytes) -> FileStat:
+        resolved = self._resolve(path)
+        async with file_lock(resolved):
+            await _to_thread_to_the_end(replace_host_file, resolved, data, expected)
+            return await asyncio.to_thread(_stat_of_written, resolved)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         resolved = self._resolve(path)
@@ -629,6 +636,73 @@ def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
         raise OSError(errno.EINVAL, "Not a regular file", str(path))
     path.write_bytes(data)
     return _file_stat(path, path.stat())
+
+
+def _stat_of_written(path: Path) -> FileStat:
+    return _file_stat(path, path.stat())
+
+
+def _write_staged(handle: BinaryIO, data: bytes) -> None:
+    """Write the whole of a file's new contents to the copy beside it."""
+    remaining = memoryview(data)
+    while remaining:
+        written = handle.write(remaining)
+        if written is None or written <= 0:
+            raise OSError("staged write did not make progress")
+        remaining = remaining[written:]
+
+
+def replace_host_file(path: Path, data: bytes, expected: bytes) -> None:
+    """Replace a file of this machine if it was last seen holding `expected`.
+
+    What `Workspace.replace_file` does, for a workspace on this machine and
+    for a file of the host that no workspace holds. A reader sees the old
+    contents or the new, never part of each. The check and the replacement
+    are two steps, though: another process that writes between them is
+    overwritten, so the check catches a change made before the call and not
+    one made during it. The file keeps its mode, and a symbolic link to it
+    stays a link; a hard link does not, because the new contents are a new
+    file and the other names keep the old one.
+    """
+    target = path.resolve(strict=True)
+    # Ask the OS to enforce ownership/ACL rules without truncating the target.
+    authorization = os.open(target, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        target_stat = os.fstat(authorization)
+        # Privileged processes may open 0444 files, but an explicitly
+        # read-only file is treated as not authorized for replacement.
+        if target_stat.st_mode & 0o222 == 0:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+        target_mode = stat_module.S_IMODE(target_stat.st_mode)
+    finally:
+        os.close(authorization)
+
+    descriptor = -1
+    temporary: Path | None = None
+    try:
+        descriptor, raw_temporary = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        )
+        temporary = Path(raw_temporary)
+        os.chmod(temporary, target_mode)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = -1
+            _write_staged(handle, data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # The link may have been pointed elsewhere since, and the file
+        # rewritten: either way it is not the file the caller was shown.
+        if path.resolve(strict=True) != target or target.read_bytes() != expected:
+            raise FileChangedError(f"File changed on disk; reopen before saving: {path}")
+        os.replace(temporary, target)
+        temporary = None
+    finally:
+        if descriptor >= 0:
+            with suppress(OSError):
+                os.close(descriptor)
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink()
 
 
 def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:

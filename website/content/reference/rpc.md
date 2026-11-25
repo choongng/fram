@@ -63,14 +63,16 @@ compaction, or queued continuations can follow `agent_end`.
 
 ## Extension dialogs
 
-When an extension calls `ui.select`, `ui.confirm` or `ui.input`, Tau writes an
-`extension_ui_request` record and the extension waits. The client answers with
-an `extension_ui_response` that carries the same `id`. The records are Pi's.
+When an extension calls `ui.select`, `ui.confirm`, `ui.input` or `ui.editor`,
+Tau writes an `extension_ui_request` record and the extension waits. The client
+answers with an `extension_ui_response` that carries the same `id`. The records
+are Pi's.
 
 ```json
 {"type":"extension_ui_request","id":"9f2c","method":"select","title":"Allow?","options":["Allow","Block"],"timeout":10000}
 {"type":"extension_ui_request","id":"41aa","method":"confirm","title":"Clear session?","message":"All messages will be lost."}
 {"type":"extension_ui_request","id":"c07e","method":"input","title":"Branch name","placeholder":"feature/..."}
+{"type":"extension_ui_request","id":"5d10","method":"editor","title":"Commit message","prefill":"fix: "}
 ```
 
 ```json
@@ -79,9 +81,9 @@ an `extension_ui_response` that carries the same `id`. The records are Pi's.
 {"type":"extension_ui_response","id":"c07e","cancelled":true}
 ```
 
-- `select` and `input` take a string `value`; `confirm` takes `confirmed`. Any
-  of them may be answered with `"cancelled": true`, which the extension sees as
-  `None` (`False` for `confirm`).
+- `select`, `input` and `editor` take a string `value`; `confirm` takes
+  `confirmed`. Any of them may be answered with `"cancelled": true`, which the
+  extension sees as `None` (`False` for `confirm`).
 - `timeout`, when present, is in milliseconds. When it passes, Tau resolves the
   dialog as cancelled on its own; the client should close what it was showing.
   An answer that arrives later is ignored.
@@ -107,10 +109,27 @@ an `extension_ui_response` that carries the same `id`. The records are Pi's.
 `notifyType` of `info`, `warning` or `error`. It needs no answer. Before this,
 RPC mode printed notifications on stderr.
 
-Pi's other methods (`editor`, `setStatus`, `setWidget`, `setTitle`,
-`set_editor_text`) are not sent: the loop side of a Tau extension has no call
-that would produce them. They are planned as methods of the frontend, with the
-remote TUI.
+Four more requests need no answer either. Each says what the client should show,
+and each call of the extension is one record:
+
+```json
+{"type":"extension_ui_request","id":"a1","method":"setStatus","statusKey":"lint","statusText":"3 problems"}
+{"type":"extension_ui_request","id":"a2","method":"setWidget","widgetKey":"todo","widgetLines":["one","two"],"widgetPlacement":"aboveEditor"}
+{"type":"extension_ui_request","id":"a3","method":"setTitle","title":"review"}
+{"type":"extension_ui_request","id":"a4","method":"set_editor_text","text":"/commit "}
+```
+
+- `setStatus` (`ui.set_status`) sets the status entry `statusKey`. A record with
+  no `statusText` removes the entry.
+- `setWidget` (`ui.set_widget`) shows lines of text beside the prompt editor,
+  `aboveEditor` or `belowEditor`. A record with no `widgetLines` removes the
+  widget `widgetKey`.
+- `setTitle` (`ui.set_title`) names the client's window or terminal tab.
+- `set_editor_text` (`ui.set_editor_text`) replaces the text of the client's
+  prompt editor.
+
+A client that attaches later is not sent the statuses, widgets and title that
+were set before it attached, beyond what the replay of events holds.
 
 ## `tau serve`: a session behind a socket
 

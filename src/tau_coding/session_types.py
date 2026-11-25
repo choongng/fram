@@ -1,0 +1,140 @@
+"""Plain data a session hands to whoever drives it.
+
+These types hold no session and no provider. They live apart from
+`tau_coding.session` so that a frontend, which may run in another process than
+the session, can name them without importing the session itself.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from tau_agent.messages import AssistantMessage
+from tau_coding.branding import BRANDING
+
+TREE_RUNNING_MESSAGE = (
+    f"{BRANDING.product_name} is still working. Press Escape to interrupt before using /tree."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelChoice:
+    """A selectable model and the provider that serves it."""
+
+    provider_name: str
+    model: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSelectionResult:
+    """Result of a candidate-first provider/model selection."""
+
+    choice: ModelChoice
+    changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePromptResult:
+    """What ``CodingSession.queue_prompt`` did with a message.
+
+    ``queued``: the running agent has it. ``handled``: an `input` hook
+    consumed it, so nothing is left to deliver. ``refused``: the agent is not
+    running and the caller still owns the message.
+
+    ``prepared_text`` is set on a refusal that came after the `input` hooks and
+    prompt expansion ran. Deliver that text with ``prepared=True`` rather than
+    the original, so that neither runs a second time on the same message.
+    """
+
+    status: Literal["queued", "handled", "refused"]
+    prepared_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalCommandResult:
+    """Result of an input-bar terminal command."""
+
+    command: str
+    output: str
+    exit_code: int | None
+    ok: bool
+    added_to_context: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTreeChoice:
+    """One branchable entry in the active session tree."""
+
+    entry_id: str
+    label: str
+    active: bool = False
+    is_tool_call: bool = False
+    bookmark_label: str | None = None
+    label_timestamp: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTreeBranchResult:
+    """Result of moving the active session tree leaf."""
+
+    message: str
+    input_prefill: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalCommandRequest:
+    """Parsed input-bar terminal command request."""
+
+    command: str
+    add_to_context: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ManualCompactionResult:
+    """Structured result from one manual compaction."""
+
+    summary: str
+    first_kept_entry_id: str
+    tokens_before: int
+    estimated_tokens_after: int
+    replaced_entry_count: int
+
+
+def is_context_overflow_error(message: AssistantMessage) -> bool:
+    """Return True when an assistant error looks like a context overflow."""
+    text = message.error_message or ""
+    normalized = text.lower()
+    markers = (
+        "context length",
+        "context window",
+        "context limit",
+        "maximum context",
+        "max context",
+        "input is too long",
+        "input length",
+        "prompt is too long",
+        "too many tokens",
+        "token limit",
+        "exceeds the limit",
+        "exceeded the limit",
+        # llama.cpp: "request (N tokens) exceeds the available context size".
+        "context size",
+    )
+    return any(marker in normalized for marker in markers)
+
+
+def parse_terminal_command(text: str) -> TerminalCommandRequest | None:
+    """Parse input-bar terminal command syntax."""
+    stripped = text.strip()
+    if stripped.startswith("!!"):
+        command = stripped[2:].strip()
+        if not command:
+            return None
+        return TerminalCommandRequest(command=command, add_to_context=False)
+    if stripped.startswith("!"):
+        command = stripped[1:].strip()
+        if not command:
+            return None
+        return TerminalCommandRequest(command=command, add_to_context=True)
+    return None

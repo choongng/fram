@@ -154,7 +154,7 @@ def _is_idle(app: TauTuiApp) -> bool:
     return (
         app._active_prompt_run_id is None
         and not app._has_held_prompts()
-        and not app.session.is_running
+        and not app.client.session.is_running
         and not app.state.running
     )
 

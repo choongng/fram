@@ -183,12 +183,15 @@ from tau_coding.reasoning_guard import (
 )
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
 from tau_coding.request_gate import RequestQueued, observe_queued_requests
+from tau_coding.resource_files import HostReader, ResourceDir, unique_dirs
 from tau_coding.resources import (
     ResourceDiagnostic,
     ResourceError,
     TauResourcePaths,
+    ThemeFile,
     project_resources,
     read_system_prompt_resources,
+    read_theme_files,
     resource_paths_with_cwd,
     resource_paths_with_project_trust,
 )
@@ -215,6 +218,39 @@ from tau_coding.session_recall import (
     with_compaction_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
+from tau_coding.session_types import (
+    TREE_RUNNING_MESSAGE as TREE_RUNNING_MESSAGE,
+)
+from tau_coding.session_types import (
+    ManualCompactionResult as ManualCompactionResult,
+)
+from tau_coding.session_types import (
+    ModelChoice as ModelChoice,
+)
+from tau_coding.session_types import (
+    ModelSelectionResult as ModelSelectionResult,
+)
+from tau_coding.session_types import (
+    QueuePromptResult as QueuePromptResult,
+)
+from tau_coding.session_types import (
+    SessionTreeBranchResult as SessionTreeBranchResult,
+)
+from tau_coding.session_types import (
+    SessionTreeChoice as SessionTreeChoice,
+)
+from tau_coding.session_types import (
+    TerminalCommandRequest as TerminalCommandRequest,
+)
+from tau_coding.session_types import (
+    TerminalCommandResult as TerminalCommandResult,
+)
+from tau_coding.session_types import (
+    is_context_overflow_error as is_context_overflow_error,
+)
+from tau_coding.session_types import (
+    parse_terminal_command as parse_terminal_command,
+)
 from tau_coding.skills import Skill, expand_skill_command, read_skills
 from tau_coding.system_prompt import (
     BuildSystemPromptOptions,
@@ -269,9 +305,6 @@ COMPACTION_SUMMARY_MAX_CHARS = 8_000
 CONTINUATION_SUMMARY_OUTPUT_TOKENS = 8_000
 COMPACTION_SUMMARY_TRUNCATED = "\n\n[Summary truncated to fit the compaction budget.]"
 COMPACTION_SUMMARY_CUT_OFF = "\n\n[Summary cut off at the output limit.]"
-TREE_RUNNING_MESSAGE = (
-    f"{BRANDING.product_name} is still working. Press Escape to interrupt before using /tree."
-)
 
 
 async def _await_cleanup_completion[CleanupResult](
@@ -368,78 +401,6 @@ async def _finish_aborted_session_close(session: CodingSession) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class ModelChoice:
-    """A selectable model and the provider that serves it."""
-
-    provider_name: str
-    model: str
-
-
-@dataclass(frozen=True, slots=True)
-class ModelSelectionResult:
-    """Result of a candidate-first provider/model selection."""
-
-    choice: ModelChoice
-    changed: bool
-
-
-@dataclass(frozen=True, slots=True)
-class QueuePromptResult:
-    """What ``CodingSession.queue_prompt`` did with a message.
-
-    ``queued``: the running agent has it. ``handled``: an `input` hook
-    consumed it, so nothing is left to deliver. ``refused``: the agent is not
-    running and the caller still owns the message.
-
-    ``prepared_text`` is set on a refusal that came after the `input` hooks and
-    prompt expansion ran. Deliver that text with ``prepared=True`` rather than
-    the original, so that neither runs a second time on the same message.
-    """
-
-    status: Literal["queued", "handled", "refused"]
-    prepared_text: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TerminalCommandResult:
-    """Result of an input-bar terminal command."""
-
-    command: str
-    output: str
-    exit_code: int | None
-    ok: bool
-    added_to_context: bool
-
-
-@dataclass(frozen=True, slots=True)
-class SessionTreeChoice:
-    """One branchable entry in the active session tree."""
-
-    entry_id: str
-    label: str
-    active: bool = False
-    is_tool_call: bool = False
-    bookmark_label: str | None = None
-    label_timestamp: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SessionTreeBranchResult:
-    """Result of moving the active session tree leaf."""
-
-    message: str
-    input_prefill: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TerminalCommandRequest:
-    """Parsed input-bar terminal command request."""
-
-    command: str
-    add_to_context: bool
-
-
-@dataclass(frozen=True, slots=True)
 class SessionResources:
     """Tau-owned resources loaded around a coding session."""
 
@@ -473,17 +434,6 @@ class _GeneratedSummary:
     model: str | None = None
     response_provider: str | None = None
     index: list[dict[str, JSONValue]] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ManualCompactionResult:
-    """Structured result from one manual compaction."""
-
-    summary: str
-    first_kept_entry_id: str
-    tokens_before: int
-    estimated_tokens_after: int
-    replaced_entry_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1887,6 +1837,19 @@ class CodingSession:
     def theme_dirs(self) -> tuple[Path, ...]:
         """Return theme directories permitted by this session's trust snapshot."""
         return self._resource_paths.themes_dirs
+
+    async def read_theme_files(self) -> tuple[ThemeFile, ...]:
+        """Read the theme files this session's trust snapshot permits.
+
+        The user's are on the host. The project's are in the workspace, and
+        are read through it.
+        """
+        paths = self._resource_paths
+        directories = [ResourceDir(HostReader(), paths.root / "themes")]
+        if paths.project_resources_enabled:
+            project = await project_resources(self.workspace, dirname=paths.project_dirname)
+            directories.append(ResourceDir(project.reader, project.themes_dir))
+        return await read_theme_files(unique_dirs(directories))
 
     @property
     def resource_diagnostics(self) -> tuple[ResourceDiagnostic, ...]:
@@ -5693,29 +5656,6 @@ def _next_user_message_index(
     return None
 
 
-def is_context_overflow_error(message: AssistantMessage) -> bool:
-    """Return True when an assistant error looks like a context overflow."""
-    text = message.error_message or ""
-    normalized = text.lower()
-    markers = (
-        "context length",
-        "context window",
-        "context limit",
-        "maximum context",
-        "max context",
-        "input is too long",
-        "input length",
-        "prompt is too long",
-        "too many tokens",
-        "token limit",
-        "exceeds the limit",
-        "exceeded the limit",
-        # llama.cpp: "request (N tokens) exceeds the available context size".
-        "context size",
-    )
-    return any(marker in normalized for marker in markers)
-
-
 def is_retryable_huggingface_route_error(message: AssistantMessage) -> bool:
     """Return whether a pre-output Hugging Face HTTP failure is safe to reroute."""
     if message.content:
@@ -6452,22 +6392,6 @@ def _terminal_command_context_message(command: str, output: str) -> str:
         f"Command:\n```bash\n{command}\n```\n\n"
         f"Output:\n```text\n{output}\n```"
     )
-
-
-def parse_terminal_command(text: str) -> TerminalCommandRequest | None:
-    """Parse input-bar terminal command syntax."""
-    stripped = text.strip()
-    if stripped.startswith("!!"):
-        command = stripped[2:].strip()
-        if not command:
-            return None
-        return TerminalCommandRequest(command=command, add_to_context=False)
-    if stripped.startswith("!"):
-        command = stripped[1:].strip()
-        if not command:
-            return None
-        return TerminalCommandRequest(command=command, add_to_context=True)
-    return None
 
 
 def _category_summary(

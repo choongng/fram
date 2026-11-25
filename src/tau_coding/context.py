@@ -70,7 +70,9 @@ async def read_project_context(
             if not reader.resolves_links and text in seen_texts:
                 continue
             seen_texts.add(text)
-            context_files.append(ProjectContextFile(path=str(shown), content=text))
+            context_files.append(
+                ProjectContextFile(path=str(shown), content=text, origin=reader.origin)
+            )
     return tuple(context_files), tuple(diagnostics)
 
 

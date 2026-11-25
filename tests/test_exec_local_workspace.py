@@ -1290,3 +1290,52 @@ async def test_a_fork_whose_commit_fails_keeps_its_worktree(tmp_path: Path) -> N
     assert (fork_root / "new.txt").read_bytes() == b"work\n"
     assert _git(["branch", "--list", "tau-agent-*"], repo).strip() == ""
     _git(["worktree", "remove", "--force", str(fork_root)], repo)
+
+
+async def test_replace_file_keeps_the_link_and_the_mode(tmp_path: Path) -> None:
+    target = tmp_path / "actual.md"
+    target.write_text("Original.\n", encoding="utf-8")
+    target.chmod(0o640)
+    link = tmp_path / "AGENTS.md"
+    link.symlink_to(target.name)
+    workspace = LocalWorkspace(tmp_path)
+
+    await workspace.replace_file("AGENTS.md", b"Updated.\n", expected=b"Original.\n")
+
+    assert link.is_symlink()
+    assert link.read_text(encoding="utf-8") == "Updated.\n"
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
+async def test_replace_file_refuses_a_file_with_no_write_bit(tmp_path: Path) -> None:
+    target = tmp_path / "AGENTS.md"
+    target.write_text("Original.\n", encoding="utf-8")
+    target.chmod(0o444)
+    workspace = LocalWorkspace(tmp_path)
+
+    with pytest.raises(PermissionError):
+        await workspace.replace_file("AGENTS.md", b"Updated.\n", expected=b"Original.\n")
+
+    assert target.read_text(encoding="utf-8") == "Original.\n"
+    assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
+async def test_replace_file_that_cannot_move_its_copy_leaves_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "AGENTS.md"
+    target.write_bytes(b"Original.\n")
+
+    def fail_replace(source: str | Path, destination: str | Path) -> None:
+        del source, destination
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    workspace = LocalWorkspace(tmp_path)
+
+    with pytest.raises(OSError, match="replace failure"):
+        await workspace.replace_file("AGENTS.md", b"Updated.\n", expected=b"Original.\n")
+
+    assert target.read_bytes() == b"Original.\n"
+    assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))

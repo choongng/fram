@@ -1,10 +1,11 @@
 """Extension dialogs as records of the RPC protocol (Pi's extension UI subprotocol).
 
-An extension's `select`, `confirm` or `input` becomes an `extension_ui_request`
-record with a fresh `id`; the client answers with an `extension_ui_response`
-carrying the same `id`. `notify` is a request nobody answers. The bridge knows
-nothing of transports: it is given a function that emits a record, and is told
-of responses by whoever reads them.
+An extension's `select`, `confirm`, `input` or `editor` becomes an
+`extension_ui_request` record with a fresh `id`; the client answers with an
+`extension_ui_response` carrying the same `id`. `notify`, `setStatus`,
+`setWidget`, `setTitle` and `set_editor_text` are requests nobody answers. The
+bridge knows nothing of transports: it is given a function that emits a record,
+and is told of responses by whoever reads them.
 """
 
 from __future__ import annotations
@@ -17,11 +18,17 @@ from uuid import uuid4
 import anyio
 
 from tau_agent.types import JSONValue
-from tau_coding.extensions.api import NotifyLevel, NullUiBridge
+from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement
 
 _T = TypeVar("_T")
 
 UiRecord = dict[str, JSONValue]
+
+# Pi's names for where a widget goes.
+_WIDGET_PLACEMENTS: dict[Placement, str] = {
+    "above_prompt": "aboveEditor",
+    "below_prompt": "belowEditor",
+}
 
 
 @dataclass(slots=True)
@@ -64,15 +71,39 @@ class RpcUiBridge(NullUiBridge):
 
     def notify(self, message: str, level: NotifyLevel = "info") -> None:
         """Send the notification to the client; nothing is awaited."""
-        self._emit(
-            {
-                "type": "extension_ui_request",
-                "id": uuid4().hex,
-                "method": "notify",
-                "message": message,
-                "notifyType": level,
-            }
-        )
+        self._tell("notify", {"message": message, "notifyType": level})
+
+    def set_status(self, key: str, text: str | None) -> None:
+        """Send a status entry; a record with no `statusText` clears the entry."""
+        fields: UiRecord = {"statusKey": key}
+        if text is not None:
+            fields["statusText"] = text
+        self._tell("setStatus", fields)
+
+    def set_widget(
+        self,
+        key: str,
+        lines: Sequence[str] | None,
+        *,
+        placement: Placement = "above_prompt",
+    ) -> None:
+        """Send a widget's lines; a record with no `widgetLines` clears the widget."""
+        fields: UiRecord = {"widgetKey": key}
+        if lines is not None:
+            fields["widgetLines"] = list(lines)
+        fields["widgetPlacement"] = _WIDGET_PLACEMENTS[placement]
+        self._tell("setWidget", fields)
+
+    def set_title(self, title: str) -> None:
+        """Send the title the client's window or terminal tab should take."""
+        self._tell("setTitle", {"title": title})
+
+    def set_editor_text(self, text: str) -> None:
+        """Send the text the client's prompt editor should hold."""
+        self._tell("set_editor_text", {"text": text})
+
+    def _tell(self, method: str, fields: UiRecord) -> None:
+        self._emit({"type": "extension_ui_request", "id": uuid4().hex, "method": method, **fields})
 
     async def select(
         self,
@@ -118,6 +149,19 @@ class RpcUiBridge(NullUiBridge):
         if placeholder:
             fields["placeholder"] = placeholder
         return await self._ask("input", fields, timeout, default=None, parse=_string_value)
+
+    async def editor(
+        self,
+        title: str,
+        prefill: str = "",
+        *,
+        timeout: float | None = None,
+    ) -> str | None:
+        """Ask the client for several lines of text; None on cancel or timeout."""
+        fields: UiRecord = {"title": title}
+        if prefill:
+            fields["prefill"] = prefill
+        return await self._ask("editor", fields, timeout, default=None, parse=_string_value)
 
     def resolve(self, response: Mapping[str, object]) -> bool:
         """Hand a client's `extension_ui_response` to the dialog it answers.

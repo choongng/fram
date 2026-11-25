@@ -80,7 +80,7 @@ from tau_coding.thinking import (
     ThinkingLevel,
     normalize_thinking_level,
 )
-from tau_coding.tui import run_tui_app
+from tau_coding.tui_launch import run_tui_app
 from tau_coding.update_check import (
     UpdateNotice,
     cached_update_notice,

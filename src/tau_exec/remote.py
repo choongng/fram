@@ -96,7 +96,9 @@ return a file part old and part new. (`read_files` reports such a file as it
 does any it could not read, with None.) The revision is what sees a file
 replaced by one of the same size and time, as `cp -p` and rsync leave it. A
 workspace that gives no revision is watched by size and time alone.
-`write_file` with more data than a frame holds is refused before it is sent.
+`write_file` with more data than a frame holds is refused before it is sent,
+and so is `replace_file`, whose call carries the new contents and the expected
+ones together.
 `RemoteJob.tail` reads a large window of a log in pieces too. A log only
 grows, so the pieces need no such check.
 """
@@ -120,6 +122,7 @@ from tau_exec.workspace import (
     EditResult,
     ExecSpec,
     ExecStatus,
+    FileChangedError,
     FileChunk,
     FileStat,
     ForkDiscardedError,
@@ -172,6 +175,7 @@ TRAVELLING_ERRORS: tuple[type[Exception], ...] = (
     NotADirectoryError,
     PermissionError,
     ConnectionError,
+    FileChangedError,
     OSError,
     UnicodeDecodeError,
     ToolInputError,
@@ -293,6 +297,7 @@ _WORKSPACE_METHODS = (
     "read_file",
     "read_files",
     "write_file",
+    "replace_file",
     "edit_file",
     "list_dir",
     "glob",
@@ -573,6 +578,9 @@ class WorkspaceServer:
 
     async def write_file(self, path: str, data: bytes, create_parents: bool = True) -> FileStat:
         return await self.workspace.write_file(path, data, create_parents=create_parents)
+
+    async def replace_file(self, path: str, data: bytes, expected: bytes) -> FileStat:
+        return await self.workspace.replace_file(path, data, expected=expected)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         return await self.workspace.edit_file(path, edits)
@@ -1020,6 +1028,11 @@ class RemoteWorkspace:
 
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
         return await self._stub.write_file(path, data, create_parents=create_parents)
+
+    async def replace_file(self, path: str, data: bytes, *, expected: bytes) -> FileStat:
+        # The comparison is made where the file is, so the contents the caller
+        # was shown travel with the new ones: one call carries both.
+        return await self._stub.replace_file(path, data, expected=expected)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         return await self._stub.edit_file(path, edits)

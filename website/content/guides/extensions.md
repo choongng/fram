@@ -283,7 +283,14 @@ def setup_loop(tau):                         # LoopAPI
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
     await tau.context.ui.confirm("Title", "message")   # -> bool
     await tau.context.ui.input("Title", "placeholder") # -> str | None
+    await tau.context.ui.editor("Title", "prefill")    # -> str | None
     tau.context.ui.notify("message", "info")           # same as tau.notify
+
+    # what the frontend shows (see "Status, widgets and the prompt" below)
+    tau.context.ui.set_status("my-ext", "3 problems")  # None removes the entry
+    tau.context.ui.set_widget("my-ext", ["line", "line"])  # None removes it
+    tau.context.ui.set_title("review")
+    tau.context.ui.set_editor_text("/commit ")
 
 
 def setup_frontend(tau):                     # FrontendAPI
@@ -703,13 +710,14 @@ in the TUI autocomplete automatically.
 ### UI dialogs
 
 `tau.context.ui` gives the loop part of an extension host-provided interactive
-dialogs (Pi's `ctx.ui`); the frontend part has the same three on `tau.ui`. All
-three dialog methods are `async`:
+dialogs (Pi's `ctx.ui`); the frontend part has the same four on `tau.ui`. All
+four dialog methods are `async`:
 
 ```python
 choice = await tau.context.ui.select("Deploy to", ["staging", "prod"])
 ok     = await tau.context.ui.confirm("Deploy?", "This ships to production.")
 name   = await tau.context.ui.input("Release name", "e.g. v1.2.0")
+notes  = await tau.context.ui.editor("Release notes", "## Changes\n")
 ```
 
 - `select(title, options, *, timeout=None) -> str | None` — a picker;
@@ -719,8 +727,11 @@ name   = await tau.context.ui.input("Release name", "e.g. v1.2.0")
 - `input(title, placeholder="", *, timeout=None) -> str | None` — a text
   prompt; returns the text (empty string on an empty submit), or `None` if
   cancelled.
+- `editor(title, prefill="", *, timeout=None) -> str | None` — an editor for
+  several lines, opened on `prefill`; returns the text, or `None` if cancelled.
+  In the TUI Ctrl+S submits and Escape cancels.
 - `timeout` is in **seconds**; when it elapses the dialog auto-dismisses and
-  returns the cancel default (`None`/`False`/`None`).
+  returns the cancel default (`None`/`False`/`None`/`None`).
 
 Without an interactive frontend (print mode, `-p`, tests) every dialog
 returns its cancel default immediately, so extensions can call them
@@ -730,6 +741,29 @@ you want to branch on whether a real UI is attached.
 In RPC mode the client is the frontend: `has_ui` is `True`, and each dialog is
 sent to the client as a request and waits for its answer. See [Extension
 dialogs](/reference/rpc/#extension-dialogs) in the RPC reference.
+
+### Status, widgets and the prompt
+
+Four more calls on `tau.context.ui` change what the frontend shows. They return
+nothing and wait for nothing, and without an interactive frontend they do
+nothing:
+
+- `set_status(key, text)` — one entry of a status line; the TUI shows the
+  entries under the prompt, in the order of their keys. A later call with the
+  same key replaces the entry, and `None` removes it.
+- `set_widget(key, lines, *, placement="above_prompt")` — lines of text above or
+  below the prompt (`"below_prompt"`); `None` removes the widget. For a widget
+  that is more than text, mount a Textual widget from `setup_frontend` with
+  `tau.ui.components.set_slot_widget`.
+- `set_title(title)` — the name of the terminal tab. The TUI shows it where it
+  shows the session's title, and an empty string returns to that.
+- `set_editor_text(text)` — replaces the text of the prompt editor.
+
+They are Pi's `setStatus`, `setWidget` (its string form), `setTitle` and
+`setEditorText`. A `/reload`, a new session and a resumed session clear the
+statuses, the widgets and the title, as they clear every extension widget. In
+RPC mode each call is sent to the client as a request; see [Extension
+dialogs](/reference/rpc/#extension-dialogs).
 
 **Driving a dialog from a slash command.** A command handler holds up the prompt
 until it has answered, whether it is `async def` or not, so it cannot wait for a

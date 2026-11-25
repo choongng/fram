@@ -22,7 +22,7 @@ from tau_coding.events import (
     QueueUpdateEvent,
     SessionAgentEndEvent,
 )
-from tau_coding.session import is_context_overflow_error
+from tau_coding.session_types import is_context_overflow_error
 from tau_coding.tui.state import (
     TuiState,
     _is_tool_only_message,

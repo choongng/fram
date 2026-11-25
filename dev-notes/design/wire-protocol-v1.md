@@ -430,6 +430,7 @@ travel as section 3 says; their fields are part of what `version` stands for.
 | `read_file` | `path: WsPath`, `offset: int`, `limit: int \| None` | `FileChunk` |
 | `read_files` | `paths: Sequence[WsPath]`, `max_bytes_each: int` | `Sequence[FileChunk \| None]` |
 | `write_file` | `path: WsPath`, `data: bytes`, `create_parents: bool` | `FileStat` |
+| `replace_file` | `path: WsPath`, `data: bytes`, `expected: bytes` | `FileStat` |
 | `edit_file` | `path: WsPath`, `edits: Sequence[TextEdit]` | `EditResult` |
 | `list_dir` | `path: WsPath` | `Sequence[FileStat]` |
 | `glob` | `pattern: str`, `root: WsPath \| None`, `limit: int` | `Sequence[WsPath]` |

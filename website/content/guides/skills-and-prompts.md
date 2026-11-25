@@ -128,7 +128,8 @@ A prompt template is a saved prompt you trigger by its filename. For example,
 `~/.agents/prompts/wt.md` is invoked with `/wt`. Run `/prompts` in the TUI to
 search every loaded template. Press **Enter** to insert its invocation without
 submitting it, or **Ctrl+E** to edit its Markdown directly. Save with **Ctrl+S**;
-Tau reloads resources automatically. The filenames `prompts.md` and `tools.md` are
+Tau reloads resources automatically. A save is refused when the file changed on
+disk after the editor opened; open it again to edit what is there now. The filenames `prompts.md` and `tools.md` are
 reserved for built-in commands; Tau ignores templates with those names and
 reports a resource diagnostic. Templates use the same argument variables as Pi:
 

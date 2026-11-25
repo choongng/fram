@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tau_coding.context import read_project_context
+from tau_coding.prompt_templates import read_prompt_templates
 from tau_coding.resource_files import (
     RESOURCE_READ_BYTES,
     HostReader,
@@ -17,6 +19,8 @@ from tau_coding.resource_files import (
     run_host,
     unique_dirs,
 )
+from tau_coding.resources import TauResourcePaths, project_resources
+from tau_coding.skills import read_skills
 from tau_exec import LocalWorkspace
 from tau_exec.testing import FakeWorkspace
 
@@ -150,3 +154,32 @@ async def test_a_directory_named_twice_is_kept_once(tmp_path: Path) -> None:
         ("workspace:far", str(tmp_path / "real")),
     ]
     await local.aclose()
+
+
+async def test_a_resource_is_marked_with_where_it_was_read(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    for root, dirname in ((home, "."), (project, ".tau")):
+        (root / dirname / "skills" / root.name).mkdir(parents=True)
+        (root / dirname / "skills" / root.name / "SKILL.md").write_text(f"{root.name} skill\n")
+        (root / dirname / "prompts").mkdir(parents=True)
+        (root / dirname / "prompts" / f"{root.name}.md").write_text(f"{root.name} prompt\n")
+    (project / "AGENTS.md").write_text("Rules.\n")
+    paths = TauResourcePaths(root=home, agents_root=None)
+    workspace = LocalWorkspace(project)
+    located = await project_resources(workspace, dirname=paths.project_dirname)
+
+    skills, _ = await read_skills(paths, located)
+    templates, _ = await read_prompt_templates(paths, located)
+    context_files, _ = await read_project_context(paths, located)
+    await workspace.aclose()
+
+    assert {skill.name: skill.origin for skill in skills} == {
+        "home": "host",
+        "project": "workspace",
+    }
+    assert {template.name: template.origin for template in templates} == {
+        "home": "host",
+        "project": "workspace",
+    }
+    assert [context_file.origin for context_file in context_files] == ["workspace"]
