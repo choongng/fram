@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +38,7 @@ from tau_coding.session_wire import (
     snapshot_from_json,
     snapshot_to_json,
 )
+from tau_coding.shared_session import SharedSession
 from tau_wire import RemoteError, WireError
 from test_session_client import _Collector, _RecordingFrontend, _Session
 from wire_support import LINKS, eventually, make_links, no_stray_tasks
@@ -45,7 +46,7 @@ from wire_support import LINKS, eventually, make_links, no_stray_tasks
 
 @asynccontextmanager
 async def served(
-    client: SessionClient | Callable[[], SessionClient],
+    client: SessionClient | SharedSession,
     kind: str = "memory",
     *,
     runs: set[asyncio.Task[None]] | None = None,
@@ -436,25 +437,23 @@ async def test_a_frontend_that_does_not_read_its_state_is_dropped_not_waited_for
 
 
 @pytest.mark.anyio
-async def test_each_connection_gets_a_client_of_its_own_where_one_is_made_for_it(
+async def test_each_connection_to_a_shared_session_holds_a_view_of_its_own(
     tmp_path: Path,
 ) -> None:
-    made: list[LocalSessionClient] = []
-    closed: list[LocalSessionClient] = []
-
-    class _Counted(LocalSessionClient):
-        async def aclose(self) -> None:
-            closed.append(self)
-
-    def make() -> SessionClient:
-        made.append(_Counted(_Session(tmp_path)))
-        return made[-1]
-
-    async with served(make) as remote:
+    session = _Session(tmp_path)
+    local = LocalSessionClient(session)
+    shared = SharedSession(local)
+    other: _Collector[SessionEvent] = _Collector()
+    await shared.view().attach(other)
+    async with served(shared) as remote:
         assert (await remote.attach(_Collector())).snapshot.model == "small"
-        assert len(made) == 1 and closed == []
+        assert len(local._attached) == 2
+
         await remote.aclose()
-        await eventually(lambda: closed == made)
+        await eventually(lambda: [each.sink for each in local._attached] == [other])
+
+    assert other.ended == []
+    await shared.aclose()
 
 
 @pytest.mark.anyio
@@ -505,3 +504,44 @@ def test_a_value_is_refused_once_its_chunks_pass_the_bound(
         assembler.take(session_wire.Chunk("event", b"123", True))
     # What was kept is let go, and the next value starts afresh.
     assert assembler.take(session_wire.Chunk("event", b"12", True)) == ("event", b"12")
+
+
+@pytest.mark.anyio
+async def test_a_question_whose_frontends_link_is_lost_goes_to_the_frontend_before(
+    tmp_path: Path,
+) -> None:
+    from tau_coding.extensions.runtime import ExtensionRuntime
+    from test_shared_session import _Asked
+
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    shared = SharedSession(LocalSessionClient(session))
+    acceptor = serve_session_wire(shared)
+    remotes: list[RemoteSessionClient] = []
+    links = []
+    for _ in range(2):
+        near, far = await make_links("socketpair")
+        accepting = asyncio.create_task(acceptor.accept(far))
+        remotes.append(await connect_session(near))
+        await accepting
+        links.append(near)
+    first, second = _Asked(), _Asked()
+    try:
+        await remotes[0].attach_frontend(first)
+        await remotes[1].attach_frontend(second)
+        asking = asyncio.create_task(runtime.ui.confirm("Sure?", "really"))
+        await asyncio.wait_for(second.asked.wait(), 5)
+
+        # The link goes with the question unanswered: not an answer.
+        await links[1].close()
+        await asyncio.wait_for(first.asked.wait(), 5)
+        assert not asking.done()
+        first.answer.set_result(True)
+        assert await asyncio.wait_for(asking, 5) is True
+    finally:
+        for remote in remotes:
+            await remote.aclose()
+        await acceptor.aclose()
+        await shared.aclose()
+        await no_stray_tasks()

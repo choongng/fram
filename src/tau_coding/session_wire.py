@@ -76,7 +76,7 @@ import dataclasses
 import functools
 import typing
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -117,6 +117,7 @@ from tau_coding.session_types import (
     SessionTreeChoice,
     TerminalCommandResult,
 )
+from tau_coding.shared_session import SharedSession
 from tau_exec import Sink, Workspace
 from tau_exec.remote import error_raised, error_reply
 from tau_wire import (
@@ -813,8 +814,10 @@ class _RemoteFrontend:
     """A `Frontend` whose calls go to a frontend on the far side.
 
     What a frontend is told (`notify`, `set_status` and the like) returns at
-    once and is sent in the order it was said. A question whose connection
-    is lost is answered as a session without a frontend answers it.
+    once and is sent in the order it was said. A question the far side does
+    not answer, because the connection is lost or the call fails there,
+    raises the wire's error: an answer is only what the far side answers, so
+    a shared session asks the frontend attached before.
     """
 
     def __init__(self, calls: FrontendCalls) -> None:
@@ -826,12 +829,9 @@ class _RemoteFrontend:
         self._sending.add(task)
         task.add_done_callback(self._sending.discard)
 
-    async def _ask[T](self, call: Any, otherwise: T) -> T:
+    async def _ask(self, call: Any) -> Any:
         # Through a task, so that it is sent after what was told before it.
-        try:
-            return cast(T, await asyncio.ensure_future(call))
-        except (WireError, RuntimeError):
-            return otherwise
+        return await asyncio.ensure_future(call)
 
     def notify(self, message: str, level: NotifyLevel = "info") -> None:
         self._tell(self.calls.notify(message, level))
@@ -839,20 +839,20 @@ class _RemoteFrontend:
     async def select(
         self, title: str, options: Sequence[str], *, timeout: float | None = None
     ) -> str | None:
-        return await self._ask(self.calls.select(title, list(options), timeout), None)
+        return cast("str | None", await self._ask(self.calls.select(title, list(options), timeout)))
 
     async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
-        return await self._ask(self.calls.confirm(title, message, timeout), False)
+        return cast(bool, await self._ask(self.calls.confirm(title, message, timeout)))
 
     async def input(
         self, title: str, placeholder: str = "", *, timeout: float | None = None
     ) -> str | None:
-        return await self._ask(self.calls.input(title, placeholder, timeout), None)
+        return cast("str | None", await self._ask(self.calls.input(title, placeholder, timeout)))
 
     async def editor(
         self, title: str, prefill: str = "", *, timeout: float | None = None
     ) -> str | None:
-        return await self._ask(self.calls.editor(title, prefill, timeout), None)
+        return cast("str | None", await self._ask(self.calls.editor(title, prefill, timeout)))
 
     def set_status(self, key: str, text: str | None) -> None:
         self._tell(self.calls.set_status(key, text))
@@ -1174,25 +1174,28 @@ def _forget_outcome(run: asyncio.Task[None]) -> None:
 
 
 def serve_session_wire(
-    client: SessionClient | Callable[[], SessionClient],
+    client: SessionClient | SharedSession,
     *,
     runs: set[asyncio.Task[None]] | None = None,
     **options: Any,
 ) -> Acceptor:
     """An acceptor that serves a session to every link given to its `accept`.
 
-    `client` is the session's client, shared by every connection, or a
-    function that makes each connection a client of its own, which is closed
-    when that connection ends. `runs` is as for `SessionServer`. The options
-    are `tau_wire.Acceptor`'s. Errors are sent with what they say: whoever
-    holds a session is trusted with its error messages.
+    Given a `SharedSession`, each connection gets a view of it, closed when
+    that connection ends: the way to serve several frontends at once. Given a
+    client, every connection calls that one client. `runs` is as for
+    `SessionServer`. The options are `tau_wire.Acceptor`'s. Errors are sent
+    with what they say: whoever holds a session is trusted with its error
+    messages.
     """
     options.setdefault("version", session_wire_version())
     options.setdefault("redact_errors", False)
 
     def root(connection: Connection) -> Served[SessionCalls]:
-        if callable(client) and not isinstance(client, SessionClient):
-            server = SessionServer(client(), connection=connection, owns_client=True, runs=runs)
+        if isinstance(client, SharedSession):
+            server = SessionServer(
+                client.view(), connection=connection, owns_client=True, runs=runs
+            )
         else:
             server = SessionServer(client, connection=connection, runs=runs)
         return Served(cast(SessionCalls, server), SESSION)
