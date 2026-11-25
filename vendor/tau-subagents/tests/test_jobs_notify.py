@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from tau_coding.extensions import ExtensionRuntime
 from test_extension import (
+    JOBS_WATCH_SECONDS,
     RecordingSession,
     _extension_module,
     _load_runtime,
@@ -34,9 +35,8 @@ from tau_subagents.settings import (
 
 pytestmark = pytest.mark.anyio
 
-#: Fast enough that waiting on a tick is not a slow test, slow enough that a
-#: tick cannot overlap itself.
-TICK_SECONDS = 0.02
+#: How often the recording session's workspace reads its jobs.
+TICK_SECONDS = JOBS_WATCH_SECONDS
 
 
 @pytest.fixture
@@ -56,18 +56,6 @@ def _make(store: JobStore, cwd: Path, *, label: str = "build") -> Job:
     )
 
 
-def _fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the extension poll the registry on a test's clock.
-
-    The extension is loaded under its own module name and reads this from its
-    own copy of the module, so the patch has to name that copy. Without it the
-    watcher ticks every two seconds and these tests look hung rather than
-    merely patient.
-    """
-    module = _extension_module()
-    monkeypatch.setattr(module, "JOBS_POLL_SECONDS", TICK_SECONDS)
-
-
 def _load_extension(tmp_path: Path) -> object:
     """The extension module, loaded if this test has no session to load it."""
     try:
@@ -84,32 +72,28 @@ async def _wait_for(condition: Callable[[], bool], *, tries: int = 500) -> None:
         await asyncio.sleep(0.01)
 
 
-def _watcher_has_seen(job_id: str) -> bool:
-    """Whether the extension's live watcher has read `job_id` as running.
+async def _watcher_has_seen(session: RecordingSession, job_id: str) -> None:
+    """Wait until the session's workspace has had time to read `job_id`.
 
-    The extension keeps its watcher in the closure `setup` builds, so this is
-    how a test waits for a tick: the poll task is named, and a task's own
-    frame is the only handle on the watcher running it.
+    A watch reports a job the reading after it appears. What a test needs is
+    that the job was read while running, so that its end is a change: two
+    intervals of the workspace's poll are that, with room.
     """
-    for task in asyncio.all_tasks():
-        if task.get_name() == "jobs-watch":
-            watcher = task.get_coro().cr_frame.f_locals.get("self")
-            return any(job.id == job_id for job in watcher.snapshot())
-    return False
+    assert any(info.id == job_id for info in await session.workspace.list_jobs())
+    await asyncio.sleep(TICK_SECONDS * 3)
 
 
 async def _start_watched_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> tuple[ExtensionRuntime, RecordingSession, JobStore]:
-    """Bind a session whose watcher polls a registry we can write to.
+    """Bind a session whose workspace watches a registry we can write to.
 
     `TAU_JOBS_DIR` is the seam `conftest.py` already points at
-    `tmp_path/jobs`; asserting it is what keeps this honest about reading the
-    same registry the extension's poller opens, rather than a look-alike.
+    `tmp_path/jobs`, and the recording session's workspace keeps its jobs
+    there, so a job written to this store is one the workspace reports.
     """
     root = Path(os.environ["TAU_JOBS_DIR"])
     runtime = _load_runtime(tmp_path)
-    _fast_poll(monkeypatch)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     store = JobStore(root=root)
@@ -125,7 +109,7 @@ def test_notice_text_names_id_label_status_and_rc(tmp_path: Path) -> None:
     # caller held is the pre-exit one and carries no rc.
     finished = store.finish(job, rc=2, outcome="exited", ended_at=time.time())
 
-    text = module.format_job_notice(finished)
+    text = module.format_job_notice(store.info(finished))
 
     assert job.id in text
     assert "(index)" in text
@@ -146,22 +130,22 @@ def test_notice_for_a_lost_job_shows_no_rc(tmp_path: Path) -> None:
         started_at=time.time() - 5,
     )
 
-    text = module.format_job_notice(job)
+    text = module.format_job_notice(store.info(job))
 
     assert "lost" in text
     assert "rc=" not in text
 
 
 async def test_a_finished_job_notifies_the_parent_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    _runtime, session, store = await _start_watched_session(tmp_path, monkeypatch)
+    _runtime, session, store = await _start_watched_session(tmp_path)
 
-    # Wait for the watcher to have read the job as running: a job created and
-    # finished between two ticks is invisible, which is the watcher's contract
-    # — it reports transitions, not states.
+    # Wait for the workspace to have read the job as running: a job created
+    # and finished between two readings is reported once, already over, and
+    # that is a start and no finish. The watcher reports transitions.
     job = _make(store, tmp_path, label="sweep")
-    await _wait_for(lambda: _watcher_has_seen(job.id))
+    await _watcher_has_seen(session, job.id)
     store.finish(job, rc=7, outcome="exited", ended_at=time.time())
 
     await _wait_for(lambda: session.followed_up)
@@ -177,9 +161,9 @@ async def test_a_finished_job_notifies_the_parent_once(
 
 
 async def test_a_job_that_only_starts_is_not_news(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    _runtime, session, store = await _start_watched_session(tmp_path, monkeypatch)
+    _runtime, session, store = await _start_watched_session(tmp_path)
 
     _make(store, tmp_path, label="quiet")
     await asyncio.sleep(TICK_SECONDS * 5)
@@ -190,11 +174,11 @@ async def test_a_job_that_only_starts_is_not_news(
 
 
 async def test_watch_stops_with_the_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    runtime, session, store = await _start_watched_session(tmp_path, monkeypatch)
+    runtime, session, store = await _start_watched_session(tmp_path)
     job = _make(store, tmp_path, label="late")
-    await _wait_for(lambda: _watcher_has_seen(job.id))
+    await _watcher_has_seen(session, job.id)
     await runtime.emit_session_shutdown("quit")
 
     store.finish(job, rc=0, outcome="exited", ended_at=time.time())

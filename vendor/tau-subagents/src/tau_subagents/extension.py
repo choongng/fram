@@ -46,7 +46,12 @@ from tau_coding.extensions import (
 from tau_coding.project_trust import workspace_project_path
 from tau_coding.provider_runtime import create_model_provider
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
-from tau_exec import ForkedWorkspace, ForkNotSavedError, ForkUnavailableError
+from tau_exec import (
+    ForkedWorkspace,
+    ForkNotSavedError,
+    ForkUnavailableError,
+    JobInfo,
+)
 
 from .agents import AgentDefinition, format_agent_type_list, load_agent_definitions
 from .agents_menu import (
@@ -56,7 +61,7 @@ from .agents_menu import (
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
-from .jobs import Job, JobStore
+from .jobs import JobStore
 from .jobs_tool import JobActions, build_jobs_tool, jobs_command_text
 from .jobs_watch import JobWatcher
 from .memory import prepare_memory
@@ -136,9 +141,6 @@ STOP_WAIT_SECONDS = 5.0
 GROUP_TIMEOUT_SECONDS = DEFAULT_TIMEOUT
 STRAGGLER_TIMEOUT_SECONDS = STRAGGLER_TIMEOUT
 STALE_AFTER_SECONDS = 600.0
-#: How often the job watcher reads the registry. Two seconds is a finished
-#: job reported well after the fact, and a readdir nobody notices.
-JOBS_POLL_SECONDS = 2.0
 TERMINAL_STATUSES = (
     "completed",
     "completed_no_report",
@@ -192,21 +194,22 @@ RUN_PUSH_EVENTS = frozenset(
 )
 
 
-def format_job_notice(job: Job) -> str:
+def format_job_notice(job: JobInfo) -> str:
     """One line telling the parent a job is over, in the row's vocabulary.
 
-    A job with no `done.json` and no live pid is `lost`, which is the only
-    answer there is to "how did it end": the process is gone and nothing
-    recorded why, so the notice says `lost` where a finished job names its
-    state, and shows no exit code the registry never got. The wording lives
-    in one function so a future `/jobs`, the strip, and this notice cannot
-    drift apart.
+    A job that left no word of how it ended and is not running is `lost`,
+    which is the only answer there is to "how did it end": the process is
+    gone and nothing recorded why, so the notice says `lost` where a finished
+    job names its state, and shows no exit code the workspace never got. The
+    wording lives in one function so a future `/jobs`, the strip, and this
+    notice cannot drift apart.
     """
-    elapsed = int(job.elapsed())
-    if job.rc is None and job.status() == "lost":
+    ended = time.time() if job.ended_at is None else job.ended_at
+    elapsed = int(max(0.0, ended - job.started_at))
+    if job.exit_code is None and job.status == "lost":
         return f"Job {job.id} ({job.label}) lost after {elapsed}s."
-    rc = "rc=?" if job.rc is None else f"rc={job.rc}"
-    return f"Job {job.id} ({job.label}) {job.status()} after {elapsed}s ({rc})."
+    rc = "rc=?" if job.exit_code is None else f"rc={job.exit_code}"
+    return f"Job {job.id} ({job.label}) {job.status} after {elapsed}s ({rc})."
 
 
 AGENT_SNIPPET = "Spawn an autonomous subagent for delegated tasks."
@@ -2100,15 +2103,14 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
         return {"render_call": render_call, "render_result": render_result}
 
     scheduler = SubagentScheduler(manager)
-    # The registry and its one poller, built at `session_start` rather than
-    # here: the store's root comes from `TAU_JOBS_DIR`, which is only what it
-    # is by then, and a watcher that outlived its session would notify a
-    # parent that had gone. One of each, held by closure like the scheduler.
-    # Named for what it holds and not `jobs`: the tool, the command and this
-    # slot all speak about jobs, and only one of them is the running watcher.
-    job_registry: dict[str, tuple[JobStore, JobWatcher]] = {}
+    # The one watcher of the workspace's jobs, built at `session_start` rather
+    # than here: a watcher that outlived its session would notify a parent
+    # that had gone. Held by closure like the scheduler. Named for what it
+    # holds and not `jobs`: the tool, the command and this slot all speak
+    # about jobs, and only one of them is the running watcher.
+    job_registry: dict[str, JobWatcher] = {}
 
-    def on_job_change(started: list[Job], finished: list[Job]) -> None:
+    def on_job_change(started: list[JobInfo], finished: list[JobInfo]) -> None:
         # A job that appeared is a row to draw, not news: the parent never
         # asked to be told about starts, and the strip shows them anyway.
         del started
@@ -2118,31 +2120,26 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
     async def start_watcher(retention_days: int) -> None:
         # Called from `session_start`, so a start that arrives without a
         # shutdown (a host force-clear) rebuilds rather than doubling up.
-        stop_watcher()
-        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set, so the
-        # watcher reads the registry the job command writes. The sweep and the
-        # seed each read every job directory, so both go off the loop; the
-        # sweep is its own guard, leaving a directory it cannot read alone.
-        store = JobStore()
+        await stop_watcher()
+        # `JobStore()` takes `~/.tau/jobs`, or `TAU_JOBS_DIR` if set. The
+        # sweep reads every job directory, so it goes off the loop; it is its
+        # own guard, leaving a directory it cannot read alone.
         if retention_days > 0:
-            await asyncio.to_thread(store.sweep, retention_days=retention_days)
-        watcher = JobWatcher(store, interval=JOBS_POLL_SECONDS)
+            await asyncio.to_thread(JobStore().sweep, retention_days=retention_days)
+        watcher = JobWatcher(tau.context.workspace)
         watcher.subscribe(on_job_change)
-        job_registry["active"] = (store, watcher)
-        # Seeded first, armed last: a tick before the seed would report every
-        # already-running job as one that had just appeared.
+        # A workspace that runs no jobs, or cannot say what they are just
+        # now, has nothing to watch: the session goes on without notices.
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(watcher.poll_once)
-        watcher.start()  # a no-op with no loop: print mode stays quiet
+            await watcher.start()
+            job_registry["active"] = watcher
 
-    def stop_watcher() -> None:
-        entry = job_registry.pop("active", None)
-        if entry is None:
-            return
-        # `stop()` cancels and returns; only `stop_async` awaits, which a sync
-        # handler cannot. Dropping the entry first is what leaves a tick
-        # already in flight with nothing of ours to notify.
-        entry[1].stop()
+    async def stop_watcher() -> None:
+        watcher = job_registry.pop("active", None)
+        if watcher is not None:
+            # A workspace already closed has ended the watch itself.
+            with contextlib.suppress(Exception):
+                await watcher.stop()
 
     def start_scheduler() -> None:
         # Session-scoped: the store is built once the session id is available
@@ -2674,7 +2671,7 @@ def _register_loop(tau, *, ui, own_renderers: bool) -> None:  # noqa: ANN001
                     "warning",
                 )
         scheduler.stop()
-        stop_watcher()
+        await stop_watcher()
         ui.detach()
         await manager.shutdown()
         manager.runs.clear()

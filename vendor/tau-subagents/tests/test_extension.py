@@ -7,6 +7,7 @@ a Tau checkout's env: `uv run --project /path/to/tau pytest tests/`.
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -29,6 +30,10 @@ from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.testing import FakeWorkspace
 
 pytestmark = pytest.mark.anyio
+
+#: How often a recording session's workspace reads its jobs: fast enough that
+#: waiting on a reading is not a slow test.
+JOBS_WATCH_SECONDS = 0.02
 
 EXTENSION_DIR = Path(__file__).resolve().parent.parent / "src" / "tau_subagents"
 
@@ -81,7 +86,13 @@ class RecordingSession:
     def __init__(self, tmp_path: Path, *, running: bool = False) -> None:
         self.cwd = tmp_path
         # The parent's workspace: where a child's worktree is forked from.
-        self.workspace = LocalWorkspace(tmp_path)
+        # Its jobs are in the registry `conftest.py` gives each test, read
+        # often enough that a test waiting on a job is not a slow one.
+        self.workspace = LocalWorkspace(
+            tmp_path,
+            jobs_dir=os.environ.get("TAU_JOBS_DIR", str(tmp_path / "jobs")),
+            jobs_watch_seconds=JOBS_WATCH_SECONDS,
+        )
         # No executor of its own: a child makes one over its workspace.
         self.executor = None
         self.model = "fake"

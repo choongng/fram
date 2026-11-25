@@ -31,6 +31,11 @@ on the way.
   (`local_job_store`, `local_jobs`). `tau_subagents.jobs` and the functions of
   `tau_subagents.job_run` are re-exports for now. `tau_subagents.jobs.Job` is
   `tau_exec.local_job_store.JobRecord`, and the registry's `list` is `recent`.
+- `tau_subagents.jobs_watch.JobWatcher` takes a workspace where it took a
+  registry and an interval. `start` and `stop` are coroutines, `poll_once` and
+  `stop_async` are gone, and a subscriber is handed `JobInfo`. The extension's
+  `JOBS_POLL_SECONDS` is gone: how often a local registry is read is the
+  workspace's `jobs_watch_seconds`. `format_job_notice` takes a `JobInfo`.
 - `tau-job --env NAME=VALUE` adds to the environment the job inherits. It used
   to replace the whole environment, so a job given one variable had no `PATH`.
 
@@ -146,3 +151,13 @@ on the way.
   `how` says, and `wait` reports `killed`. A sink that raises ends the watch
   with the error and an exit code of 1. `tau_exec.job_watch.JobWatch` is the one
   class behind both implementations.
+- **The extension keeps the start and the finish, the workspace the change.**
+  `watch_jobs` reports a status. The extension's `JobWatcher` still turns that
+  into "started" and "finished", because which changes are news is a decision of
+  the notice and not of the executor. It seeds from `list_jobs` before it
+  subscribes, so a job that was running when the session opened is a finish
+  later and never a start. It remembers 200 jobs and forgets the oldest that are
+  over.
+- **The sweep of old jobs still reads the directory.** `start_watcher` calls
+  `JobStore().sweep`, as before. It moves in design commit 7, with the rule for
+  how long a job lives.

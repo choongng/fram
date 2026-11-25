@@ -1,69 +1,72 @@
-"""The one poller for the job registry: snapshot, diff, tell subscribers.
+"""What changed among the jobs: tell subscribers of a start and of a finish.
 
-`jobs.py` can say what every job is right now; it cannot say what just
-changed. That is this module's whole job. One asyncio task reads the registry
-on a timer, diffs it against what it saw last time, and reports the two
-things anyone can act on: a job that appeared, and a job that finished. The
-notification path and the strip both subscribe, so nothing else in the
-extension polls, and no subscriber has to keep its own copy of the world.
+The workspace can say what every job is right now (`list_jobs`), and reports
+each job that appears or changes status (`watch_jobs`). How it learns of a
+change is its own business: a local workspace reads a directory on a timer.
+This module turns those reports into the two things anyone can act on: a job
+that appeared, and a job that finished. The notification path subscribes, so
+nothing else in the extension watches, and no subscriber has to keep its own
+copy of the world.
 
-Statelessness is the point. The registry on disk is the truth; the watcher
-holds only the previous snapshot, so restarting it costs nothing and two
-watchers would disagree only about what they had already announced.
+The workspace holds the truth. The watcher holds only what it was last told,
+so restarting it costs nothing, and two watchers would disagree only about
+what they had already announced.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import logging
 from collections.abc import Callable
 
-from .jobs import Job, JobStore
+from tau_exec import JobInfo, Process, Workspace
 
 #: Statuses a live job answers with. Anything else is over: it finished,
 #: went missing, or its manifest stopped making sense.
 LIVE_STATUSES = ("running", "overdue")
 
+#: How many jobs the watcher remembers. Past this the oldest that are over are
+#: forgotten, so a session that runs for a week does not hold every job it saw.
+REMEMBERED_JOBS = 200
+
+#: The limit that asks a workspace for every job it has. A watcher seeds from
+#: all of them: a job that was running before fifty newer ones began is still
+#: one whose end is news.
+EVERY_JOB = 1 << 30
+
+_LOG = logging.getLogger(__name__)
+
 Unsubscribe = Callable[[], None]
-
-
-async def _await_cancelled(task: "asyncio.Task[None]") -> None:
-    """Wait for a cancelled task to finish dying; never raise for its cancel.
-
-    `cancel()` only requests the stop, so awaiting is what makes "the poll
-    task is gone" true rather than almost true. The suppression lives here
-    because a cancelled poller is the normal way this ends.
-    """
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+JobsCallback = Callable[[list[JobInfo], list[JobInfo]], None]
 
 
 class JobWatcher:
-    """Watches a `JobStore` for jobs that appeared or finished.
+    """Watches a workspace for jobs that appeared or finished.
 
-    The first read seeds and reports nothing: a session that opens on four
-    running jobs gets four rows and no notices, because it never saw them
-    start. Call `poll_once()` before `start()` to seed off the loop, as the
-    extension does; leave it out and the first tick seeds instead. Either
-    way only a watched change is reported, which is also why two watchers
-    cannot double-announce a transition between them.
+    `start` seeds and reports nothing: a session that opens on four running
+    jobs gets four rows and no notices, because it never saw them start. Only
+    a change reported after the watch began is passed on, which is also why
+    two watchers cannot double-announce a transition between them.
+
+    A job is started when the watcher had not heard of it, and finished when
+    it stops answering `running` or `overdue`: `done`, `lost` and `unreadable`
+    are all worth telling someone about. A job first heard of when it is
+    already over is both at once: it began and ended between two looks of the
+    workspace, or it was running before the watcher could know of it, and
+    either way nobody has been told that it ended.
     """
 
-    def __init__(self, store: JobStore, *, interval: float = 2.0) -> None:
-        # Two seconds: a finished job reported well after the fact, and a
-        # readdir nobody notices. The caller names it, so a test does not
-        # have to sleep through the default to see a tick.
-        self._store = store
-        self._interval = interval
-        self._callbacks: list[Callable[[list[Job], list[Job]], None]] = []
-        self._snapshot: list[Job] = []
-        self._last: dict[str, str] = {}
-        self._tracking = False
-        self._task: asyncio.Task[None] | None = None
+    def __init__(self, workspace: Workspace) -> None:
+        self._workspace = workspace
+        self._callbacks: list[JobsCallback] = []
+        self._jobs: dict[str, JobInfo] = {}
+        self._watch: Process | None = None
+        # Reports that arrived while `start` was still listing the jobs.
+        self._early: list[JobInfo] | None = None
+        #: Why the workspace ended the watch, when it ended it with an error.
+        self.error: str | None = None
 
-    def subscribe(
-        self, cb: Callable[[list[Job], list[Job]], None]
-    ) -> Unsubscribe:
+    def subscribe(self, cb: JobsCallback) -> Unsubscribe:
         """Register `cb(started, finished)`; return its unsubscribe.
 
         The callback runs on the event loop, so it must not block. One that
@@ -78,64 +81,101 @@ class JobWatcher:
 
         return unsubscribe
 
-    def start(self) -> None:
-        """Start polling; a no-op when already running or with no loop.
+    async def start(self) -> None:
+        """Watch, then seed from the jobs there are; a no-op when watching.
 
-        Called from `session_start`, which print mode reaches without an
-        event loop of its own. Raising there would break the session for a
-        feature whose absence is invisible, so the watcher simply stays
-        stopped until a loop exists.
+        Watched first, seeded second. Seeded first, a job that ended between
+        the listing and the watch would be in the listing as running and in
+        no report, and would be shown running for good. A report that comes
+        while the jobs are being listed is kept and read against the listing:
+        of a job the listing has, it is news only when it says the job is
+        over, and of any other job it is a start.
+
+        Raises what the workspace raises when it runs no jobs.
         """
-        if self._task is not None:
+        if self._watch is not None or self._early is not None:
             return
+        self.error = None
+        self._early = []
+        watch: Process | None = None
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+            watch = await self._workspace.watch_jobs(_Reports(self))
+            listed = await self._workspace.list_jobs(limit=EVERY_JOB)
+        except BaseException:
+            self._early = None
+            if watch is not None:
+                with contextlib.suppress(Exception):
+                    await watch.kill()
+            raise
+        early, self._early = self._early, None
+        if self.error is not None:
+            # The workspace ended the watch while the jobs were being listed.
             return
-        self._task = loop.create_task(self._run(), name="jobs-watch")
+        self._jobs = {info.id: info for info in listed}
+        listed_then = set(self._jobs)
+        self._forget_the_oldest()
+        self._watch = watch
+        for info in early:
+            if info.id not in listed_then:
+                self.report(info)
+                continue
+            # The listing was made after this job changed, or just before:
+            # it cannot say which. A job that is over is told as one that
+            # ended, since nobody is told of it otherwise.
+            listed_then.discard(info.id)
+            self._jobs[info.id] = info
+            if info.status not in LIVE_STATUSES:
+                self._dispatch([], [info])
 
-    def stop(self) -> None:
-        """Cancel the poll task; from a coroutine, `stop_async` is the form.
+    async def stop(self) -> None:
+        """Stop watching. Nothing is reported once this has been called."""
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            await watch.kill()
 
-        A task cannot be awaited from a loop that is already running — that
-        is `stop_async`'s situation, not a sync caller's — so this cancels
-        and returns. What it leaves behind is bounded: a cancelled task wakes
-        at its next sleep, holds no lock, and notifies nobody.
+    @property
+    def watching(self) -> bool:
+        return self._watch is not None
+
+    def snapshot(self) -> list[JobInfo]:
+        """The jobs as last reported, newest first; empty before `start`."""
+        return sorted(
+            self._jobs.values(),
+            key=lambda info: (info.started_at, info.id),
+            reverse=True,
+        )
+
+    def report(self, info: JobInfo) -> None:
+        """Take one report from the workspace and pass on what it changed."""
+        if self._early is not None:
+            self._early.append(info)
+            return
+        if self._watch is None:
+            # Stopped, with a report still on its way: nobody is to be told.
+            return
+        before = self._jobs.get(info.id)
+        self._jobs[info.id] = info
+        self._forget_the_oldest()
+        if before is None:
+            over = info.status not in LIVE_STATUSES
+            self._dispatch([info], [info] if over else [])
+        elif before.status in LIVE_STATUSES and info.status not in LIVE_STATUSES:
+            self._dispatch([], [info])
+
+    def ended(self, error: str | None) -> None:
+        """Take the workspace's word that the watch is over.
+
+        With an error, the workspace gave up, and nothing more will be
+        reported until `start` is called again. That is said where a person
+        looking for the missing notices will find it.
         """
-        task = self._task
-        self._task = None
-        if task is None or asyncio.current_task() is task:
+        if error is None:
             return
-        task.cancel()
-        if task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                task.result()
+        self.error = error
+        self._watch = None
+        _LOG.warning("the watch of the workspace's jobs ended: %s", error)
 
-    async def stop_async(self) -> None:
-        """`stop()` for a coroutine: the poll task is gone when it returns."""
-        task = self._task
-        self._task = None
-        if task is None:
-            return
-        task.cancel()
-        await _await_cancelled(task)
-
-    def snapshot(self) -> list[Job]:
-        """The jobs read at the last tick; empty before the first."""
-        return list(self._snapshot)
-
-    def poll_once(self) -> tuple[list[Job], list[Job]]:
-        """Read the registry once and report `(started, finished)`.
-
-        The tick body without the sleep, so a session can seed its snapshot
-        and a test can drive a transition with no wall-clock wait either.
-        """
-        started, finished = self._apply(self._store.list())
-        if started or finished:
-            self._dispatch(started, finished)
-        return started, finished
-
-    def _dispatch(self, started: list[Job], finished: list[Job]) -> None:
+    def _dispatch(self, started: list[JobInfo], finished: list[JobInfo]) -> None:
         """Hand one change to every subscriber; a broken one is skipped."""
         for callback in tuple(self._callbacks):
             try:
@@ -143,57 +183,28 @@ class JobWatcher:
             except Exception:  # noqa: BLE001 - one cannot stop the rest
                 continue
 
-    async def _run(self) -> None:
-        """Poll until cancelled; only the registry read is suppressible.
+    def _forget_the_oldest(self) -> None:
+        excess = len(self._jobs) - REMEMBERED_JOBS
+        if excess <= 0:
+            return
+        over = sorted(
+            (info for info in self._jobs.values() if info.status not in LIVE_STATUSES),
+            key=lambda info: (info.started_at, info.id),
+        )
+        for info in over[:excess]:
+            del self._jobs[info.id]
 
-        A blanket `except Exception` around the sleep would look harmless and
-        not be: `CancelledError` has derived from `BaseException` since 3.8,
-        so it slips past an `Exception` clause and the poller cannot be killed.
-        """
-        while True:
-            await asyncio.sleep(self._interval)
-            started, finished = await self._tick()
-            if started or finished:
-                self._dispatch(started, finished)
 
-    async def _tick(self) -> tuple[list[Job], list[Job]]:
-        """One read and diff, off the loop; a failed read reports nothing.
+class _Reports:
+    """The sink a workspace feeds: each `JobInfo` goes to the watcher."""
 
-        `on_session_start`'s transcript sweep is the precedent for taking the
-        blocking file IO to a thread: a registry of thousands of directories
-        must not stall the loop a conversation is running on.
-        """
-        try:
-            jobs = await asyncio.to_thread(self._store.list)
-        except Exception:  # noqa: BLE001 - a registry we cannot read is no news
-            return [], []
-        return self._apply(jobs)
+    def __init__(self, watcher: JobWatcher) -> None:
+        self._watcher = watcher
 
-    def _apply(self, jobs: list[Job]) -> tuple[list[Job], list[Job]]:
-        """Record one reading and return what it changed.
+    async def put(self, item: JobInfo) -> None:
+        self._watcher.report(item)
 
-        A job is started when the previous reading did not have it, and
-        finished when it stops answering `running` or `overdue` — `done`,
-        `lost`, and `unreadable` are all worth telling someone about. A job
-        that disappears while still live is not a finish: the sweep removing
-        a directory is not news about a process.
-
-        The first reading seeds and reports nothing, so a session that opens
-        on four running jobs gets four rows and no notices — it never saw
-        them start. A registry that is empty also seeds, which is why the
-        state is a flag rather than an empty previous reading.
-        """
-        started: list[Job] = []
-        finished: list[Job] = []
-        if self._tracking:
-            for job in jobs:
-                was = self._last.get(job.id)
-                status = job.status()
-                if was is None:
-                    started.append(job)
-                elif was in LIVE_STATUSES and status not in LIVE_STATUSES:
-                    finished.append(job)
-        self._snapshot = jobs
-        self._last = {job.id: job.status() for job in jobs}
-        self._tracking = True
-        return started, finished
+    async def end(self, error: str | None = None) -> None:
+        # With no error, the watch was stopped or its workspace closed, and
+        # there is nobody left to tell.
+        self._watcher.ended(error)
