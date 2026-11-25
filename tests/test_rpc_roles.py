@@ -6,6 +6,9 @@ import anyio
 import pytest
 
 from rpc_helpers import GatedProvider, WireClient
+from tau_coding import CodingSession
+from tau_coding.extensions import LoopAPI
+from tau_coding.extensions.loader import LoadedExtension
 from tau_coding.rpc import OBSERVER_COMMANDS, RpcConnection, RpcCore
 from test_rpc_attach import load_session, tool_turn_streams
 
@@ -118,7 +121,8 @@ async def test_an_observer_may_not_send_a_command_that_changes_anything(
     assert refused["success"] is False
     assert str(refused["error"]).startswith("Only the controller may send ")
     assert after["data"] == before["data"]
-    assert driver.events == []
+    # All the driver was sent is that, on leaving, it gave up the role.
+    assert [event["reason"] for event in driver.events] == ["input_ended"]
     assert list(tmp_path.glob("*.html")) == []
 
 
@@ -313,7 +317,7 @@ async def test_control_passes_without_force_once_the_controller_has_left(tmp_pat
             "type": "control_changed",
             "controller": None,
             "previous": "c1",
-            "reason": "disconnect",
+            "reason": "input_ended",
             "seq": core.seq,
         }
         taken = await watcher.request({"type": "control", "action": "take"})
@@ -323,6 +327,257 @@ async def test_control_passes_without_force_once_the_controller_has_left(tmp_pat
         await leave(late)
 
     assert taken["data"] == {"clientId": "c2", "role": "controller", "controller": "c2"}
+
+
+def ask_before_each_turn(session: CodingSession, *, timeout: float | None = None) -> list[object]:
+    """Load an extension that asks `confirm` from its input hook; return its answers."""
+    answers: list[object] = []
+    apis: list[LoopAPI] = []
+    session.extension_runtime._setup_extension(  # noqa: SLF001 - test seam
+        LoadedExtension(
+            name="probe",
+            path=Path("/virtual/probe.py"),
+            source_id="extension:test:probe",
+            setup_loop=apis.append,
+        )
+    )
+
+    async def ask(event: object, context: object) -> None:
+        del event
+        answers.append(await context.ui.confirm("Run it?", "Starts a turn.", timeout=timeout))  # type: ignore[attr-defined]
+
+    apis[0].on("input", ask)
+    return answers
+
+
+def is_dialog(record: dict[str, object]) -> bool:
+    return record["type"] == "extension_ui_request" and record.get("method") == "confirm"
+
+
+@pytest.mark.anyio
+async def test_only_the_controller_answers_a_dialog_and_everyone_sees_it_resolve(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        request = await watcher.wait_for(is_dialog)
+        assert (await watcher.request({"type": "attach"}))["data"]["pendingDialogs"] == [  # type: ignore[index]
+            {key: value for key, value in request.items() if key != "seq"}
+        ]
+
+        watcher.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        refused = await watcher.wait_for(
+            lambda record: record.get("command") == "extension_ui_response"
+        )
+        assert refused["success"] is False
+        assert refused["error"] == "Only the controller may answer a dialog"
+        assert refused["id"] == request["id"]
+        assert answers == []
+
+        driver.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        resolved = await watcher.wait_for(lambda record: record["type"] == "extension_ui_resolved")
+        assert resolved["id"] == request["id"]
+        await driver.wait_for(lambda record: record["type"] == "agent_settled")
+        assert (await watcher.request({"type": "attach"}))["data"]["pendingDialogs"] == []  # type: ignore[index]
+        await leave(driver)
+        await leave(watcher)
+
+    assert answers == [True]
+
+
+@pytest.mark.anyio
+async def test_a_dialog_waits_for_a_controller_when_told_to(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session, detached_dialogs="wait")
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi"})
+        await driver.wait_for(is_dialog)
+        # The client that asked for the turn goes away with the question open.
+        # Its command is still being carried out, so it is still connected.
+        watcher = await join(core, tasks)
+        await leave(driver)
+        assert answers == []
+        assert watcher.events[-1] == {
+            "type": "control_changed",
+            "controller": None,
+            "previous": "c1",
+            "reason": "input_ended",
+            "seq": core.seq,
+        }
+        assert (await roles(watcher))["controller"] is None
+        await leave(watcher)
+
+        returned = await join(core, tasks)
+        snapshot = (await returned.request({"type": "attach"}))["data"]
+        assert isinstance(snapshot, dict)
+        (request,) = snapshot["pendingDialogs"]
+        assert request["method"] == "confirm"
+        # The one that left can say no more: the role was free, and the client
+        # that came was given it.
+        assert snapshot["role"] == "controller"
+        returned.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        await returned.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(returned)
+
+    assert answers == [True]
+    assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+async def test_what_a_controller_sent_before_its_input_ended_is_still_carried_out(
+    tmp_path: Path,
+) -> None:
+    provider = GatedProvider(tool_turn_streams())
+    provider.hold_before(1)
+    session = await load_session(tmp_path, provider)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        driver.send({"type": "set_auto_compaction", "enabled": False, "id": "n"})
+        driver.send({"type": "get_state", "id": "s"})
+        # Its input ends with those still waiting their turn.
+        driver.close()
+        state = await driver.response("s")
+        assert (await driver.response("n"))["success"] is True
+        assert state["data"]["autoCompactionEnabled"] is False  # type: ignore[index]
+        # The role is free all the same, and an observer is still one.
+        assert (await roles(watcher))["controller"] is None
+        refused = await watcher.request({"type": "abort"})
+        assert refused["success"] is False
+        taken = await watcher.request({"type": "control", "action": "take"})
+        assert taken["success"] is True
+        assert "forced" not in watcher.events[-1]
+        provider.release()
+        await watcher.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(watcher)
+
+    assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+async def test_a_dialog_is_cancelled_with_no_controller_unless_told_to_wait(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi"})
+        request = await watcher.wait_for(is_dialog)
+        await leave(driver)
+        resolved = await watcher.wait_for(lambda record: record["type"] == "extension_ui_resolved")
+        await watcher.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(watcher)
+
+    assert resolved["id"] == request["id"]
+    # As a headless run answers it. An observer being there changes nothing.
+    assert answers == [False]
+
+
+@pytest.mark.anyio
+async def test_a_waiting_dialog_still_ends_at_its_own_timeout(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session, timeout=0.05)
+    core = RpcCore(session, detached_dialogs="wait")
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi"})
+        request = await watcher.wait_for(is_dialog)
+        assert request["timeout"] == 50
+        await leave(driver)
+        await watcher.wait_for(lambda record: record["type"] == "extension_ui_resolved")
+        await leave(watcher)
+
+    assert answers == [False]
+
+
+@pytest.mark.anyio
+async def test_a_forced_take_over_leaves_the_dialog_for_the_new_controller(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi"})
+        request = await watcher.wait_for(is_dialog)
+        await watcher.request({"type": "control", "action": "take", "force": True})
+        driver.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        await driver.wait_for(lambda record: record.get("command") == "extension_ui_response")
+        assert answers == []
+        watcher.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        await watcher.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(driver)
+        await leave(watcher)
+
+    assert answers == [True]
+
+
+@pytest.mark.anyio
+async def test_dialog_events_and_an_error_event_are_numbered_like_any_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    ask_before_each_turn(session)
+    prompt = session.prompt
+
+    def failing(*args: object, **kwargs: object) -> object:
+        async def events() -> object:
+            async for event in prompt(*args, **kwargs):  # type: ignore[arg-type]
+                yield event
+            raise RuntimeError("the run broke")
+
+        return events()
+
+    monkeypatch.setattr(session, "prompt", failing)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        client = await join(core, tasks)
+        client.send({"type": "prompt", "message": "hi", "id": "p"})
+        request = await client.wait_for(is_dialog)
+        client.send({"type": "extension_ui_response", "id": request["id"], "confirmed": "yes"})
+        refused = await client.wait_for(
+            lambda record: record.get("command") == "extension_ui_response"
+        )
+        client.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        failed = await client.wait_for(lambda record: record["type"] == "rpc_error")
+        last = await client.request({"type": "get_state"})
+        records = list(client.records)
+        await leave(client)
+
+    events = [record for record in records if record["type"] != "response"]
+    kinds = [event["type"] for event in events]
+    assert kinds[:2] == ["extension_ui_request", "extension_ui_resolved"]
+    assert kinds[-1] == "rpc_error"
+    assert failed == {"type": "rpc_error", "error": "the run broke", "seq": core.seq - 1}
+    # One numbering, without gaps, whatever the event is about. The first
+    # number went to the event that made this client the controller.
+    assert [event["seq"] for event in events] == list(range(2, len(events) + 2))
+    # A response carries the number of the last event before it.
+    assert (refused["success"], refused["seq"]) == (False, request["seq"])
+    assert last["seq"] == failed["seq"]
+    assert [record["seq"] for record in records] == sorted(record["seq"] for record in records)  # type: ignore[type-var]
 
 
 class _BrokenProvider:
@@ -353,3 +608,160 @@ async def test_a_provider_that_raises_what_nobody_planned_for_ends_no_server(
         assert (await driver.request({"type": "get_state"}))["success"] is True
         await leave(driver)
         await leave(watcher)
+
+
+@pytest.mark.anyio
+async def test_a_client_whose_prompt_waits_for_a_dialog_can_take_control_back_and_answer(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session, detached_dialogs="wait")
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        other = await join(core, tasks)
+        # The driver's prompt is being carried out, and waits for the answer.
+        driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        request = await driver.wait_for(is_dialog)
+        assert (await other.request({"type": "control", "action": "take", "force": True}))[
+            "success"
+        ]
+        await leave(other)
+        assert answers == []
+
+        # Its `control` is not queued behind that prompt.
+        taken = await driver.request({"type": "control", "action": "take"})
+        assert taken["data"] == {"clientId": "c1", "role": "controller", "controller": "c1"}
+        driver.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        await driver.wait_for(lambda record: record["type"] == "agent_settled")
+        assert (await driver.response("p"))["success"] is True
+        await leave(driver)
+
+    assert answers == [True]
+    assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+async def test_an_abort_carried_out_with_nothing_read_ahead_of_it_ends_a_dialog(
+    tmp_path: Path,
+) -> None:
+    # Whoever calls `handle` themselves has no reader to tell the core of an
+    # abort before its turn.
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session)
+    wire = WireClient()
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        client = core.connect(wire.write_line, numbered=True)
+        tasks.start_soon(core.handle, client, {"type": "prompt", "message": "hi", "id": "p"})
+        await wire.wait_for(is_dialog)
+        await core.handle(client, {"type": "abort", "id": "a"})
+        assert (await wire.response("a"))["success"] is True
+        await wire.wait_for(lambda record: record["type"] == "extension_ui_resolved")
+        await wire.response("p")
+        core.disconnect(client)
+
+    assert answers == [False]
+
+
+@pytest.mark.anyio
+async def test_an_observer_that_sends_abort_ends_no_dialog(tmp_path: Path) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    core = RpcCore(session)
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi"})
+        request = await watcher.wait_for(is_dialog)
+        assert (await watcher.request({"type": "abort"}))["success"] is False
+        await settle()
+        assert answers == []
+        assert not [r for r in watcher.records if r["type"] == "extension_ui_resolved"]
+
+        driver.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        await driver.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(driver)
+        await leave(watcher)
+
+    assert answers == [True]
+
+
+@pytest.mark.anyio
+async def test_commands_read_before_a_controllers_input_ended_are_a_controllers_still(
+    tmp_path: Path,
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    # The dialog holds the prompt up until the commands behind it, and the end
+    # of the input, have all been read. Nobody answers it: it times out.
+    answers = ask_before_each_turn(session, timeout=0.2)
+    core = RpcCore(session, detached_dialogs="wait")
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        driver = await join(core, tasks)
+        watcher = await join(core, tasks)
+        driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        await watcher.wait_for(is_dialog)
+        driver.send({"type": "set_auto_compaction", "enabled": False, "id": "n"})
+        driver.close()
+        await watcher.wait_for(
+            lambda record: record["type"] == "control_changed" and record["controller"] is None
+        )
+        assert answers == []
+        assert (await driver.response("n"))["success"] is True
+        assert session.auto_compaction_enabled is False
+        await watcher.wait_for(lambda record: record["type"] == "agent_settled")
+        await leave(watcher)
+
+    assert answers == [False]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("winner", ["first", "second"])
+async def test_a_prompt_that_loses_to_another_leaves_the_winners_transcript(
+    tmp_path: Path, winner: str
+) -> None:
+    provider = GatedProvider(tool_turn_streams())
+    provider.hold_before(2)
+    session = await load_session(tmp_path, provider)
+    ask_before_each_turn(session)
+    core = RpcCore(session, detached_dialogs="wait")
+
+    async with core.running(), anyio.create_task_group() as tasks:
+        first = await join(core, tasks)
+        second = await join(core, tasks)
+        # Two prompts from two connections, both waiting in their input hook:
+        # whichever is answered first runs, and the other is refused.
+        first.send({"type": "prompt", "message": "first", "id": "p1"})
+        asked_first = await first.wait_for(is_dialog)
+        taken = await second.request({"type": "control", "action": "take", "force": True})
+        assert taken["success"] is True
+        second.send({"type": "prompt", "message": "second", "id": "p2"})
+        asked_second = await second.wait_for(
+            lambda record: is_dialog(record) and record["id"] != asked_first["id"]
+        )
+        order = [asked_first, asked_second] if winner == "first" else [asked_second, asked_first]
+        for asked in order:
+            second.send({"type": "extension_ui_response", "id": asked["id"], "confirmed": True})
+            await settle()
+        await provider.held.wait()
+        loser = second if winner == "first" else first
+        refused = await loser.wait_for(
+            lambda record: record["type"] == "response" and record["command"] == "prompt"
+        )
+        assert refused["success"] is False
+
+        # The run goes on, and so must the transcript the core keeps of it: a
+        # snapshot taken without it would come from `session.messages`, which
+        # runs ahead of the events and behind them. (Held at a provider event
+        # the two agree, so it is the transcript that is looked at.)
+        transcript = core._transcript  # noqa: SLF001 - test seam
+        assert transcript is not None
+        assert [message.role for message in transcript] == ["user"]  # type: ignore[attr-defined]
+        snapshot = (await (await join(core, tasks)).request({"type": "attach"}))["data"]
+        assert [message["role"] for message in snapshot["messages"]] == ["user"]  # type: ignore[index]
+        provider.release()
+        tasks.cancel_scope.cancel()

@@ -2261,6 +2261,7 @@ def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
             f"--token-file={tmp_path / 'token'}",
             "--linger",
             "30",
+            "--detached-dialogs=cancel",
         ],
     )
 
@@ -2271,7 +2272,10 @@ def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
     assert isinstance(run, partial)
     assert run.func is cli.run_serve
     assert run.keywords["options"] == ServeOptions(
-        socket_path=tmp_path / "s.sock", token_file=tmp_path / "token", linger=30.0
+        socket_path=tmp_path / "s.sock",
+        token_file=tmp_path / "token",
+        linger=30.0,
+        detached_dialogs="cancel",
     )
 
 
@@ -2282,6 +2286,7 @@ def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
         ["serve", "--socket"],
         ["serve", "--socket", "a", "--socket=b"],
         ["serve", "--linger", "soon"],
+        ["serve", "--detached-dialogs", "sometimes"],
     ],
 )
 def test_serve_rejects_options_it_does_not_have(

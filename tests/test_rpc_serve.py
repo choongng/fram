@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -21,7 +22,7 @@ from serve_helpers import SocketClient, attach, follow, serving, short_directory
 from tau_agent import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
-from tau_coding import CodingSession, CodingSessionConfig, rpc_serve
+from tau_coding import CodingSession, CodingSessionConfig, rpc, rpc_serve
 from tau_coding.rpc import RpcCore
 from tau_coding.rpc_serve import (
     ServeError,
@@ -32,6 +33,7 @@ from tau_coding.rpc_serve import (
     write_token_file,
 )
 from test_rpc_attach import load_session, tool_turn_streams
+from test_rpc_roles import ask_before_each_turn, is_dialog
 
 
 @pytest.fixture
@@ -598,6 +600,107 @@ async def test_a_client_that_does_not_read_is_cut_off(short_tmp: Path) -> None:
     await listener.aclose()
 
 
+@pytest.mark.anyio
+async def test_a_client_that_lets_too_many_characters_pile_up_is_cut_off(
+    short_tmp: Path,
+) -> None:
+    path = short_tmp / "s.sock"
+    done = anyio.Event()
+
+    async def handle(stream: anyio.abc.SocketStream) -> None:
+        # Room for many records, but not for their size.
+        lines = rpc_serve._SocketLines(stream, queue_size=1000, max_chars=100)
+        for number in range(4):
+            lines.write_line(json.dumps({"n": number, "pad": "x" * 30}))
+        done.set()
+        await anyio.sleep_forever()
+
+    listener = await bind_socket(path)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(listener.serve, handle)
+        client = await SocketClient.connect(path)
+        await done.wait()
+        assert await client.read() is None
+        await client.aclose()
+        tasks.cancel_scope.cancel()
+    await listener.aclose()
+
+
+@pytest.mark.anyio
+async def test_records_sent_make_room_for_more(short_tmp: Path) -> None:
+    path = short_tmp / "s.sock"
+
+    async def handle(stream: anyio.abc.SocketStream) -> None:
+        lines = rpc_serve._SocketLines(stream, queue_size=1000, max_chars=100)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(lines.pump)
+            for number in range(20):
+                lines.write_line(json.dumps({"n": number, "pad": "x" * 30}))
+                # Sent before the next is queued: never more than one waits.
+                await anyio.sleep(0.01)
+            lines.finish()
+
+    listener = await bind_socket(path)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(listener.serve, handle)
+        client = await SocketClient.connect(path)
+        numbers = [(await client.read_until(lambda record: True))["n"] for _ in range(20)]
+        assert numbers == list(range(20))
+        await client.aclose()
+        tasks.cancel_scope.cancel()
+    await listener.aclose()
+
+
+def _note_cancellation(monkeypatch: pytest.MonkeyPatch, name: str, cancelled: list[str]) -> None:
+    """Wrap one `_SocketLines` method so that a cancellation of it is noted."""
+    method = getattr(rpc_serve._SocketLines, name)
+
+    async def noted(self: rpc_serve._SocketLines) -> object:
+        try:
+            return await method(self)
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(name)
+            raise
+
+    monkeypatch.setattr(rpc_serve._SocketLines, name, noted)
+
+
+@pytest.mark.anyio
+async def test_time_limits_cut_a_client_off_and_cancel_no_reader_or_writer(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rpc_serve, "_AUTH_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(rpc_serve, "_DRAIN_TIMEOUT_SECONDS", 0.2)
+    cancelled: list[str] = []
+    _note_cancellation(monkeypatch, "read_line", cancelled)
+    _note_cancellation(monkeypatch, "pump", cancelled)
+    session = await _session(tmp_path)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", token_file=short_tmp / "token")
+
+    async with serving(session, options) as info:
+        token = (short_tmp / "token").read_text().strip()
+        # Says nothing, and is cut off when its time to authenticate is up.
+        silent = await SocketClient.connect(info.socket_path)
+        assert await silent.read() is None
+        await silent.aclose()
+
+        # Asks for more than it reads, and stops sending: what is left queued
+        # for it when its commands are done has its time to go out, and then
+        # the client is cut off.
+        stuck = await SocketClient.connect(info.socket_path)
+        command = json.dumps({"type": "get_state", "token": token})
+        await stuck.send_line("\n".join([command] * 1000))
+        await stuck._stream.send_eof()
+        await anyio.sleep(1.0)
+        with anyio.fail_after(5):
+            while (await stuck.read()) is not None:
+                pass
+        assert len(stuck.records) < 1000
+        await stuck.aclose()
+
+    assert cancelled == []
+
+
 def test_serving_opens_no_network_listener() -> None:
     """The server listens on a Unix socket and on nothing else."""
     source = Path(rpc_serve.__file__).read_text()
@@ -816,6 +919,49 @@ def test_a_signal_stops_the_server_and_removes_what_it_made(
 
 
 @pytest.mark.anyio
+async def test_stopping_ends_a_run_whose_provider_has_stalled(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rpc, "RUN_STOP_GRACE_SECONDS", 1.0)
+    provider = GatedProvider(tool_turn_streams())
+    # Held between two chunks, and never let go: told to stop, the run would
+    # wait for the next one for ever.
+    provider.hold_before(2)
+    session = await load_session(tmp_path, provider)
+    path = short_tmp / "s.sock"
+    stop = anyio.Event()
+    ready = anyio.Event()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(
+                partial(
+                    rpc_serve.serve_session,
+                    session,
+                    ServeOptions(socket_path=path),
+                    stop=stop,
+                    on_ready=lambda info: ready.set(),
+                )
+            )
+            await ready.wait()
+            client = await SocketClient.connect(path)
+            reply = await client.request({"type": "prompt", "message": "hi"})
+            assert reply["success"] is True
+            await provider.held.wait()
+            stop.set()
+            started = anyio.current_time()
+            await anyio.sleep(0.5)
+            # Still waiting for the run, and already letting nobody in.
+            assert not path.exists()
+            with pytest.raises(OSError):
+                await anyio.connect_unix(path)
+        elapsed = anyio.current_time() - started
+    await client.aclose()
+    assert elapsed < 1.0 + rpc_serve._DRAIN_TIMEOUT_SECONDS / 2
+    assert sorted(item.name for item in short_tmp.iterdir()) == []
+
+
+@pytest.mark.anyio
 async def test_two_clients_one_forbidden_command_one_take_over(
     tmp_path: Path, short_tmp: Path
 ) -> None:
@@ -863,3 +1009,137 @@ async def test_two_clients_one_forbidden_command_one_take_over(
         "toolResult",
         "assistant",
     ]
+
+
+@pytest.mark.anyio
+async def test_a_controller_the_server_cuts_off_goes_with_the_reason_disconnect(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    session = await _session(tmp_path)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", ring_size=0)
+    async with serving(session, options) as info:
+        stuck = await SocketClient.connect(info.socket_path)
+        assert (await stuck.request({"type": "attach"}))["data"]["role"] == "controller"
+        watcher = await SocketClient.connect(info.socket_path)
+        await watcher.request({"type": "attach"})
+
+        async def flood() -> None:
+            # Commands, and never a read of their responses.
+            with contextlib.suppress(anyio.BrokenResourceError, OSError):
+                while True:
+                    await stuck.send_line('{"type":"get_state"}')
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(flood)
+            changed = await watcher.read_until(lambda record: record["type"] == "control_changed")
+            tasks.cancel_scope.cancel()
+        await stuck.aclose()
+    assert changed["reason"] == "disconnect"
+    assert changed["controller"] is None
+
+
+@pytest.mark.anyio
+async def test_a_dialog_outlives_the_connection_that_was_to_answer_it(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", detached_dialogs="wait")
+
+    async with serving(session, options) as info:
+        driver = await SocketClient.connect(info.socket_path)
+        watcher = await SocketClient.connect(info.socket_path)
+        assert (await watcher.request({"type": "attach"}))["data"]["role"] == "observer"  # type: ignore[index]
+        await driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        request = await watcher.read_until(is_dialog)
+
+        # The connection drops with the question open.
+        await driver.aclose()
+        gone = await watcher.read_until(lambda record: record["type"] == "control_changed")
+        assert (gone["controller"], gone["reason"]) == (None, "input_ended")
+        state = (await watcher.request({"type": "attach"}))["data"]
+        assert [dialog["id"] for dialog in state["pendingDialogs"]] == [request["id"]]  # type: ignore[index]
+        assert answers == []
+
+        # Whoever attaches next finds the role free and the question waiting.
+        returned = await SocketClient.connect(info.socket_path)
+        snapshot = (await returned.request({"type": "attach"}))["data"]
+        assert snapshot["role"] == "controller"  # type: ignore[index]
+        assert [dialog["id"] for dialog in snapshot["pendingDialogs"]] == [request["id"]]  # type: ignore[index]
+        await returned.send(
+            {"type": "extension_ui_response", "id": request["id"], "confirmed": True}
+        )
+        await returned.read_until(lambda record: record["type"] == "agent_settled")
+        resolved = await watcher.read_until(
+            lambda record: record["type"] == "extension_ui_resolved"
+        )
+        assert resolved["id"] == request["id"]
+        await returned.aclose()
+        await watcher.aclose()
+
+    assert answers == [True]
+    assert len(session.messages) == 4
+
+
+@pytest.mark.anyio
+async def test_told_to_cancel_a_dialog_ends_with_its_controller_whoever_else_watches(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", detached_dialogs="cancel")
+
+    async with serving(session, options) as info:
+        driver = await SocketClient.connect(info.socket_path)
+        watcher = await SocketClient.connect(info.socket_path)
+        assert (await watcher.request({"type": "attach"}))["data"]["role"] == "observer"  # type: ignore[index]
+        await driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        request = await watcher.read_until(is_dialog)
+
+        # An observer cannot answer, so its being there keeps nothing open.
+        await watcher.send(
+            {"type": "extension_ui_response", "id": request["id"], "confirmed": True}
+        )
+        refused = await watcher.read_until(
+            lambda record: record.get("command") == "extension_ui_response"
+        )
+        assert refused["success"] is False
+        await driver.aclose()
+        resolved = await watcher.read_until(
+            lambda record: record["type"] == "extension_ui_resolved"
+        )
+        assert resolved["id"] == request["id"]
+        await watcher.read_until(lambda record: record["type"] == "agent_settled")
+        assert (await watcher.request({"type": "attach"}))["data"]["pendingDialogs"] == []  # type: ignore[index]
+
+        # A dialog asked with nobody to answer is not shown at all.
+        assert (await watcher.request({"type": "control", "action": "take"}))["success"]
+        assert (await watcher.request({"type": "control", "action": "release"}))["success"]
+        asked = len([record for record in watcher.records if is_dialog(record)])
+        await watcher.aclose()
+
+    assert asked == 1
+    # As a headless run answers it.
+    assert answers == [False]
+
+
+@pytest.mark.anyio
+async def test_stopping_does_not_wait_for_a_dialog_nobody_will_answer(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+    answers = ask_before_each_turn(session)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", detached_dialogs="wait")
+
+    async with serving(session, options) as info:
+        driver = await SocketClient.connect(info.socket_path)
+        await driver.send({"type": "prompt", "message": "hi", "id": "p"})
+        await driver.read_until(is_dialog)
+        started = anyio.current_time()
+    # Its prompt was waiting for the answer, and would have kept the
+    # connection open for as long as closing waits for one.
+    assert anyio.current_time() - started < rpc_serve._DRAIN_TIMEOUT_SECONDS / 2
+    await driver.aclose()
+
+    assert answers == [False]
+    assert not (short_tmp / "s.sock").exists()

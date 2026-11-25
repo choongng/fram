@@ -179,7 +179,7 @@ async def test_attach_with_a_seq_replays_what_followed_it(tmp_path: Path) -> Non
     assert replay["seq"] == 3
     # The response comes first, and then exactly what the other client was sent.
     assert late.records[0] is replay
-    assert late_events == [event for event in first.events if event["seq"] > 3]  # type: ignore[operator]
+    assert late_events == [event for event in first.events if 3 < event["seq"] <= end]  # type: ignore[operator]
     assert [event["seq"] for event in late_events] == list(range(4, end + 1))
     # A seq from some other server's life, or one not reached yet, cannot be
     # resumed from.
@@ -243,7 +243,7 @@ async def test_replacing_the_messages_is_announced_to_numbered_clients_only(
         pi_client.close()
         numbered.close()
 
-    assert numbered.events[-1] == {
+    assert [event for event in numbered.events if event["seq"] <= after["seq"]][-1] == {  # type: ignore[operator]
         "type": "transcript_reset",
         "reason": "new_session",
         "seq": after["seq"],

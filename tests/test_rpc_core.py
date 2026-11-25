@@ -84,7 +84,9 @@ async def test_events_are_numbered_without_gaps_and_responses_carry_the_cursor(
 
     seqs = [event["seq"] for event in client.events]
     assert seqs == list(range(2, len(seqs) + 2))
-    assert last["seq"] == seqs[-1]
+    # The last event told the client that, its input over, it drives no more.
+    assert client.events[-1]["reason"] == "input_ended"
+    assert last["seq"] == seqs[-2]
     # A response never runs ahead of the events around it.
     order = [record["seq"] for record in client.records]
     assert order == sorted(order)

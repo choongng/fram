@@ -39,6 +39,10 @@ class RpcUiBridge(NullUiBridge):
     at once with the answer a headless run gives (`None`, `False`, `None`).
     A dialog also resolves that way when its timeout passes, when the client
     answers `cancelled`, and when `cancel_pending` is called.
+
+    `on_resolved` is called with the `id` of each dialog that was put to the
+    client, once it has resolved in any of these ways. With several clients,
+    it is how the ones that did not answer learn to stop showing it.
     """
 
     def __init__(
@@ -46,9 +50,11 @@ class RpcUiBridge(NullUiBridge):
         emit: Callable[[UiRecord], None],
         *,
         can_ask: Callable[[], bool] = lambda: True,
+        on_resolved: Callable[[str], None] | None = None,
     ) -> None:
         self._emit = emit
         self._can_ask = can_ask
+        self._on_resolved = on_resolved
         self._pending: dict[str, _PendingDialog] = {}
 
     @property
@@ -181,6 +187,8 @@ class RpcUiBridge(NullUiBridge):
                 await pending.answered.wait()
         finally:
             del self._pending[request_id]
+            if self._on_resolved is not None:
+                self._on_resolved(request_id)
         response = pending.response
         if response is None or response.get("cancelled") is True:
             return default

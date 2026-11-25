@@ -133,11 +133,12 @@ _EPILOG = """Commands:
 
   {command} profile show [--provider P] [--model M] [--json] - Print stored model profiles.
 
-  {command} serve [--socket PATH] [--token-file PATH] [--linger SECONDS] - Serve one session on a
-  Unix socket.
+  {command} serve [--socket PATH] [--token-file PATH] [--linger SECONDS]
+  [--detached-dialogs wait|cancel] - Serve one session on a Unix socket.
 """
 SERVE_USAGE = (
-    f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH] [--linger SECONDS]"
+    f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH] "
+    "[--linger SECONDS] [--detached-dialogs wait|cancel]"
 )
 PROBE_USAGE = f"Usage: {BRANDING.command_name} probe [--provider P] [--model M]"
 PROFILE_SHOW_USAGE = (
@@ -905,7 +906,7 @@ def _model_selection_args(
     return provider, model, seen
 
 
-_SERVE_OPTIONS = ("--socket", "--token-file", "--linger")
+_SERVE_OPTIONS = ("--socket", "--token-file", "--linger", "--detached-dialogs")
 
 
 def _serve_requested(positional_args: Sequence[str]) -> bool:
@@ -942,10 +943,14 @@ def _serve_options(args: Sequence[str]) -> ServeOptions:
             raise typer.BadParameter(SERVE_USAGE) from None
         if not 0 < linger < float("inf"):
             raise typer.BadParameter("--linger takes a positive number of seconds")
+    detached_dialogs = values.get("--detached-dialogs", "wait")
+    if detached_dialogs not in ("wait", "cancel"):
+        raise typer.BadParameter(SERVE_USAGE)
     return ServeOptions(
         socket_path=None if socket_path is None else Path(socket_path).expanduser(),
         token_file=None if token_file is None else Path(token_file).expanduser(),
         linger=linger,
+        detached_dialogs="cancel" if detached_dialogs == "cancel" else "wait",
     )
 
 

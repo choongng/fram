@@ -43,6 +43,9 @@ from tau_coding.branding import BRANDING
 from tau_coding.paths import TauPaths
 from tau_coding.rpc import (
     DEFAULT_EVENT_RING_SIZE,
+    MAX_EVENT_RING_CHARS,
+    ClientDropped,
+    DetachedDialogs,
     RpcConnection,
     RpcCore,
     RpcSession,
@@ -57,6 +60,11 @@ _MAX_RECORD_BYTES = 16 * 1024 * 1024
 _AUTH_TIMEOUT_SECONDS = 10.0
 # How long a closing connection may take to read what is still queued for it.
 _DRAIN_TIMEOUT_SECONDS = 5.0
+# How much may wait to be sent to one client, in characters, and in records
+# (`serve_session` sets that count from the ring size). Both are room for a
+# replay of the whole ring with the events of a run on top: a client that lets
+# more pile up is not reading, and is cut off.
+_MAX_QUEUED_CHARS = 2 * MAX_EVENT_RING_CHARS
 # The longest path a Unix socket address holds, less its terminating NUL.
 _MAX_SOCKET_PATH_BYTES = 103 if sys.platform == "darwin" else 107
 
@@ -73,12 +81,15 @@ class ServeOptions:
     `token_file`, a fresh token is written there and each connection must
     present it. With `linger`, the server ends once that many seconds have
     passed with no client connected and no run in progress; without it, it
-    runs until it is stopped.
+    runs until it is stopped. `detached_dialogs` says whether an extension
+    dialog waits for a controller to come and answer it, or resolves as
+    cancelled when there is none.
     """
 
     socket_path: Path | None = None
     token_file: Path | None = None
     linger: float | None = None
+    detached_dialogs: DetachedDialogs = "wait"
     ring_size: int = DEFAULT_EVENT_RING_SIZE
 
 
@@ -218,10 +229,15 @@ class _Claim:
         """Remember the socket now at the path as the one this server bound."""
         self._bound = _identity(self.socket_path)
 
-    def release(self, token_file: Path | None = None, token: str | None = None) -> None:
-        """Remove what this server made, and let the next one have the path."""
+    def unbind(self) -> None:
+        """Remove the socket, if the path still names the one this server bound."""
         if self._bound is not None and _identity(self.socket_path) == self._bound:
             self.socket_path.unlink(missing_ok=True)
+        self._bound = None
+
+    def release(self, token_file: Path | None = None, token: str | None = None) -> None:
+        """Remove what this server made, and let the next one have the path."""
+        self.unbind()
         if token_file is not None and token is not None:
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 if token_file.read_text(encoding="ascii").strip() == token:
@@ -322,20 +338,30 @@ def _answers(path: Path) -> bool:
 class _SocketLines:
     """One socket as lines: read with a size limit, written without blocking.
 
-    Records to write are queued and sent by `pump`. A client that lets the
-    queue fill is not reading; it is cut off, so that it cannot hold the
-    server's memory, and can attach again.
+    Records to write are queued and sent by `pump`. The queue holds at most
+    `queue_size` records and `max_chars` characters. A client that lets it
+    fill is not reading; it is cut off, so that it cannot hold the server's
+    memory, and can attach again.
     """
 
-    def __init__(self, stream: SocketStream, *, queue_size: int) -> None:
+    def __init__(
+        self, stream: SocketStream, *, queue_size: int, max_chars: int = _MAX_QUEUED_CHARS
+    ) -> None:
         self._stream = stream
         self._buffered = BufferedByteReceiveStream(stream)
         self._send, self._receive = anyio.create_memory_object_stream[str](queue_size)
+        self._max_chars = max_chars
+        self._queued_chars = 0
         self._pushed_back: str | None = None
         self._closed = False
+        self._dropped = False
+        self._pumped = anyio.Event()
 
     async def read_line(self) -> str | None:
-        """Return the next line, None when the client is gone or sent too much."""
+        """Return the next line, None when the client is gone or sent too much.
+
+        Raise `ClientDropped` once the client has been cut off.
+        """
         if self._pushed_back is not None:
             line, self._pushed_back = self._pushed_back, None
             return line
@@ -348,6 +374,8 @@ class _SocketLines:
             anyio.BrokenResourceError,
             anyio.ClosedResourceError,
         ):
+            if self._dropped:
+                raise ClientDropped from None
             return None
         return data.decode("utf-8", errors="replace")
 
@@ -359,16 +387,22 @@ class _SocketLines:
         """Queue one record for the client."""
         if self._closed:
             return
+        if self._queued_chars + len(line) > self._max_chars:
+            self.cut_off()
+            return
         try:
             self._send.send_nowait(line)
         except anyio.WouldBlock:
             self.cut_off()
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             self._closed = True
+        else:
+            self._queued_chars += len(line)
 
     def cut_off(self) -> None:
         """Drop the client now: nothing more is read from it or queued for it."""
         self._closed = True
+        self._dropped = True
         with contextlib.suppress(OSError):
             self._stream.extra(SocketAttribute.raw_socket).shutdown(socket.SHUT_RDWR)
 
@@ -379,13 +413,29 @@ class _SocketLines:
 
     async def pump(self) -> None:
         """Send queued records until `finish`, or until the client is gone."""
-        async with self._receive:
-            async for line in self._receive:
-                try:
-                    await self._stream.send(line.encode("utf-8", errors="replace") + b"\n")
-                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
-                    self._closed = True
-                    return
+        try:
+            async with self._receive:
+                async for line in self._receive:
+                    self._queued_chars -= len(line)
+                    try:
+                        await self._stream.send(line.encode("utf-8", errors="replace") + b"\n")
+                    except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        self._closed = True
+                        return
+        finally:
+            self._pumped.set()
+
+    async def drain(self, timeout: float) -> None:
+        """Wait for `pump` to send what `finish` left queued; cut the client off after `timeout`.
+
+        The client is cut off, and not the pump cancelled: see `close_all`.
+        """
+        try:
+            with anyio.move_on_after(timeout):
+                await self._pumped.wait()
+        finally:
+            if not self._pumped.is_set():
+                self.cut_off()
 
 
 async def serve_session(
@@ -414,13 +464,15 @@ async def serve_session(
     token: str | None = None
     try:
         token = None if options.token_file is None else write_token_file(options.token_file)
-        core = RpcCore(session, ring_size=options.ring_size)
+        core = RpcCore(
+            session, ring_size=options.ring_size, detached_dialogs=options.detached_dialogs
+        )
         connections = _Connections(core, token=token, queue_size=2 * options.ring_size + 1024)
         async with core.running(), anyio.create_task_group() as tasks:
             accepting = anyio.CancelScope()
 
             async def accept() -> None:
-                with accepting:
+                with accepting, contextlib.suppress(anyio.ClosedResourceError):
                     while True:
                         stream = await listener.accept()
                         tasks.start_soon(connections.serve, stream)
@@ -438,6 +490,14 @@ async def serve_session(
                 on_ready(ServeInfo(socket_path, options.token_file, session.session_id))
             await stop.wait()
             accepting.cancel()
+            # Nobody new is let in: a client that connected now would wait for
+            # a server that is going away.
+            claim.unbind()
+            with anyio.CancelScope(shield=True):
+                await listener.aclose()
+            # First, or a command waiting for a dialog keeps its connection
+            # open for as long as closing waits.
+            core.begin_close()
             await connections.close_all()
             tasks.cancel_scope.cancel()
     finally:
@@ -598,7 +658,7 @@ class _Connections:
                             ).run()
                     finally:
                         lines.finish()
-                        tasks.cancel_scope.deadline = anyio.current_time() + _DRAIN_TIMEOUT_SECONDS
+                        await lines.drain(_DRAIN_TIMEOUT_SECONDS)
             finally:
                 self._remove(lines)
 
@@ -606,13 +666,23 @@ class _Connections:
         """End every connection, giving each a moment to finish what it is at.
 
         Each is ended by shutting its socket, which its reader sees as the end
-        of input, and not by cancelling the reader.
+        of input and its writer as a failed send, and not by cancelling them.
+        A task waiting on a socket that is cancelled just as the socket becomes
+        ready leaves anyio's asyncio backend setting the result of a cancelled
+        future in an event-loop callback, which raises `InvalidStateError`
+        there. The time limits on a connection (`_authenticate`, `drain`) cut
+        the client off for the same reason.
         """
         for lines in tuple(self._open):
             lines.cut_off()
         with anyio.move_on_after(_DRAIN_TIMEOUT_SECONDS):
             while self._open:
                 await self._none_open.wait()
+
+
+async def _cut_off_after(lines: _SocketLines, seconds: float) -> None:
+    await anyio.sleep(seconds)
+    lines.cut_off()
 
 
 async def _authenticate(lines: _SocketLines, token: str) -> bool:
@@ -622,8 +692,13 @@ async def _authenticate(lines: _SocketLines, token: str) -> bool:
     like any other. One that fails is told why and has seen nothing else.
     """
     line: str | None = None
-    with anyio.move_on_after(_AUTH_TIMEOUT_SECONDS):
-        line = await lines.read_line()
+    async with anyio.create_task_group() as timer:
+        # When time is up the client is cut off, and the reader sees the end of
+        # its input; it is not cancelled (see `_Connections.close_all`).
+        timer.start_soon(_cut_off_after, lines, _AUTH_TIMEOUT_SECONDS)
+        with contextlib.suppress(ClientDropped):
+            line = await lines.read_line()
+        timer.cancel_scope.cancel()
     if line is None:
         return False
     command_type: object = "parse"
