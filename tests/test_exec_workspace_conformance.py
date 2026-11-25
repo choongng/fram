@@ -4,6 +4,10 @@ Each test takes a `Subject`: a workspace and the few facts about it a test
 cannot learn through the interface. Add an implementation by adding a factory to
 `SUBJECTS`; the whole suite then runs against it.
 
+The same suite runs against `RemoteWorkspace`, over a socketpair and over a
+link in memory, serving each of the others: what is true of a workspace is true
+of it from across a connection.
+
 Symbolic links are not here. `FakeWorkspace` has none, so the cases that need
 them are with the implementations that do (`test_exec_local_workspace.py`).
 """
@@ -13,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -36,7 +40,9 @@ from tau_exec import (
     run,
 )
 from tau_exec.line_anchors import anchored_rows
+from tau_exec.remote import WORKSPACE, RemoteWorkspace, WorkspaceServer
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
+from tau_wire import Acceptor, Served, connect, memory_link_pair, socketpair_links
 
 # Commands the exec cases run. A fake has them scripted; a real one runs them.
 PRINT_HELLO = "printf hello"
@@ -70,6 +76,8 @@ class Subject:
     """A program `which` must find."""
     add_program: Callable[[str], None]
     """Put a runnable program at a path relative to the root."""
+    aclose: Callable[[], Awaitable[None]] | None = None
+    """Take down what the subject stands on, after its workspace is closed."""
 
 
 def fake_subject(tmp_path: Path) -> Subject:
@@ -120,7 +128,35 @@ def local_subject(tmp_path: Path) -> Subject:
     )
 
 
+async def over_a_connection(
+    served: Workspace, link: str
+) -> tuple[Workspace, Callable[[], Awaitable[None]]]:
+    """`served`, reached over a connection on that kind of link, and what takes it down."""
+    near, far = memory_link_pair() if link == MEMORY else await socketpair_links()
+    acceptor = Acceptor(
+        version="test",
+        roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served), WORKSPACE)},
+    )
+    await acceptor.accept(far)
+    connection, stub = await connect(near, version="test", want=WORKSPACE)
+
+    async def aclose() -> None:
+        await connection.aclose()
+        await acceptor.aclose()
+        await served.aclose()
+
+    return RemoteWorkspace(stub), aclose
+
+
+async def remote_subject(served: Subject, link: str) -> Subject:
+    """The subject's workspace, reached over a connection on that kind of link."""
+    workspace, aclose = await over_a_connection(served.workspace, link)
+    return Subject(workspace, served.known_program, served.add_program, aclose)
+
+
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
+REMOTE = "remote-"
+MEMORY = "memory-"
 
 
 @pytest.fixture
@@ -128,11 +164,22 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.fixture(params=sorted(SUBJECTS))
+@pytest.fixture(
+    params=[
+        *sorted(SUBJECTS),
+        *(link + name for link in (REMOTE, MEMORY) for name in sorted(SUBJECTS)),
+    ]
+)
 async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Subject]:
-    made = SUBJECTS[request.param](tmp_path)
+    name: str = request.param
+    link, _, kind = name.rpartition("-")
+    made = SUBJECTS[kind](tmp_path)
+    if link:
+        made = await remote_subject(made, link + "-")
     yield made
     await made.workspace.aclose()
+    if made.aclose is not None:
+        await made.aclose()
 
 
 @pytest.fixture
@@ -144,6 +191,7 @@ def fake_repository(tmp_path: Path) -> Workspace:
     workspace = FakeWorkspace({"README.md": "hello\n"}, forkable=True)
     workspace.script(PRINT_HELLO, output="hello")
     workspace.script(RUN_FOREVER, output="started", hangs=True)
+    workspace.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd)
     return workspace
 
 
@@ -169,11 +217,24 @@ REPOSITORIES: dict[str, Callable[[Path], Workspace]] = {
 }
 
 
-@pytest.fixture(params=sorted(REPOSITORIES))
+@pytest.fixture(
+    params=[
+        *sorted(REPOSITORIES),
+        *(link + name for link in (REMOTE, MEMORY) for name in sorted(REPOSITORIES)),
+    ]
+)
 async def repository(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Workspace]:
-    made = REPOSITORIES[request.param](tmp_path)
-    yield made
-    await made.aclose()
+    name: str = request.param
+    link, _, kind = name.rpartition("-")
+    made = REPOSITORIES[kind](tmp_path)
+    if not link:
+        yield made
+        await made.aclose()
+        return
+    remote, aclose = await over_a_connection(made, link + "-")
+    yield remote
+    await remote.aclose()
+    await aclose()
 
 
 pytestmark = pytest.mark.anyio
@@ -218,6 +279,23 @@ async def test_stat_describes_files_and_directories(workspace: Workspace) -> Non
     assert (file.kind, file.size) == ("file", 6)
     assert directory is not None
     assert directory.kind == "dir"
+
+
+async def test_a_revision_marks_a_file_written_again(workspace: Workspace) -> None:
+    first = await workspace.write_file("notes.txt", b"one")
+    again = await workspace.stat("notes.txt")
+    assert again is not None
+    if first.revision is None:
+        # This workspace cannot tell, and says so every time.
+        assert again.revision is None
+        return
+    # The same until the file changes, and through the listing of its directory.
+    assert again.revision == first.revision
+    assert [entry.revision for entry in await workspace.list_dir(".")] == [first.revision]
+
+    second = await workspace.write_file("notes.txt", b"two")
+
+    assert second.revision != first.revision
 
 
 async def test_relative_paths_resolve_against_the_root(workspace: Workspace) -> None:
@@ -459,6 +537,37 @@ async def test_read_files_answers_each_path_in_order(workspace: Workspace) -> No
 
 async def test_read_files_of_nothing_is_empty(workspace: Workspace) -> None:
     assert list(await workspace.read_files([], max_bytes_each=10)) == []
+
+
+async def test_read_files_refuses_a_negative_size(workspace: Workspace) -> None:
+    await workspace.write_file("one.txt", b"1")
+
+    with pytest.raises(ValueError, match="max_bytes_each must not be negative"):
+        await workspace.read_files(["one.txt"], max_bytes_each=-1)
+    with pytest.raises(ValueError, match="max_bytes_each must not be negative"):
+        await workspace.read_files([], max_bytes_each=-1)
+
+
+async def test_a_name_that_is_not_utf8_is_a_name_like_any_other(workspace: Workspace) -> None:
+    # The bytes `caf\xe9.txt`, as Python carries a file name it could not decode.
+    name = "odd/caf\udce9.txt"
+    try:
+        written = await workspace.write_file(name, b"latin")
+    except OSError:
+        # Only that: an encoding error is the workspace's own to fix.
+        pytest.skip("this file system takes only names that are UTF-8")
+    root = (await workspace.info()).root
+
+    assert written.path == f"{root}/{name}"
+    assert (await workspace.read_file(name)).data == b"latin"
+    stat = await workspace.stat(name)
+    assert stat is not None and stat.path == written.path
+    assert [entry.path for entry in await workspace.list_dir("odd")] == [written.path]
+    assert list(await workspace.glob("odd/*.txt")) == [written.path]
+    assert list(await workspace.glob("*.txt", root=f"{root}/odd")) == [written.path]
+    assert (await workspace.read_files([name], max_bytes_each=2))[0] is not None
+    with pytest.raises(FileNotFoundError):
+        await workspace.read_file("odd/missing\udce9.txt")
 
 
 # -- list_dir -----------------------------------------------------------------
@@ -1247,9 +1356,6 @@ async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
 async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> None:
     if "jobs" not in (await repository.info()).features:
         pytest.skip("this workspace does not run jobs here")
-    repository.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd) if isinstance(
-        repository, FakeWorkspace
-    ) else None
     fork = await repository.fork(kind="worktree", label="t1")
 
     job = await fork.start_job(JobSpec(label="in the fork", argv=JOB_PRINT_CWD_IN_FORK))

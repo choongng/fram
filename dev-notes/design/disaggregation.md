@@ -795,6 +795,12 @@ Call IDs are separate per direction: a `CALL` from A and a `CALL` from B may
 carry the same number, because the kind and the direction say whose it is. Calls
 are concurrent: replies arrive in any order.
 
+Call ID zero is reserved. It is the correlation ID of the frames that belong to
+no call (`RELEASE`, `CREDIT`, `ACK`, `RESUME`, and the `ERROR` that ends a
+connection, section 7.9), so a `CALL` that carries it is a protocol error. `ACK`
+and `RESUME` carry zero in both ID fields, and one that does not is refused when
+its header is read.
+
 ### 7.5 Capabilities
 
 Each side keeps an **export table**: `id -> (object, interface, refcount)`. IDs
@@ -894,7 +900,9 @@ than a pause.
   a second of receiving one that it has not yet acknowledged, or sooner once 64
   KiB have arrived unacknowledged. An idle connection sends nothing, so an
   acknowledgement never wakes a peer that has nothing to do.
-- On `ACK`, the sender drops the acknowledged frames from its buffer.
+- On `ACK`, the sender drops the acknowledged frames from its buffer. An `ACK`
+  of a frame not yet fully written, or any `ACK` on a connection that is not
+  resumable, is a protocol error and ends the connection.
 - The buffer is bounded. Stream data is bounded by credit (section 7.6): a
   producer cannot send more than the consumer has granted, and grants stop
   arriving when the link does. Calls and replies are bounded by the limit on
@@ -1002,12 +1010,14 @@ connection is not resumable and ends with its link; a peer on an inherited
 socketpair offers zero.
 
 **Loop and executor are deployed together, and the handshake requires an exact
-version match** (decided, D23). If `Hello.version` is not byte-for-byte the
-receiver's own version, the reply is `ERROR` with code `version_mismatch`, the
-receiver's version in the message, and then the connection closes. There are no
-compatibility ranges, no per-interface versions, and no rule about ignoring
-unknown fields: a message with a field the receiver's declared types do not have
-is rejected like any other malformed message (section 7.11).
+version match** (decided, D23). The authentication is checked first, so that
+only a peer let in learns the receiver's version. If `Hello.version` is then not
+byte-for-byte the receiver's own version, the reply is `ERROR` with code
+`version_mismatch`, the receiver's version in the message, and then the
+connection closes. There are no compatibility ranges, no per-interface versions,
+and no rule about ignoring unknown fields: a message with a field the receiver's
+declared types do not have is rejected like any other malformed message (section
+7.11).
 
 The version string is the release version that `tau_wire`, `tau_exec` and the
 agent packages share, since they are built from one tree. For a development
@@ -2153,6 +2163,216 @@ behind.
 12. Resumption: frame counting, replay buffer and its bound, `ACK`, `RESUME`,
     grace period, link-loss detection.
 13. Fault-injection suite; dev-note with the frozen wire spec.
+
+**Where P1 was built differently.** Commits 1 to 13 are built, 11 without
+`persist` and `reclaim`, which wait for the second part of P0b. The [phase 35
+note](../architecture/phase-35-the-wire.md) describes what exists, and
+[wire-protocol-v1.md](wire-protocol-v1.md) is the frozen spec of the wire as
+built.
+
+- Decoding (7.11). A structural scan runs before `cbor2` sees a payload. It
+  enforces the nesting and collection bounds and refuses every tag but the two
+  capability tags, indefinite lengths and map keys that are not text, so no
+  hostile input reaches the library's allocator. The scan also counts every item
+  of a payload, and refuses one with more than a million in all
+  (`Limits.max_items`): a frame of 16 MiB filled with empty arrays would
+  otherwise decode to more than a gibibyte of objects. A sender checks the same
+  count, so the bound is an error where the value was made. A map with a key
+  twice, a set with a member twice and a float that is not finite are refused
+  too. An encoding longer than it needs to be (an integer in eight bytes that
+  fits in one) is accepted: nothing is signed or compared by its bytes, so there
+  is no canonical form to defend.
+- Checking (7.11). A value that does not fit its declared type is a
+  `ValidationError` on the receiving side and an `EncodeError` on the sending
+  side, and that includes an `int` too large for a declared `float`: the sender
+  has the bug, and its own traceback. A dataclass whose constructor raises on
+  received fields is a `ValidationError`.
+- A type can declare a wire form of its own (`declare_wire_form`), and an
+  interface can name the wire type of a parameter (`parameter_types`). Paths use
+  both, below.
+- Property tests. They are seeded randomized tests, not `hypothesis` tests: the
+  project does not depend on `hypothesis`, and a fixed seed keeps the suite
+  deterministic.
+- Streams (7.6). A sink travels as `[id, "Sink", window]`. An item larger than
+  the whole window may be sent once the window is free, or it could never be
+  sent. `END` gives back the reference to the sink, with no `RELEASE` after it.
+- Errors (7.5). Three codes are added to the closed list: `cancelled`, the reply
+  to a call that was cancelled; `closed`, below; and `overloaded`, which a
+  caller raises locally when 65536 of its calls are in flight. An `OSError` the
+  interface maps keeps its `errno`, its message and its file name, so the caller
+  raises the same subclass with the same fields. A `UnicodeDecodeError` loses
+  its object. What an exception the interface does not map sends is a setting of
+  each connection, `redact_errors`, because the two sides are not trusted alike.
+  The loop's side redacts what it hosts (a lent workspace, sinks, any capability
+  it exports): the peer gets the type name and the fixed message "the call
+  failed", and the text and the traceback go to the loop's log, so the loop's
+  paths and secrets do not reach a container. The side that serves an executor
+  does not redact: it sends what the exception said, with the type name beside
+  it in the error's data and in the executor's log. Redaction is the default for
+  a `Connection`; `serve_executor` turns it off. On the calling side such an
+  error from an executor is a `RemoteToolError`, a `RemoteError` whose `str` is
+  the message alone, so the model reads a remote tool's unexpected exception in
+  the words it reads a local tool's: `the index is corrupt at entry 7` both
+  ways, with no code and no type name before it.
+- Buffer bounds (7.8). Only frames a task can wait to send wait on the send
+  buffer: `CALL`, `RETURN`, `ITEM` and the `ERROR` that answers a call a handler
+  ran. `END`, `CANCEL`, `RELEASE`, `CREDIT` and the `ERROR` that refuses a call
+  before it runs are queued from code that cannot wait. They are small, and what
+  bounds them is a hard limit of twice the send buffer plus one frame: a
+  connection over it ends with `Disconnected`. Stopping the read side while the
+  buffer is full was not built, because a connection that stops reading also
+  stops hearing the credit and the replies that would empty the buffer.
+- Ending (7.5, 7.7). Once a connection has begun to end, a `CALL` already read
+  is not run. Ending is bounded: handlers have five seconds (`close_grace`) to
+  stop after they are cancelled, and each exported object the same to close, all
+  at once. One that takes longer is abandoned, with a warning in the log, and
+  may still be running. The search for a new link has the same five seconds: it
+  is cancelled when the connection ends, and a `reconnect` function or a link's
+  `close` that takes no notice of that is left behind, with a warning. A stream
+  link whose peer has stopped reading is aborted after two seconds.
+- Calls (7.4). A method is declared with parameters that can be passed by name,
+  and its name may not begin with an underscore or be `release`. An object
+  exported for a call that was never sent (its arguments could not be encoded,
+  or were over the frame bound) is closed, as it would be at the end of a call
+  that was sent. A caller that gave up on a call forgets it when its grace ends,
+  so a reply that arrives later, or twice, is dropped without comment; a reply
+  to a call ID never issued is still a protocol error.
+- Cancellation (7.7). A handler that can stop early and still answer says so
+  with `InboundCall.on_cancel`; that is how a tool's partial outcome returns.
+  Stubs have no default call timeout: a caller passes one. A reply that arrives
+  as the deadline passes is the call's result.
+- Capabilities (7.4). A capability one peer hosts cannot be handed to a third
+  through the other: encoding it for another connection is an error. A call
+  refused before it ran has each capability in its arguments released.
+- Handshake (7.10). The version is `"src-"` and a hash of the sources of
+  `tau_wire` and `tau_exec`, with no release number: the code ships under two
+  distribution names with different release numbers. It is worked out when
+  `tau_exec.remote` is imported, and a build with no source files to hash raises
+  there, because two such builds would otherwise always match. `hello` has a
+  deadline of 30 seconds, a second `hello` ends the connection, and a refused
+  `hello` closes it after the reply. A refusal for the version carries both
+  versions and says what to do about it.
+- Sizes (6.2, 6.3). Nothing changed in the framing for large values. A read
+  larger than a frame is made by `RemoteWorkspace` in pieces of 4 MiB. The
+  pieces are separate reads, so the file's size and modification time are taken
+  before the first and compared after each; if they changed the read starts
+  again, and after four attempts it fails with `OSError`. Size and time alone
+  miss a file replaced by one of the same size with its time kept, as `cp -p`
+  and rsync leave it, so `FileStat` gained a field the design did not have:
+  `revision`, a string to compare with another stat of the same path and for
+  nothing else, or None from a workspace that cannot tell. `LocalWorkspace`
+  makes it from the device, the inode and the inode's change time, which a write
+  cannot set back; `FakeWorkspace` gives None. The read compares it with the
+  other two. A file rewritten in place within one tick of a coarse file-system
+  clock is still not caught. A tool outcome larger than a frame is streamed as
+  bytes on a sink the caller passes with each `call_tool`. An argument larger
+  than a frame (file data to write, `stdin`) is refused before it is sent, with
+  `ValueError`.
+- `Executor` on the wire (6.3). What crosses is `ExecutorCalls`, which takes the
+  fields of a `ToolCallContext` as arguments, since a cancel signal is not data;
+  the signal travels as `CANCEL`.
+- Whose workspace (6.3). A tool call to a remote executor names no workspace
+  unless the context's workspace is one the executor's side hosts, and the tool
+  then acts on the executor's own. Serving the caller's workspace to the
+  executor would give a sandboxed peer the files of the host. A caller that
+  wants it passes `lend_workspace=True` to `RemoteExecutor`; the loan is one
+  call long, and a capability the peer kept answers `PermissionError`
+  afterwards.
+- No containment (6.2). `WorkspaceServer` serves the paths it is given and does
+  not confine them to the workspace root. It is not a sandbox: from P2a it runs
+  inside the container, and the container is the boundary. A check that resolves
+  a path and then opens it is a race with whoever can make a symlink, so it
+  would only look like a boundary.
+- Paths (6.2). A path travels as bytes, UTF-8 with `surrogateescape`, so a file
+  name that is not UTF-8 lists, reads and writes as it does locally. The
+  encoding is fixed and is not the host's own. A glob pattern, a command, its
+  arguments and its environment are still text, and one with an undecodable byte
+  cannot be sent: the call raises `EncodeError`, as it does for any value the
+  wire cannot carry, and nothing is sent.
+- Jobs on the wire (6.2). A `Job` is a capability on the job and not the job:
+  releasing it, or losing the connection, leaves the job running, and
+  `list_jobs` still names it. A watch is a `Process` whose sink is the caller's,
+  and it ends with its connection. The far side is not told when the caller's
+  sink raises (see Sinks below), so `RemoteWorkspace` kills the watch itself and
+  reports exit code 1, not killed, as a local watch does. A `tail` larger than a
+  piece is read in pieces from a start fixed by the first `info`, so a log that
+  grows meanwhile does not move the window.
+- Forks on the wire (6.2). A fork is served under the same interface name as a
+  workspace, `"Workspace"`, with `conclude` and `discard` added, so a fork can
+  be named wherever a workspace can: a tool call to the executor that made it
+  acts in the fork. A fork belongs to the `WorkspaceServer` it came from. When
+  that server is closed, or its connection ends, a fork nobody concluded is
+  closed, which discards it; a crash in the caller therefore leaves no worktree
+  behind, and loses work that was not concluded. Releasing a fork closes it in
+  the same way. `RemoteForkedWorkspace` remembers the first answer to
+  `conclude`, a `ForkNotSavedError` included, so asking again after the fork is
+  closed costs no call. `ForkNotSavedError` carries `kept_at` as a path.
+- Lending (6.3). Revoking a lent workspace takes back everything that was
+  reached through it. The workspace, every fork made from it, the forks of
+  those, and every hold on a job that any of them gave out share one loan, and
+  each looks at it on every call. So a fork already concluded or discarded, a
+  fork the peer let go of while keeping a job from it, and a job whose
+  `start_job` was running when the loan ended all answer `PermissionError`, and
+  they do so from the moment `revoke` is called, not from when it has finished
+  closing things. Open forks are discarded, the deepest first. The jobs run on.
+  A command or a fork that will not close is logged and does not stop the others
+  from being closed, and `RemoteExecutor` logs a failure to take a loan back and
+  returns the tool's outcome all the same. One thing does outlive a revoke: a
+  `conclude` that was already running when the loan ended runs to its end and
+  saves its branch, because stopping it half way would leave a fork neither
+  saved nor discarded.
+- What an error tells the other side (7.5), a debt for P2b. The errors an
+  interface maps (`OSError`, `ValueError` and the others in `TRAVELLING_ERRORS`)
+  travel with their text, their file name and their `strerror`, and so does the
+  text that ends a stream with an error. So when the loop lends a workspace it
+  hosts, an `OSError` from it carries the loop's paths to the executor. That is
+  acceptable while both ends are the same user on one machine. Before a
+  container is the other end (P2b), the loop's side must map such an error's
+  paths through `PathMap` or drop them. The name of a tool's exception type,
+  which an executor supplies, is shown only if it looks like a name: at most 200
+  letters, digits, dots and underscores.
+- A `UnicodeDecodeError` reads differently from across the wire. Its object does
+  not travel, so the remote one is rebuilt around an empty one, and its message
+  names the encoding, the positions and the reason but not the byte.
+- A fork that is over (6.2). Once `conclude` or `discard` has been called on a
+  served fork, the server refuses its file calls, commands, jobs and forks with
+  `WorkspaceClosedError`, whatever the workspace underneath would do with a
+  path. Only `conclude` and `discard` still answer.
+- Not on the wire yet: `persist` and `reclaim`. `RemoteWorkspace.info` passes
+  the served workspace's features through unchanged, so when the second part of
+  P0b adds a feature for them, the remote workspace must have the methods in the
+  same commit or leave the feature out.
+- Ending a resumable connection (7.9). The design has no frame that says a
+  connection is over, so a peer could only wait out the grace period after a
+  deliberate close. A resumable connection that ends while its link is up sends
+  `ERROR` with correlation ID zero and code `closed`, and the peer ends at once.
+  The refusal of a `RESUME` has the same shape, with code `resume_refused`.
+- Resumption (7.9). A connection whose grace period is zero keeps no frame once
+  it is written and sends no `ACK`, so the in-process and socketpair placements
+  pay nothing for it. After a failed write a resumable connection reads on for
+  0.2 seconds before it gives the link up, to hear a `closed` the peer sent
+  before closing. The `ACK` timeout does not run while a frame is still being
+  written, since a write that is slow is not a peer that is silent. The
+  accepting side holds a connection for resumption only once the first `ACK` has
+  arrived: a link lost before then ends the connection, so a `welcome` that
+  never arrived does not hold a root for the whole grace period.
+- Credit (7.6). An item costs its payload and the 24 bytes of its header, on
+  both sides, so a stream of one-byte items is bounded by its window like any
+  other: 10,485 of them wait in a window of 256 KiB, where a count of payload
+  bytes alone would have let through 262,144. Measured with both ends in one
+  process, such a stream stalled by its consumer holds about three times its
+  window in all, objects and replay buffer included.
+- Sinks (7.6). When a sink raises, nothing more is granted to its stream, the
+  call that carries the stream is cancelled, and that call fails with the sink's
+  error whatever the peer answered. Granting starts again when the call is over,
+  so a sink that outlives its call drains and drops what arrives. Closing a
+  connection does not wait for a sink that never takes its item: the sink is
+  cancelled and ended with "dropped".
+- `Acceptor.accept` returns a connection for every link. One that opens with
+  `RESUME` is given to the connection it names, and the one returned ends at
+  once.
+- Tests. Links are an in-memory duplex and socketpairs, cut and reopened by the
+  tests; there is no listening Unix socket until the daemon of P2a.
 
 ### P2a: process-separated local executor
 
