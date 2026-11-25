@@ -5,7 +5,17 @@ nothing else of Tau's. Its one dependency outside the standard library is
 `cbor2`. See section 7 of dev-notes/design/disaggregation.md.
 """
 
-from tau_wire.errors import ProtocolError, WireError
+from tau_wire.connection import BOOTSTRAP_ID, Connection, InboundCall, Target
+from tau_wire.errors import (
+    CANCELLED,
+    ERROR_CODES,
+    CallTimeout,
+    Disconnected,
+    ProtocolError,
+    RemoteCancelled,
+    RemoteError,
+    WireError,
+)
 from tau_wire.frames import (
     DEFAULT_MAX_FRAME,
     HEADER_SIZE,
@@ -18,29 +28,59 @@ from tau_wire.frames import (
     pack_frame,
     unpack_header,
 )
+from tau_wire.links import (
+    FramedLink,
+    Link,
+    LinkLost,
+    MemoryLink,
+    StreamLink,
+    memory_link_pair,
+    open_unix_link,
+    socket_link,
+    socketpair_links,
+)
 from tau_wire.payload import DEFAULT_LIMITS, Limits, decode_payload, encode_payload
 from tau_wire.schema import Capability, EncodeError, ValidationError, from_wire, to_wire
 
 __all__ = [
+    "BOOTSTRAP_ID",
+    "CANCELLED",
     "DEFAULT_LIMITS",
     "DEFAULT_MAX_FRAME",
+    "ERROR_CODES",
     "HEADER_SIZE",
     "PREAMBLE",
+    "CallTimeout",
     "Capability",
+    "Connection",
+    "Disconnected",
     "EncodeError",
     "Frame",
     "FrameDecoder",
+    "FramedLink",
     "Header",
+    "InboundCall",
     "Kind",
     "Limits",
+    "Link",
+    "LinkLost",
+    "MemoryLink",
     "ProtocolError",
+    "RemoteCancelled",
+    "RemoteError",
+    "StreamLink",
+    "Target",
     "ValidationError",
     "WireError",
     "check_preamble",
     "decode_payload",
     "encode_payload",
     "from_wire",
+    "memory_link_pair",
+    "open_unix_link",
     "pack_frame",
+    "socket_link",
+    "socketpair_links",
     "to_wire",
     "unpack_header",
 ]

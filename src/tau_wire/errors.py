@@ -20,4 +20,61 @@ class ProtocolError(WireError):
     """
 
 
-__all__ = ["ProtocolError", "WireError"]
+class Disconnected(WireError):
+    """The connection ended before the reply. The call may or may not have happened."""
+
+
+class CallTimeout(WireError, TimeoutError):
+    """The caller's deadline passed before the reply."""
+
+
+class RemoteCancelled(WireError):
+    """The far side reports the call was cancelled, though this side did not ask."""
+
+
+ERROR_CODES = frozenset(
+    {
+        "no_such_capability",
+        "no_such_method",
+        "bad_arguments",
+        "denied",
+        "not_found",
+        "overloaded",
+        "version_mismatch",
+        "resume_refused",
+        "failed",
+    }
+)
+"""The codes an `ERROR` frame may carry, besides `CANCELLED`."""
+
+CANCELLED = "cancelled"
+"""The code of the reply to a call that was cancelled."""
+
+
+class RemoteError(WireError):
+    """The far side answered a call with an error.
+
+    `message` is text from the peer, and so is `data`: neither is to be
+    trusted more than the peer is. A handler raises this to choose the code
+    its caller sees.
+    """
+
+    def __init__(self, code: str, message: str = "", data: object = None) -> None:
+        if code not in ERROR_CODES:
+            raise ValueError(f"unknown error code {code!r}")
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+__all__ = [
+    "CANCELLED",
+    "ERROR_CODES",
+    "CallTimeout",
+    "Disconnected",
+    "ProtocolError",
+    "RemoteCancelled",
+    "RemoteError",
+    "WireError",
+]
