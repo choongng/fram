@@ -194,6 +194,7 @@ from tau_coding.session_export import (
     normalize_export_format,
 )
 from tau_coding.session_manager import (
+    CodingSessionRecord,
     InferenceProviderMode,
     SessionManager,
     normalize_session_name,
@@ -238,6 +239,7 @@ from tau_coding.tool_buffers import (
     session_outputs_dir,
 )
 from tau_coding.tools import ImageSupportState, create_bash_tool, create_coding_tools
+from tau_exec import Executor, LocalWorkspace, Workspace
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -291,6 +293,28 @@ async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
     # masquerade as rollback while the task's outcome still gets retrieved.
     with suppress(BaseException):
         task.result()
+
+
+async def _finish_adopted_workspace_close(workspace: Workspace) -> None:
+    """Close the workspace a replaced session made, without failing adoption."""
+    task = asyncio.create_task(workspace.aclose(), name="tau-adopted-workspace-close")
+    await _await_cleanup_completion(task)
+    with suppress(BaseException):
+        task.result()
+
+
+async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bool]:
+    """Return the workspace a session acts on and whether the session owns it.
+
+    A handle the caller passed, or one its executor hands out, is the caller's
+    to close. With neither, the session makes the local workspace over its
+    working directory and closes it when it ends.
+    """
+    if config.workspace is not None:
+        return config.workspace, False
+    if config.executor is not None:
+        return await config.executor.workspace(), False
+    return LocalWorkspace(config.cwd), True
 
 
 async def _finish_aborted_session_close(session: CodingSession) -> None:
@@ -441,6 +465,22 @@ class CodingSessionConfig:
     model: str
     storage: SessionStorage
     cwd: Path
+    executor: Executor | None = None
+    """Where this session's workspace tools run.
+
+    ``None`` (the default) runs them in this process, in a `LocalWorkspace`
+    rooted at `cwd`. A host that keeps the workspace elsewhere passes the
+    executor it connected to; the session then takes its workspace from that
+    executor and never closes it.
+    """
+    workspace: Workspace | None = None
+    """The workspace handle this session's tool calls act on.
+
+    ``None`` (the default) asks `executor` for its workspace, or makes the
+    local one. A handle passed here stays the caller's to close. It is how a
+    host gives a session a workspace of its own (a fork, a worktree) on an
+    executor it shares with other sessions.
+    """
     system: str | None = None
     custom_system_prompt: str | None = None
     append_system_prompt: str | None = None
@@ -554,8 +594,14 @@ class CodingSession:
         extension_runtime: ExtensionRuntime | None = None,
         image_support: ImageSupportState | None = None,
         project_trust_resolution: ProjectTrustResolution | None = None,
+        workspace: Workspace | None = None,
+        owns_workspace: bool = False,
     ) -> None:
         self._config = config
+        # The handle every tool call of this session acts on. `load` resolves
+        # it from the config; a session built directly gets the local one.
+        self._workspace: Workspace = LocalWorkspace(config.cwd) if workspace is None else workspace
+        self._owns_workspace = owns_workspace or workspace is None
         self._state = state
         self._harness = harness
         self._extension_runtime = extension_runtime or ExtensionRuntime()
@@ -836,6 +882,7 @@ class CodingSession:
                 state = SessionState.from_entries(list(pending_initial_entries))
         assert config.provider is not None
         active_model = _runtime_model_for_state(config, state)
+        workspace, owns_workspace = await _session_workspace(config)
         image_support = ImageSupportState(
             supported=_configured_model_supports_images(config, active_model)
         )
@@ -915,6 +962,8 @@ class CodingSession:
             extension_runtime=extension_runtime,
             image_support=image_support,
             project_trust_resolution=trust_resolution,
+            workspace=workspace,
+            owns_workspace=owns_workspace,
         )
         harness.config.after_tool_call = session._after_tool_call
         harness.config.before_tool_call = session._refuse_unproductive_call
@@ -962,6 +1011,11 @@ class CodingSession:
     def cwd(self) -> Path:
         """Return the session working directory."""
         return self._config.cwd
+
+    @property
+    def workspace(self) -> Workspace:
+        """Return the workspace handle this session's tool calls act on."""
+        return self._workspace
 
     @property
     def model(self) -> str:
@@ -3309,6 +3363,29 @@ class CodingSession:
             self._thinking_level = previous_thinking_level
             raise
 
+    def _refuse_resume_outside_host_workspace(self, record: CodingSessionRecord) -> None:
+        """Refuse to resume a session of another directory on a handle the host passed.
+
+        A session that makes its own workspace makes a new one for the resumed
+        session's directory. One given a workspace, or an executor, by its host
+        keeps that handle, so the resumed session's tools would run somewhere
+        other than where its transcript says they did.
+
+        The directories compared are the ones the two sessions were recorded
+        in. The handle's own root says nothing here: a workspace on another
+        machine has a root that is no path on this one.
+        """
+        if self._config.workspace is None and self._config.executor is None:
+            return
+        cwd = Path(self._config.cwd)
+        if cwd == record.cwd or cwd.resolve() == record.cwd.resolve():
+            return
+        raise ValueError(
+            f"Cannot resume session {record.id} here: it was recorded in {record.cwd}, "
+            f"and this session's workspace was passed in for {cwd}. Resume it from a "
+            f"session started in {record.cwd}."
+        )
+
     async def resume(self, session_id: str) -> str:
         """Replace this session's active state with another indexed session."""
         self._require_idle("resume")
@@ -3319,6 +3396,7 @@ class CodingSession:
         record = manager.get_session(session_id)
         if record is None:
             raise ValueError(f"Unknown session: {session_id}")
+        self._refuse_resume_outside_host_workspace(record)
 
         provider_name = self._provider_name
         runtime_provider_config = self._runtime_provider_config
@@ -3373,6 +3451,8 @@ class CodingSession:
                 model=model,
                 cwd=record.cwd,
                 storage=jsonl_session_storage(record.path),
+                executor=self._config.executor,
+                workspace=self._config.workspace,
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
@@ -3662,6 +3742,12 @@ class CodingSession:
         self._owned_providers.extend(replacement._owned_providers)
         replacement._owned_providers.clear()
         self._image_support = replacement._image_support
+        # The destination's handle replaces this session's. One this session
+        # made is closed below, which stops any command still running in it.
+        outgoing_workspace = self._workspace if self._owns_workspace else None
+        self._workspace = replacement._workspace
+        self._owns_workspace = replacement._owns_workspace
+        replacement._owns_workspace = False
         self._message_origins = replacement._message_origins
         # The adopted tools read history through the replacement's source;
         # point it at this session, which outlives the replacement object.
@@ -3676,6 +3762,8 @@ class CodingSession:
         # shielded owner and contain cancellation rather than reporting that
         # the requested destination failed to replace the source session.
         await _finish_adopted_runtime_close(old_runtime)
+        if outgoing_workspace is not None:
+            await _finish_adopted_workspace_close(outgoing_workspace)
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
@@ -3772,6 +3860,16 @@ class CodingSession:
         except BaseException as exc:
             if error is None:
                 error = exc
+
+        # A workspace this session made is its own to close, which stops any
+        # command still running there. One it was handed is left alone.
+        if self._owns_workspace:
+            self._owns_workspace = False
+            try:
+                await self._workspace.aclose()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
 
         # Remove each provider from the ownership ledger before its only close
         # attempt. One hostile provider cannot prevent later providers closing.

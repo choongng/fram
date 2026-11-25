@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import cast
 
 from tau_agent.messages import ImageContent, TextContent
@@ -39,7 +39,15 @@ from tau_agent.tools import (
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
-from tau_exec import Executor, ModelHints, TextPart, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec import (
+    Executor,
+    ModelHints,
+    TextPart,
+    ToolCallContext,
+    ToolOutcome,
+    ToolSpec,
+    Workspace,
+)
 from tau_exec.local_process import KILL_GRACE_SECONDS
 
 #: The hints a call carries until the session supplies the model's own.
@@ -65,13 +73,17 @@ def executor_tool_proxy(
     executor: Executor,
     spec: ToolSpec,
     *,
+    workspace: Callable[[], Awaitable[Workspace]] | None = None,
     hints: Callable[[], ModelHints] = lambda: DEFAULT_MODEL_HINTS,
 ) -> AgentTool:
     """Return the `AgentTool` that calls `spec`'s tool on `executor`.
 
-    The workspace handle is asked of the executor at each call, so a proxy
-    holds no directory of its own.
+    The workspace handle is asked for at each call, so a proxy holds no
+    directory of its own. `workspace` says whose handle a call carries: a
+    session passes its own, so that tools published once serve every session
+    that offers them. Left out, a call carries the executor's.
     """
+    call_workspace = executor.workspace if workspace is None else workspace
 
     async def execute(
         tool_call_id: str,
@@ -80,7 +92,7 @@ def executor_tool_proxy(
         on_update: ToolUpdateCallback | None = None,
     ) -> AgentToolResult:
         ctx = ToolCallContext(
-            workspace=await executor.workspace(),
+            workspace=await call_workspace(),
             tool_call_id=tool_call_id,
             hints=hints(),
             updates=None if on_update is None else _UpdateSink(on_update),

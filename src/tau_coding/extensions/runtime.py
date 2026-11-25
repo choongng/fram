@@ -93,7 +93,7 @@ from tau_coding.provider_config import ProviderConfig
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import executor_tool_proxy
-from tau_exec import LocalExecutor, LocalWorkspace, ToolSpec
+from tau_exec import LocalExecutor, LocalWorkspace, ToolSpec, Workspace
 from tau_exec.executor import ToolExecute, ToolPrepare
 
 # Host callback that delivers a message through the frontend's serialized run
@@ -118,6 +118,9 @@ class BoundSession(Protocol):
 
     @property
     def cwd(self) -> Path: ...
+
+    @property
+    def workspace(self) -> Workspace: ...
 
     @property
     def model(self) -> str: ...
@@ -329,7 +332,8 @@ class ExtensionRuntime:
         self._tool_renderers: dict[tuple[str, str], RegisteredToolRenderer] = {}
         self._renderer_failures_reported: set[str] = set()
         # Where `setup_executor` tools are published. One executor serves one
-        # load generation; it is made when the first such tool registers.
+        # load generation; it is made when the first such tool registers. Its
+        # own workspace serves only a call made with no session bound.
         self._workspace_root: Path | None = None
         self._executor: LocalExecutor | None = None
         self._workspaces: list[LocalWorkspace] = []
@@ -760,9 +764,25 @@ class ExtensionRuntime:
         self._tools[spec.name] = RegisteredExtensionTool(
             extension=extension_name,
             source_id=source_id,
-            tool=executor_tool_proxy(executor, spec),
+            tool=executor_tool_proxy(
+                executor, spec, workspace=lambda: self._call_workspace(executor)
+            ),
             executor_execute=execute,
         )
+
+    async def _call_workspace(self, executor: LocalExecutor) -> Workspace:
+        """Return the handle a call of an executor tool acts on.
+
+        It is the bound session's, read at each call: the session that offers
+        the tool is the one whose files it touches, and a session that takes
+        over this runtime brings its own handle. Only a call made with no
+        session bound, or through a stand-in that has no workspace, falls back
+        to the executor's own.
+        """
+        workspace: Workspace | None = getattr(self._session, "workspace", None)
+        if workspace is not None:
+            return workspace
+        return await executor.workspace()
 
     def _tool_name_taken(self, extension_name: str, tool_name: str) -> bool:
         """Report a tool name that is already registered; return whether it is."""
@@ -785,7 +805,9 @@ class ExtensionRuntime:
     def executor(self) -> LocalExecutor:
         """Return the executor that runs this generation's `setup_executor` tools.
 
-        It is in this process, over the session's working directory.
+        It is in this process. A tool call acts on the bound session's
+        workspace (see `_call_workspace`); the workspace made here, over the
+        session's working directory, stands in while no session is bound.
         """
         if self._executor is None:
             workspace = LocalWorkspace(self._workspace_root or Path.cwd())

@@ -264,6 +264,7 @@ def setup_loop(tau):                         # LoopAPI
 
     # read-only context
     tau.context.cwd, tau.context.model, tau.context.provider_name
+    tau.context.workspace             # the session's Workspace: its files and commands
     tau.context.available_providers             # callable provider IDs
     tau.context.available_model_choices         # ModelChoice(provider_name, model)
     tau.context.inference_provider             # current Hugging Face route, or None

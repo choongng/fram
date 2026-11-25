@@ -1,0 +1,297 @@
+"""A coding session's workspace: whose it is, who closes it, and which tools get it."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tau_agent.session import JsonlSessionStorage, ModelChangeEntry, SessionInfoEntry
+from tau_ai import FakeProvider
+from tau_coding import (
+    CodingSession,
+    CodingSessionConfig,
+    SessionManager,
+    TauPaths,
+    TauResourcePaths,
+)
+from tau_exec import LocalExecutor, LocalWorkspace, Workspace
+from tau_exec.testing import FAKE_ROOT, FakeWorkspace
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _config(tmp_path: Path, **overrides: object) -> CodingSessionConfig:
+    values: dict[str, object] = {
+        "provider": FakeProvider([]),
+        "model": "fake",
+        "system": "You are Tau.",
+        "storage": JsonlSessionStorage(tmp_path / "session.jsonl"),
+        "cwd": tmp_path,
+        "resource_paths": TauResourcePaths(
+            root=tmp_path / "home-tau", cwd=tmp_path, agents_root=tmp_path / "home-agents"
+        ),
+    }
+    values.update(overrides)
+    return CodingSessionConfig(**values)  # type: ignore[arg-type]
+
+
+class ClosingRecorder(FakeWorkspace):
+    """A workspace that counts how often it was closed."""
+
+    closes = 0
+
+    async def aclose(self) -> None:
+        self.closes += 1
+        await super().aclose()
+
+
+WHERE_EXTENSION = """
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+SEEN = []
+
+
+async def where(arguments, ctx):
+    return ToolOutcome(content=[TextPart((await ctx.workspace.info()).root)])
+
+
+def setup_executor(api):
+    api.register_tool(
+        ToolSpec(
+            name="where",
+            label="where",
+            description="Say where the workspace is rooted.",
+            parameters={"type": "object", "properties": {}},
+        ),
+        where,
+    )
+
+
+def setup_loop(api):
+    api.on("session_start", lambda event, ctx: SEEN.append(ctx.workspace))
+    api.events.on("seen", lambda sink: sink.extend(SEEN))
+"""
+
+
+def _with_where_extension(tmp_path: Path) -> Path:
+    """Install the `where` extension for sessions loaded under `tmp_path`."""
+    directory = tmp_path / "home-tau" / "extensions"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "where.py").write_text(WHERE_EXTENSION, encoding="utf-8")
+    return tmp_path
+
+
+def _tool(session: CodingSession, name: str):  # type: ignore[no-untyped-def]
+    return next(tool for tool in session.tools if tool.name == name)
+
+
+async def test_a_session_makes_the_local_workspace_over_its_directory_and_closes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await CodingSession.load(_config(tmp_path))
+    workspace = session.workspace
+    closes: list[str] = []
+    original = workspace.aclose
+
+    async def aclose() -> None:
+        closes.append("closed")
+        await original()
+
+    monkeypatch.setattr(workspace, "aclose", aclose)
+
+    assert isinstance(workspace, LocalWorkspace)
+    assert (await workspace.info()).root == str(tmp_path)
+
+    await session.aclose()
+    await session.aclose()
+
+    assert closes == ["closed"]
+
+
+async def test_a_workspace_the_caller_passed_is_used_and_left_open(tmp_path: Path) -> None:
+    workspace = ClosingRecorder()
+    session = await CodingSession.load(_config(tmp_path, workspace=workspace))
+
+    assert session.workspace is workspace
+
+    await session.aclose()
+
+    assert workspace.closes == 0
+
+
+async def test_a_session_takes_its_workspace_from_the_executor_it_was_given(
+    tmp_path: Path,
+) -> None:
+    workspace = ClosingRecorder()
+    session = await CodingSession.load(_config(tmp_path, executor=LocalExecutor(workspace)))
+
+    assert session.workspace is workspace
+
+    await session.aclose()
+
+    assert workspace.closes == 0
+
+
+async def test_a_passed_workspace_wins_over_the_executors(tmp_path: Path) -> None:
+    fork = FakeWorkspace(root="/fake-workspace/fork")
+    session = await CodingSession.load(
+        _config(tmp_path, executor=LocalExecutor(FakeWorkspace()), workspace=fork)
+    )
+
+    assert session.workspace is fork
+    await session.aclose()
+
+
+async def test_an_extensions_executor_tool_acts_on_the_session_that_calls_it(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace()
+    session = await CodingSession.load(
+        _config(_with_where_extension(tmp_path), workspace=workspace)
+    )
+    await session.emit_pending_session_start()
+    seen: list[Workspace] = []
+    session.extension_runtime.bus_emit("seen", seen)
+
+    result = await _tool(session, "where").execute("call-1", {})
+
+    # Not the directory the runtime was loaded for, which is `tmp_path`.
+    assert result.text == FAKE_ROOT
+    # `ctx.workspace` in a handler is the same handle.
+    assert seen == [workspace]
+    await session.aclose()
+
+
+async def test_a_child_session_acts_on_its_own_workspace(tmp_path: Path) -> None:
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    parent = await CodingSession.load(_config(_with_where_extension(tmp_path)))
+    child = await CodingSession.load(
+        _config(
+            _with_where_extension(tmp_path),
+            cwd=child_dir,
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+        )
+    )
+
+    assert child.workspace is not parent.workspace
+    assert (await _tool(parent, "where").execute("call-1", {})).text == str(tmp_path)
+    assert (await _tool(child, "where").execute("call-2", {})).text == str(child_dir)
+
+    await child.aclose()
+    # Closing the child leaves the parent's workspace usable.
+    assert (await _tool(parent, "where").execute("call-3", {})).text == str(tmp_path)
+    await parent.aclose()
+
+
+async def test_a_reload_keeps_the_sessions_workspace_open(tmp_path: Path) -> None:
+    workspace = ClosingRecorder()
+    session = await CodingSession.load(
+        _config(_with_where_extension(tmp_path), workspace=workspace)
+    )
+
+    await session.reload()
+
+    assert session.workspace is workspace
+    assert workspace.closes == 0
+    assert workspace.closed is False
+    assert (await _tool(session, "where").execute("call-1", {})).text == FAKE_ROOT
+    await session.aclose()
+
+
+async def test_resuming_a_session_of_another_directory_moves_to_its_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(cwd=first_cwd, model="fake", title="First")
+    second_record = manager.create_session(cwd=second_cwd, model="fake", title="Second")
+    second_storage = JsonlSessionStorage(second_record.path)
+    session = await CodingSession.load(
+        _config(
+            tmp_path,
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+        )
+    )
+    await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
+    await second_storage.append(ModelChangeEntry(model="fake"))
+    first_workspace = session.workspace
+    closes: list[str] = []
+    original = first_workspace.aclose
+
+    async def aclose() -> None:
+        closes.append("closed")
+        await original()
+
+    monkeypatch.setattr(first_workspace, "aclose", aclose)
+
+    await session.resume(second_record.id)
+
+    assert (await session.workspace.info()).root == str(second_cwd)
+    # The workspace the session made for the first directory is released.
+    assert closes == ["closed"]
+    await session.aclose()
+    assert closes == ["closed"]
+
+
+@pytest.mark.parametrize("handle", ["workspace", "executor"])
+async def test_a_host_workspace_is_not_carried_to_a_session_of_another_directory(
+    tmp_path: Path, handle: str
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(cwd=first_cwd, model="fake", title="First")
+    second_record = manager.create_session(cwd=second_cwd, model="fake", title="Second")
+    same_record = manager.create_session(cwd=first_cwd, model="fake", title="Same")
+    for record in (second_record, same_record):
+        storage = JsonlSessionStorage(record.path)
+        await storage.append(SessionInfoEntry(cwd=str(record.cwd)))
+        await storage.append(ModelChangeEntry(model="fake"))
+    # A workspace somewhere else: its root is no directory on this machine, so
+    # only where the sessions were recorded can say whether they match.
+    workspace = FakeWorkspace()
+    passed: dict[str, object] = (
+        {"workspace": workspace}
+        if handle == "workspace"
+        else {"executor": LocalExecutor(workspace)}
+    )
+    session = await CodingSession.load(
+        _config(
+            tmp_path,
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            **passed,
+        )
+    )
+
+    with pytest.raises(ValueError, match="Cannot resume session") as error:
+        await session.resume(second_record.id)
+
+    assert str(error.value) == (
+        f"Cannot resume session {second_record.id} here: it was recorded in {second_cwd}, "
+        f"and this session's workspace was passed in for {first_cwd}. Resume it from a "
+        f"session started in {second_cwd}."
+    )
+    assert session.session_id == first_record.id
+    # A session recorded in the handle's own directory is resumed on it.
+    await session.resume(same_record.id)
+    assert session.session_id == same_record.id
+    assert session.workspace is workspace
+    await session.aclose()
