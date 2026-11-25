@@ -39,7 +39,7 @@ from tau_coding.image_processing import (
     process_image,
     unsupported_image_reason,
 )
-from tau_coding.line_anchors import WRAP_WIDTH, line_rows, strip_row_prefixes
+from tau_exec.line_anchors import WRAP_WIDTH, line_rows, strip_row_prefixes
 
 DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
 DEFAULT_MAX_OUTPUT_LINES = 2_000
@@ -380,7 +380,7 @@ def create_read_tool_definition(
     supplied. Text files are decoded as UTF-8 and may be sliced with optional
     1-indexed `offset` and positive integer `limit` arguments. Each line is
     returned as anchored rows, `N#hhh| text` with long lines wrapped into
-    `N.k| ` rows (see `tau_coding.line_anchors`). Returned text is
+    `N.k| ` rows (see `tau_exec.line_anchors`). Returned text is
     truncated to `DEFAULT_MAX_OUTPUT_LINES` lines or `DEFAULT_MAX_OUTPUT_BYTES`
     bytes, whichever comes first, and continuation hints are appended when more
     lines remain. Supported images (`jpg`, `png`, `gif`, `webp`, and `bmp`) are
@@ -1144,7 +1144,7 @@ def truncate_anchored_rows(
     max_lines: int = DEFAULT_MAX_OUTPUT_LINES,
     max_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> TruncationResult:
-    """`lines` as anchored rows (see `tau_coding.line_anchors`), cut at a limit.
+    """`lines` as anchored rows (see `tau_exec.line_anchors`), cut at a limit.
 
     The cut always falls between file lines, never inside a wrapped one, so
     `output_lines` and `total_lines` count file lines, not rows; `max_bytes`

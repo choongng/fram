@@ -33,7 +33,7 @@ from pathlib import Path
 from tau_agent.messages import ImageContent, TextContent
 from tau_agent.tools import AgentToolResult, ToolOutputWindow
 from tau_coding.context_window import CHARS_PER_TOKEN
-from tau_coding.line_anchors import row_line_number, strip_row_prefixes
+from tau_exec.line_anchors import row_line_number, strip_row_prefixes
 
 #: The inline limit is this fraction of the model's context window...
 INLINE_WINDOW_DIVISOR = 50
@@ -352,7 +352,7 @@ def read_source_path(details: object) -> str | None:
 def _read_window(text: str, max_chars: int) -> str:
     """The head of a read's `text` that fits `max_chars`, cut between file lines.
 
-    Rows (see `tau_coding.line_anchors`) are kept while they fit; the cut then
+    Rows (see `tau_exec.line_anchors`) are kept while they fit; the cut then
     backs up to the end of the last whole file line, unless that would leave
     nothing, in which case the rows of the first line that fit are kept. Text
     without row prefixes is cut between lines the same way.

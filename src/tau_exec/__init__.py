@@ -3,7 +3,8 @@
 This package sits below `tau_coding` and imports nothing from it, from
 `tau_agent` or from `tau_ai`. It holds the `Workspace` interface, the plain data
 that crosses it, `LocalWorkspace` for a directory on this machine, and (in
-`tau_exec.testing`) an in-memory workspace for tests.
+`tau_exec.testing`) an in-memory workspace for tests. `tau_exec.line_anchors`
+is the row format `read` prints, which the loop parses too.
 """
 
 from tau_exec.local import LocalWorkspace

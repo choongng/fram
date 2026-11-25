@@ -1742,7 +1742,7 @@ tool's body; and the TUI latency checks in
    suite, layering test, packaging entry.
 2. `LocalWorkspace` files: `stat`, `read_file`, `read_files`, `write_file`,
    `list_dir`, `glob`, `which`.
-3. Move `line_anchors.py` to `tau_exec`; update its two importers (row 13).
+3. Move `line_anchors.py` to `tau_exec`; update its seven importers (row 13).
 4. Move the pure edit code and the per-path lock into `tau_exec`;
    `LocalWorkspace.edit_file`.
 5. `LocalWorkspace.exec`: shell resolution, sink, timeout, tree kill.

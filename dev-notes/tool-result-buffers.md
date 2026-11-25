@@ -118,7 +118,7 @@ uv run pytest tests/test_tool_buffers.py tests/test_tool_output_files.py \
 ## Reading a cut file
 
 `read` shows each line as an anchored row, defined in
-`src/tau_coding/line_anchors.py`:
+`src/tau_exec/line_anchors.py`:
 
 ```text
 12#3fa| the line's text
