@@ -100,21 +100,21 @@ def _check_entry_point(entry_point: object, label: str) -> None:
         raise ValueError(f"Built-in {label} must be a sync function")
 
 
-def _llama_cpp_setup(api: ExtensionAPI) -> None:
+def _llama_cpp_setup_loop(api: LoopAPI) -> None:
     """Load the product extension with its normal process dependencies."""
-    from tau_coding.extensions.builtins.llama_cpp import setup
+    from tau_coding.extensions.builtins.llama_cpp import setup_loop
 
-    setup(api)
+    setup_loop(api)
 
 
-def _llama_cpp_setup_with_context(
-    api: ExtensionAPI,
+def _llama_cpp_setup_loop_with_context(
+    api: LoopAPI,
     context: BuiltInExtensionContext,
 ) -> None:
     """Load the product extension lazily with trusted runtime dependencies."""
-    from tau_coding.extensions.builtins.llama_cpp import setup
+    from tau_coding.extensions.builtins.llama_cpp import setup_loop
 
-    setup(api, context)
+    setup_loop(api, context)
 
 
 # Product capabilities are declared explicitly so filesystem discovery or
@@ -122,9 +122,9 @@ def _llama_cpp_setup_with_context(
 BUILT_IN_EXTENSIONS: tuple[BuiltInExtension, ...] = (
     BuiltInExtension(
         name="llama.cpp",
-        setup=_llama_cpp_setup,
         hidden=True,
-        setup_with_context=_llama_cpp_setup_with_context,
+        setup_loop=_llama_cpp_setup_loop,
+        setup_loop_with_context=_llama_cpp_setup_loop_with_context,
     ),
 )
 
