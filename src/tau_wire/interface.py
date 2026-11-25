@@ -26,8 +26,8 @@ from typing import Any, cast, get_args, get_origin
 
 import cbor2
 
-from tau_wire.connection import Connection, InboundCall, Target
-from tau_wire.errors import RemoteError
+from tau_wire.connection import Connection, InboundCall, PendingCall, Target
+from tau_wire.errors import ProtocolError, RemoteError
 from tau_wire.exports import BOOTSTRAP_ID, RemoteRef
 from tau_wire.payload import Hosted, Yours, hosted_tag, read_capability_tag, yours_tag
 from tau_wire.schema import (
@@ -204,7 +204,11 @@ class MessageCodec:
         return capability_id
 
     def decode_capability(self, tag: cbor2.CBORTag, declared: object) -> object:
-        read = read_capability_tag(tag)
+        try:
+            read = read_capability_tag(tag)
+        except ProtocolError as error:
+            # A value that does not fit its declared type, as any other is.
+            raise ValidationError(str(error)) from None
         if is_sink_type(get_origin(declared) or declared):
             return self._decode_sink(read, declared)
         spec = spec_of(declared)
@@ -362,21 +366,51 @@ class Stub:
         self._ref.release()
 
     async def _call(self, method: MethodSpec, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        return await (await self._begin(method, args, kwargs)).result()
+
+    async def _begin(
+        self, method: MethodSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> StubCall:
         ref = self._ref
-        connection = ref.connection
+        if ref.released:
+            raise RuntimeError(f"the reference to {ref.interface} was released")
         bound = method.signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        codec = MessageCodec(connection)
+        codec = MessageCodec(ref.connection)
         try:
             arguments = {
                 parameter.name: to_wire(bound.arguments[parameter.name], parameter.declared, codec)
                 for parameter in method.parameters
             }
-        except Exception:
+            pending = await ref.connection.start_call(ref.capability_id, method.name, arguments)
+        except BaseException:
             codec.undo_exports()
             raise
+        return StubCall(self._spec, method, pending)
+
+
+class StubCall:
+    """A call made through a stub, for a caller that wants more than its result.
+
+    Get one from `begin_call`. `cancel` asks the peer to stop and leaves the
+    call to be waited for, which is how a caller collects a partial result.
+    """
+
+    __slots__ = ("_method", "_pending", "_spec")
+
+    def __init__(self, spec: InterfaceSpec[Any], method: MethodSpec, pending: PendingCall) -> None:
+        self._spec = spec
+        self._method = method
+        self._pending = pending
+
+    def cancel(self) -> None:
+        self._pending.cancel()
+
+    async def result(self, *, timeout: float | None = None) -> Any:
+        method = self._method
+        connection = self._pending.connection
         try:
-            reply = await ref.call(method.name, arguments)
+            reply = await self._pending.wait(timeout=timeout)
         except RemoteError as error:
             from_error = self._spec.from_error
             mapped = from_error(error) if from_error is not None else None
@@ -394,6 +428,13 @@ class Stub:
         except ValidationError as error:
             codec.refuse(reply)
             raise ValidationError(f"{method.name}: result: {error}") from None
+
+
+async def begin_call(stub: object, method: str, /, *args: Any, **kwargs: Any) -> StubCall:
+    """Send a call through a stub and return its handle, without waiting for the reply."""
+    if not isinstance(stub, Stub):
+        raise TypeError(f"{type(stub).__name__} is not a stub")
+    return await stub._begin(stub._spec.methods[method], args, kwargs)
 
 
 def _make_stub_class(spec: InterfaceSpec[Any]) -> type[Stub]:
@@ -436,6 +477,8 @@ __all__ = [
     "Parameter",
     "Served",
     "Stub",
+    "StubCall",
+    "begin_call",
     "interface",
     "ref_of",
     "spec_of",

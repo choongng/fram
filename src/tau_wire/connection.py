@@ -18,14 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Protocol, cast
 
 from tau_wire.errors import (
     CANCELLED,
     ERROR_CODES,
+    CallTimeout,
     Disconnected,
     ProtocolError,
     RemoteCancelled,
@@ -47,15 +49,157 @@ from tau_wire.schema import ValidationError
 DEFAULT_SEND_BUFFER = 4 * DEFAULT_MAX_FRAME
 DEFAULT_MAX_INBOUND_CALLS = 1024
 CLOSE_FLUSH_SECONDS = 1.0
+DEFAULT_CANCEL_GRACE = 2.0
 
 
-@dataclass(slots=True)
 class InboundCall:
-    """A call this side is answering, as its target sees it."""
+    """A call this side is answering, as its target sees it.
 
-    connection: Connection
-    capability_id: int
-    correlation_id: int
+    A target that can stop early and still give an answer says so with
+    `on_cancel`. Otherwise a `CANCEL` from the peer cancels the handler task.
+    """
+
+    __slots__ = (
+        "_abort_after",
+        "_on_cancel",
+        "_timer",
+        "arguments",
+        "cancel_requested",
+        "capability_id",
+        "connection",
+        "correlation_id",
+        "replied",
+        "started",
+        "task",
+    )
+
+    def __init__(self, connection: Connection, capability_id: int, correlation_id: int) -> None:
+        self.connection = connection
+        self.capability_id = capability_id
+        self.correlation_id = correlation_id
+        self.cancel_requested = False
+        self.started = False
+        self.replied = False
+        self.arguments: object = None
+        self.task: asyncio.Task[None] | None = None
+        self._on_cancel: Callable[[], None] | None = None
+        self._abort_after: float | None = None
+        self._timer: asyncio.TimerHandle | None = None
+
+    def on_cancel(self, callback: Callable[[], None], *, abort_after: float | None) -> None:
+        """Have a `CANCEL` run `callback` in place of cancelling the handler task.
+
+        The task is still cancelled `abort_after` seconds later if it has not
+        replied by then; None leaves it to finish in its own time.
+        """
+        self._on_cancel = callback
+        self._abort_after = abort_after
+        if self.cancel_requested:
+            self._act_on_cancel()
+
+    def request_cancel(self) -> None:
+        if self.cancel_requested:
+            return
+        self.cancel_requested = True
+        self._act_on_cancel()
+
+    def _act_on_cancel(self) -> None:
+        task = self.task
+        if task is None or task.done():
+            return
+        if self._on_cancel is None:
+            task.cancel()
+            return
+        self._on_cancel()
+        if self._abort_after is not None:
+            loop = asyncio.get_running_loop()
+            self._timer = loop.call_later(self._abort_after, task.cancel)
+
+    def finish(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+
+_current_call: contextvars.ContextVar[InboundCall | None] = contextvars.ContextVar(
+    "tau_wire_current_call", default=None
+)
+
+
+def current_call() -> InboundCall | None:
+    """The call the running task is answering, if it is answering one."""
+    return _current_call.get()
+
+
+class PendingCall:
+    """A call this side made and has not yet had the reply to."""
+
+    __slots__ = ("_cancel_sent", "_future", "capability_id", "connection", "correlation_id")
+
+    def __init__(
+        self,
+        connection: Connection,
+        capability_id: int,
+        correlation_id: int,
+        future: asyncio.Future[object],
+    ) -> None:
+        self.connection = connection
+        self.capability_id = capability_id
+        self.correlation_id = correlation_id
+        self._future = future
+        self._cancel_sent = False
+
+    def cancel(self) -> None:
+        """Ask the peer to stop the call. The reply is still to be waited for."""
+        if self._cancel_sent or self._future.done():
+            return
+        self._cancel_sent = True
+        self.connection._send(Frame(Kind.CANCEL, self.capability_id, self.correlation_id))
+
+    async def wait(self, *, timeout: float | None = None) -> object:
+        """Return the decoded result, or raise what the call failed with.
+
+        If the waiting task is cancelled, or `timeout` seconds pass, the peer
+        is asked to stop and given the connection's grace period to say that
+        it has. Then `CancelledError` or `CallTimeout` is raised.
+        """
+        future = self._future
+        try:
+            if timeout is None:
+                return await asyncio.shield(future)
+            async with asyncio.timeout(timeout):
+                return await asyncio.shield(future)
+        except TimeoutError:
+            if future.done() and not future.cancelled():
+                raise
+            await self._abandon()
+            raise CallTimeout(f"no reply within {timeout} seconds") from None
+        except asyncio.CancelledError:
+            await self._abandon()
+            raise
+
+    async def _abandon(self) -> None:
+        """Send `CANCEL`, wait out the grace period, and let go of the reply."""
+        future = self._future
+        self.cancel()
+        interrupted = False
+        if not future.done():
+            grace = asyncio.ensure_future(
+                asyncio.wait({future}, timeout=self.connection.cancel_grace)
+            )
+            while not grace.done():
+                try:
+                    await asyncio.shield(grace)
+                except asyncio.CancelledError:
+                    # Already stopping; the wait is bounded, so see it through.
+                    interrupted = True
+        if not future.done():
+            # A reply that comes later is dropped when it arrives.
+            future.cancel()
+        elif not future.cancelled() and future.exception() is None:
+            self.connection.discard(future.result())
+        if interrupted:
+            raise asyncio.CancelledError
 
 
 class Target(Protocol):
@@ -109,6 +253,7 @@ class Connection:
         max_inbound_calls: int = DEFAULT_MAX_INBOUND_CALLS,
         max_exports: int = DEFAULT_MAX_EXPORTS,
         stream_window: int = 256 * 1024,
+        cancel_grace: float = DEFAULT_CANCEL_GRACE,
     ) -> None:
         self._opened = asyncio.Event()
         if isinstance(link, FramedLink):
@@ -123,13 +268,14 @@ class Connection:
         if bootstrap is not None:
             self.exports.set_bootstrap(bootstrap)
         self.stream_window = stream_window
+        self.cancel_grace = cancel_grace
         self._senders: weakref.WeakValueDictionary[int, CreditTaker] = weakref.WeakValueDictionary()
         self._closers: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
         self._next_call_id = 1
         self._calls: dict[int, asyncio.Future[object]] = {}
-        self._handlers: dict[int, asyncio.Task[None]] = {}
+        self._handlers: dict[int, InboundCall] = {}
 
         self._outbox: deque[bytes] = deque()
         self._queued = 0
@@ -202,7 +348,7 @@ class Connection:
 
     async def _tear_down(self) -> None:
         try:
-            handlers = list(self._handlers.values())
+            handlers = [call.task for call in self._handlers.values() if call.task is not None]
             for task in handlers:
                 task.cancel()
             if handlers:
@@ -303,6 +449,13 @@ class Connection:
             target = self.exports.release(frame.capability_id, count)
             if target is not None:
                 self._close_soon(target)
+        elif kind is Kind.CANCEL:
+            if frame.payload:
+                raise ProtocolError("malformed cancel")
+            # The call may have replied already: the two frames crossed.
+            call = self._handlers.get(frame.correlation_id)
+            if call is not None:
+                call.request_cancel()
         elif kind is Kind.ITEM:
             self._stream(frame).on_item(frame)
         elif kind is Kind.END:
@@ -337,14 +490,26 @@ class Connection:
 
     # -- calls out ------------------------------------------------------------
 
-    async def call(self, capability_id: int, method: str, arguments: object) -> object:
+    async def call(
+        self,
+        capability_id: int,
+        method: str,
+        arguments: object,
+        *,
+        timeout: float | None = None,
+    ) -> object:
         """Call a method of a capability the peer hosts and return its decoded result.
 
         `arguments` is the map of arguments, ready for the payload codec.
         Raises `RemoteError` for an error reply, `RemoteCancelled` when the
-        peer cancelled the call unasked, and `Disconnected` when the
-        connection ended first.
+        peer cancelled the call unasked, `CallTimeout` after `timeout`
+        seconds, and `Disconnected` when the connection ended first.
         """
+        pending = await self.start_call(capability_id, method, arguments)
+        return await pending.wait(timeout=timeout)
+
+    async def start_call(self, capability_id: int, method: str, arguments: object) -> PendingCall:
+        """Send a call and return the handle to wait for it, or cancel it, with."""
         payload = encode_payload([method, arguments])
         if len(payload) > self._max_frame:
             raise ValueError(
@@ -356,7 +521,7 @@ class Connection:
         future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
         self._calls[correlation_id] = future
         self._send(Frame(Kind.CALL, capability_id, correlation_id, payload))
-        return await future
+        return PendingCall(self, capability_id, correlation_id, future)
 
     # -- capabilities -------------------------------------------------------
 
@@ -427,10 +592,12 @@ class Connection:
         assert type(decoded) is list
         target = export.target
         call = InboundCall(self, frame.capability_id, correlation_id)
-        task = asyncio.create_task(
+        call.arguments = decoded[1]
+        call.task = asyncio.create_task(
             self._answer(frame, target, decoded[0], decoded[1], call), name="tau-wire-call"
         )
-        self._handlers[correlation_id] = task
+        self._handlers[correlation_id] = call
+        call.task.add_done_callback(lambda task: self._answered(call, task))
 
     async def _answer(
         self,
@@ -440,32 +607,49 @@ class Connection:
         arguments: dict[str, object],
         call: InboundCall,
     ) -> None:
+        call.started = True
+        _current_call.set(call)
         try:
+            result = await target.invoke(method, arguments, call)
+            payload = encode_payload(result)
+            if len(payload) > self._max_frame:
+                self._retract(result)
+                raise RemoteError("failed", "the result is over the frame bound")
+        except RemoteError as error:
+            self._reply_error(call, error)
+        except ValidationError as error:
+            self._reply_error(call, RemoteError("bad_arguments", str(error)))
+        except Exception as error:
+            self._reply_error(
+                call, RemoteError("failed", str(error), {"type": type(error).__name__})
+            )
+        else:
             try:
-                result = await target.invoke(method, arguments, call)
-                payload = encode_payload(result)
-                if len(payload) > self._max_frame:
-                    self._retract(result)
-                    raise RemoteError("failed", "the result is over the frame bound")
-            except RemoteError as error:
-                self._send_error(frame, error)
-            except ValidationError as error:
-                self._send_error(frame, RemoteError("bad_arguments", str(error)))
-            except asyncio.CancelledError:
-                self._send(Frame(Kind.ERROR, frame.capability_id, frame.correlation_id, _CANCELLED))
-                raise
-            except Exception as error:
-                self._send_error(
-                    frame, RemoteError("failed", str(error), {"type": type(error).__name__})
-                )
-            else:
                 await self._room()
-                self._send(Frame(Kind.RETURN, frame.capability_id, frame.correlation_id, payload))
-        except (asyncio.CancelledError, Disconnected):
-            # Cancelled by the end of the connection, or it ended under us.
-            pass
-        finally:
-            self._handlers.pop(frame.correlation_id, None)
+            except BaseException:
+                self._retract(result)
+                raise
+            call.replied = True
+            self._send(Frame(Kind.RETURN, frame.capability_id, frame.correlation_id, payload))
+
+    def _reply_error(self, call: InboundCall, error: RemoteError) -> None:
+        call.replied = True
+        self._send_error(Frame(Kind.ERROR, call.capability_id, call.correlation_id), error)
+
+    def _answered(self, call: InboundCall, task: asyncio.Task[None]) -> None:
+        """Runs when a handler task is done, however it ended."""
+        call.finish()
+        self._handlers.pop(call.correlation_id, None)
+        if not call.started:
+            # Cancelled before it ran: nobody took the capabilities it was sent.
+            self.discard(call.arguments)
+        call.arguments = None
+        if not task.cancelled():
+            # A handler ends by replying; only the connection ending under it raises.
+            task.exception()
+        if not call.replied:
+            call.replied = True
+            self._send(Frame(Kind.ERROR, call.capability_id, call.correlation_id, _CANCELLED))
 
     def _send_error(self, frame: Frame, error: RemoteError) -> None:
         body: dict[str, object] = {"code": error.code, "message": error.message}
@@ -508,5 +692,7 @@ __all__ = [
     "BOOTSTRAP_ID",
     "Connection",
     "InboundCall",
+    "PendingCall",
     "Target",
+    "current_call",
 ]

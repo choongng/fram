@@ -15,6 +15,7 @@ from tau_wire import (
     Kind,
     ProtocolError,
     RemoteError,
+    current_call,
     encode_payload,
 )
 from tau_wire.payload import Hosted, hosted_tag, read_capability_tag
@@ -179,6 +180,10 @@ async def test_a_reply_nobody_waits_for_gives_back_its_capabilities() -> None:
     async with connected() as (client, server):
 
         async def make() -> object:
+            call = current_call()
+            assert call is not None
+            # Carry on regardless, so the result crosses the caller's cancel.
+            call.on_cancel(release.set, abort_after=None)
             await release.wait()
             return [hosted_tag(server.exports.add(thing, "Thing", lambda: thing), "Thing")]
 
@@ -187,8 +192,8 @@ async def test_a_reply_nobody_waits_for_gives_back_its_capabilities() -> None:
         await eventually(lambda: bool(server._handlers))
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
-        release.set()
 
+        assert waiting.cancelled()
         await eventually(lambda: thing.closed == 1)
 
 
