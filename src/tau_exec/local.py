@@ -2,7 +2,8 @@
 
 This is what the built-in tools do today, behind the `Workspace` interface:
 `pathlib` and `os` calls, made on a worker thread wherever they can block, so a
-slow disk does not stall the event loop.
+slow disk does not stall the event loop. Writes and edits of one path are
+serialised within this process, as the `write` and `edit` tools serialise them.
 
 It enforces no path policy. A path outside the root is read and written like
 any other, as it is by the tools.
@@ -17,10 +18,12 @@ import stat as stat_module
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from tau_exec.edits import edit_content, file_lock
+from tau_exec.errors import ToolInputError
 from tau_exec.workspace import (
     EditResult,
     ExecSpec,
@@ -89,10 +92,13 @@ class LocalWorkspace:
         return await asyncio.to_thread(self._read_each, list(paths), max_bytes_each)
 
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
-        return await asyncio.to_thread(_write, self._resolve(path), data, create_parents)
+        resolved = self._resolve(path)
+        return await _locked_in_thread(resolved, lambda: _write(resolved, data, create_parents))
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
-        raise NotImplementedError("edit_file arrives with the edit code")
+        resolved = self._resolve(path)
+        changes = list(edits)
+        return await _locked_in_thread(resolved, lambda: _edit(resolved, changes))
 
     async def list_dir(self, path: str) -> Sequence[FileStat]:
         return await asyncio.to_thread(_list_dir, self._resolve(path))
@@ -211,6 +217,28 @@ def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
     )
 
 
+async def _locked_in_thread[T](path: Path, work: Callable[[], T]) -> T:
+    """Run `work` in a thread, holding the lock for `path` until the thread ends.
+
+    A thread cannot be stopped. Were a cancelled caller to give up the lock at
+    once, the next write or edit of the path would run beside the thread still
+    going, and one of the two would lose the other's change. So a cancellation
+    waits for the thread and is raised after it: the change has landed by then.
+    """
+    async with file_lock(path):
+        running = asyncio.ensure_future(asyncio.to_thread(work))
+        cancelled = False
+        while not running.done():
+            try:
+                await asyncio.wait({running})
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            running.exception()  # retrieved, so a failure is not logged as lost
+            raise asyncio.CancelledError
+        return running.result()
+
+
 def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
     if create_parents:
         try:
@@ -220,6 +248,20 @@ def _write(path: Path, data: bytes, create_parents: bool) -> FileStat:
             raise NotADirectoryError(str(path.parent)) from error
     path.write_bytes(data)
     return _file_stat(path, path.stat())
+
+
+def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
+    if not path.exists():
+        raise ToolInputError(f"Could not edit file: {path}. File not found.")
+    if path.is_dir():
+        raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
+    # Read and written as text, as the `edit` tool does: Python's text mode
+    # translates line endings on the way in, so a file with Windows line
+    # endings is written back with the platform's own.
+    raw_content = path.read_text(encoding="utf-8")
+    final_content, result = edit_content(raw_content, edits, str(path))
+    path.write_text(final_content, encoding="utf-8")
+    return result
 
 
 def _list_dir(path: Path) -> list[FileStat]:

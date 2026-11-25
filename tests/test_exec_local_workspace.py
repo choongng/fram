@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
-from tau_exec import LocalWorkspace
+import tau_exec.local as local_module
+from tau_coding.tools import create_edit_tool
+from tau_exec import EditResult, LocalWorkspace, TextEdit
 
 pytestmark = pytest.mark.anyio
 
@@ -209,3 +214,80 @@ async def test_which_finds_the_running_interpreter_by_name(
     found = await LocalWorkspace(tmp_path).which([interpreter.name])
 
     assert found == {interpreter.name: str(interpreter)}
+
+
+async def test_a_cancelled_edit_keeps_the_file_locked_until_its_thread_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The thread cannot be stopped, so the edit it makes still lands; a write
+    # let in early would run beside it and one change would be lost.
+    target = tmp_path / "shared.txt"
+    target.write_text("a=0\n", encoding="utf-8")
+    inside = threading.Event()
+    release = threading.Event()
+    real_edit = local_module._edit
+
+    def held_edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
+        inside.set()
+        assert release.wait(timeout=10)
+        return real_edit(path, edits)
+
+    monkeypatch.setattr(local_module, "_edit", held_edit)
+    workspace = LocalWorkspace(tmp_path)
+    edit = asyncio.create_task(workspace.edit_file("shared.txt", [TextEdit("a=0", "a=1")]))
+    await asyncio.to_thread(inside.wait, 10)
+    edit.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    write = asyncio.create_task(workspace.write_file("shared.txt", b"new=1\n"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    waited = not write.done() and not edit.done()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await edit
+    await write
+    assert waited
+    assert target.read_bytes() == b"new=1\n"
+
+
+async def test_the_edit_tool_waits_for_an_edit_through_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The `edit` and `write` tools and the workspace take the same lock for a
+    # path, so until the tools are moved onto the workspace neither loses the
+    # other's change.
+    target = tmp_path / "shared.txt"
+    target.write_text("a=0\nb=0\n", encoding="utf-8")
+    inside = threading.Event()
+    release = threading.Event()
+    real_edit = local_module._edit
+
+    def held_edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
+        inside.set()
+        assert release.wait(timeout=10)
+        return real_edit(path, edits)
+
+    monkeypatch.setattr(local_module, "_edit", held_edit)
+    tool = create_edit_tool(cwd=tmp_path)
+
+    through_workspace = asyncio.create_task(
+        LocalWorkspace(tmp_path).edit_file("shared.txt", [TextEdit("a=0", "a=1")])
+    )
+    await asyncio.to_thread(inside.wait, 10)
+    through_tool = asyncio.create_task(
+        tool.execute(
+            "call", {"path": "shared.txt", "edits": [{"oldText": "b=0", "newText": "b=1"}]}
+        )
+    )
+    # The tool's edit has no await of its own once it holds the lock, so a few
+    # turns of the loop are all it would need to finish.
+    for _ in range(20):
+        await asyncio.sleep(0)
+    waited = not through_tool.done() and target.read_text(encoding="utf-8") == "a=0\nb=0\n"
+    release.set()
+    await asyncio.gather(through_workspace, through_tool)
+
+    assert waited
+    assert target.read_text(encoding="utf-8") == "a=1\nb=1\n"

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import io
 import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from pathlib import PurePosixPath
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from tau_exec.edits import edit_content
+from tau_exec.errors import ToolInputError
 from tau_exec.workspace import (
     EditResult,
     ExecSpec,
@@ -92,6 +95,7 @@ class FakeWorkspace:
         self._files: dict[str, bytes] = {}
         self._dirs: set[str] = {"/"}
         self._mtimes: dict[str, int] = {"/": 0}
+        self._edit_locks: dict[str, asyncio.Lock] = {}
         self._clock = 0
         self._scripts: dict[str | tuple[str, ...], FakeExecResult | FakeExecHandler] = {}
         self._processes: set[_FakeProcess] = set()
@@ -206,13 +210,35 @@ class FakeWorkspace:
     async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
         absolute = self._absolute(path)
         key = self._locate(absolute, create=create_parents)
-        if key in self._dirs:
-            raise IsADirectoryError(absolute)
-        self._store(key, bytes(data))
-        return self._stat(key, absolute)
+        # The lock an edit holds across its read and write: a write must not
+        # land between them and then be lost to the edit's.
+        async with self._edit_locks.setdefault(key, asyncio.Lock()):
+            if key in self._dirs:
+                raise IsADirectoryError(absolute)
+            self._store(key, bytes(data))
+            return self._stat(key, absolute)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
-        raise NotImplementedError("edit_file arrives with the edit code")
+        absolute = self._absolute(path)
+        try:
+            key = self._locate(absolute)
+        except (FileNotFoundError, NotADirectoryError):
+            raise ToolInputError(f"Could not edit file: {absolute}. File not found.") from None
+        async with self._edit_locks.setdefault(key, asyncio.Lock()):
+            if key in self._dirs:
+                raise ToolInputError(f"Could not edit file: {absolute}. Path is a directory.")
+            if key not in self._files:
+                raise ToolInputError(f"Could not edit file: {absolute}. File not found.")
+            # Decoded as a text-mode read decodes it, line endings translated,
+            # so the fake edits what `LocalWorkspace` would on a Unix machine.
+            raw_content = io.TextIOWrapper(io.BytesIO(self._files[key]), encoding="utf-8").read()
+            # A real workspace gives up the event loop between its read and its
+            # write. Doing so here lets a test of concurrent edits fail if the
+            # lock around them is ever dropped.
+            await asyncio.sleep(0)
+            final_content, result = edit_content(raw_content, edits, absolute)
+            self._store(key, final_content.encode("utf-8"))
+            return result
 
     async def list_dir(self, path: str) -> Sequence[FileStat]:
         absolute = self._absolute(path)

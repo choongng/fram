@@ -27,7 +27,9 @@ Errors a caller may rely on, raised alike by every implementation:
   path runs through a file (``plain.txt/a/b``);
 - `ValueError` for arguments that cannot be honoured (a negative offset, a glob
   pattern that is absolute or has a ``.`` or ``..`` segment, an `ExecSpec`
-  naming both a command and an argv).
+  naming both a command and an argv);
+- `tau_exec.errors.ToolInputError`, itself a `ValueError`, when `edit_file`
+  cannot apply an edit. Its message is written for the model to read.
 
 `stat` is the exception among the path errors: it answers ``None`` for a path
 that is missing or runs through a file.
@@ -213,7 +215,24 @@ class Workspace(Protocol):
         ...
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
-        """Apply exact replacements to a text file as one atomic step."""
+        """Replace exact pieces of text in a UTF-8 file, all or none.
+
+        Every edit is matched against the file as it was, not against the result
+        of the edits before it. The read and the write happen under one lock, so
+        concurrent edits and writes of one path through this process do not lose
+        each other's work.
+
+        The file is read and written as text. A leading byte-order mark is kept.
+        Line endings are not: ``\\r\\n`` and a lone ``\\r`` are read as ``\\n``,
+        and the file is written back with the line ending of the executor's
+        platform (``\\n`` everywhere but Windows), on every line and not only on
+        the ones edited.
+
+        Raises `ToolInputError` when the file is missing or is a directory, and
+        when an edit's old text is empty, absent or ambiguous, when two edits
+        overlap, or when nothing would change. A file that is not UTF-8 raises
+        `UnicodeDecodeError`. Nothing is written in any of these cases.
+        """
         ...
 
     async def list_dir(self, path: str) -> Sequence[FileStat]:

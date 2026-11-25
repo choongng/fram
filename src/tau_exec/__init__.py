@@ -7,6 +7,7 @@ that crosses it, `LocalWorkspace` for a directory on this machine, and (in
 is the row format `read` prints, which the loop parses too.
 """
 
+from tau_exec.errors import ToolInputError
 from tau_exec.local import LocalWorkspace
 from tau_exec.workspace import (
     EditResult,
@@ -43,6 +44,7 @@ __all__ = [
     "Process",
     "Sink",
     "TextEdit",
+    "ToolInputError",
     "Workspace",
     "WorkspaceInfo",
     "WsPath",

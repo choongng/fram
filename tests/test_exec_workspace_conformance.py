@@ -18,7 +18,17 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from tau_exec import ExecSpec, ListSink, LocalWorkspace, Workspace, WsPath, run
+from tau_exec import (
+    ExecSpec,
+    ListSink,
+    LocalWorkspace,
+    TextEdit,
+    ToolInputError,
+    Workspace,
+    WsPath,
+    run,
+)
+from tau_exec.line_anchors import anchored_rows
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
 
 # Commands the exec cases run. A fake has them scripted; a real one runs them.
@@ -501,6 +511,148 @@ async def test_glob_with_a_trailing_slash_matches_directories_only(workspace: Wo
     assert await workspace.glob("pkg/") == [f"{root}/pkg"]
     assert await workspace.glob("a.py/") == []
     assert await workspace.glob("**/*.py/") == []
+
+
+# -- edit_file ----------------------------------------------------------------
+
+
+async def test_edit_replaces_the_text_and_describes_the_change(workspace: Workspace) -> None:
+    written = await workspace.write_file("poem.txt", b"one\ntwo\nthree\n")
+
+    result = await workspace.edit_file("poem.txt", [TextEdit("two", "2")])
+
+    assert (await workspace.read_file("poem.txt")).data == b"one\n2\nthree\n"
+    assert result.path == written.path
+    assert result.diff == "  one\n- two\n+ 2\n  three"
+    assert result.first_changed_line == 2
+    assert result.patch.startswith(f"--- {written.path}\n+++ {written.path}\n")
+    assert "-two\n+2\n" in result.patch
+
+
+async def test_edit_applies_several_replacements_against_the_original(
+    workspace: Workspace,
+) -> None:
+    await workspace.write_file("poem.txt", b"one\ntwo\nthree\n")
+
+    result = await workspace.edit_file(
+        "poem.txt", [TextEdit("three", "one"), TextEdit("one\n", "zero\n")]
+    )
+
+    assert (await workspace.read_file("poem.txt")).data == b"zero\ntwo\none\n"
+    assert result.first_changed_line == 1
+
+
+async def test_edit_keeps_a_byte_order_mark(workspace: Workspace) -> None:
+    await workspace.write_file("bom.txt", "\ufeffalpha\n".encode())
+
+    await workspace.edit_file("bom.txt", [TextEdit("alpha", "beta")])
+
+    assert (await workspace.read_file("bom.txt")).data == "\ufeffbeta\n".encode()
+
+
+async def test_edit_accepts_old_text_copied_with_its_row_prefixes(workspace: Workspace) -> None:
+    await workspace.write_file("poem.txt", b"one\ntwo\n")
+    rows = anchored_rows(["one", "two"])
+
+    await workspace.edit_file("poem.txt", [TextEdit(rows, "1\n2")])
+
+    assert (await workspace.read_file("poem.txt")).data == b"1\n2\n"
+
+
+@pytest.mark.parametrize(
+    ("edits", "message"),
+    [
+        ([TextEdit("four", "4")], "Could not find the exact text in"),
+        ([TextEdit("o", "0")], "Found 2 occurrences of the text in"),
+        ([TextEdit("", "x")], "oldText must not be empty in"),
+        ([TextEdit("two", "two")], "No changes made to"),
+        ([TextEdit("one\ntwo", "a"), TextEdit("two\nthree", "b")], "Edits must not overlap"),
+        ([TextEdit("one", "1"), TextEdit("four", "4")], "Could not find edits[1] in"),
+    ],
+)
+async def test_an_edit_that_cannot_apply_changes_nothing(
+    workspace: Workspace, edits: list[TextEdit], message: str
+) -> None:
+    written = await workspace.write_file("poem.txt", b"one\ntwo\nthree\n")
+
+    with pytest.raises(ToolInputError) as caught:
+        await workspace.edit_file("poem.txt", edits)
+
+    assert message in str(caught.value)
+    if message != "Edits must not overlap":
+        assert written.path in str(caught.value)
+    assert (await workspace.read_file("poem.txt")).data == b"one\ntwo\nthree\n"
+
+
+async def test_edit_of_a_missing_file_or_a_directory_says_which(workspace: Workspace) -> None:
+    root = (await workspace.info()).root
+    await workspace.write_file("pkg/module.py", b"")
+
+    with pytest.raises(ToolInputError) as missing:
+        await workspace.edit_file("absent.txt", [TextEdit("a", "b")])
+    with pytest.raises(ToolInputError) as directory:
+        await workspace.edit_file("pkg", [TextEdit("a", "b")])
+
+    assert str(missing.value) == f"Could not edit file: {root}/absent.txt. File not found."
+    assert str(directory.value) == f"Could not edit file: {root}/pkg. Path is a directory."
+
+
+async def test_edit_of_a_file_that_is_not_utf8_raises(workspace: Workspace) -> None:
+    await workspace.write_file("latin.txt", b"caf\xe9\n")
+
+    with pytest.raises(UnicodeDecodeError):
+        await workspace.edit_file("latin.txt", [TextEdit("caf", "tea")])
+
+    assert (await workspace.read_file("latin.txt")).data == b"caf\xe9\n"
+
+
+async def test_concurrent_edits_of_one_file_all_land(workspace: Workspace) -> None:
+    await workspace.write_file("counter.txt", b"a=0\nb=0\nc=0\nd=0\n")
+
+    await asyncio.gather(
+        *(
+            workspace.edit_file("counter.txt", [TextEdit(f"{name}=0", f"{name}=1")])
+            for name in "abcd"
+        )
+    )
+
+    assert (await workspace.read_file("counter.txt")).data == b"a=1\nb=1\nc=1\nd=1\n"
+
+
+async def test_a_write_during_an_edit_of_the_file_waits_for_it(workspace: Workspace) -> None:
+    await workspace.write_file("shared.txt", b"a=0\n")
+
+    edit = asyncio.create_task(workspace.edit_file("shared.txt", [TextEdit("a=0", "a=1")]))
+    await asyncio.sleep(0)  # the edit has read the file and not yet written it
+    await workspace.write_file("shared.txt", b"new=1\n")
+    await edit
+
+    assert (await workspace.read_file("shared.txt")).data == b"new=1\n"
+
+
+async def test_edit_writes_the_platform_line_ending_on_every_line(workspace: Workspace) -> None:
+    # The file is read and written as text, so Windows line endings survive
+    # only on Windows, and a lone carriage return nowhere.
+    platform = (await workspace.info()).platform
+    ending = b"\r\n" if platform == "win32" else b"\n"
+    await workspace.write_file("dos.txt", b"one\r\ntwo\r\nthree\rfour\n")
+
+    result = await workspace.edit_file("dos.txt", [TextEdit("two\nthree", "2\n3")])
+
+    assert (await workspace.read_file("dos.txt")).data == ending.join(
+        [b"one", b"2", b"3", b"four", b""]
+    )
+    assert result.first_changed_line == 2
+
+
+async def test_edit_of_a_path_through_a_file_says_not_found(workspace: Workspace) -> None:
+    root = (await workspace.info()).root
+    await workspace.write_file("plain.txt", b"a")
+
+    with pytest.raises(ToolInputError) as caught:
+        await workspace.edit_file("plain.txt/a/b", [TextEdit("a", "b")])
+
+    assert str(caught.value) == f"Could not edit file: {root}/plain.txt/a/b. File not found."
 
 
 # -- which --------------------------------------------------------------------
