@@ -1523,15 +1523,15 @@ Frontend code that reads the workspace (6):
 | 25 | `tui/autocomplete.py:184`, `224`, `295` `_iter_file_reference_paths`, `323` `_shell_path_completions` | walks the tree synchronously on a keypress | an index refreshed in the background through `list_dir` and `glob` |
 | 26 | `tui/file_drop.py:64` `_token_to_path` | tests that a dropped path exists on the host | host check kept; a split placement must copy the file in or refuse |
 | 27 | `tui/widgets.py:3348` `_git_branch`, `3370` `_git_head_stamp`, `3392` `_read_git_branch` | stats `.git/HEAD` and runs `git` with a 0.5 s timeout | `exec`, refreshed off the render path |
-| 28 | `tui/app.py:1564` `_read_sidebar_file` and its atomic write (1612) | edits context files in place | through the workspace for project files |
-| 29 | `tui/app.py:7247`, `7271` | reads and writes a prompt template's source | same |
-| 30 | `tui/app.py:4919` `_reload_session_themes`, `9730` | loads project theme files | through the workspace |
+| 28 | `tui/app.py:1564` `_read_sidebar_file` and its atomic write (1612) | edits context files in place | **moved to P2b**: through the workspace for project files |
+| 29 | `tui/app.py:7247`, `7271` | reads and writes a prompt template's source | **moved to P2b**: same |
+| 30 | `tui/app.py:4919` `_reload_session_themes`, `9730` | loads project theme files | **moved to P2b**: through the workspace |
 
 Session identity (2):
 
 | # | Where | What it does today | Becomes |
 | --- | --- | --- | --- |
-| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | a label derived from `WorkspaceInfo`, stored with the workspace descriptor |
+| 31 | `CodingSessionConfig.cwd` (`session.py:443`), `CodingSession.cwd` (965), `ExtensionContext.cwd` (`api.py:893`), `BoundSession.cwd` (`runtime.py:112`), `SessionInfoEntry(cwd=...)` (647), session-index calls keyed on `cwd` | a host `Path` used as both a place and a label | **moved to P2a**: a label derived from `WorkspaceInfo`, stored with the workspace descriptor |
 | 32 | `cli.py:329` `--cwd` and its defaults (655, 675, 722) | chooses the directory | joined by `--workspace` in P2 |
 
 Stays host-side and is **not** converted: `updater.py` and
@@ -1545,6 +1545,55 @@ One candidate named when this work was scoped does not exist: core Tau puts no
 git status in the system prompt. The only git status in a prompt is the
 sub-agent environment block (10.2, row 13), and the only other git call is the
 sidebar branch label (row 27).
+
+**Rows moved to P2.** Four rows were not converted in P0a. Until P2 every
+workspace is local and shares the host's files, so routing these through it
+would change no behaviour, and each needs something that P2 brings.
+
+- Row 28, the sidebar editor. A resource (`Skill`, `PromptTemplate`,
+  `ProjectContextFile`) carries a path and nothing that says whether the file is
+  the host's or the workspace's, so the conversion needs an origin marker on
+  each. The editor's save is an atomic compare-and-replace that keeps the file's
+  mode and its link; `Workspace.write_file` is a plain write, so the workspace
+  needs an equal of that save first. P2b.
+- Row 29, the template editor. The same origin marker, and the same save. P2b.
+- Row 30, themes. Theme loading is synchronous and fills a registry shared by
+  the whole process; reading a project's themes from a workspace makes it
+  asynchronous at each of its call sites. P2b.
+- Row 31, `cwd` as a label. The label is to be stored with the workspace
+  descriptor, which P2a adds to the session index. Until then `cwd` stays the
+  host `Path` it is. P2a.
+
+Row 32, `--cwd`, is not among them. Its row always had `--workspace` join it in
+P2, and P0a changes nothing about it.
+
+The source-lint test lists these host uses by row, so its list shrinks as they
+are converted.
+
+**Where P0a part 3 was built differently.**
+
+- Row 19. `TauResourcePaths` is kept, with its `cwd`, beside the new
+  `ProjectResources` that holds the workspace's paths: the vendored
+  tau-subagents builds a `TauResourcePaths` until P0b. Directories of a
+  workspace are told apart by their path as written, with no link followed, so
+  context files there are also told apart by content.
+- Row 21. The stored trust key does not gain the workspace ID. A
+  `LocalWorkspace` takes a new ID each time it is made, so a key holding it
+  would ask again on every run. A workspace that shares the host's files
+  (`in_process`, `local_process`) is keyed by its root as a host directory,
+  links followed, in the store as it was. Any other gets a decision for the run
+  only, which is never saved; a lasting key for those waits for the descriptor
+  in P2a. Project extensions, which are still imported from the host, load only
+  when the workspace's root is the session's host directory.
+- `PathMap` (10.3). Only the identity map exists, and it reaches skills alone:
+  `Skill.workspace_path` and `Skill.model_path`. Core names no transcripts, so
+  that half, and the map's place on `ExtensionContext`, wait for P0b.
+- Row 27. The branch label no longer watches the host's `.git/HEAD`. It asks git
+  through `exec` in the background, every five seconds for as long as the TUI is
+  open, whether or not anything is drawn. A branch switched outside the session
+  shows within about five seconds, where it used to show at the next redraw and
+  never while Tau sat idle. Git is given five seconds to answer, not half a
+  second.
 
 ### 10.2 P0b: tau-subagents (`vendor/tau-subagents/src/tau_subagents/`), 17 items
 
@@ -1740,9 +1789,10 @@ entry point that P0e introduces.
 **Deliverable.** A new top-level package `src/tau_exec/` (added to the wheel's
 package list, with Pillow as its dependency) holding the protocol, its data
 types, `LocalWorkspace`, `FakeWorkspace`, `LocalExecutor`, the four built-in
-tools, row anchors and image processing; every row of 10.1 converted. Behaviour
-changes are limited to two: extensions must use the new entry points (P0e), and
-`read` results are now saved like any other tool's (10.3).
+tools, row anchors and image processing; every row of 10.1 converted but the
+four moved to P2 (rows 28-31). Behaviour changes are limited to two: extensions
+must use the new entry points (P0e), and `read` results are now saved like any
+other tool's (10.3).
 
 **Tests.** Existing tool and session tests pass against `LocalExecutor` and
 `LocalWorkspace`. New: a conformance suite run against both workspace
@@ -1795,9 +1845,10 @@ tool's body; and the TUI latency checks in
 24. Project trust detection through the workspace (row 21).
 25. `PathMap`, identity-mapped, for skills and sub-agent transcripts.
 26. TUI: autocomplete index (row 25).
-27. TUI: git branch, sidebar editor, template editor, themes, file drop (rows
-    26-30).
-28. `cwd` as a label; session index and extension context (rows 31, 32).
+27. TUI: git branch and file drop (rows 26, 27). The sidebar editor, the
+    template editor and themes (rows 28-30) moved to P2b.
+28. Moved to P2a: `cwd` as a label; session index and extension context (row
+    31). Row 32, `--cwd`, needed nothing in P0a.
 29. Source-lint test; dev-note; user docs for anything visible.
 
 ### P0e: per-environment entry points (part 2 of P0a)
@@ -1981,7 +2032,9 @@ regression the default stays in-process.
 1. `tau-exec` daemon in `tau_exec`: socket or inherited descriptor, serves
    `LocalExecutor` and `LocalWorkspace`.
 2. Launcher: spawn over a socketpair, handshake, fallback.
-3. `--workspace` option and setting; workspace descriptor in the session index.
+3. `--workspace` option and setting; workspace descriptor in the session index;
+   `cwd` as a label stored with it, and a lasting trust key for a workspace that
+   does not share the host's files (10.1, rows 21, 31, 32).
 4. `setup_executor` of extensions loaded inside the daemon; user-directory
    extension source shipped to it.
 5. Project-local extensions discovered and loaded by the daemon, from the
@@ -2026,8 +2079,13 @@ workspace layer.
 3. Docker attach: locate the socket, handshake, token.
 4. Incus attach.
 5. `PathMap` for non-identity placements: skill and transcript copy-in.
-6. Unprivileged operation of the daemon.
-7. Container CI job; dev-note; user docs including the trust table of section 5.
+6. An origin marker on skills, prompt templates and context files; an atomic,
+   mode-keeping replace in the workspace; the sidebar and template editors
+   through it for project files (10.1, rows 28, 29).
+7. Project themes read from the workspace, with theme loading made asynchronous
+   (10.1, row 30).
+8. Unprivileged operation of the daemon.
+9. Container CI job; dev-note; user docs including the trust table of section 5.
 
 After P2b: evaluate `fork(kind="sandbox")` against the questions in 6.5, and
 record the result here.
