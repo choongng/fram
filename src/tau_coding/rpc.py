@@ -635,7 +635,10 @@ class RpcCore:
                     if explicit not in {"steer", "followUp"}:
                         raise ValueError("streamingBehavior must be 'steer' or 'followUp'")
                     behavior = "follow_up" if explicit == "followUp" else "steer"
-                if self._active_prompt_tasks and behavior is None:
+                # A turn another frontend of the session started is a turn
+                # in progress too, though none of this core's clients sent it.
+                running = self._active_prompt_tasks or self._session.is_running
+                if running and behavior is None:
                     raise ValueError(
                         "Agent is already streaming; set streamingBehavior to steer or followUp"
                     )
