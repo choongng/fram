@@ -356,6 +356,24 @@ class Workspace(Protocol):
         """Replace a file's contents, creating it if needed."""
         ...
 
+    async def replace_file(self, path: str, data: bytes, *, expected: bytes) -> FileStat:
+        """Replace a file's contents if they are still `expected`, all at once.
+
+        The save of an editor: it was shown `expected`, and writes `data` over
+        it only if nothing else has. The new contents are written beside the
+        file and moved into its place, so a reader sees the old file or the
+        new one and never a part of either. The file keeps its mode. A link is
+        followed, and stays a link: it is the file it leads to that is
+        replaced.
+
+        Raises `FileChangedError` when the file no longer holds `expected`,
+        `FileNotFoundError` when it is gone, and `PermissionError` when it may
+        not be written, which includes a file with no write bit set even where
+        this process could write it anyway. Nothing is written in any of
+        these cases.
+        """
+        ...
+
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         """Replace exact pieces of text in a UTF-8 file, all or none.
 
@@ -584,6 +602,10 @@ class ListSink[T]:
 #: What the error for a ``~`` path with no home directory behind it says. It is
 #: the text a model has always been shown for one, so every workspace uses it.
 NO_HOME_DIRECTORY = "Could not determine home directory."
+
+
+class FileChangedError(OSError):
+    """`Workspace.replace_file` found other contents than the caller expected."""
 
 
 class OutputStreamError(RuntimeError):

@@ -42,6 +42,7 @@ from tau_exec.workspace import (
     EditResult,
     ExecSpec,
     ExecStatus,
+    FileChangedError,
     FileChunk,
     FileStat,
     ForkDiscardedError,
@@ -256,6 +257,18 @@ class FakeWorkspace:
                 raise IsADirectoryError(absolute)
             self._store(key, bytes(data))
             return self._stat(key, absolute)
+
+    async def replace_file(self, path: str, data: bytes, *, expected: bytes) -> FileStat:
+        absolute = self._absolute(path)
+        key = self._locate(absolute)
+        if key in self._dirs:
+            raise IsADirectoryError(absolute)
+        if key not in self._files:
+            raise FileNotFoundError(absolute)
+        if self._files[key] != expected:
+            raise FileChangedError(f"File changed on disk; reopen before saving: {absolute}")
+        self._store(key, bytes(data))
+        return self._stat(key, absolute)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         absolute = self._absolute(path)

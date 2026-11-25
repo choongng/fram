@@ -27,6 +27,7 @@ import pytest
 
 from tau_exec import (
     ExecSpec,
+    FileChangedError,
     ForkDiscardedError,
     ForkUnavailableError,
     Job,
@@ -311,6 +312,31 @@ async def test_relative_paths_resolve_against_the_root(workspace: Workspace) -> 
     assert written.path.startswith(root)
     assert by_absolute_path == await workspace.stat("notes.txt")
     assert by_absolute_path is not None
+
+
+async def test_replace_file_writes_over_the_contents_it_was_shown(workspace: Workspace) -> None:
+    await workspace.write_file("notes.md", b"Original.\n")
+
+    replaced = await workspace.replace_file("notes.md", b"Updated.\n", expected=b"Original.\n")
+
+    assert (replaced.kind, replaced.size) == ("file", 9)
+    assert (await workspace.read_file("notes.md")).data == b"Updated.\n"
+
+
+async def test_replace_file_refuses_contents_it_was_not_shown(workspace: Workspace) -> None:
+    await workspace.write_file("notes.md", b"Changed since.\n")
+
+    with pytest.raises(FileChangedError, match="reopen before saving"):
+        await workspace.replace_file("notes.md", b"Updated.\n", expected=b"Original.\n")
+
+    assert (await workspace.read_file("notes.md")).data == b"Changed since.\n"
+
+
+async def test_replace_file_does_not_create_a_file(workspace: Workspace) -> None:
+    with pytest.raises(FileNotFoundError):
+        await workspace.replace_file("missing.md", b"Updated.\n", expected=b"")
+
+    assert await workspace.stat("missing.md") is None
 
 
 async def test_a_path_below_a_file_is_missing_not_an_error(workspace: Workspace) -> None:
