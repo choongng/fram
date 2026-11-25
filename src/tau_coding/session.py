@@ -1993,6 +1993,16 @@ class CodingSession:
         self._last_parent_id = entry.id
         await self._refresh_persisted_state(leaf_id=entry.id)
 
+    def read_custom_entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
+        """Return the data of the custom entries under `namespace`, oldest first.
+
+        Those on the active branch path, as `SessionState` replays them: what
+        `append_custom_entry` wrote in this session, and before it was resumed.
+        """
+        return tuple(
+            entry.data for entry in self._state.custom_entries if entry.namespace == namespace
+        )
+
     @property
     def session_id(self) -> str | None:
         """Return this session's manager id, if indexed."""

@@ -277,6 +277,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
+    tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
 
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
@@ -1017,10 +1018,17 @@ message sent from an `agent_end` or `agent_settled` handler therefore starts a
 new turn once that run has finished. Print and RPC modes start no turn for an
 extension: there the message joins the follow-up queue and is delivered with the
 next prompt. `append_entry(namespace, data)` persists extension-owned data as a
-durable session entry replayed on resume. `set_label(entry_id, label)` creates,
-changes, or clears (`None`/empty) a bookmark on an existing session entry using
-the same validation and append-only storage as the `/tree` label editor. It
-raises for an unknown entry ID.
+durable session entry replayed on resume, and `tau.context.entries(namespace)`
+returns the data of the entries under a namespace, oldest first, so an extension
+that keeps state in the session reads it back after a resume or a `/reload`.
+Only the entries on the session's active branch are returned: after `/tree`
+moves the session to an earlier point, an entry appended past that point is not
+read, and it is read again if the session returns to that branch. Compaction
+keeps entries, so one appended before a compaction is still returned after it.
+What is returned are copies, and changing one does not change the session.
+`set_label(entry_id, label)` creates, changes, or clears (`None`/empty) a
+bookmark on an existing session entry using the same validation and append-only
+storage as the `/tree` label editor. It raises for an unknown entry ID.
 
 ### Custom message rendering
 

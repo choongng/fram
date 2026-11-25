@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -966,6 +967,24 @@ class ExtensionContext:
         # may have neither.
         executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
         return executor
+
+    def entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
+        """Return what `append_entry` wrote under `namespace`, oldest first.
+
+        The entries on the session's active branch, those written before a
+        resume or a `/reload` among them, so an extension that keeps its state
+        in the session reads it back here. An entry on a branch the session
+        has left is not returned, and comes back when the session returns to
+        that branch. Compaction keeps them: it summarizes messages, and an
+        entry from before it is still read here.
+
+        Each dictionary is a deep copy, as `transcript` gives copies of the
+        messages, so changing one changes nothing in the session.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may keep no entries.
+        read = getattr(self._runtime.session_view, "read_custom_entries", None)
+        return () if read is None else tuple(copy.deepcopy(data) for data in read(namespace))
 
     @property
     def paths(self) -> TauPaths:
