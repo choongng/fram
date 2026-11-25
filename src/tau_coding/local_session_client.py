@@ -21,9 +21,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from tau_agent.messages import AssistantMessage
+from tau_agent.session import JsonlSessionStorage
+from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandResult, resolve_command_message
 from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement
+from tau_coding.provider_config import (
+    AnthropicProviderConfig,
+    OpenAICompatibleProviderConfig,
+    provider_thinking_levels,
+)
+from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resource_files import HostReader, ResourceDir
 from tau_coding.resources import TauResourcePaths, ThemeFile, read_theme_files
@@ -31,6 +39,7 @@ from tau_coding.session_client import (
     SNAPSHOT_FIELDS,
     Frontend,
     FrontendHost,
+    ModelInfo,
     PromptSource,
     SessionAttachment,
     SessionClient,
@@ -44,6 +53,7 @@ from tau_coding.session_client import (
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
+    ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
     SessionTreeBranchResult,
@@ -140,6 +150,79 @@ def _path_or_none(session: Any, name: str) -> Path | None:
     return value if isinstance(value, Path) else None
 
 
+def _session_file(session: Any) -> Path | None:
+    storage = getattr(session, "storage", None)
+    return storage.path if isinstance(storage, JsonlSessionStorage) else None
+
+
+def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
+    """Say what the session's configuration holds of a model, the selected one by default.
+
+    Where the configuration is silent the answer is what a Pi client is told
+    of a model nothing describes: text in, completions API, no prices.
+    """
+    selected = choice or ModelChoice(provider_name=session.provider_name, model=session.model)
+    provider_config = getattr(session, "provider_config", None)
+    provider = provider_config(selected.provider_name) if callable(provider_config) else None
+    metadata = provider.model_metadata.get(selected.model) if provider is not None else None
+    configured_api = (
+        provider.api
+        if isinstance(provider, OpenAICompatibleProviderConfig | AnthropicProviderConfig)
+        else None
+    )
+    api = (
+        metadata.api
+        if metadata is not None and metadata.api is not None
+        else configured_api
+        if isinstance(configured_api, str)
+        else "openai-responses"
+        if selected.provider_name == "openai-codex"
+        else "openai-completions"
+    )
+    reasoning = (
+        metadata.reasoning
+        if metadata is not None and metadata.reasoning is not None
+        else bool(provider_thinking_levels(provider, model=selected.model))
+        if provider is not None
+        else bool(getattr(session, "available_thinking_levels", ()))
+    )
+    context_window = (
+        metadata.context_window
+        if metadata is not None and metadata.context_window is not None
+        else provider.context_windows.get(selected.model)
+        if provider is not None
+        else None
+    )
+    cost = metadata.cost if metadata is not None else {}
+    return ModelInfo(
+        provider_name=selected.provider_name,
+        model=selected.model,
+        name=metadata.name if metadata is not None and metadata.name else selected.model,
+        api=api,
+        base_url=(
+            metadata.base_url
+            if metadata is not None and metadata.base_url is not None
+            else provider.base_url
+            if provider is not None
+            else ""
+        ),
+        reasoning=reasoning,
+        input=tuple(metadata.input) if metadata is not None and metadata.input else ("text",),
+        context_window=cast(int, context_window or getattr(session, "context_window_tokens", 0)),
+        max_tokens=(
+            metadata.max_tokens
+            if metadata is not None and metadata.max_tokens is not None
+            else 16_384
+        ),
+        cost={
+            "input": cost.get("input", 0.0),
+            "output": cost.get("output", 0.0),
+            "cacheRead": cost.get("cacheRead", 0.0),
+            "cacheWrite": cost.get("cacheWrite", 0.0),
+        },
+    )
+
+
 #: How each field of a snapshot is read from a session. A field with no
 #: default here is one every session has, and reading it from a session that
 #: lacks it fails as reading the session itself would.
@@ -170,7 +253,17 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "context_token_estimate": lambda s: s.context_token_estimate,
     "has_provider_context_usage": lambda s: s.has_provider_context_usage,
     "auto_compact_token_threshold": lambda s: s.auto_compact_token_threshold,
+    "auto_compaction_enabled": lambda s: bool(getattr(s, "auto_compaction_enabled", True)),
     "context_window_tokens": lambda s: s.context_window_tokens,
+    "declared_context_window_tokens": lambda s: getattr(s, "declared_context_window_tokens", None),
+    "reasoning_guard_enabled": lambda s: bool(
+        getattr(getattr(s, "reasoning_guard", None), "enabled", False)
+    ),
+    "reasoning_budget_chars": lambda s: getattr(s, "reasoning_budget_chars", None),
+    "queued_message_count": lambda s: int(getattr(s, "queued_message_count", 0)),
+    "session_file": _session_file,
+    "active_leaf_id": lambda s: getattr(getattr(s, "state", None), "active_leaf_id", None),
+    "model_info": model_info,
     "session_stats": lambda s: s.session_stats,
     "command_registry": lambda s: getattr(s, "command_registry", None),
     "resource_diagnostics": lambda s: tuple(getattr(s, "resource_diagnostics", ())),
@@ -360,7 +453,13 @@ class LocalSessionClient:
     ) -> None:
         # Only what the caller set is passed on, so a session whose `prompt`
         # takes less is still called the way it always was.
-        options: dict[str, Any] = {"source": source, "custom_type": custom_type, "details": details}
+        options: dict[str, Any] = {}
+        if source != "interactive":
+            options["source"] = source
+        if custom_type is not None:
+            options["custom_type"] = custom_type
+        if details is not None:
+            options["details"] = details
         if streaming_behavior is not None:
             options["streaming_behavior"] = streaming_behavior
         if prepared:
@@ -385,8 +484,9 @@ class LocalSessionClient:
                 # frontend that counted events to follow the conversation is
                 # told what it holds now.
                 try:
-                    with suppress(Exception):
-                        await asyncio.shield(self.publish(transcript=True))
+                    if self._attached:
+                        with suppress(Exception):
+                            await asyncio.shield(self.publish(transcript=True))
                 finally:
                     with suppress(Exception):
                         await events.end(error)
@@ -534,6 +634,24 @@ class LocalSessionClient:
         finally:
             await self.publish(transcript=True)
 
+    async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
+        try:
+            return cast(ManualCompactionResult, await self._session.compact_detailed(instructions))
+        finally:
+            await self.publish(transcript=True)
+
+    async def set_auto_compaction_enabled(self, enabled: bool) -> None:
+        self._session.set_auto_compaction_enabled(enabled)
+        await self.publish()
+
+    async def set_auto_compact_token_threshold(self, threshold: int) -> None:
+        self._session.set_auto_compact_token_threshold(threshold)
+        await self.publish()
+
+    async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None:
+        self._session.set_reasoning_guard(setting)
+        await self.publish()
+
     async def export(
         self,
         destination: Path | None = None,
@@ -549,13 +667,18 @@ class LocalSessionClient:
 
     # -- model ---------------------------------------------------------------
 
-    async def select_model(self, choice: ModelChoice) -> None:
+    async def select_model(self, choice: ModelChoice, *, commit: bool = False) -> None:
         session = self._session
-        select = getattr(session, "preview_model_choice", None)
-        if select is None:
-            select = getattr(session, "select_provider_model", None)
-        if select is None:
-            select = getattr(session, "set_model_choice", None)
+        forms: tuple[str, ...] = (
+            "preview_model_choice",
+            "select_provider_model",
+            "set_model_choice",
+        )
+        if commit:
+            forms = ("set_model_choice", "select_provider_model")
+        select = next(
+            (form for name in forms if (form := getattr(session, name, None)) is not None), None
+        )
         try:
             if select is not None:
                 await _settled(select(choice))
@@ -565,6 +688,9 @@ class LocalSessionClient:
                 session.set_model(choice.model)
         finally:
             await self.publish()
+
+    async def describe_models(self, choices: Sequence[ModelChoice]) -> tuple[ModelInfo, ...]:
+        return tuple(model_info(self._session, choice) for choice in choices)
 
     async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None:
         try:
@@ -601,15 +727,23 @@ class LocalSessionClient:
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None:
         await self._call_form("cycle_scoped_model", reverse=reverse)
 
-    async def set_thinking_level(self, level: str) -> None:
-        await self._call_form("set_thinking_level", level)
+    async def set_thinking_level(self, level: str, *, commit: bool = False) -> None:
+        await self._call_form("set_thinking_level", level, commit=commit)
 
-    async def cycle_thinking_level(self) -> None:
-        await self._call_form("cycle_thinking_level")
+    async def cycle_thinking_level(self, *, commit: bool = False) -> None:
+        await self._call_form("cycle_thinking_level", commit=commit)
 
-    async def _call_form(self, call: str, *arguments: Any, **options: Any) -> None:
-        """Make `call` through the first form of it that the session has."""
+    async def _call_form(
+        self, call: str, *arguments: Any, commit: bool = False, **options: Any
+    ) -> None:
+        """Make `call` through the first form of it that the session has.
+
+        The forms are listed with the one that holds the change back first;
+        with `commit` they are tried from the other end.
+        """
         forms = _SESSION_CALL_FORMS[call]
+        if commit:
+            forms = forms[::-1]
         try:
             for form in forms:
                 method = getattr(self._session, form, None)
@@ -634,8 +768,14 @@ class LocalSessionClient:
         finally:
             await self.publish(transcript=True)
 
+    async def find_session(self, reference: str) -> str:
+        return await asyncio.to_thread(_find_session, self._session, reference)
+
     async def tree_choices(self) -> tuple[SessionTreeChoice, ...]:
         return tuple(await _settled(self._session.tree_choices()))
+
+    async def session_entries(self) -> tuple[SessionEntry, ...]:
+        return tuple(await self._session.session_entries())
 
     async def set_label(self, target_id: str, label: str | None) -> float:
         entry = await _settled(self._session.set_label(target_id, label))
@@ -733,6 +873,20 @@ def list_sessions(session: Any, scope: SessionScope) -> tuple[CodingSessionRecor
     local = [record for record in records if Path(record.cwd).resolve() == local_cwd]
     other = [record for record in records if Path(record.cwd).resolve() != local_cwd]
     return tuple(local) + tuple(other)
+
+
+def _find_session(session: Any, reference: str) -> str:
+    manager = getattr(session, "session_manager", None)
+    if manager is None:
+        raise ValueError("Session manager is not available")
+    direct = manager.get_session(reference)
+    if direct is not None:
+        return cast(str, direct.id)
+    candidate = Path(reference).expanduser().resolve(strict=False)
+    for record in manager.list_sessions():
+        if record.path.resolve(strict=False) == candidate:
+            return cast(str, record.id)
+    raise ValueError(f"Unknown session: {reference}")
 
 
 def local_session_client(session_or_client: Any) -> Any:

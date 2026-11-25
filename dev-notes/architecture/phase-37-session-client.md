@@ -121,6 +121,9 @@ def setup_loop(tau):
 
 ## Left for the wire half
 
+[Phase 38](phase-38-session-client-wire.md) built these, but for the loading of
+`setup_frontend` code.
+
 - The wire interface, a server over `CodingSession`, the JSONL adapter over
   `SessionClient`, deleting the duplicated dispatch, and the remote TUI entry
   point.

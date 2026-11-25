@@ -148,8 +148,13 @@ progress runs on, and a client that connects later picks it up.
 When the socket is ready, the server prints one line on stdout:
 
 ```json
-{"type":"serve_ready","socket":"/home/me/.tau/serve/0a1b.sock","tokenFile":null,"sessionId":"0a1b","pid":4242}
+{"type":"serve_ready","socket":"/home/me/.tau/serve/0a1b.sock","wireSocket":"/home/me/.tau/serve/0a1b.sock.wire","tokenFile":null,"sessionId":"0a1b","pid":4242}
 ```
+
+`wireSocket` is a second socket beside the first, always `<socket>.wire`. It
+does not speak this protocol. It is where `tau attach` connects the terminal UI
+to the session; see [attaching the TUI](#attaching-the-tui). It has the same
+mode and owner checks as the first socket, and is removed with it.
 
 It stops at SIGINT, SIGTERM or SIGHUP, or with `--linger SECONDS` once that long
 has passed with no client connected and no run in progress. The time counts from
@@ -202,6 +207,41 @@ server's memory. Each connection has a queue of outgoing records, bounded both
 in records and in characters (twice what the event ring holds, room for a whole
 replay), and one that overflows it is disconnected. It can connect again and
 `attach`.
+
+### Attaching the TUI
+
+```bash
+tau attach --socket PATH [--token-file PATH]
+```
+
+`tau attach` opens the terminal UI on the session a `tau serve` keeps. `PATH` is
+the server's `socket`, as `serve_ready` reports it, and `--token-file` is its
+`tokenFile` when it has one. The attaching process loads no provider, tool or
+extension: prompts run in the server, and the transcript, the model and the
+queue shown are the server's. Leaving the TUI ends the connection and nothing
+else. The session, and a turn in progress, stay with the server.
+
+- Attach with the same build of Tau as the server runs. Another build is refused
+  when it connects.
+- Dialogs, notifications, status entries, widgets and the title that the
+  session's extensions set appear in the attached TUI, and one that attaches
+  later is given the status entries, widgets and title in force. An extension's
+  own renderers, Textual widgets and key bindings do not: they run only in a TUI
+  started in the session's own process.
+- Several TUIs may attach, beside JSONL clients. Commands that change the
+  session (`/resume`, `/model`, `/compact` and the like) are carried out one at
+  a time, whoever sent them. A dialog is shown by the TUI that attached last.
+  One still waiting for its answer moves to a TUI that attaches, and a dialog
+  raised while no TUI is attached is shown to the next one that is, when
+  `--detached-dialogs` is `wait`.
+- A TUI shows a turn as it streams only when it started that turn. A turn
+  another client started appears when it ends.
+- JSONL clients are not yet told of what a TUI starts. For a TUI's turn, `/new`,
+  `/resume` or `/compact` they are sent no events and no `transcript_reset`, and
+  `isStreaming` in `get_state` stays `false` during the turn. A `prompt` without
+  `streamingBehavior` sent during a TUI's turn fails, as during any turn.
+- If the server stops, the TUI leaves and `tau attach` exits with status 1 and a
+  line on standard error. It exits the same way when it cannot connect.
 
 ### `seq`
 
@@ -330,6 +370,12 @@ resolves, by an answer, a cancellation or its timeout, all clients are sent
 ```
 
 and should close what they were showing.
+
+That is so while no TUI is attached. Under `tau serve`, a dialog is put to the
+TUI that attached last and is not sent to the clients of this protocol, though
+notifications, status entries, widgets and the title still are. A dialog comes
+back here if that TUI leaves, or its connection is lost, before it answers. See
+[attaching the TUI](#attaching-the-tui).
 
 What happens to a dialog while no controller is there to answer is set by
 `--detached-dialogs`:

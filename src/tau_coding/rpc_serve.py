@@ -1,8 +1,21 @@
 """`tau serve`: one session behind a Unix socket, outliving its connections.
 
-Each connection speaks the JSONL of `--mode rpc` (`tau_coding.rpc`), with a
-`seq` on every record. Closing a connection cancels nothing: the session and
-whatever it is running stay, and another connection can pick them up.
+The server listens on two sockets, one for each protocol it speaks:
+
+- at the socket path, the JSONL of `--mode rpc` (`tau_coding.rpc`), with a
+  `seq` on every record;
+- beside it, at the same path with `.wire` added, the binary wire
+  (`tau_wire`), over which the session is a `SessionClient`
+  (`tau_coding.session_wire`). This is how a TUI attaches (`tau attach`).
+
+Two sockets, and not one whose connections are told apart by their first
+bytes: a JSONL client takes its place among the clients when it connects,
+before it has sent anything, and may never send anything.
+
+Both are served from one `SharedSession`, so what either kind of client
+changes, the other sees, and commands from several clients are carried out
+one at a time. Closing a connection cancels nothing: the session and whatever
+it is running stay, and another connection can pick them up.
 
 Who may connect is decided three times over, on purpose:
 
@@ -10,8 +23,8 @@ Who may connect is decided three times over, on purpose:
   and is itself `0600`;
 - every connection's peer is asked of the kernel, and a peer running as some
   other user is dropped before a byte of it is read;
-- with a token file, the first command of each connection must carry the
-  token that was written there.
+- with a token file, each connection must present the token that was written
+  there: in its first command for JSONL, and in the wire's handshake.
 
 There is no TCP listener. A client on another machine forwards the socket
 over `ssh`.
@@ -19,6 +32,7 @@ over `ssh`.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import json
@@ -31,15 +45,17 @@ import stat
 import struct
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import anyio
 from anyio.abc import SocketAttribute, SocketStream, TaskStatus
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from tau_coding.branding import BRANDING
+from tau_coding.local_session_client import local_session_client
 from tau_coding.paths import TauPaths
 from tau_coding.rpc import (
     DEFAULT_EVENT_RING_SIZE,
@@ -48,10 +64,12 @@ from tau_coding.rpc import (
     DetachedDialogs,
     RpcConnection,
     RpcCore,
-    RpcSession,
     encode_record,
     parse_command,
 )
+from tau_coding.session_wire import serve_session_wire
+from tau_coding.shared_session import SharedSession
+from tau_wire import Acceptor
 
 _LOG = logging.getLogger(__name__)
 
@@ -101,11 +119,17 @@ class ServeInfo:
     token_file: Path | None
     session_id: str | None
 
+    @property
+    def wire_socket_path(self) -> Path:
+        """Where the binary wire is served."""
+        return wire_socket_path(self.socket_path)
+
     def ready_record(self) -> dict[str, object]:
         """Return the line `tau serve` prints once it accepts connections."""
         return {
             "type": "serve_ready",
             "socket": str(self.socket_path),
+            "wireSocket": str(self.wire_socket_path),
             "tokenFile": None if self.token_file is None else str(self.token_file),
             "sessionId": self.session_id,
             "pid": os.getpid(),
@@ -115,6 +139,11 @@ class ServeInfo:
 def default_socket_path(session_id: str | None) -> Path:
     """Return the socket path used when none is given."""
     return TauPaths().home / "serve" / f"{session_id or f'pid-{os.getpid()}'}.sock"
+
+
+def wire_socket_path(socket_path: Path) -> Path:
+    """Return where a server whose JSONL socket is `socket_path` serves the wire."""
+    return socket_path.with_name(socket_path.name + ".wire")
 
 
 def prepare_private_dir(directory: Path) -> None:
@@ -205,7 +234,7 @@ class _Claim:
             ) from exc
         self.socket_path = socket_path
         self._lock_path = socket_path.with_name(socket_path.name + ".lock")
-        self._bound: tuple[int, int] | None = None
+        self._bound: dict[Path, tuple[int, int] | None] = {}
         while True:
             try:
                 descriptor = os.open(
@@ -225,15 +254,17 @@ class _Claim:
                 return
             os.close(descriptor)
 
-    def bound(self) -> None:
-        """Remember the socket now at the path as the one this server bound."""
-        self._bound = _identity(self.socket_path)
+    def bound(self, path: Path | None = None) -> None:
+        """Remember the socket now at `path` as one this server bound."""
+        path = path or self.socket_path
+        self._bound[path] = _identity(path)
 
     def unbind(self) -> None:
-        """Remove the socket, if the path still names the one this server bound."""
-        if self._bound is not None and _identity(self.socket_path) == self._bound:
-            self.socket_path.unlink(missing_ok=True)
-        self._bound = None
+        """Remove the sockets, where the paths still name the ones this server bound."""
+        for path, identity in self._bound.items():
+            if identity is not None and _identity(path) == identity:
+                path.unlink(missing_ok=True)
+        self._bound.clear()
 
     def release(self, token_file: Path | None = None, token: str | None = None) -> None:
         """Remove what this server made, and let the next one have the path."""
@@ -333,6 +364,36 @@ def _answers(path: Path) -> bool:
     finally:
         probe.close()
     return True
+
+
+class _WireLink:
+    """One socket as a `tau_wire` link."""
+
+    def __init__(self, stream: SocketStream) -> None:
+        self._stream = stream
+
+    async def read(self, limit: int) -> bytes:
+        try:
+            return await self._stream.receive(limit)
+        except anyio.EndOfStream:
+            return b""
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+            raise ConnectionResetError("the connection was lost") from exc
+
+    async def write(self, data: bytes) -> None:
+        try:
+            await self._stream.send(data)
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+            raise ConnectionResetError("the connection was lost") from exc
+
+    async def close(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._stream.aclose()
+
+    def cut_off(self) -> None:
+        """Drop the client now, as `_SocketLines.cut_off` does."""
+        with contextlib.suppress(OSError):
+            self._stream.extra(SocketAttribute.raw_socket).shutdown(socket.SHUT_RDWR)
 
 
 class _SocketLines:
@@ -439,7 +500,7 @@ class _SocketLines:
 
 
 async def serve_session(
-    session: RpcSession,
+    session: Any,
     options: ServeOptions | None = None,
     *,
     stop: anyio.Event | None = None,
@@ -453,7 +514,7 @@ async def serve_session(
     options = options or ServeOptions()
     stop = stop or anyio.Event()
     try:
-        claim, listener = await _listen(session, options)
+        claim, listener, wire_listener = await _listen(session, options)
     except BaseException:
         # The session is the caller's to have closed, as `RpcCore.running`
         # closes it once the server has started.
@@ -464,11 +525,24 @@ async def serve_session(
     token: str | None = None
     try:
         token = None if options.token_file is None else write_token_file(options.token_file)
+        # One session, held by the JSONL core and by each wire connection.
+        shared = SharedSession(local_session_client(session))
         core = RpcCore(
-            session, ring_size=options.ring_size, detached_dialogs=options.detached_dialogs
+            shared.view(), ring_size=options.ring_size, detached_dialogs=options.detached_dialogs
         )
-        connections = _Connections(core, token=token, queue_size=2 * options.ring_size + 1024)
-        async with core.running(), anyio.create_task_group() as tasks:
+        # Runs that wire clients started. They outlive their connections.
+        runs: set[asyncio.Task[None]] = set()
+        acceptor = serve_session_wire(
+            shared, runs=runs, auth=None if token is None else _token_check(token)
+        )
+        connections = _Connections(
+            core, acceptor, token=token, queue_size=2 * options.ring_size + 1024
+        )
+        async with (
+            _closing(shared, acceptor, runs),
+            core.running(),
+            anyio.create_task_group() as tasks,
+        ):
             accepting = anyio.CancelScope()
 
             async def accept() -> None:
@@ -477,24 +551,35 @@ async def serve_session(
                         stream = await listener.accept()
                         tasks.start_soon(connections.serve, stream)
 
+            accepting_wire = anyio.CancelScope()
+
+            async def accept_wire() -> None:
+                with accepting_wire, contextlib.suppress(anyio.ClosedResourceError):
+                    while True:
+                        stream = await wire_listener.accept()
+                        tasks.start_soon(connections.serve_wire, stream)
+
             tasks.start_soon(accept)
+            tasks.start_soon(accept_wire)
             if options.linger is not None:
                 tasks.start_soon(
                     _stop_when_idle,
                     stop,
                     options.linger,
-                    lambda: connections.any_open or core.streaming,
+                    lambda: connections.any_open or core.streaming or bool(runs),
                     lambda: connections.changed_at,
                 )
             if on_ready is not None:
                 on_ready(ServeInfo(socket_path, options.token_file, session.session_id))
             await stop.wait()
             accepting.cancel()
+            accepting_wire.cancel()
             # Nobody new is let in: a client that connected now would wait for
             # a server that is going away.
             claim.unbind()
             with anyio.CancelScope(shield=True):
                 await listener.aclose()
+                await wire_listener.aclose()
             # First, or a command waiting for a dialog keeps its connection
             # open for as long as closing waits.
             core.begin_close()
@@ -503,13 +588,14 @@ async def serve_session(
     finally:
         with anyio.CancelScope(shield=True):
             await listener.aclose()
+            await wire_listener.aclose()
         claim.release(options.token_file, token)
 
 
 async def _listen(
-    session: RpcSession, options: ServeOptions
-) -> tuple[_Claim, anyio.abc.SocketListener]:
-    """Claim the socket path and listen on it, or say why that cannot be done."""
+    session: Any, options: ServeOptions
+) -> tuple[_Claim, anyio.abc.SocketListener, anyio.abc.SocketListener]:
+    """Claim the socket path and listen on it and on the wire's, or say why not."""
     if options.socket_path is None:
         socket_path = default_socket_path(session.session_id)
         prepare_private_dir(socket_path.parent)
@@ -519,16 +605,48 @@ async def _listen(
     if options.token_file is not None:
         require_private_parent(options.token_file)
     claim = _Claim(socket_path)
+    listener: anyio.abc.SocketListener | None = None
     try:
         listener = await bind_socket(socket_path)
+        claim.bound()
+        wire_listener = await bind_socket(wire_socket_path(socket_path))
+        claim.bound(wire_socket_path(socket_path))
     except BaseException:
+        if listener is not None:
+            with anyio.CancelScope(shield=True):
+                await listener.aclose()
         claim.release()
         raise
-    claim.bound()
-    return claim, listener
+    return claim, listener, wire_listener
 
 
-async def run_serve(session: RpcSession, options: ServeOptions | None = None) -> None:
+@contextlib.asynccontextmanager
+async def _closing(
+    shared: SharedSession, acceptor: Acceptor, runs: set[asyncio.Task[None]]
+) -> AsyncIterator[None]:
+    """At the end: end the wire's connections, cancel its runs, close the session."""
+    try:
+        yield
+    finally:
+        with anyio.CancelScope(shield=True):
+            await acceptor.aclose()
+            for run in tuple(runs):
+                run.cancel()
+            if runs:
+                await asyncio.wait(tuple(runs), timeout=_DRAIN_TIMEOUT_SECONDS)
+            await shared.aclose()
+
+
+def _token_check(token: str) -> Callable[[bytes | None], bool]:
+    expected = token.encode("utf-8")
+
+    def check(presented: bytes | None) -> bool:
+        return presented is not None and hmac.compare_digest(presented, expected)
+
+    return check
+
+
+async def run_serve(session: Any, options: ServeOptions | None = None) -> None:
     """Run `tau serve`: serve the session and say on stdout where.
 
     The one line written to stdout is a `serve_ready` record. Whoever started
@@ -600,11 +718,14 @@ async def _stop_when_idle(
 class _Connections:
     """The connections of one server."""
 
-    def __init__(self, core: RpcCore, *, token: str | None, queue_size: int) -> None:
+    def __init__(
+        self, core: RpcCore, acceptor: Acceptor, *, token: str | None, queue_size: int
+    ) -> None:
         self._core = core
+        self._acceptor = acceptor
         self._token = token
         self._queue_size = queue_size
-        self._open: set[_SocketLines] = set()
+        self._open: set[_SocketLines | _WireLink] = set()
         self._changed_at = anyio.current_time()
         self._none_open = anyio.Event()
         self._none_open.set()
@@ -619,12 +740,12 @@ class _Connections:
         """When a client last connected or disconnected, on anyio's clock."""
         return self._changed_at
 
-    def _add(self, lines: _SocketLines) -> None:
+    def _add(self, lines: _SocketLines | _WireLink) -> None:
         self._open.add(lines)
         self._none_open = anyio.Event()
         self._changed_at = anyio.current_time()
 
-    def _remove(self, lines: _SocketLines) -> None:
+    def _remove(self, lines: _SocketLines | _WireLink) -> None:
         self._open.discard(lines)
         if not self._open:
             self._none_open.set()
@@ -661,6 +782,24 @@ class _Connections:
                         await lines.drain(_DRAIN_TIMEOUT_SECONDS)
             finally:
                 self._remove(lines)
+
+    async def serve_wire(self, stream: SocketStream) -> None:
+        """Serve one connection accepted on the wire's socket to its end."""
+        try:
+            async with stream:
+                uid = peer_uid(stream.extra(SocketAttribute.raw_socket))
+                if uid is None or uid != os.geteuid():
+                    return
+                link = _WireLink(stream)
+                self._add(link)
+                try:
+                    connection = await self._acceptor.accept(link)
+                    if connection is not None:
+                        await connection.wait_closed()
+                finally:
+                    self._remove(link)
+        except Exception:
+            _LOG.warning("A connection failed and was dropped", exc_info=True)
 
     async def close_all(self) -> None:
         """End every connection, giving each a moment to finish what it is at.
@@ -737,5 +876,6 @@ __all__ = [
     "prepare_private_dir",
     "run_serve",
     "serve_session",
+    "wire_socket_path",
     "write_token_file",
 ]

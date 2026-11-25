@@ -2133,11 +2133,13 @@ Recorded as each step landed ([Phase
 - `--detached-dialogs` defaults to `wait` under `tau serve`, as section 11.4 has
   it, and to `cancel` in `--mode rpc`, which has no option for it: its one
   client cannot come back.
-- Commands are not serialised across clients. Each connection dispatches its own
-  in order, and the role is checked when a command is dispatched. A command of
-  the old controller that is already running when another client takes over runs
-  to its end beside the new controller's. P3's `SessionClient` is the place to
-  queue them, if that proves to matter.
+- Commands were not serialised across clients when Track A was built. Each
+  connection dispatches its own in order, and the role is checked when a command
+  is dispatched. Since P3's wire half, `tau serve` holds its session through a
+  `SharedSession`: the calls that change the session are made one at a time,
+  whichever JSONL or wire client asked, so a command of the old controller that
+  is still running when another client takes over is finished before the new
+  controller's next one starts. A prompt, a steer and a cancel are not queued.
 - `--linger` does not count down while a dialog waits with nobody connected, if
   the command that raised it is still being dispatched: that connection is not
   finished.
@@ -2890,6 +2892,92 @@ interface, the server, the JSONL adapter and the remote entry point.
 - A theme file that is a dangling symbolic link is skipped without a diagnostic.
 - `tui_launch` imports the private `_configure_herdr_textual_mouse` from the TUI
   package.
+
+**Where the wire half was built differently.** Recorded with [Phase
+38](../architecture/phase-38-session-client-wire.md), which built the interface
+on the wire, its server, the JSONL adapter, `tau attach` and the serialising of
+commands.
+
+- The JSONL adapter came before the wire declaration, not after it. Moving
+  `RpcCore` onto `SessionClient` showed what the interface still lacked, and the
+  declaration was then written once.
+- `SessionClient` gained what the JSONL protocol reads and asks: `ModelInfo` in
+  the snapshot and `describe_models`, `find_session`, and a `commit` flag on the
+  calls that select a model or a thinking level.
+- `RpcCore` attaches its dialog bridge when it starts running, through
+  `attach_frontend`, and no longer when it is made. Over a client that is not in
+  the session's process, two fields of one JSONL reply may come from two
+  snapshots.
+- Structured values travel as JSON text in `bytes`, not as section 7.3 types.
+  Messages, events and records have one JSON form already, which the session
+  file and the JSONL protocol use.
+- What may be large goes to a sink in chunks of 1 MiB: the snapshot, the
+  transcript, each event and the session's entries. A plain reply must fit a 16
+  MiB frame, and a value is refused once its chunks pass 1 GiB.
+- `attach` answers a subscription number, and the attachment is the first two
+  items of the sink. `session_entries` streams to a sink.
+- `aclose` is not a wire method. Ending the connection releases what the client
+  attached, and the session is closed only by the process that serves it.
+- A remote client has no `workspace` and no `frontend_host`.
+- The snapshot is still sent whole after each change. The relay to a remote
+  frontend drops all but the newest waiting one of a kind, and detaches a
+  frontend that lets 64 wait.
+- `tau serve` serves the wire on a second socket, `<socket>.wire`, and not on
+  the JSONL socket by looking at the first bytes. A JSONL client that connects
+  and says nothing still counts as connected and takes its role by the order of
+  connecting, which a server that waits for a first byte cannot keep.
+  `serve_ready` gained `wireSocket`. The token travels in the handshake.
+- A run a wire client starts outlives its connection under `tau serve`, as a
+  JSONL client's does. It counts as work for `--linger` and is cancelled when
+  the server stops.
+- Under `tau serve` a run also outlives the `prompt` call that started it. A
+  frontend that leaves in the middle of a turn cancels that call while its
+  connection is still open, and the server does not read this as an abort. Only
+  `cancel` ends a run early, which is what the TUI's Escape sends. Where runs
+  are not kept (`SessionServer` without `runs`), a cancelled call still ends its
+  run.
+- A queued command in flight (`/compact`, `/resume`) is not kept in this way: it
+  is cancelled when the connection that sent it ends.
+- A client whose `prompt` call is cancelled waits two seconds for the server to
+  say so and then gives up, though the server may still be settling the run.
+- JSONL `cycle_thinking_level` now answers `{"level": "xhigh"}`, the bare level,
+  which is what Pi answers. Before, the level was the sentence the TUI shows
+  (`Thinking mode: xhigh`). A test pins it.
+- A JSONL prompt whose command is given up before its first event is cancelled
+  through a cancel scope of its own, so a server that stops then does stop.
+- Commands are serialised in `SharedSession`, which stands between one client
+  and several holders, and not in `SessionClient` itself (11.8). `prompt`, the
+  calls that queue, steer and cancel, and every read are not queued.
+- `SharedSession` keeps the statuses, widgets and title in force and gives them
+  to a frontend that attaches late. What the session asks goes to the frontend
+  attached last, and a question not yet answered follows them: it is withdrawn
+  and put to a frontend that attaches, and put to the one before when the one
+  asked leaves or fails. Under `tau serve` the JSONL core's bridge is always one
+  of them, so a question asked with no TUI attached is kept as
+  `--detached-dialogs` says and shown to the TUI that attaches next. Keys set by
+  an extension that was unloaded since are kept until they are cleared.
+- The events of a run reach only the client that started it. Another wire client
+  sees the state change and gets the transcript when the run ends; a JSONL
+  client is sent neither events nor `transcript_reset` for a wire client's run.
+  Fanning a run's events out to every holder is left for a later phase.
+- A JSONL client that attaches late still gets what its own replay holds, and
+  not what `SharedSession` remembers.
+- `setup_frontend` code is still not loaded in the client's process. It needs a
+  second extension runtime that is fed the loop's bus events, and the wire does
+  not carry those. A TUI attached over the wire has the dialogs, statuses,
+  widgets and title of the session's extensions, and none of their renderers,
+  Textual widgets or key interceptors.
+- Textual finds a widget's app through the context of the running task, and what
+  a connection delivers arrives in tasks made before the app was.
+  `RemoteSessionClient.deliver_within` names the context to deliver in.
+- The TUI leaves when its connection ends, and `tau attach` then exits 1 with
+  one line saying so. It does not reconnect.
+- `LocalSessionClient.session` is still public, and `tui_launch.py` still hands
+  the session the app's trust prompt. `tau attach` builds no session, so neither
+  is in its way: trust is settled by `tau serve` before it listens. Making the
+  trust prompt a request to the frontend waits for a launcher that starts the
+  session's process itself.
+- A string with a lone surrogate does not survive the JSON text.
 
 ### P4: VMs, supervisor, backbone
 

@@ -185,7 +185,7 @@ core alone.
 
 ```bash
 tau serve --token-file ~/.tau/serve/token &
-# {"type":"serve_ready","socket":"...","tokenFile":"...","sessionId":"...","pid":...}
+# {"type":"serve_ready","socket":"...","wireSocket":"...","tokenFile":"...","sessionId":"...","pid":...}
 ```
 
 ## A4: several clients

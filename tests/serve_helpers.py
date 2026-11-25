@@ -12,7 +12,6 @@ from anyio.abc import SocketStream
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from rpc_helpers import ClientModel
-from tau_coding.rpc import RpcSession
 from tau_coding.rpc_serve import ServeInfo, ServeOptions, serve_session
 
 Record = dict[str, object]
@@ -33,7 +32,7 @@ def short_directory() -> Iterator[Path]:
 
 
 @asynccontextmanager
-async def serving(session: RpcSession, options: ServeOptions) -> AsyncIterator[ServeInfo]:
+async def serving(session: object, options: ServeOptions) -> AsyncIterator[ServeInfo]:
     """Run a server for the block; stop it, and wait for it, on the way out."""
     stop = anyio.Event()
     ready = anyio.Event()

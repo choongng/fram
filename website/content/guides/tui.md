@@ -395,3 +395,12 @@ compatibility default.
 - [Sessions](/guides/sessions/) — resume, branch, rename, export.
 - [Providers & models](/guides/providers-and-models/) — switch and add models.
 - [Managing context](/guides/context/) — compaction and thinking modes.
+
+## Attaching to a session that runs elsewhere
+
+`tau serve` keeps one session in a process of its own, behind a Unix socket.
+`tau attach --socket PATH` opens this same TUI on it. Prompts, tools and
+extensions run in the server, so the TUI can be closed and opened again, or
+opened a second time in another terminal, while a turn goes on. See [attaching
+the TUI](/reference/rpc/#attaching-the-tui) for what an attached TUI shows and
+what it leaves out.

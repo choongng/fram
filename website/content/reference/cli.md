@@ -53,6 +53,7 @@ features and fixes.
 | `tau --export <ref> [dest]` | Same as `tau export`, as a top-level flag |
 | `tau providers` | List configured providers and how each authenticates |
 | `tau serve [--socket PATH] [--token-file PATH] [--linger SECONDS] [--detached-dialogs wait\|cancel]` | Serve one session on a Unix socket, for clients that attach and detach; see the [RPC protocol](/reference/rpc/#tau-serve-a-session-behind-a-socket) |
+| `tau attach --socket PATH [--token-file PATH]` | Open the TUI on a session that `tau serve` keeps; see [attaching the TUI](/reference/rpc/#attaching-the-tui) |
 | `tau [setup options] setup` | Create/update an OpenAI-compatible provider |
 | `tau probe [--provider P] [--model M]` | Send three short capped requests to a model and store its measured profile (decode and prefill speed, characters per token, whether `max_tokens` is honoured) in `~/.tau/model-profiles.json` |
 | `tau profile show [--provider P] [--model M] [--json]` | Print stored model profiles; `--json` prints the machine-readable document described below |

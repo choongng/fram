@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import sys
@@ -136,11 +137,14 @@ _EPILOG = """Commands:
 
   {command} serve [--socket PATH] [--token-file PATH] [--linger SECONDS]
   [--detached-dialogs wait|cancel] - Serve one session on a Unix socket.
+
+  {command} attach --socket PATH [--token-file PATH] - Open the TUI on a served session.
 """
 SERVE_USAGE = (
     f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH] "
     "[--linger SECONDS] [--detached-dialogs wait|cancel]"
 )
+ATTACH_USAGE = f"Usage: {BRANDING.command_name} attach --socket PATH [--token-file PATH]"
 PROBE_USAGE = f"Usage: {BRANDING.command_name} probe [--provider P] [--model M]"
 PROFILE_SHOW_USAGE = (
     f"Usage: {BRANDING.command_name} profile show [--provider P] [--model M] [--json]"
@@ -668,6 +672,22 @@ def main(
         not rpc_requested
         and not print_requested
         and not export
+        and _attach_requested(positional_args)
+    ):
+        attach_socket, attach_token_file = _attach_options(positional_args[1:])
+        from tau_coding.tui_attach import AttachError, run_attached_tui
+
+        try:
+            asyncio.run(run_attached_tui(attach_socket, token_file=attach_token_file))
+        except AttachError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        raise typer.Exit()
+
+    if (
+        not rpc_requested
+        and not print_requested
+        and not export
         and _serve_requested(positional_args)
     ):
         serve_options = _serve_options(positional_args[1:])
@@ -978,6 +998,39 @@ def _serve_options(args: Sequence[str]) -> ServeOptions:
         token_file=None if token_file is None else Path(token_file).expanduser(),
         linger=linger,
         detached_dialogs="cancel" if detached_dialogs == "cancel" else "wait",
+    )
+
+
+def _attach_requested(positional_args: Sequence[str]) -> bool:
+    """Whether the words are `attach` and options; `attach the file` stays a prompt."""
+    return (
+        len(positional_args) > 1
+        and positional_args[0] == "attach"
+        and positional_args[1].startswith("-")
+    )
+
+
+def _attach_options(args: Sequence[str]) -> tuple[Path, Path | None]:
+    """Parse the options that follow `attach`: the socket and the token file."""
+    values: dict[str, str] = {}
+    remaining = list(args)
+    while remaining:
+        name, separator, value = remaining.pop(0).partition("=")
+        if name not in ("--socket", "--token-file") or name in values:
+            raise typer.BadParameter(ATTACH_USAGE)
+        if not separator:
+            if not remaining:
+                raise typer.BadParameter(ATTACH_USAGE)
+            value = remaining.pop(0)
+        if not value:
+            raise typer.BadParameter(ATTACH_USAGE)
+        values[name] = value
+    if "--socket" not in values:
+        raise typer.BadParameter(ATTACH_USAGE)
+    token_file = values.get("--token-file")
+    return (
+        Path(values["--socket"]).expanduser(),
+        None if token_file is None else Path(token_file).expanduser(),
     )
 
 

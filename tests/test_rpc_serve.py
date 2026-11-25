@@ -896,6 +896,7 @@ def test_a_signal_stops_the_server_and_removes_what_it_made(
         assert ready == {
             "type": "serve_ready",
             "socket": str(short_tmp / "s.sock"),
+            "wireSocket": str(short_tmp / "s.sock.wire"),
             "tokenFile": str(short_tmp / "token"),
             "sessionId": "s1",
             "pid": server.pid,
@@ -915,6 +916,7 @@ def test_a_signal_stops_the_server_and_removes_what_it_made(
             server.kill()
             server.wait()
     assert not (short_tmp / "s.sock").exists()
+    assert not (short_tmp / "s.sock.wire").exists()
     assert not (short_tmp / "token").exists()
 
 
