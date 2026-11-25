@@ -43,6 +43,8 @@ from tau_coding.session_manager import SessionManager
 from tau_coding.session_stats import SessionStats
 
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
+# How many commands one client may have waiting to be carried out.
+_MAX_QUEUED_COMMANDS = 64
 # How many of the latest events the core keeps for a client that re-attaches.
 DEFAULT_EVENT_RING_SIZE = 4096
 # And how much those may hold together, in characters of encoded JSON. A run
@@ -393,6 +395,7 @@ class RpcCore:
                 return
             if command_type == "abort":
                 self._held_prompts.clear()
+                self._ui.cancel_pending()
                 self._session.cancel()
                 client.respond(request_id, command_type)
                 return
@@ -756,6 +759,16 @@ class RpcCore:
                 self.publish({"type": "rpc_error", "error": str(exc)})
         return None
 
+    def abort_requested(self, client: RpcClient) -> None:
+        """Note, the moment it is read, that a client has sent `abort`.
+
+        The command waits its turn like any other. The one ahead of it may be
+        waiting for the answer to a dialog, though, and the abort would never
+        be reached. So the waiting dialogs resolve as cancelled now.
+        """
+        del client
+        self._ui.cancel_pending()
+
     def end_run(self) -> None:
         """Drop the messages held for a run of their own, and cancel a run in progress."""
         self._held_prompts.clear()
@@ -811,7 +824,9 @@ class RpcConnection:
         server that reads and carries out one line at a time would notice the
         end of its input.
         """
-        send, receive = anyio.create_memory_object_stream[dict[str, object] | str](math.inf)
+        send, receive = anyio.create_memory_object_stream[dict[str, object] | str](
+            _MAX_QUEUED_COMMANDS
+        )
         busy = False
         told = False
 
@@ -846,34 +861,43 @@ class RpcConnection:
     ) -> None:
         """Read input to its end, queueing each command, or the parse error it was.
 
-        Commands are dispatched one at a time, in order, by `run`. An answer
+        Commands are dispatched one at a time, in order, by `serve`. An answer
         to an extension dialog is not queued behind them: the command being
-        dispatched may be the one that is waiting for it.
+        dispatched may be the one that is waiting for it. For the same reason
+        the core is told of an `abort` when it is read, though the command
+        itself waits its turn.
+
+        Only so many commands wait. Past that this stops reading until one is
+        carried out, so that a client that writes faster than the session
+        works is slowed down, and not remembered without limit. It then reads
+        no dialog answer and no `abort` either: a client must not let its
+        commands pile up behind one that is waiting for it.
         """
-        async with commands:
-            while True:
-                line = await self._read_line()
-                if line is None:
-                    break
-                if line.endswith("\r"):
-                    line = line[:-1]
-                if not line:
-                    continue
-                if len(line.encode("utf-8")) > _MAX_RECORD_BYTES:
-                    await commands.send("RPC record exceeds 16 MiB")
-                    continue
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    await commands.send(f"Failed to parse command: {exc.msg}")
-                    continue
-                if not isinstance(value, dict):
-                    await commands.send("Command must be a JSON object")
-                    continue
-                if value.get("type") == "extension_ui_response":
-                    self._core.answer_dialog(client, value)
-                    continue
-                await commands.send(cast(dict[str, object], value))
+        try:
+            async with commands:
+                while True:
+                    line = await self._read_line()
+                    if line is None:
+                        break
+                    if line.endswith("\r"):
+                        line = line[:-1]
+                    if not line:
+                        continue
+                    if len(line.encode("utf-8")) > _MAX_RECORD_BYTES:
+                        await commands.send("RPC record exceeds 16 MiB")
+                        continue
+                    command = parse_command(line)
+                    if isinstance(command, str):
+                        await commands.send(command)
+                        continue
+                    if command.get("type") == "extension_ui_response":
+                        self._core.answer_dialog(client, command)
+                        continue
+                    if command.get("type") == "abort":
+                        self._core.abort_requested(client)
+                    await commands.send(command)
+        finally:
+            # Also when the connection is being torn down under it.
             self._core.input_closed(client)
 
 
@@ -921,7 +945,36 @@ class RpcServer:
         self._stdout.flush()
 
 
-def _encode(value: object) -> str:
+def parse_command(line: str) -> dict[str, object] | str:
+    """Parse one line as a command, or say why it is not one.
+
+    Whatever the line holds, this returns: Python's parser raises more than
+    `JSONDecodeError`, on a number with thousands of digits and on brackets
+    nested by the thousand. `NaN` and `Infinity`, which it would accept, are
+    not JSON and are refused. So is an `id` that is an array or an object.
+    """
+    try:
+        value = json.loads(line, parse_constant=_refuse_constant)
+    except json.JSONDecodeError as exc:
+        return f"Failed to parse command: {exc.msg}"
+    except RecursionError:
+        return "Failed to parse command: Nested too deeply"
+    except ValueError as exc:
+        return f"Failed to parse command: {exc}"
+    if not isinstance(value, dict):
+        return "Command must be a JSON object"
+    if isinstance(value.get("id"), (dict, list)):
+        # It is echoed in the response, and one nested by the thousand could
+        # be parsed and then not written.
+        return "Command 'id' must be a string, a number, a boolean or null"
+    return cast(dict[str, object], value)
+
+
+def _refuse_constant(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
+def encode_record(value: object) -> str:
     """Encode one record as a line of compact JSON, without its LF.
 
     The line is JSON a strict parser accepts, and text UTF-8 can carry,
@@ -941,6 +994,9 @@ def _encode(value: object) -> str:
     except UnicodeEncodeError:
         line = line.encode("utf-8", errors="replace").decode("utf-8")
     return line
+
+
+_encode = encode_record
 
 
 def _with_seq(line: str, seq: int) -> str:

@@ -632,12 +632,34 @@ async def test_rpc_writes_a_run_to_its_end_when_stdin_closes_under_it(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("depth", [1, 400, 5000])
+@pytest.mark.parametrize("brackets", ["[]", "{}"])
+async def test_rpc_refuses_an_id_it_could_not_echo(
+    tmp_path: Path, depth: int, brackets: str
+) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    opening = "[" * depth if brackets == "[]" else '{"a":' * depth + "1"
+    closing = ("]" if brackets == "[]" else "}") * depth
+    stdin = StringIO(
+        '{"type":"get_state","id":' + opening + closing + '}\n{"type":"get_state","id":"after"}\n'
+    )
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    refused, served = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert (refused["command"], refused["success"]) == ("parse", False)
+    assert "id" not in refused
+    assert (served["id"], served["success"]) == ("after", True)
+
+
+@pytest.mark.anyio
 async def test_rpc_echoes_no_id_that_is_not_strict_json_or_utf8(tmp_path: Path) -> None:
     session = await _session(tmp_path, FakeProvider([]))
     stdin = StringIO(
         '{"id":1e999,"type":"get_state"}\n'
         '{"id":"half \\ud800 pair","type":"get_state"}\n'
-        '{"id":[1e999,{"deep":-1e999}],"type":"nope"}\n'
+        '{"id":-1e999,"type":"nope"}\n'
     )
     stdout = StringIO()
 
@@ -648,7 +670,7 @@ async def test_rpc_echoes_no_id_that_is_not_strict_json_or_utf8(tmp_path: Path) 
 
     lines = stdout.getvalue().encode("utf-8").decode("utf-8").splitlines()
     records = [json.loads(line, parse_constant=refuse) for line in lines]
-    assert [record["id"] for record in records] == [None, "half ? pair", [None, {"deep": None}]]
+    assert [record["id"] for record in records] == [None, "half ? pair", None]
     assert [record["success"] for record in records] == [True, True, False]
 
 
@@ -838,6 +860,148 @@ async def test_rpc_client_answers_an_extension_confirm(tmp_path: Path) -> None:
     assert [r for r in records if r["type"] == "response"] == [
         {"type": "response", "command": "prompt", "success": True, "id": "one"}
     ]
+
+
+@pytest.mark.anyio
+async def test_rpc_abort_breaks_a_dialog_the_prompt_is_waiting_on(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]
+    )
+    session = await _session(tmp_path, provider)
+    answers: list[object] = []
+
+    async def ask_first(event: object, context: object) -> None:
+        del event
+        answers.append(await context.ui.confirm("Run it?", ""))  # type: ignore[attr-defined]
+
+    _probe_api(session).on("input", ask_first)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "one", "type": "prompt", "message": "hi"})
+        await _wait_for_records(
+            stdout, lambda records: any(r.get("method") == "confirm" for r in records)
+        )
+        # The dispatcher is inside `prompt`, which waits for the answer.
+        stdin.send({"id": "two", "type": "abort"})
+        stdin.send({"id": "three", "type": "get_state"})
+        records = await _wait_for_records(
+            stdout, lambda records: any(r.get("id") == "three" for r in records)
+        )
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    assert answers == [False]
+    responses = [(r["id"], r["success"]) for r in records if r["type"] == "response"]
+    assert responses == [("one", True), ("two", True), ("three", True)]
+
+
+@pytest.mark.anyio
+async def test_rpc_abort_breaks_a_dialog_a_run_is_waiting_on(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]
+    )
+    session = await _session(tmp_path, provider)
+    answers: list[object] = []
+
+    async def ask_last(event: object, context: object) -> None:
+        del event
+        answers.append(await context.ui.select("Then what?", ["stop", "go on"]))  # type: ignore[attr-defined]
+
+    _probe_api(session).on("agent_end", ask_last)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "one", "type": "prompt", "message": "hi"})
+        await _wait_for_records(
+            stdout, lambda records: any(r.get("method") == "select" for r in records)
+        )
+        stdin.send({"id": "two", "type": "abort"})
+        # The run ends, which it could not while the dialog was open.
+        records = await _wait_for_records(
+            stdout, lambda records: any(r["type"] == "agent_settled" for r in records)
+        )
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    assert answers == [None]
+    assert {"type": "response", "command": "abort", "success": True, "id": "two"} in records
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[" * 200_000,
+        '{"type":"get_state","id":' + "9" * 5000 + "}",
+        '{"type":"get_state","id":NaN}',
+        '{"type":"get_state","id":-Infinity}',
+    ],
+    ids=["nested", "digits", "nan", "infinity"],
+)
+async def test_rpc_survives_a_line_the_parser_chokes_on(tmp_path: Path, line: str) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    stdin = StringIO(line + '\n{"id":"after","type":"get_state"}\n')
+    stdout = StringIO()
+
+    await RpcServer(session, stdin=stdin, stdout=stdout).run()
+
+    first, second = (json.loads(line) for line in stdout.getvalue().splitlines())
+    assert (first["command"], first["success"]) == ("parse", False)
+    assert first["error"].startswith("Failed to parse command: ")
+    assert (second["id"], second["success"]) == ("after", True)
+
+
+@pytest.mark.anyio
+async def test_rpc_stops_reading_while_too_many_commands_wait(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    entered = asyncio.Event()
+    leave = asyncio.Event()
+
+    async def hold(event: object, context: object) -> None:
+        del event, context
+        entered.set()
+        await leave.wait()
+
+    _probe_api(session).on("input", hold)
+    read = 0
+
+    class _Counting(_ScriptedStdin):
+        def readline(self) -> str:
+            nonlocal read
+            line = super().readline()
+            read += 1
+            return line
+
+    stdin = _Counting()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "held", "type": "prompt", "message": "hi"})
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        for number in range(200):
+            stdin.send({"id": number, "type": "get_state"})
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        # The one being carried out, those that wait, and the one in hand.
+        assert read == 1 + 64 + 1
+        leave.set()
+        records = await _wait_for_records(
+            stdout, lambda records: any(r.get("id") == 199 for r in records)
+        )
+    finally:
+        leave.set()
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    assert [r["id"] for r in records if r.get("command") == "get_state"] == list(range(200))
 
 
 @pytest.mark.anyio

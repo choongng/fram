@@ -1,4 +1,5 @@
 import re
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from tau_coding.provider_config import (
 )
 from tau_coding.rendering import PrintOutputMode
 from tau_coding.resources import TauResourcePaths
+from tau_coding.rpc_serve import ServeOptions
 from tau_coding.session_recall import LateRecallSource, create_history_tool
 from tau_coding.skills import load_skills
 from tau_coding.system_prompt import (
@@ -2236,3 +2238,61 @@ def test_help_lists_thinking_option() -> None:
     output = re.sub(r"\s+", "", _strip_ansi(result.output))
     assert result.exit_code == 0
     assert "--thinking" in output
+
+
+def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    async def fake_run_openai_rpc_mode(*args: object, **kwargs: object) -> None:
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_run_openai_rpc_mode)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "--session",
+            "abc",
+            "serve",
+            "--socket",
+            str(tmp_path / "s.sock"),
+            f"--token-file={tmp_path / 'token'}",
+        ],
+    )
+
+    assert result.exit_code == 0
+    ((args, kwargs),) = calls
+    assert args[3] == "abc"
+    run = kwargs["run"]
+    assert isinstance(run, partial)
+    assert run.func is cli.run_serve
+    assert run.keywords["options"] == ServeOptions(
+        socket_path=tmp_path / "s.sock", token_file=tmp_path / "token"
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["serve", "--port", "8080"], ["serve", "--socket"], ["serve", "--socket", "a", "--socket=b"]],
+)
+def test_serve_rejects_options_it_does_not_have(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    async def fake_run_openai_rpc_mode(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the server must not start")
+
+    monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_run_openai_rpc_mode)
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2
+    assert "serve [--socket PATH]" in _panel_text(result.output)
+
+
+def test_serve_followed_by_words_is_a_prompt() -> None:
+    assert cli._serve_requested(["serve"])
+    assert cli._serve_requested(["serve", "--socket", "/tmp/s.sock"])
+    assert not cli._serve_requested(["serve", "the", "files"])
+    assert not cli._serve_requested(["please", "serve"])
