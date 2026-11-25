@@ -54,7 +54,9 @@ Errors are the built-in ones a local file call would raise (`FileNotFoundError`,
 `IsADirectoryError`, `NotADirectoryError`, `ValueError`), and `edit_file` raises
 `ToolInputError` with the message the `edit` tool shows today. `edit_file` reads
 and writes the file as text, as the tool does, so a file with Windows line
-endings is written back with the platform's own.
+endings is written back with the platform's own. A write or an edit whose caller
+is cancelled still lands, since the thread doing it cannot be stopped; the path
+stays locked until it has, so the next change waits for it.
 
 `exec` returns a `Process` as soon as the command has started. Output goes to
 the caller's `Sink` in chunks, with stderr merged into stdout. A timeout, or
@@ -66,15 +68,20 @@ waited for half a second and then given up on. The sink's latency is excluded
 from the timeout only while the output waiting for it fits a buffer of sixteen
 chunks; past that a slow sink can push a command over its timeout, and output
 still undelivered half a second after a kill is dropped. The sink is ended
-exactly once, with an error if it could not be given everything.
-`run(workspace, spec)` is the short form that collects the output and waits.
+exactly once: with an error when following the command itself failed, and
+without one otherwise, even when output was dropped after a kill. `exec` on a
+workspace that has been closed raises `RuntimeError`. `run(workspace, spec)` is
+the short form that collects the output and waits.
 
 ### Executor
 
 An `Executor` publishes tools as `ToolSpec`s and runs them by name. The
 workspace is not fixed when a tool is registered: it arrives with each call in a
 `ToolCallContext`, so one set of tools serves a session, its children and their
-forks. `LocalExecutor` starts empty, and `register_tool` adds a tool. The
+forks. `LocalExecutor` starts empty, and `register_tool` adds a tool; a name
+already taken raises `ValueError`. `unregister_tool(name, execute)` withdraws a
+tool, and only for the caller that holds the function it was registered with, so
+that whoever loads a source of tools can take back a half-registered one. The
 built-in tools will register there in a later phase.
 
 A tool that ran and has a failure to report returns
@@ -82,6 +89,16 @@ A tool that ran and has a failure to report returns
 honour, and anything else only for a bug. `ToolCallContext.cancel` is a
 `CancelSignal` the caller sets to ask a tool to stop and return what it has;
 cancelling the awaiting task stops the tool without an outcome.
+
+### An awaitable `prepare_arguments`
+
+A tool that runs on the far side of an executor has its argument preparer there
+too, so asking it is a call that has to be awaited.
+`AgentTool.prepare_arguments` may now return an awaitable, and the loop awaits
+it before checking the arguments. A plain function is called as before. An abort
+while the preparer is pending ends the call with "Operation aborted" and cancels
+the preparer. A preparer that fails, or whose own wait is cancelled, refuses the
+call with an error the model sees; cancelling the run itself still cancels it.
 
 ## Notes for the phase that moves the tools
 
