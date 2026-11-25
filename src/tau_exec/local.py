@@ -4,8 +4,9 @@ This is what the built-in tools do today, behind the `Workspace` interface:
 `pathlib` and `os` calls, made on a worker thread wherever they can block, so a
 slow disk does not stall the event loop. Writes and edits of one path are
 serialised within this process, as the `write` and `edit` tools serialise them.
-Commands run as subprocesses (see `tau_exec.local_process`), and a fork is a
-git worktree (see `tau_exec.local_worktree`).
+Commands run as subprocesses (see `tau_exec.local_process`), a fork is a git
+worktree (see `tau_exec.local_worktree`), and a job is a detached process with a
+directory in a registry on disk (see `tau_exec.local_jobs`).
 
 It enforces no path policy. A path outside the root is read and written like
 any other, as it is by the tools.
@@ -28,6 +29,8 @@ from typing import TYPE_CHECKING
 
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
+from tau_exec.local_job_store import JobStore
+from tau_exec.local_jobs import LocalJob, spawn_detached
 from tau_exec.local_process import LocalProcess, resolve_shell, start_process
 from tau_exec.local_worktree import (
     Worktree,
@@ -49,6 +52,10 @@ from tau_exec.workspace import (
     ForkNotSavedError,
     ForkResult,
     ForkUnavailableError,
+    Job,
+    JobInfo,
+    JobSpec,
+    JobsUnavailableError,
     Process,
     Sink,
     TextEdit,
@@ -64,7 +71,13 @@ from tau_exec.workspace import (
 class LocalWorkspace:
     """A `Workspace` over a directory of the machine this process runs on."""
 
-    def __init__(self, root: Path | str, *, state_dir: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        state_dir: Path | str | None = None,
+        jobs_dir: Path | str | None = None,
+    ) -> None:
         """Root the workspace at `root`.
 
         `state_dir` is where the executor keeps files of its own. Left out, it
@@ -73,6 +86,11 @@ class LocalWorkspace:
         way it is created for this user alone to read. The temporary one is
         removed when the workspace is closed; one the caller named is the
         caller's to keep.
+
+        `jobs_dir` is the registry of jobs: where `start_job` records them and
+        what `list_jobs` reads. Workspaces given the same one see each other's
+        jobs, whatever their roots. Left out, it is ``jobs`` under the state
+        directory.
         """
         self._root = Path(root).expanduser().absolute()
         self._workspace_id = uuid.uuid4().hex
@@ -81,6 +99,9 @@ class LocalWorkspace:
             Path(tempfile.gettempdir()) / f"tau-exec-{self._workspace_id}"
             if state_dir is None
             else Path(state_dir).expanduser().absolute()
+        )
+        self._jobs = JobStore(
+            self._state_dir / "jobs" if jobs_dir is None else Path(jobs_dir).expanduser().absolute()
         )
         self._info: WorkspaceInfo | None = None
         self._processes: set[LocalProcess] = set()
@@ -100,7 +121,7 @@ class LocalWorkspace:
                 shell=shell,
                 shell_is_bash=shell_is_bash,
                 placement="in_process",
-                features=frozenset({"fork:worktree"}),
+                features=frozenset({"fork:worktree", "jobs"} if _RUNS_JOBS else {"fork:worktree"}),
             )
         return self._info
 
@@ -206,7 +227,7 @@ class LocalWorkspace:
                 " repository, the repository has no commit yet, or git worktree add failed"
             )
         try:
-            fork = _WorktreeFork(worktree, on_end=self._forks.discard)
+            fork = _WorktreeFork(worktree, jobs_dir=self._jobs.root, on_end=self._forks.discard)
         except BaseException:
             await _to_thread_to_the_end(remove_worktree, worktree)
             raise
@@ -217,6 +238,38 @@ class LocalWorkspace:
             await fork.discard()
             self._refuse_when_closed()
         return fork
+
+    async def start_job(self, spec: JobSpec) -> Job:
+        """Start a detached command, recorded in the job registry.
+
+        The command is the child of a supervisor process that outlives this
+        one. The supervisor enforces the cap and the log limit, and records how
+        the job ended.
+        """
+        self._refuse_when_closed()
+        if not _RUNS_JOBS:
+            raise JobsUnavailableError("a local workspace runs jobs on POSIX systems only")
+        cwd = self._root if spec.cwd is None else self._resolve(spec.cwd)
+        # It forks, and a fork made on the loop's own thread would carry the
+        # loop into the supervisor. A worker thread has none.
+        job = await _to_thread_to_the_end(
+            spawn_detached,
+            self._jobs,
+            label=spec.label,
+            argv=list(spec.argv),
+            cwd=cwd,
+            cap=spec.cap_seconds,
+            env=spec.env,
+            parent_session=spec.owner,
+            log_max_bytes=spec.log_max_bytes,
+        )
+        return LocalJob(self._jobs, job.id)
+
+    async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
+        return await asyncio.to_thread(self._list_jobs, limit)
+
+    def _list_jobs(self, limit: int) -> list[JobInfo]:
+        return [self._jobs.info(job) for job in self._jobs.recent(limit=limit)]
 
     def _refuse_when_closed(self) -> None:
         if self._closed:
@@ -284,8 +337,15 @@ class LocalWorkspace:
 class _WorktreeFork(LocalWorkspace):
     """A `ForkedWorkspace` over a git worktree of the parent's repository."""
 
-    def __init__(self, worktree: Worktree, *, on_end: Callable[[_WorktreeFork], object]) -> None:
-        super().__init__(worktree.work_path)
+    def __init__(
+        self,
+        worktree: Worktree,
+        *,
+        jobs_dir: Path,
+        on_end: Callable[[_WorktreeFork], object],
+    ) -> None:
+        # The parent's registry, so a job started in the fork is listed there.
+        super().__init__(worktree.work_path, jobs_dir=jobs_dir)
         self._worktree = worktree
         self._on_end = on_end
         self._result: ForkResult | None = None
@@ -355,6 +415,10 @@ async def _to_thread_to_the_end[**P, T](
             # Its failure, if it had one, is lost to the cancellation.
             running.exception()
         raise
+
+
+# Jobs need process groups, sessions and `fork`.
+_RUNS_JOBS = os.name == "posix"
 
 
 def _home() -> WsPath | None:

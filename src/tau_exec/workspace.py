@@ -53,6 +53,9 @@ Placement = Literal["in_process", "local_process", "container", "vm"]
 FileKind = Literal["file", "dir", "symlink", "other"]
 KillHow = Literal["term", "kill"]
 ForkKind = Literal["worktree", "sandbox"]
+JobStatus = Literal["running", "overdue", "done", "lost", "unreadable"]
+"""``overdue`` is running past its deadline. ``lost`` ended with no record of how.
+``unreadable`` is a job whose record the executor cannot make sense of."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +206,96 @@ class ForkResult:
     """The changes themselves, from a kind that can leave no ref in the parent."""
 
 
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    """A command to start as a job: one that outlives the call that started it."""
+
+    label: str
+    """What a listing calls the job."""
+    argv: Sequence[str]
+    """Run directly, with no shell."""
+    cwd: WsPath | None = None
+    """Defaults to the workspace root. A relative one is anchored there."""
+    env: Mapping[str, str] | None = None
+    """Additions to the executor's environment."""
+    cap_seconds: float | None = None
+    """Seconds the job may run before the executor ends it. Positive."""
+    log_max_bytes: int = 0
+    """Bytes the log may reach before the executor kills the job. 0 is no limit."""
+    owner: str | None = None
+    """Who started it, such as a session ID. Kept for display only."""
+
+    def __post_init__(self) -> None:
+        if not self.argv:
+            raise ValueError("JobSpec.argv must name a program")
+        if self.cap_seconds is not None and self.cap_seconds <= 0:
+            raise ValueError("JobSpec.cap_seconds must be positive")
+        if self.log_max_bytes < 0:
+            raise ValueError("JobSpec.log_max_bytes must not be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class JobInfo:
+    """What a job is at one moment. It names no process and no file."""
+
+    id: str
+    """Unique in the executor's registry. IDs sort in the order jobs started."""
+    label: str
+    argv: tuple[str, ...]
+    cwd: WsPath
+    status: JobStatus
+    started_at: float
+    """Seconds since the epoch, by the executor's clock, as are the next two."""
+    deadline: float | None
+    exit_code: int | None
+    """The command's return code, which on POSIX is negative for a signal."""
+    ended_at: float | None
+    outcome: str | None
+    """How a finished job ended: ``exited``, ``signalled``, ``timeout`` (its cap
+    ran out) or ``log_overflow`` (its log outgrew `JobSpec.log_max_bytes`)."""
+    log_size: int
+    """Bytes in the log now."""
+    reason: str | None = None
+    """Why the job is ``unreadable``, in the executor's words. None otherwise."""
+
+
+class Job(Protocol):
+    """A job the holder may read, wait for and stop.
+
+    The job's standard output and standard error go to one log, which the
+    executor keeps and `tail` reads. Nothing here depends on the job still
+    running, or on its record still being kept: a job whose record is gone
+    reads ``unreadable``.
+    """
+
+    async def info(self) -> JobInfo: ...
+
+    async def tail(self, *, start: int | None = None, max_bytes: int) -> FileChunk:
+        """Read at most `max_bytes` of the log.
+
+        From byte `start` onward, or the last `max_bytes` of it when `start` is
+        left out. `FileChunk.offset` is where the data begins, so a caller that
+        follows a log passes ``offset + len(data)`` as the next `start`. A
+        `start` at or past the end reads nothing, and is not an error.
+        """
+        ...
+
+    async def wait(self, *, timeout: float | None = None) -> JobInfo | None:
+        """Wait until the job is over and return what it is then.
+
+        None when `timeout` seconds pass first. Cancelling the wait leaves the
+        job running.
+        """
+        ...
+
+    async def kill(self, *, how: KillHow = "term") -> bool:
+        """Signal the job and everything it started. False when nothing was there.
+
+        The job is over some time after this returns; `wait` says when.
+        """
+        ...
+
+
 class Workspace(Protocol):
     """Files and processes on one executor, rooted at one directory."""
 
@@ -319,6 +412,28 @@ class Workspace(Protocol):
         """
         ...
 
+    async def start_job(self, spec: JobSpec) -> Job:
+        """Start a command that outlives this call, and return a hold on it.
+
+        The job runs in a session of its own with an empty standard input, and
+        the executor keeps its log. Unlike a command from `exec` it is not tied
+        to a wait: nobody need hold the `Job` for it to run to its end.
+
+        Raises `JobsUnavailableError` when this workspace runs no jobs
+        (`WorkspaceInfo.features` lists ``"jobs"`` when it does), and `OSError`
+        when the job could not be started: its working directory is missing,
+        or its program cannot be found.
+        """
+        ...
+
+    async def list_jobs(self, *, limit: int = 50) -> Sequence[JobInfo]:
+        """Return the jobs in the executor's registry, newest first.
+
+        Every job there, whoever started it, which is how a job started in an
+        earlier session or from a shell is seen.
+        """
+        ...
+
     async def aclose(self) -> None:
         """Release the workspace, stopping any command still running.
 
@@ -330,11 +445,13 @@ class Workspace(Protocol):
 class ForkedWorkspace(Workspace, Protocol):
     """A workspace made by `Workspace.fork`, ended by one of two calls.
 
-    Either call stops the commands still running in the fork and leaves it
-    closed. Each may be repeated, and the first one made decides: `conclude`
-    after it returns the same result again, and after `discard` it reports no
-    changes. Closing a fork that was never concluded discards it. So does
-    ending its parent, and `conclude` then raises `ForkDiscardedError`.
+    Either call stops the commands from `exec` still running in the fork, and
+    its job watches, and leaves it closed. A job from `start_job` is not
+    stopped: it runs on, though the copy it was started in is gone. Each call
+    may be repeated, and the first one made decides: `conclude` after it
+    returns the same result again, and after `discard` it reports no changes.
+    Closing a fork that was never concluded discards it. So does ending its
+    parent, and `conclude` then raises `ForkDiscardedError`.
     """
 
     async def conclude(self, *, description: str) -> ForkResult:
@@ -425,6 +542,10 @@ def check_fork_label(label: str) -> None:
         )
 
 
+class JobsUnavailableError(RuntimeError):
+    """This workspace runs no jobs."""
+
+
 class WorkspaceClosedError(RuntimeError):
     """A command was started in a workspace that has been closed.
 
@@ -478,6 +599,11 @@ __all__ = [
     "ForkResult",
     "ForkUnavailableError",
     "ForkedWorkspace",
+    "Job",
+    "JobInfo",
+    "JobSpec",
+    "JobStatus",
+    "JobsUnavailableError",
     "KillHow",
     "ListSink",
     "OutputStreamError",

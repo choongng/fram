@@ -480,7 +480,15 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   where the workspace is not a git repository with a commit, and `ValueError`
   for a label that is not letters, digits, `.`, `_` and `-`. `conclude` raises
   `tau_exec.ForkNotSavedError` when the changes could not be saved; the copy is
-  then kept, at the error's `kept_at`.
+  then kept, at the error's `kept_at`. It raises `tau_exec.ForkDiscardedError`
+  for a fork that went when the workspace it was made from was closed or ended.
+  `start_job(tau_exec.JobSpec(label=..., argv=[...]))` starts a command that is
+  not tied to the call that started it, and returns a `Job`. Ask the job for its
+  `info()`, read its log with `tail(start=..., max_bytes=...)`, `wait` for it
+  and `kill` it; `list_jobs()` gives the jobs of the registry, newest first. A
+  spec may set a working directory, variables added to the environment, a time
+  cap and a limit on the log's size. A workspace that runs jobs lists `"jobs"`
+  in the `features` of its `info()`.
 - `ctx.tool_call_id` identifies the call.
 - `ctx.cancel` is set when the user interrupts; a long tool should stop and
   return what it has.

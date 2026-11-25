@@ -22,6 +22,8 @@ import pytest
 from tau_exec import (
     ExecSpec,
     ForkUnavailableError,
+    Job,
+    JobSpec,
     ListSink,
     LocalWorkspace,
     TextEdit,
@@ -44,6 +46,19 @@ PRINT_CWD = "pwd"
 PRINT_ADDED_VARIABLE = 'printf "%s" "$TAU_EXEC_ADDED"'
 COPY_STDIN = ("cat",)
 PRINT_ON_BOTH_STREAMS = "echo out; echo err >&2"
+# What the job cases run. A job is an argv, never a shell's command line.
+JOB_HELLO = ("sh", "-c", PRINT_HELLO)
+JOB_EXIT_THREE = ("sh", "-c", EXIT_THREE)
+JOB_RUN_FOREVER = ("sh", "-c", RUN_FOREVER)
+JOB_PRINT_CWD = ("pwd",)
+JOB_PRINT_ADDED_VARIABLE = ("sh", "-c", PRINT_ADDED_VARIABLE)
+JOB_PRINT_MUCH = ("sh", "-c", "printf 0123456789; sleep 30")
+
+JOB_PRINT_CWD_IN_FORK = ("pwd", "-P")
+
+
+def _prints_cwd(spec: ExecSpec) -> FakeExecResult:
+    return FakeExecResult(f"{spec.cwd or ''}\n".encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +86,18 @@ def fake_subject(tmp_path: Path) -> Subject:
     )
     workspace.script(COPY_STDIN, lambda spec: FakeExecResult(spec.stdin or b""))
     workspace.script(PRINT_ON_BOTH_STREAMS, output="out\nerr\n")
+    workspace.script(JOB_HELLO, output="hello")
+    workspace.script(JOB_EXIT_THREE, output="failing", exit_code=3)
+    workspace.script(JOB_RUN_FOREVER, output="started", hangs=True)
+    workspace.script(
+        JOB_PRINT_CWD,
+        lambda spec: FakeExecResult(f"{PurePosixPath(FAKE_ROOT) / (spec.cwd or '')}\n".encode()),
+    )
+    workspace.script(
+        JOB_PRINT_ADDED_VARIABLE,
+        lambda spec: FakeExecResult((spec.env or {}).get("TAU_EXEC_ADDED", "").encode()),
+    )
+    workspace.script(JOB_PRINT_MUCH, output="0123456789", hangs=True)
     return Subject(workspace, known_program="sh", add_program=workspace.add_program)
 
 
@@ -1023,3 +1050,221 @@ async def test_closing_a_workspace_discards_its_open_forks(repository: Workspace
     await repository.aclose()
 
     assert (await fork.conclude(description="too late")).has_changes is False
+
+
+# -- jobs ------------------------------------------------------------------
+
+
+@pytest.fixture
+async def jobs(workspace: Workspace) -> AsyncIterator[Workspace]:
+    """A workspace that runs jobs. Whatever a case leaves running is killed."""
+    if "jobs" not in (await workspace.info()).features:
+        pytest.skip("this workspace does not run jobs here")
+    started: list[Job] = []
+    start_job = workspace.start_job
+
+    async def recording(spec: JobSpec) -> Job:
+        job = await start_job(spec)
+        started.append(job)
+        return job
+
+    workspace.start_job = recording  # type: ignore[method-assign]
+    try:
+        yield workspace
+    finally:
+        for job in started:
+            await job.kill(how="kill")
+
+
+async def test_a_job_runs_to_its_end_and_says_how_it_went(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 0, "exited")
+    assert (done.label, done.argv) == ("greet", JOB_HELLO)
+    assert done.ended_at is not None and done.ended_at >= done.started_at
+    assert done.deadline is None
+    assert done.log_size == len(b"hello")
+    assert await job.info() == done
+    # Asked again, the answer is the same one.
+    assert await job.wait(timeout=20) == done
+
+
+async def test_a_job_reports_a_failing_exit_code(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="fail", argv=JOB_EXIT_THREE))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 3, "exited")
+
+
+async def test_tail_reads_a_window_of_the_log(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    assert await job.wait(timeout=20) is not None
+
+    whole = await job.tail(start=0, max_bytes=100)
+    assert (whole.data, whole.offset, whole.total_size, whole.eof) == (b"hello", 0, 5, True)
+
+    first = await job.tail(start=0, max_bytes=2)
+    assert (first.data, first.offset, first.eof) == (b"he", 0, False)
+
+    # From where the last read stopped: how a reader follows a log.
+    rest = await job.tail(start=2, max_bytes=100)
+    assert (rest.data, rest.offset, rest.eof) == (b"llo", 2, True)
+
+    # With no start, the last bytes.
+    last = await job.tail(max_bytes=3)
+    assert (last.data, last.offset, last.total_size, last.eof) == (b"llo", 2, 5, True)
+
+    beyond = await job.tail(start=50, max_bytes=10)
+    assert (beyond.data, beyond.offset, beyond.total_size, beyond.eof) == (b"", 5, 5, True)
+
+
+async def test_tail_refuses_a_negative_window(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+
+    with pytest.raises(ValueError):
+        await job.tail(max_bytes=-1)
+    with pytest.raises(ValueError):
+        await job.tail(start=-1, max_bytes=1)
+
+
+async def test_a_running_job_can_be_read_waited_on_and_killed(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="server", argv=JOB_RUN_FOREVER))
+
+    assert (await job.info()).status == "running"
+    assert await job.wait(timeout=0.3) is None
+    for _ in range(100):
+        if (await job.tail(start=0, max_bytes=100)).data == b"started":
+            break
+        await asyncio.sleep(0.05)
+    assert (await job.tail(start=0, max_bytes=100)).data == b"started"
+
+    assert await job.kill() is True
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "signalled")
+    assert done.exit_code is not None and done.exit_code < 0
+    # It is over, so there is nothing to signal.
+    assert await job.kill() is False
+    assert await job.kill(how="kill") is False
+
+
+async def test_killing_a_finished_job_does_nothing(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="greet", argv=JOB_HELLO))
+    done = await job.wait(timeout=20)
+
+    assert await job.kill() is False
+    assert await job.info() == done
+
+
+async def test_a_job_past_its_cap_is_ended(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="capped", argv=JOB_RUN_FOREVER, cap_seconds=0.5))
+
+    running = await job.info()
+    assert running.deadline == pytest.approx(running.started_at + 0.5, abs=0.2)
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "timeout")
+    assert done.exit_code != 0
+
+
+async def test_a_job_whose_log_outgrows_its_limit_is_ended(jobs: Workspace) -> None:
+    job = await jobs.start_job(JobSpec(label="noisy", argv=JOB_PRINT_MUCH, log_max_bytes=4))
+
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert (done.status, done.outcome) == ("done", "log_overflow")
+
+
+async def test_a_job_runs_in_the_root_unless_told_otherwise(jobs: Workspace) -> None:
+    root = (await jobs.info()).root
+    await jobs.write_file("pkg/a.txt", b"")
+
+    at_root = await jobs.start_job(JobSpec(label="here", argv=JOB_PRINT_CWD))
+    below = await jobs.start_job(JobSpec(label="there", argv=JOB_PRINT_CWD, cwd="pkg"))
+
+    for job, expected in ((at_root, root), (below, f"{root}/pkg")):
+        done = await job.wait(timeout=20)
+        assert done is not None
+        assert done.cwd == expected
+        log = (await job.tail(start=0, max_bytes=4096)).data.decode()
+        assert PurePosixPath(log.strip()) == PurePosixPath(expected)
+
+
+async def test_a_job_cannot_start_in_a_directory_that_is_not_there(jobs: Workspace) -> None:
+    await jobs.write_file("a.txt", b"")
+
+    with pytest.raises(FileNotFoundError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO, cwd="missing"))
+    with pytest.raises(NotADirectoryError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO, cwd="a.txt"))
+    assert await jobs.list_jobs() == []
+
+
+async def test_a_job_gets_its_env_on_top_of_the_executors(jobs: Workspace) -> None:
+    job = await jobs.start_job(
+        JobSpec(label="env", argv=JOB_PRINT_ADDED_VARIABLE, env={"TAU_EXEC_ADDED": "added"})
+    )
+
+    assert await job.wait(timeout=20) is not None
+    assert (await job.tail(start=0, max_bytes=100)).data == b"added"
+
+
+async def test_list_jobs_gives_the_newest_first_up_to_a_limit(jobs: Workspace) -> None:
+    assert await jobs.list_jobs() == []
+    first = await jobs.start_job(JobSpec(label="first", argv=JOB_HELLO))
+    assert await first.wait(timeout=20) is not None
+    await asyncio.sleep(0.01)
+    second = await jobs.start_job(JobSpec(label="second", argv=JOB_RUN_FOREVER))
+
+    listed = await jobs.list_jobs()
+    assert [(info.label, info.status) for info in listed] == [
+        ("second", "running"),
+        ("first", "done"),
+    ]
+    assert [info.id for info in listed] == [(await second.info()).id, (await first.info()).id]
+    assert [info.label for info in await jobs.list_jobs(limit=1)] == ["second"]
+
+
+async def test_a_closed_workspace_starts_no_jobs(jobs: Workspace) -> None:
+    await jobs.aclose()
+
+    with pytest.raises(WorkspaceClosedError):
+        await jobs.start_job(JobSpec(label="x", argv=JOB_HELLO))
+
+
+async def test_a_fork_lists_its_jobs_with_its_parents(repository: Workspace) -> None:
+    if "jobs" not in (await repository.info()).features:
+        pytest.skip("this workspace does not run jobs here")
+    repository.script(JOB_PRINT_CWD_IN_FORK, _prints_cwd) if isinstance(
+        repository, FakeWorkspace
+    ) else None
+    fork = await repository.fork(kind="worktree", label="t1")
+
+    job = await fork.start_job(JobSpec(label="in the fork", argv=JOB_PRINT_CWD_IN_FORK))
+    done = await job.wait(timeout=20)
+
+    assert done is not None
+    assert done.cwd == (await fork.info()).root
+    assert [info.id for info in await repository.list_jobs()] == [done.id]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ()},
+        {"argv": JOB_HELLO, "cap_seconds": 0},
+        {"argv": JOB_HELLO, "cap_seconds": -1.0},
+        {"argv": JOB_HELLO, "log_max_bytes": -1},
+    ],
+)
+def test_a_job_spec_refuses_what_no_executor_could_run(fields: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        JobSpec(label="x", **fields)  # type: ignore[arg-type]

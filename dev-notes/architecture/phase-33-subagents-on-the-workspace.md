@@ -22,11 +22,24 @@ on the way.
   label as a string.
 - A class that stands in for a session towards the extension runtime
   (`BoundSession`) needs an `executor` property.
+- `tau_exec.Workspace` has two more methods, `start_job` and `list_jobs`. A
+  class that implements the interface elsewhere must add them; one that runs no
+  jobs raises `JobsUnavailableError`.
+- The job registry and the process behind a job are in `tau_exec`
+  (`local_job_store`, `local_jobs`). `tau_subagents.jobs` and the functions of
+  `tau_subagents.job_run` are re-exports for now. `tau_subagents.jobs.Job` is
+  `tau_exec.local_job_store.JobRecord`, and the registry's `list` is `recent`.
+- `tau-job --env NAME=VALUE` adds to the environment the job inherits. It used
+  to replace the whole environment, so a job given one variable had no `PATH`.
 
 ## New public names
 
 - `CodingSessionConfig.resources_workspace`, `CodingSession.executor` and
   `ExtensionContext.executor`.
+- `tau_exec`: `Job`, `JobSpec`, `JobInfo`, `JobStatus`, `JobsUnavailableError`;
+  `LocalWorkspace(jobs_dir=...)`; `tau_exec.testing.FakeJob` and
+  `FakeWorkspace.jobs`.
+- `TauPaths.jobs_dir`, which follows `TAU_JOBS_DIR`.
 
 ## Decisions made on the way
 
@@ -81,3 +94,41 @@ on the way.
   store (row 14) and the jobs tool (row 8), and are converted with them. The two
   in `spawn` name the transcript's folder under the Tau home, which is loop
   state (row 31).
+- **The supervisor is moved, not redesigned.** A local job is still a detached
+  process watched by a supervisor that outlives the one that started it, and
+  still three files in a directory of the registry. `LocalJob` holds the
+  registry and an id and nothing else, so the seventh commit's `reclaim_job` is
+  a second `LocalJob` for the same id.
+- **A job still outlives its workspace in part 1.** The design ends a job that
+  was not persisted when its workspace closes. That rule needs `persist` to be
+  of any use, so both land together in the seventh commit. Until then a job runs
+  on as it did, and the tool's text ("survives the session") stays true.
+- **`JobInfo` has no pid and no path (13).** Neither means anything to a caller
+  on another machine. A caller reads the log with `tail`.
+- **One registry for a Tau home.** `LocalWorkspace` takes `jobs_dir`, and a fork
+  uses its parent's. A session passes `TauPaths.jobs_dir`, so every session
+  lists the same jobs, and so does `tau-job` from a shell. The layout on disk is
+  unchanged, and a registry written by an earlier release still reads. Left out,
+  `jobs_dir` is `jobs` under the workspace's state directory.
+- **`list_jobs` lists the whole registry**, the jobs of other projects and other
+  sessions included, as the tool always has. `JobSpec.owner` is recorded and not
+  yet used to narrow anything.
+- **A `"jobs"` feature.** `WorkspaceInfo.features` lists it where jobs can run,
+  which for a local workspace is POSIX. Elsewhere `start_job` raises
+  `JobsUnavailableError`.
+- **`JobSpec.env` adds to the executor's environment**, as `ExecSpec.env` does.
+- **A command that cannot start raises in the caller.** The supervisor reports
+  the error number down its pipe and `start_job` raises the matching `OSError`,
+  for example `FileNotFoundError`. No directory is left in the registry.
+- **`kill` signals only a job that is running.** A finished job's pid may belong
+  to another process by now. `kill` returns False for it.
+- **`wait` ends on `done`, or on `lost` or `unreadable` seen twice.** A job
+  reads `lost` for the instant between its exit and the supervisor's marker. A
+  job that is gone from the registry reads `unreadable`.
+- **The listing sorts within a second.** Job ids carry the start time to the
+  second and then a random suffix, so two jobs started in one second were listed
+  in either order. The manifest's `started_at` now breaks the tie.
+- **A done job always says how it ended.** Reading a record and asking for its
+  status were two looks at the directory, and a marker written between them gave
+  a job that was `done` with no exit code. Both `info` and `wait` read again in
+  that case. Moving the read off the event loop exposed it.

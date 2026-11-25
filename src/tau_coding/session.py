@@ -328,14 +328,17 @@ def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPat
     return trusted == CanonicalProjectPath(cwd)
 
 
-async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bool]:
+async def _session_workspace(
+    config: CodingSessionConfig, *, jobs_dir: Path
+) -> tuple[Workspace, bool]:
     """Return the workspace a session acts on and whether the session owns it.
 
     A handle the caller passed, or one its executor hands out, is the caller's
     to close. With neither, the session makes the local workspace over its
     working directory and closes it when it ends. That workspace keeps its own
     files beside the session file, or in a temporary directory when the session
-    has no file.
+    has no file. Its jobs go in `jobs_dir`, the one registry every session of
+    this Tau home shares.
     """
     if config.workspace is not None:
         return config.workspace, False
@@ -347,6 +350,7 @@ async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bo
     return LocalWorkspace(
         config.cwd,
         state_dir=None if session_path is None else session_executor_state_dir(session_path),
+        jobs_dir=jobs_dir,
     ), True
 
 
@@ -825,7 +829,9 @@ class CodingSession:
         config = replace(config, cwd=canonical_cwd)
         # The workspace holds the project, so it exists before anything of the
         # project's is looked at: first to decide trust, then to read it.
-        workspace, owns_workspace = await _session_workspace(config)
+        workspace, owns_workspace = await _session_workspace(
+            config, jobs_dir=runtime_paths.jobs_dir
+        )
         if owns_workspace:
             unheld.append(workspace)
         summary, trust_resolution = await coordinator.resolve_workspace(

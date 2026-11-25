@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from tau_exec import (
     ExecStatus,
     ForkDiscardedError,
     ForkNotSavedError,
+    JobSpec,
     KillHow,
     ListSink,
     OutputStreamError,
@@ -203,6 +205,40 @@ def test_an_exec_spec_names_exactly_one_thing_to_run() -> None:
         ExecSpec(command="ls", timeout=-1)
     with pytest.raises(ValueError):
         ExecSpec(command="ls", timeout=0)
+
+
+async def test_a_job_is_a_scripted_argv() -> None:
+    workspace = FakeWorkspace()
+    workspace.script(("make", "all"), output="built\n", exit_code=2)
+
+    job = await workspace.start_job(JobSpec(label="build", argv=("make", "all"), owner="s1"))
+
+    done = await job.info()
+    assert (done.status, done.exit_code, done.outcome) == ("done", 2, "exited")
+    assert (await job.tail(start=0, max_bytes=100)).data == b"built\n"
+    assert [started.spec.owner for started in workspace.jobs] == ["s1"]
+    with pytest.raises(UnscriptedCommandError):
+        await workspace.start_job(JobSpec(label="x", argv=("make", "none")))
+
+
+async def test_a_test_ends_a_job_that_hangs() -> None:
+    workspace = FakeWorkspace()
+    workspace.script(("serve",), output="up\n", hangs=True)
+    await workspace.start_job(JobSpec(label="server", argv=("serve",)))
+    (job,) = workspace.jobs
+
+    assert (await job.info()).status == "running"
+    waiting = asyncio.ensure_future(job.wait())
+    await asyncio.sleep(0)
+    job.finish(1, output="down\n")
+
+    done = await waiting
+    assert done is not None
+    assert (done.status, done.exit_code, done.outcome) == ("done", 1, "exited")
+    assert (await job.tail(start=0, max_bytes=100)).data == b"up\ndown\n"
+    # Over is over: a second ending changes nothing.
+    job.finish(0)
+    assert (await job.info()).exit_code == 1
 
 
 async def test_a_fake_fork_told_not_to_save_fails_as_a_workspace_would() -> None:

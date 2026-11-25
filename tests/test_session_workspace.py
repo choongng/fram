@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +23,7 @@ from tau_coding import (
 )
 from tau_coding.project_trust import ProjectTrustRequest, TrustChoice
 from tau_exec import (
+    JobSpec,
     LocalExecutor,
     LocalWorkspace,
     ModelHints,
@@ -959,3 +961,21 @@ async def test_a_local_context_file_that_is_a_link_is_named_by_where_it_leads(
         (str(project / "CLAUDE.md"), "INSTRUCTIONS")
     ]
     await session.aclose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a local workspace runs jobs on POSIX only")
+async def test_a_session_keeps_its_jobs_in_the_registry_of_the_tau_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TAU_JOBS_DIR", raising=False)
+    session = await CodingSession.load(_config(tmp_path))
+    try:
+        job = await session.workspace.start_job(JobSpec(label="x", argv=["/bin/sh", "-c", "true"]))
+        assert await job.wait(timeout=20) is not None
+    finally:
+        await session.aclose()
+
+    # Not beside the session file: every session of this home lists the job.
+    assert [path.name for path in (tmp_path / "home-tau" / "jobs").glob("*/*")] == [
+        (await job.info()).id
+    ]

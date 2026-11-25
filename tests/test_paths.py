@@ -122,3 +122,15 @@ def test_explicit_tau_home_ignores_environment(
     monkeypatch.setenv("TAU_HOME", str(tmp_path / "environment"))
 
     assert TauPaths(home=explicit_home).home == explicit_home
+
+
+def test_jobs_dir_is_under_the_home_unless_the_environment_names_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = TauPaths(home=tmp_path / "home", agents_home=tmp_path / "agents")
+
+    monkeypatch.delenv("TAU_JOBS_DIR", raising=False)
+    assert paths.jobs_dir == tmp_path / "home" / "jobs"
+
+    monkeypatch.setenv("TAU_JOBS_DIR", str(tmp_path / "elsewhere"))
+    assert paths.jobs_dir == tmp_path / "elsewhere"
