@@ -9,7 +9,6 @@ The numbers here are heuristics. Each one says what it is meant to allow.
 
 import json
 import re
-import shutil
 from collections import deque
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
@@ -356,9 +355,15 @@ class ToolCallGuards:
         #: Follow-ups in a row, and this run, to replies that wrote a call as text.
         self._text_call_follow_ups = 0
         self._run_text_call_follow_ups = 0
+        #: The tool names found to be programs in the workspace, and the ones
+        #: the last answer said were not. Kept for the session, so `reset`
+        #: leaves them. A program does not go away, so one found is not asked
+        #: about again. One can be installed, so one not found is.
+        self._programs: set[str] = set()
+        self._not_programs: set[str] = set()
 
     def reset(self) -> None:
-        """Forget everything; each run starts clean."""
+        """Forget what the run's calls did; each run starts clean."""
         self._recent_calls.clear()
         self._recent_heads.clear()
         self._repeat_quoted.clear()
@@ -598,21 +603,47 @@ class ToolCallGuards:
             f"give it again.{quoted} {step}"
         )
 
+    def programs_to_look_up(self, call: ToolCall) -> list[str]:
+        """The tool names `call` runs as commands that are not known to be programs.
+
+        Whether such a name is also a program is for the workspace the command
+        runs in to say, and `check` cannot wait for an answer. Whoever holds the
+        workspace asks it about these and passes what it found to
+        `learn_programs` before calling `check`. If it cannot ask, `check` goes
+        by the last answer.
+        """
+        return [head for head in self._tools_run_as_commands(call) if head not in self._programs]
+
+    def learn_programs(self, found: Mapping[str, bool]) -> None:
+        """Take in, for each name, whether the workspace has a program called that."""
+        for name, is_program in found.items():
+            if is_program:
+                self._programs.add(name)
+                self._not_programs.discard(name)
+            else:
+                self._not_programs.add(name)
+
+    def _tools_run_as_commands(self, call: ToolCall) -> list[str]:
+        if call.name != "bash":
+            return []
+        command = call.arguments.get("command")
+        if not isinstance(command, str):
+            return []
+        tools = {tool.name for tool in self._tools()}
+        return [
+            head for head in command_heads(command) if head in tools and head not in _SHELL_BUILTINS
+        ]
+
     def _tool_run_as_command(self, call: ToolCall) -> str | None:
         """Why a `bash` call runs one of this session's tools as a command, or None.
 
         "Command not found" does not tell a model that the name is a tool, so it
-        tends to try again. A tool name that is also a program on PATH, or a
-        shell builtin such as `read` or `history`, is left alone.
+        tends to try again. A tool name that is also a program in the workspace,
+        or a shell builtin such as `read` or `history`, is left alone. So is a
+        name the workspace has not been asked about (see `programs_to_look_up`).
         """
-        if call.name != "bash":
-            return None
-        command = call.arguments.get("command")
-        if not isinstance(command, str):
-            return None
-        tools = {tool.name for tool in self._tools()}
-        for head in command_heads(command):
-            if head in tools and head not in _SHELL_BUILTINS and shutil.which(head) is None:
+        for head in self._tools_run_as_commands(call):
+            if head in self._not_programs:
                 return (
                     f"`{head}` is one of your tools, not a shell command. Call the "
                     f"`{head}` tool itself, with its arguments, instead of bash."

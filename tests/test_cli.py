@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from coding_tool_helpers import local_coding_tools
 from conftest import isolate_home
 from pi_event_helpers import assistant_done, assistant_error, assistant_start, text_delta
 from tau_agent import AssistantMessage, UserMessage
@@ -29,7 +30,6 @@ from tau_coding.system_prompt import (
     build_system_prompt_inspection,
     format_system_prompt_inspection,
 )
-from tau_coding.tools import create_coding_tools
 from tau_coding.update_check import (
     ReleaseNoteSection,
     ReleaseNotesEntry,
@@ -792,7 +792,7 @@ async def test_run_print_mode_prints_final_assistant_text(
     assert provider.calls[0][1] == build_system_prompt(
         BuildSystemPromptOptions(
             cwd=tmp_path,
-            tools=[*create_coding_tools(cwd=tmp_path), create_history_tool(LateRecallSource())],
+            tools=[*local_coding_tools(tmp_path), create_history_tool(LateRecallSource())],
             skills=load_skills(resource_paths),
         )
     )
@@ -863,7 +863,7 @@ async def test_run_print_mode_system_command_prints_prompt_without_provider_call
     inspection = build_system_prompt_inspection(
         BuildSystemPromptOptions(
             cwd=tmp_path,
-            tools=[*create_coding_tools(cwd=tmp_path), create_history_tool(LateRecallSource())],
+            tools=[*local_coding_tools(tmp_path), create_history_tool(LateRecallSource())],
             skills=load_skills(TauResourcePaths(root=tmp_path / "resources", agents_root=None)),
         )
     )

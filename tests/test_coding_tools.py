@@ -14,13 +14,13 @@ from PIL import Image
 import tau_coding.tool_proxy
 import tau_exec.local
 import tau_exec.local_process
+from coding_tool_helpers import local_coding_tools
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
 from tau_agent.tools import ToolReportedError
 from tau_coding import (
     ImageSupportState,
     create_bash_tool,
-    create_coding_tools,
     create_edit_tool,
     create_read_tool,
     create_write_tool,
@@ -64,8 +64,8 @@ class FakeCancellationToken:
 
 
 @pytest.mark.anyio
-async def test_create_coding_tools_returns_initial_tool_set(tmp_path: Path) -> None:
-    tools = create_coding_tools(cwd=tmp_path)
+async def test_the_builtin_tools_are_read_write_edit_and_bash(tmp_path: Path) -> None:
+    tools = local_coding_tools(tmp_path)
 
     assert [tool.name for tool in tools] == ["read", "write", "edit", "bash"]
     edit_tool = tools[2]
@@ -430,11 +430,11 @@ async def test_bash_tool_disconnects_stdin_from_commands(
 
 
 @pytest.mark.anyio
-async def test_create_coding_tools_applies_shell_command_prefix(
+async def test_the_tool_set_applies_shell_command_prefix(
     tmp_path: Path,
 ) -> None:
-    tools = create_coding_tools(
-        cwd=tmp_path,
+    tools = local_coding_tools(
+        tmp_path,
         shell_command_prefix="shopt -s expand_aliases\nalias greet='printf coding-tool-alias'",
     )
     bash_tool = next(tool for tool in tools if tool.name == "bash")
@@ -557,16 +557,16 @@ async def test_bash_default_timeout_from_env(
         return next(tool for tool in tools if tool.name == "bash")
 
     monkeypatch.delenv(BASH_TIMEOUT_ENV_VAR, raising=False)
-    unset = bash_of(create_coding_tools(cwd=tmp_path))
+    unset = bash_of(local_coding_tools(tmp_path))
     assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in str(unset.parameters)
 
     for bad in ("", "soon", "0", "-3"):
         monkeypatch.setenv(BASH_TIMEOUT_ENV_VAR, bad)
-        fallback = bash_of(create_coding_tools(cwd=tmp_path))
+        fallback = bash_of(local_coding_tools(tmp_path))
         assert f"default {DEFAULT_BASH_TIMEOUT_SECONDS:g}" in str(fallback.parameters)
 
     monkeypatch.setenv(BASH_TIMEOUT_ENV_VAR, "0.05")
-    tool = bash_of(create_coding_tools(cwd=tmp_path))
+    tool = bash_of(local_coding_tools(tmp_path))
     start = monotonic()
     result = await tool.execute("test-call", {"command": "sleep 5"})
     assert monotonic() - start < 1.0

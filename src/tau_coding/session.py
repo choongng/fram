@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import string
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -238,7 +239,7 @@ from tau_coding.tool_buffers import (
     read_source_path,
     session_outputs_dir,
 )
-from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxies
 from tau_coding.tools import (
     ImageSupportState,
     bash_default_timeout_seconds,
@@ -247,6 +248,8 @@ from tau_coding.tools import (
 )
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace
 from tau_exec.builtin_tools import register_builtin_tools
+
+_logger = logging.getLogger(__name__)
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -476,9 +479,11 @@ class CodingSessionConfig:
     """Where this session's workspace tools run.
 
     ``None`` (the default) runs them in this process, in a `LocalWorkspace`
-    rooted at `cwd`. A host that keeps the workspace elsewhere passes the
-    executor it connected to; the session then takes its workspace from that
-    executor and never closes it.
+    rooted at `cwd`: `read`, `write`, `edit` and `bash`. A host that keeps the
+    workspace elsewhere passes the executor it connected to. The session then
+    offers the model the tools that executor publishes, takes its workspace
+    from it, and never closes it. `shell_command_prefix` is not applied to
+    such an executor's `bash`; whoever built the executor gave it its own.
     """
     workspace: Workspace | None = None
     """The workspace handle this session's tool calls act on.
@@ -901,6 +906,7 @@ class CodingSession:
             config.tools
             if config.tools is not None
             else await _default_tools(
+                executor=config.executor,
                 workspace=workspace,
                 shell_command_prefix=config.shell_command_prefix,
                 hints=model_hints_source,
@@ -1661,6 +1667,20 @@ class CodingSession:
 
     async def _refuse_unproductive_call(self, call: ToolCall) -> tuple[bool, str | None]:
         """Refuse a tool call the guards reject; see `ToolCallGuards`."""
+        names = self._tool_guards.programs_to_look_up(call)
+        if names:
+            # The command would run in the workspace, so its programs are the
+            # ones that count, not this machine's.
+            try:
+                found = await self._workspace.which(names)
+            except Exception:
+                # The guard goes by what it last learned. A lookup that fails
+                # must not stop the call from being checked, or made.
+                _logger.warning("could not ask the workspace for %s", names, exc_info=True)
+            else:
+                self._tool_guards.learn_programs(
+                    {name: found.get(name) is not None for name in names}
+                )
         return self._tool_guards.check(call)
 
     def _buffer_result(
@@ -3144,6 +3164,7 @@ class CodingSession:
             self._config.tools
             if self._config.tools is not None
             else await _default_tools(
+                executor=self._config.executor,
                 workspace=self._workspace,
                 shell_command_prefix=self._config.shell_command_prefix,
                 hints=self._model_hints_source,
@@ -5399,25 +5420,35 @@ class LateModelHints:
 
 async def _default_tools(
     *,
+    executor: Executor | None,
     workspace: Workspace,
     shell_command_prefix: str | None,
     hints: Callable[[], ModelHints],
     recall_source: RecallSource,
 ) -> list[AgentTool]:
-    """The coding tools plus `history`, which reads this session's own file.
+    """The workspace tools plus `history`, which reads this session's own file.
 
-    `read`, `write`, `edit` and `bash` are tools the session's executor
-    publishes, so they act on the session's workspace and are told about the
-    model at each call.
+    The workspace tools are whatever the session's executor publishes. A
+    session that was given no executor makes one in this process, over its
+    workspace, with `read`, `write`, `edit` and `bash` on it;
+    `shell_command_prefix` is for that `bash`, and an executor the caller
+    built was given its own. Either way each call acts on this session's
+    workspace and is told about the model active when it runs.
     """
-    executor = LocalExecutor(workspace)
-    await register_builtin_tools(
-        executor,
-        shell_command_prefix=shell_command_prefix,
-        bash_default_timeout=bash_default_timeout_seconds(),
-    )
+    if executor is None:
+        local = LocalExecutor(workspace)
+        await register_builtin_tools(
+            local,
+            shell_command_prefix=shell_command_prefix,
+            bash_default_timeout=bash_default_timeout_seconds(),
+        )
+        executor = local
+
+    async def session_workspace() -> Workspace:
+        return workspace
+
     return [
-        *(executor_tool_proxy(executor, spec, hints=hints) for spec in await executor.tool_specs()),
+        *await executor_tool_proxies(executor, workspace=session_workspace, hints=hints),
         create_history_tool(recall_source),
     ]
 

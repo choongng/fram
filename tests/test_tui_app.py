@@ -39,6 +39,7 @@ from textual.widgets import (
 )
 from textual.widgets import Markdown as TextualMarkdown
 
+from coding_tool_helpers import local_coding_tools
 from conftest import isolate_home
 from tau_agent import (
     AgentEndEvent,
@@ -113,7 +114,6 @@ from tau_coding.system_prompt import (
     SystemPromptSource,
     format_system_prompt_inspection,
 )
-from tau_coding.tools import create_coding_tools
 from tau_coding.tui import app as tui_app
 from tau_coding.tui.adapter import TuiEventAdapter
 from tau_coding.tui.app import (
@@ -285,7 +285,7 @@ class FakeSession:
         )
         self.scoped_model_choices: tuple[ModelChoice, ...] = ()
         self.available_providers = ("openai",)
-        self.tools = tuple(create_coding_tools(cwd=self.cwd))
+        self.tools = tuple(local_coding_tools(self.cwd))
         self.extension_tool_sources: dict[str, str] = {}
         self.skills = (
             Skill(

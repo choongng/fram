@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from coding_tool_helpers import local_coding_tools
 from tau_agent import AssistantMessage, TextContent, ToolCall, ToolResultMessage, Usage, UserMessage
 from tau_agent.messages import assistant_content
 from tau_coding.context_window import (
@@ -16,7 +17,6 @@ from tau_coding.context_window import (
     summarize_messages_for_compaction,
     unanswered_assistant_question,
 )
-from tau_coding.tools import create_coding_tools
 
 
 def test_text_token_estimate_is_deterministic() -> None:
@@ -45,7 +45,7 @@ def test_message_token_estimate_counts_roles_and_tool_calls() -> None:
 
 
 def test_context_token_estimate_includes_system_messages_and_tools(tmp_path: Path) -> None:
-    tools = tuple(create_coding_tools(cwd=tmp_path))
+    tools = tuple(local_coding_tools(tmp_path))
 
     estimate = estimate_context_tokens(
         system="You are Tau.",
@@ -110,7 +110,7 @@ def test_auto_compaction_threshold_keeps_pi_style_reserve() -> None:
 
 
 def test_context_usage_estimate_reports_breakdown(tmp_path: Path) -> None:
-    tools = tuple(create_coding_tools(cwd=tmp_path))
+    tools = tuple(local_coding_tools(tmp_path))
     messages = (UserMessage(content="hello"), AssistantMessage(content="hi"))
 
     usage = estimate_context_usage(system="You are Tau.", messages=messages, tools=tools)

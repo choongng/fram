@@ -161,7 +161,6 @@ from tau_coding.thinking import (
 from tau_coding.tools import (
     ImageSupportState,
     create_bash_tool,
-    create_coding_tools,
     create_edit_tool,
     create_read_tool,
     create_write_tool,
@@ -233,7 +232,6 @@ __all__ = [
     "CredentialStoreError",
     "expand_prompt_template_command",
     "create_bash_tool",
-    "create_coding_tools",
     "create_edit_tool",
     "create_default_command_registry",
     "create_event_renderer",

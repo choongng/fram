@@ -51,8 +51,8 @@ from tau_exec.tool_args import refusing_cut_off_arguments
 from tau_exec.write_tool import WRITE_TOOL_SPEC
 
 #: Environment variable that overrides `DEFAULT_BASH_TIMEOUT_SECONDS` for the
-#: tools `create_coding_tools` builds, so one session can run with a different
-#: bound without changing anyone else's.
+#: `bash` tool a session builds, so one session can run with a different bound
+#: without changing anyone else's.
 BASH_TIMEOUT_ENV_VAR = "TAU_BASH_TIMEOUT_SECONDS"
 
 
@@ -77,35 +77,6 @@ def bash_default_timeout_seconds() -> float:
     except ValueError:
         return DEFAULT_BASH_TIMEOUT_SECONDS
     return value if value > 0 else DEFAULT_BASH_TIMEOUT_SECONDS
-
-
-def create_coding_tools(
-    *,
-    cwd: str | Path | None = None,
-    shell_command_prefix: str | None = None,
-    image_support: ImageSupportState | None = None,
-) -> list[AgentTool]:
-    """Create the default coding-tool set for a local project.
-
-    The returned tools are ordered as `read`, `write`, `edit`, and `bash`.
-    Relative paths used with those tools are resolved against `cwd`; when `cwd`
-    is omitted, the process current working directory at factory-call time is
-    used. The tools share per-path write/edit locks within this process so
-    concurrent mutations of the same file do not interleave. When configured,
-    `shell_command_prefix` is prepended to every bash tool command. The bash
-    tool's default timeout is `bash_default_timeout_seconds()`.
-    """
-    root = Path.cwd() if cwd is None else Path(cwd)
-    return [
-        create_read_tool(cwd=root, image_support=image_support),
-        create_write_tool(cwd=root),
-        create_edit_tool(cwd=root),
-        create_bash_tool(
-            cwd=root,
-            shell_command_prefix=shell_command_prefix,
-            default_timeout=bash_default_timeout_seconds(),
-        ),
-    ]
 
 
 def create_read_tool(

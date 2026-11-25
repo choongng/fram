@@ -19,6 +19,7 @@ from tau_coding import (
     TauResourcePaths,
 )
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace
+from tau_exec.builtin_tools import register_bash_tool, register_read_tool
 from tau_exec.line_anchors import anchor_hash
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
@@ -375,7 +376,6 @@ async def test_write_and_edit_change_the_sessions_workspace(tmp_path: Path) -> N
     await session.aclose()
 
 
-@pytest.mark.anyio
 async def test_bash_and_the_users_shell_commands_run_in_the_sessions_workspace(
     tmp_path: Path,
 ) -> None:
@@ -395,4 +395,30 @@ async def test_bash_and_the_users_shell_commands_run_in_the_sessions_workspace(
         ("make", 5.0),
         ("ls", None),
     ]
+    await session.aclose()
+
+
+async def test_a_session_offers_the_tools_its_executor_publishes(tmp_path: Path) -> None:
+    shared = FakeWorkspace()
+    fork = FakeWorkspace(root="/fake-workspace/fork")
+    fork.script("pwd", output="/fake-workspace/fork\n")
+    executor = LocalExecutor(shared)
+    register_read_tool(executor)
+    await register_bash_tool(executor)
+    session = await CodingSession.load(_config(tmp_path, executor=executor, workspace=fork))
+
+    assert [tool.name for tool in session.tools] == ["read", "bash", "history"]
+
+    ran = await _tool(session, "bash").execute("call-1", {"command": "pwd"})
+
+    # The executor is shared; the call acted on this session's own workspace.
+    assert ran.text == "/fake-workspace/fork\n"
+    assert shared.exec_calls == []
+    await session.aclose()
+
+
+async def test_a_session_without_an_executor_offers_the_builtin_tools(tmp_path: Path) -> None:
+    session = await CodingSession.load(_config(tmp_path))
+
+    assert [tool.name for tool in session.tools] == ["read", "write", "edit", "bash", "history"]
     await session.aclose()

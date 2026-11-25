@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from coding_tool_helpers import local_coding_tools
 from tau_coding.commands import CommandRegistry, SlashCommand, create_default_command_registry
 from tau_coding.paths import TauPaths
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
@@ -7,7 +8,6 @@ from tau_coding.session import ModelChoice
 from tau_coding.session_manager import SessionManager
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import ProjectContextFile
-from tau_coding.tools import create_coding_tools
 
 
 class FakeSession:
@@ -24,7 +24,7 @@ class FakeSession:
             ModelChoice(provider_name="local", model="local-model"),
         )
         self.available_providers = ("openai", "local")
-        self.tools = tuple(create_coding_tools(cwd=tmp_path))
+        self.tools = tuple(local_coding_tools(tmp_path))
         self.skills = (
             Skill(
                 name="review",

@@ -195,6 +195,19 @@ class _UpdateSink:
         del error
 
 
+async def executor_tool_proxies(
+    executor: Executor,
+    *,
+    workspace: Callable[[], Awaitable[Workspace]] | None = None,
+    hints: Callable[[], ModelHints] = lambda: DEFAULT_MODEL_HINTS,
+) -> list[AgentTool]:
+    """Return a proxy for every tool `executor` publishes, in its order."""
+    return [
+        executor_tool_proxy(executor, spec, workspace=workspace, hints=hints)
+        for spec in await executor.tool_specs()
+    ]
+
+
 async def _relay_cancel(
     signal: ToolCancellationToken,
     ctx: ToolCallContext,
@@ -256,6 +269,7 @@ __all__ = [
     "UNABORTABLE_WARN_SECONDS",
     "DEFAULT_MODEL_HINTS",
     "ToolReportedError",
+    "executor_tool_proxies",
     "executor_tool_proxy",
     "tool_result",
 ]
