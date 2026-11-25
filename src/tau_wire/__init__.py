@@ -18,18 +18,29 @@ from tau_wire.frames import (
     pack_frame,
     unpack_header,
 )
+from tau_wire.payload import DEFAULT_LIMITS, Limits, decode_payload, encode_payload
+from tau_wire.schema import Capability, EncodeError, ValidationError, from_wire, to_wire
 
 __all__ = [
+    "DEFAULT_LIMITS",
     "DEFAULT_MAX_FRAME",
     "HEADER_SIZE",
     "PREAMBLE",
+    "Capability",
+    "EncodeError",
     "Frame",
     "FrameDecoder",
     "Header",
     "Kind",
+    "Limits",
     "ProtocolError",
+    "ValidationError",
     "WireError",
     "check_preamble",
+    "decode_payload",
+    "encode_payload",
+    "from_wire",
     "pack_frame",
+    "to_wire",
     "unpack_header",
 ]

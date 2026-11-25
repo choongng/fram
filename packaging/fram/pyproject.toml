@@ -21,6 +21,7 @@ requires-python = ">=3.12"
 # Keep in step with ../../pyproject.toml's dependencies.
 dependencies = [
     "anyio>=4.0",
+    "cbor2>=5.6.1",
     "httpx[socks]>=0.27",
     "packaging>=24.0",
     "pillow>=11.0",
