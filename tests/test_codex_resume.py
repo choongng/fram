@@ -23,6 +23,7 @@ from tau_coding import (
     ScopedModelConfig,
     load_provider_settings,
     save_provider_settings,
+    tui_launch,
 )
 from tau_coding import cli as cli_module
 from tau_coding import session as session_module
@@ -114,7 +115,7 @@ async def test_committed_live_codex_selection_becomes_default_on_fresh_tui_start
         return CatalogProvider(thinking=True)
 
     monkeypatch.setattr(session_module, "create_model_provider", create_provider)
-    monkeypatch.setattr(tui_app, "create_model_provider", create_provider)
+    monkeypatch.setattr(tui_launch, "create_model_provider", create_provider)
     manager = SessionManager(paths)
     record = manager.create_session(cwd=tmp_path, provider_name=local.name, model="qwen")
     session = await CodingSession.load(
@@ -134,7 +135,7 @@ async def test_committed_live_codex_selection_becomes_default_on_fresh_tui_start
         )
     )
     try:
-        app = tui_app.TauTuiApp(session)
+        app = tui_launch.TauTuiApp(session)
         async with app.run_test() as pilot:
             if selection_method == "cycle":
                 await pilot.press("ctrl+p")
@@ -186,10 +187,10 @@ async def test_committed_live_codex_selection_becomes_default_on_fresh_tui_start
             assert self.session._active_provider_config() is not None
             assert "gpt-6-astra" in self.session._active_provider_config().models
 
-    monkeypatch.setattr(tui_app, "TauTuiApp", InspectApp)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", InspectApp)
 
     async def restart() -> None:
-        await tui_app.run_tui_app(
+        await tui_launch.run_tui_app(
             model=None,
             cwd=tmp_path,
             session_manager=manager,
@@ -334,12 +335,12 @@ async def test_codex_resume_restores_astra_through_real_frontend(
     astra = ModelChangeEntry(parent_id=previous.id, model="gpt-6-astra", provider="openai-codex")
     await storage.append_batch((info, previous, astra))
 
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
     monkeypatch.setattr(session_module, "load_provider_settings", lambda *a: settings)
-    monkeypatch.setattr(tui_app, "create_model_provider", lambda *a, **k: CatalogProvider())
+    monkeypatch.setattr(tui_launch, "create_model_provider", lambda *a, **k: CatalogProvider())
     monkeypatch.setattr(session_module, "create_model_provider", lambda *a, **k: CatalogProvider())
 
-    real_app = tui_app.TauTuiApp
+    real_app = tui_launch.TauTuiApp
 
     async def inspect_picker(session: CodingSession) -> None:
         async def refresh() -> None:
@@ -368,8 +369,8 @@ async def test_codex_resume_restores_astra_through_real_frontend(
                 assert self.session.model == "gpt-6-astra"
                 await inspect_picker(self.session)
 
-        monkeypatch.setattr(tui_app, "TauTuiApp", InspectApp)
-        await tui_app.run_tui_app(
+        monkeypatch.setattr(tui_launch, "TauTuiApp", InspectApp)
+        await tui_launch.run_tui_app(
             model=None,
             cwd=tmp_path,
             session_id=record.id,

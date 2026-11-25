@@ -925,8 +925,7 @@ async def test_print_mode_explicit_dynamic_startup_uses_cached_state(
 async def test_tui_explicit_dynamic_startup_uses_cached_state_during_downtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tau_coding import SessionManager
-    from tau_coding.tui import app as tui_app
+    from tau_coding import SessionManager, tui_launch
 
     isolate_home(monkeypatch, tmp_path)
     paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
@@ -950,9 +949,9 @@ async def test_tui_explicit_dynamic_startup_uses_cached_state_during_downtime(
 
         return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=timeout)
 
-    monkeypatch.setattr(tui_app, "TauTuiApp", HeadlessTui)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", HeadlessTui)
     monkeypatch.setattr(llama_service, "create_async_client", unavailable_client)
-    session_id = await tui_app.run_tui_app(
+    session_id = await tui_launch.run_tui_app(
         model="qwen-local",
         provider_name="llama.cpp",
         cwd=project,

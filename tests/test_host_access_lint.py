@@ -78,7 +78,6 @@ HOST_FILE_USES = {
     ("tau_coding/tui/app.py", "TauTuiApp._handle_prompt_template_picker_result"): ROW_29,
     ("tau_coding/tui/app.py", "TauTuiApp._save_prompt_template_edit"): ROW_29,
     ("tau_coding/tui/app.py", "TauTuiApp._reload_session_themes"): ROW_30,
-    ("tau_coding/tui/app.py", "run_tui_app"): ROW_30,
     ("tau_coding/tui/app.py", "SessionPickerScreen.__init__"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._group_records_by_project"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._remove_records"): ROW_31,

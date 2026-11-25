@@ -1748,14 +1748,14 @@ def test_tui_surfaces_bad_model_as_clean_error(
     ``ValueError`` subclass) raised while resolving the provider/model selection
     escaped the ``anyio`` event loop as an unhandled traceback.
     """
-    import tau_coding.tui.app as tui_app
+    from tau_coding import tui_launch
 
     settings = _constrained_provider_settings()
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "load_provider_settings", lambda *args, **kwargs: settings)
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda *args, **kwargs: settings)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda *args, **kwargs: settings)
 
     monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
     result = CliRunner().invoke(app, ["--model", "llama", "--provider", "local"])

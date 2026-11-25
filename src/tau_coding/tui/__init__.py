@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from tau_coding.tui.adapter import TuiEventAdapter
-from tau_coding.tui.app import TauTuiApp, run_tui_app
+from tau_coding.tui.app import TauTuiApp
 from tau_coding.tui.autocomplete import CompletionOption
 from tau_coding.tui.config import (
     BUILTIN_TUI_THEME_NAMES,
@@ -62,7 +62,6 @@ __all__ = [
     "render_chat_item",
     "render_compact_session_info",
     "render_session_sidebar",
-    "run_tui_app",
     "save_tui_settings",
     "transcript_item_selection_text",
     "tui_settings_path",

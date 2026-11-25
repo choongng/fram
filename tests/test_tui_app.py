@@ -63,6 +63,7 @@ from tau_agent import (
 )
 from tau_agent.messages import assistant_content
 from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent, ThinkingEndEvent
+from tau_coding import tui_launch
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.commands import CommandResult
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
@@ -147,7 +148,6 @@ from tau_coding.tui.app import (
     _collect_garbage_while_idle,
     _completion_selected_render_line,
     _render_activity_indicator,
-    _resource_conflict_alert,
     _session_picker_label,
     _short_path,
     _terminal_command_prefix_span,
@@ -203,6 +203,7 @@ from tau_coding.tui.widgets import (
     render_session_sidebar,
     transcript_item_selection_text,
 )
+from tau_coding.tui_launch import _resource_conflict_alert
 from tau_exec import FileStat
 from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
@@ -7597,7 +7598,7 @@ async def test_local_modals_receive_app_level_arrow_navigation() -> None:
 
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.session.extension_runtime = SimpleNamespace(local_backend_registry=registry)
+        app.client.session.extension_runtime = SimpleNamespace(local_backend_registry=registry)
         prompt = app.query_one("#prompt", PromptInput)
         prompt.focus()
         app._open_local_backend_picker()
@@ -7989,7 +7990,7 @@ async def test_tui_app_new_command_starts_new_visible_state() -> None:
         prompt.value = "/new"
         await pilot.press("enter")
 
-        assert app.session.new_session_count == 1
+        assert app.client.session.new_session_count == 1
         assert app.state.items == []
         assert notifications == []
 
@@ -9350,7 +9351,7 @@ async def test_tui_app_enter_completes_slash_then_second_enter_submits() -> None
         await pilot.pause()
 
         assert prompt.value == "/session"
-        assert app.session.prompt_texts == []
+        assert app.client.session.prompt_texts == []
         assert not isinstance(app.screen, CommandOutputScreen)
 
         await pilot.press("enter")
@@ -9410,7 +9411,7 @@ async def test_tui_app_tab_completion_then_enter_submits() -> None:
 
         await pilot.press("tab")
         assert prompt.value == "/session"
-        assert app.session.prompt_texts == []
+        assert app.client.session.prompt_texts == []
 
         await pilot.press("enter")
         await pilot.pause()
@@ -9478,7 +9479,7 @@ async def test_tui_app_enter_accepts_arrow_selected_non_file_completion() -> Non
         await pilot.pause()
 
         assert prompt.value == selected.replacement
-        assert app.session.prompt_texts == []
+        assert app.client.session.prompt_texts == []
 
 
 @pytest.mark.anyio
@@ -10676,7 +10677,7 @@ async def test_tui_app_tools_reference_opens_filters_and_cancels() -> None:
 
         assert isinstance(app.screen, ToolsReferenceScreen)
         assert app.screen.focused is app.screen.query_one("#tools-reference-search")
-        assert len(app.screen.visible_tools) == len(app.session.tools)
+        assert len(app.screen.visible_tools) == len(app.client.session.tools)
         assert app.state.items == []
 
         await pilot.press("b", "a", "s", "h")
@@ -13482,8 +13483,8 @@ def test_huggingface_startup_route_prefers_resumed_session_pin(tmp_path: Path) -
         inference_provider="fireworks-ai",
     )
 
-    assert tui_app._startup_inference_provider(selection, record) == "fireworks-ai"
-    assert tui_app._startup_inference_provider(selection, None) == "deepinfra"
+    assert tui_launch._startup_inference_provider(selection, record) == "fireworks-ai"
+    assert tui_launch._startup_inference_provider(selection, None) == "deepinfra"
 
 
 @pytest.mark.anyio
@@ -13567,20 +13568,20 @@ async def test_run_tui_app_falls_back_to_first_credentialed_provider(
             ),
         ),
     )
-    monkeypatch.setattr(tui_app, "FileCredentialStore", lambda: FakeCredentialStore())
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "FileCredentialStore", lambda: FakeCredentialStore())
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (
             calls.append(f"provider:{provider.name}:{kwargs['model']}") or FakeProvider()
         ),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
 
-    await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     assert calls == [
         "provider:openai:gpt-5.5",
@@ -13654,12 +13655,12 @@ async def test_run_tui_app_exits_when_startup_trust_is_cancelled(
         ),
     )
     monkeypatch.setenv("OPENAI_API_KEY", "stored-key")
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "create_model_provider", lambda *args, **kwargs: FakeProvider())
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", UnexpectedApp)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "create_model_provider", lambda *args, **kwargs: FakeProvider())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", UnexpectedApp)
 
-    result = await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    result = await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     assert result is None
     assert calls == ["prepare", "load", "session_closed", "provider_closed"]
@@ -13746,14 +13747,14 @@ async def test_run_tui_app_surfaces_startup_provider_error_in_login_message(
     def _boom(provider: object, **kwargs: object) -> object:
         raise RuntimeError("connection to provider backend refused")
 
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
-    monkeypatch.setattr(tui_app, "create_model_provider", _boom)
-    monkeypatch.setattr(tui_app, "LoginRequiredProvider", lambda message: FakeProvider())
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "create_model_provider", _boom)
+    monkeypatch.setattr(tui_launch, "LoginRequiredProvider", lambda message: FakeProvider())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
 
-    await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     startup_message = captured["startup_message"]
     assert "Login required" in startup_message
@@ -13827,13 +13828,13 @@ async def test_run_tui_app_alerts_on_a_thinking_level_the_provider_never_sends(
             ),
         ),
     )
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
-    monkeypatch.setattr(tui_app, "create_model_provider", lambda *args, **kwargs: FakeProvider())
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "create_model_provider", lambda *args, **kwargs: FakeProvider())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
 
-    await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     assert captured["startup_alerts"] == (
         "local:qwen offers thinking levels, but provider local ...",
@@ -13920,20 +13921,20 @@ async def test_run_tui_app_ignores_latest_directory_provider_model_for_new_sessi
         ),
     )
     monkeypatch.setenv("OPENAI_API_KEY", "stored-key")
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (
             calls.append(f"provider:{provider.name}:{kwargs['model']}") or FakeProvider()
         ),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
 
-    await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     assert calls == [
         "provider:openai:gpt-5",
@@ -14031,20 +14032,20 @@ async def test_run_tui_app_does_not_start_new_session_from_scoped_model(
         scoped_models=(ScopedModelConfig(provider="openai-codex", model="gpt-5.5"),),
     )
     monkeypatch.setenv("OPENAI_API_KEY", "stored-key")
-    monkeypatch.setattr(tui_app, "FileCredentialStore", lambda: FakeCredentialStore())
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "FileCredentialStore", lambda: FakeCredentialStore())
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (
             calls.append(f"provider:{provider.name}:{kwargs['model']}") or FakeProvider()
         ),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
 
-    await tui_app.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
+    await tui_launch.run_tui_app(cwd=tmp_path, model=None, session_manager=FakeManager())
 
     assert calls == [
         "provider:openai:gpt-5.5",
@@ -14126,17 +14127,17 @@ async def test_run_tui_app_creates_new_session_by_default(
             ),
         ),
     )
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: FakeProvider(),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
 
-    await tui_app.run_tui_app(
+    await tui_launch.run_tui_app(
         model=None,
         cwd=tmp_path,
         provider_name="local",
@@ -14221,19 +14222,19 @@ async def test_run_tui_app_returns_session_id_when_persisted(
             ),
         ),
     )
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: FakeProvider(),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
 
     manager = FakeManager()
     manager.persisted = False
-    result = await tui_app.run_tui_app(
+    result = await tui_launch.run_tui_app(
         model=None,
         cwd=tmp_path,
         provider_name="local",
@@ -14242,7 +14243,7 @@ async def test_run_tui_app_returns_session_id_when_persisted(
     assert result is None
 
     manager.persisted = True
-    result = await tui_app.run_tui_app(
+    result = await tui_launch.run_tui_app(
         model=None,
         cwd=tmp_path,
         provider_name="local",
@@ -14305,18 +14306,20 @@ async def test_run_tui_app_opens_when_provider_login_is_missing(
         async def run_async(self) -> None:
             calls.append("run")
 
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: ProviderSettings())
-    monkeypatch.setattr(tui_app, "provider_has_usable_credentials", lambda *args, **kwargs: False)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: ProviderSettings())
     monkeypatch.setattr(
-        tui_app,
+        tui_launch, "provider_has_usable_credentials", lambda *args, **kwargs: False
+    )
+    monkeypatch.setattr(
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (_ for _ in ()).throw(RuntimeError("Missing provider API key.")),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
 
-    await tui_app.run_tui_app(
+    await tui_launch.run_tui_app(
         cwd=tmp_path,
         model=None,
         session_manager=FakeManager(),
@@ -14397,19 +14400,19 @@ async def test_run_tui_app_resumes_explicit_session(
             ),
         ),
     )
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (
             calls.append(f"provider:{provider.name}:{kwargs['model']}") or FakeProvider()
         ),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
 
-    await tui_app.run_tui_app(
+    await tui_launch.run_tui_app(
         model=None,
         cwd=tmp_path,
         session_id="session-1",
@@ -14493,20 +14496,20 @@ async def test_run_tui_app_ignores_uncredentialed_provider_when_matching_resume_
         ),
     )
     monkeypatch.delenv("LOCAL_API_KEY", raising=False)
-    monkeypatch.setattr(tui_app, "FileCredentialStore", lambda: FakeCredentialStore())
-    monkeypatch.setattr(tui_app, "load_provider_settings", lambda: settings)
-    monkeypatch.setattr(tui_app, "load_tui_settings", lambda: TuiSettings())
+    monkeypatch.setattr(tui_launch, "FileCredentialStore", lambda: FakeCredentialStore())
+    monkeypatch.setattr(tui_launch, "load_provider_settings", lambda: settings)
+    monkeypatch.setattr(tui_launch, "load_tui_settings", lambda: TuiSettings())
     monkeypatch.setattr(
-        tui_app,
+        tui_launch,
         "create_model_provider",
         lambda provider, **kwargs: (
             calls.append(f"provider:{provider.name}:{kwargs['model']}") or FakeProvider()
         ),
     )
-    monkeypatch.setattr(tui_app, "CodingSession", FakeCodingSession)
-    monkeypatch.setattr(tui_app, "TauTuiApp", FakeApp)
+    monkeypatch.setattr(tui_launch, "CodingSession", FakeCodingSession)
+    monkeypatch.setattr(tui_launch, "TauTuiApp", FakeApp)
 
-    await tui_app.run_tui_app(
+    await tui_launch.run_tui_app(
         model=None,
         cwd=tmp_path,
         session_id="session-1",
