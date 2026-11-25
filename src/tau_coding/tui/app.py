@@ -88,6 +88,7 @@ from tau_coding.commands import (
     CommandRegistry,
     create_default_command_registry,
     format_reload_summary,
+    resolve_command_message,
 )
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
 from tau_coding.events import (
@@ -5334,7 +5335,7 @@ class TauTuiApp(App[None]):
             )
             return
 
-        command = self.session.handle_command(text)
+        command = await resolve_command_message(self.session.handle_command(text))
         if command.handled:
             if command.model_picker_requested:
                 self._open_model_picker()

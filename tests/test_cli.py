@@ -877,6 +877,34 @@ async def test_run_print_mode_system_command_prints_prompt_without_provider_call
 
 
 @pytest.mark.anyio
+async def test_run_print_mode_prints_a_command_message_it_had_to_wait_for(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    extension = tmp_path / "later.py"
+    extension.write_text(
+        "async def _later(args, context):\n"
+        "    return f'later: {args}'\n\n\n"
+        "def setup_loop(tau):\n"
+        "    tau.register_command('later', _later)\n",
+        encoding="utf-8",
+    )
+    provider = FakeProvider([])
+
+    ok = await run_print_mode(
+        prompt="/later on",
+        model="fake",
+        cwd=tmp_path,
+        provider=provider,
+        resource_paths=TauResourcePaths(root=tmp_path / "resources", agents_root=None),
+        extension_paths=(extension,),
+    )
+
+    assert ok is True
+    assert capsys.readouterr().out == "later: on\n"
+    assert provider.calls == []
+
+
+@pytest.mark.anyio
 async def test_run_print_mode_fails_on_non_recoverable_error(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

@@ -677,10 +677,13 @@ retirement drop them. Skills become available to `/skill:<name>` and the
 
 ### Commands
 
-`register_command(name, handler, *, description, usage, aliases)` adds a
-slash command. Handlers are sync, receive `(args: str, context)`, and may
-return a `str` shown to the user. Built-in commands cannot be overridden.
-Extension commands appear in the TUI autocomplete automatically.
+`register_command(name, handler, *, description, usage, aliases)` adds a slash
+command. Handlers receive `(args: str, context)`, and may return a `str` shown
+to the user. A handler that has to wait for its answer, to read a file through
+the workspace for example, is written `async def`: Tau awaits it and then shows
+the text. The prompt takes no further input until the handler has answered, so
+keep it short. Built-in commands cannot be overridden. Extension commands appear
+in the TUI autocomplete automatically.
 
 ### UI dialogs
 
@@ -713,9 +716,9 @@ In RPC mode the client is the frontend: `has_ui` is `True`, and each dialog is
 sent to the client as a request and waits for its answer. See [Extension
 dialogs](/reference/rpc/#extension-dialogs) in the RPC reference.
 
-**Driving a dialog from a slash command.** Command handlers are synchronous,
-so they cannot `await` a dialog directly. Instead, spawn a task on the
-running event loop and return immediately:
+**Driving a dialog from a slash command.** A command handler holds up the prompt
+until it has answered, whether it is `async def` or not, so it cannot wait for a
+dialog. Instead, spawn a task on the running event loop and return immediately:
 
 ```python
 import asyncio

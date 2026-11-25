@@ -1645,9 +1645,19 @@ class ExtensionRuntime:
                     handled=True,
                     message=f"Extension command /{command.name} failed: {exc}",
                 )
+            if isawaitable(message):
+                return CommandResult(handled=True, pending_message=self._later(command, message))
             return CommandResult(handled=True, message=message)
 
         return handler
+
+    async def _later(self, command: ExtensionCommand, message: Awaitable[str | None]) -> str | None:
+        """Await a command's answer, turning a failure into the text shown."""
+        try:
+            return await message
+        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+            self._record_runtime_failure(command.extension, f"command:/{command.name}", exc)
+            return f"Extension command /{command.name} failed: {exc}"
 
     # -- event dispatch -----------------------------------------------------------
 

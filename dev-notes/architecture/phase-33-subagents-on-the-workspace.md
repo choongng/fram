@@ -161,3 +161,16 @@ on the way.
 - **The sweep of old jobs still reads the directory.** `start_watcher` calls
   `JobStore().sweep`, as before. It moves in design commit 7, with the rule for
   how long a job lives.
+- **A command may answer with a coroutine.** The slash-command path is
+  synchronous, and `/jobs` now asks the workspace what the jobs are, which is a
+  call that has to be awaited. Answering from the watcher's last report was the
+  other choice, and it shows a running job's log at the size it had when it
+  started. So an extension's command handler may be `async def`: the runtime
+  puts the unawaited answer in `CommandResult.pending_message`, and the TUI and
+  print mode await it with `resolve_command_message` before they show it.
+  Built-in commands are unchanged. Phase 21 ruled handlers sync-only because an
+  async command path would ripple through the TUI; this does not make the path
+  async, it lets the result carry one awaitable. A handler still must not wait
+  for a dialog, since the prompt is held until it answers. This is outside the
+  design's rows; every later phase that puts a command's data behind the
+  workspace needs it.

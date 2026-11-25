@@ -360,6 +360,13 @@ class FakeSession:
                 handled=True,
                 message="Session info",
             )
+        if text == "/later":
+
+            async def answer() -> str | None:
+                await asyncio.sleep(0)
+                return "Worked out since"
+
+            return CommandResult(handled=True, pending_message=answer())
         if text == "/reload":
             self.reload_count += 1
             self.skills = (
@@ -9374,6 +9381,21 @@ async def test_tui_app_enter_submits_directly_typed_exact_slash_command() -> Non
         assert prompt.value == ""
         assert isinstance(app.screen, CommandOutputScreen)
         assert app.screen.message == "Session info"
+
+
+@pytest.mark.anyio
+async def test_tui_app_shows_a_command_message_it_had_to_wait_for() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/later"
+
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert isinstance(app.screen, CommandOutputScreen)
+        assert app.screen.message == "Worked out since"
 
 
 @pytest.mark.anyio

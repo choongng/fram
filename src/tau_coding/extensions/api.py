@@ -518,9 +518,12 @@ class ToolResultHookResult:
 
 
 ExtensionHandler = Callable[[object, "ExtensionContext"], object | Awaitable[object]]
-# Command handlers are sync-only: the slash-command path (CommandRegistry ->
-# CodingSession.handle_command -> TUI submit) is synchronous end to end.
-ExtensionCommandHandler = Callable[["str", "ExtensionCommandContext"], "str | None"]
+# The slash-command path (CommandRegistry -> CodingSession.handle_command) is
+# synchronous. A handler that has to wait for its answer returns an awaitable,
+# and the frontend that shows the result awaits it.
+ExtensionCommandHandler = Callable[
+    ["str", "ExtensionCommandContext"], "str | None | Awaitable[str | None]"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1095,8 +1098,9 @@ class ExtensionContext:
         """Return the dialog facade (the dialog half of Pi's `ctx.ui`).
 
         Use `await context.ui.select/confirm/input(...)` to drive dialogs.
-        Because command handlers are sync (see the docs), a `/command` that
-        needs a dialog should spawn a loop task that awaits `context.ui`.
+        A command handler holds up the prompt until it has answered (see the
+        docs), so a `/command` that needs a dialog should spawn a loop task
+        that awaits `context.ui`.
         """
         self._generation.assert_active()
         return self._ui

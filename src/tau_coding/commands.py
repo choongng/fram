@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -156,6 +156,9 @@ class CommandResult:
     thinking_level: str | None = None
     theme: str | None = None
     message: str | None = None
+    #: A message the command is still working out: what an extension's handler
+    #: returned when it is a coroutine. `resolve_command_message` awaits it.
+    pending_message: Awaitable[str | None] | None = None
     system_prompt_inspection: SystemPromptInspection | None = None
     session_name: str | None = None
 
@@ -172,6 +175,17 @@ class CommandContext:
 
 
 CommandHandler = Callable[[CommandContext], CommandResult]
+
+
+async def resolve_command_message(result: CommandResult) -> CommandResult:
+    """Return `result` with a message it was still working out in place.
+
+    The command path is synchronous, so a handler that must wait for its
+    answer hands back an awaitable. Whoever shows the result awaits it here.
+    """
+    if result.pending_message is None:
+        return result
+    return replace(result, message=await result.pending_message, pending_message=None)
 
 
 @dataclass(frozen=True, slots=True)
