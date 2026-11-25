@@ -499,6 +499,15 @@ There `register_tool` takes a plain `tau_agent.tools.AgentTool` with an async
 an `AgentToolResult`. An `execute_fn` that accepts `on_update` receives a
 callback taking an `AgentToolResult` for progress.
 
+A tool that starts a child session gives it a workspace handle and the parent's
+executor:
+`CodingSessionConfig(workspace=handle, executor=api.context.executor, ...)`,
+where `handle` is `api.context.workspace` or a fork of it. The child then offers
+the same workspace tools as its parent, each acting on the child's handle. A
+child that works in a fork reads its project's skills, context files and prompt
+templates from the fork. Pass `resources_workspace=` the parent's handle to have
+it read them from the parent's workspace instead.
+
 Either way, give the tool a `prompt_snippet` to list it in the system prompt's
 "Available tools" section, and `prompt_guidelines` for usage guidance tied to
 the tool. Registering a tool with a built-in's name (`read`, `write`, `edit`,

@@ -1669,6 +1669,16 @@ def test_transcript_is_empty_at_session_start(tmp_path: Path) -> None:
     assert api.context.transcript == ()  # type: ignore[attr-defined]
 
 
+def test_a_stand_in_session_without_an_executor_has_none(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "reader")
+    session = RecordingSession(tmp_path)
+    assert not hasattr(session, "executor")
+    runtime.bind(session)
+
+    assert api.context.executor is None  # type: ignore[attr-defined]
+
+
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "reader")

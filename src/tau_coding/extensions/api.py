@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from tau_coding.project_trust import ProjectTrustResolution
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
-    from tau_exec.executor import ToolExecute, ToolPrepare, ToolSpec
+    from tau_exec.executor import Executor, ToolExecute, ToolPrepare, ToolSpec
     from tau_exec.workspace import Workspace
 
 AGENT_EVENT_TYPES: frozenset[str] = frozenset(
@@ -948,6 +948,21 @@ class ExtensionContext:
         """
         self._generation.assert_active()
         return self._runtime.session_view.workspace
+
+    @property
+    def executor(self) -> Executor | None:
+        """Return the executor that publishes the session's workspace tools.
+
+        An extension that starts a child session passes this, with a workspace
+        handle, in the child's `CodingSessionConfig`, so that the child offers
+        the same tools as this session, bound to that handle. ``None`` for a
+        session whose tools were passed in.
+        """
+        self._generation.assert_active()
+        # Read as the runtime reads the workspace: a stand-in for a session
+        # may have neither.
+        executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
+        return executor
 
     @property
     def paths(self) -> TauPaths:

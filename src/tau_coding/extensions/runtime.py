@@ -94,7 +94,7 @@ from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
-from tau_exec.executor import ToolExecute, ToolPrepare
+from tau_exec.executor import Executor, ToolExecute, ToolPrepare
 
 # Host callback that delivers a message through the frontend's serialized run
 # path when the session is idle. Carries the same presentation metadata as a
@@ -121,6 +121,9 @@ class BoundSession(Protocol):
 
     @property
     def workspace(self) -> Workspace: ...
+
+    @property
+    def executor(self) -> Executor | None: ...
 
     def model_hints(self) -> ModelHints: ...
 

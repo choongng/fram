@@ -270,6 +270,79 @@ async def test_a_child_session_acts_on_its_own_workspace(tmp_path: Path) -> None
     await parent.aclose()
 
 
+def _tool_section(session: CodingSession) -> list[tuple[str, str, object]]:
+    """What the model is told about each of a session's tools."""
+    return [(tool.name, tool.description, tool.parameters) for tool in session.tools]
+
+
+async def test_a_child_given_its_parents_executor_offers_the_same_tools(tmp_path: Path) -> None:
+    home = _with_where_extension(tmp_path)
+    workspace = FakeWorkspace({"notes.txt": "parent\n"}, forkable=True)
+    parent = await CodingSession.load(_config(home, workspace=workspace))
+    fork = await workspace.fork(kind="worktree", label="child")
+    fork.add_file("notes.txt", "fork\n")
+
+    child = await CodingSession.load(
+        _config(
+            home,
+            executor=parent.executor,
+            workspace=fork,
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+        )
+    )
+
+    assert child.executor is parent.executor
+    assert _tool_section(child) == _tool_section(parent)
+    # The same tools, each acting on the session that called it.
+    fork_root = (await fork.info()).root
+    assert (await _tool(child, "where").execute("call-1", {})).text == fork_root
+    assert (await _tool(parent, "where").execute("call-2", {})).text == FAKE_ROOT
+    assert "fork" in (await _tool(child, "read").execute("call-3", {"path": "notes.txt"})).text
+    assert "parent" in (await _tool(parent, "read").execute("call-4", {"path": "notes.txt"})).text
+
+    await child.aclose()
+    # Neither the executor nor the fork was the child's to close.
+    assert "parent" in (await _tool(parent, "read").execute("call-5", {"path": "notes.txt"})).text
+    assert (await fork.info()).root == fork_root
+    await parent.aclose()
+
+
+async def test_a_session_keeps_one_executor_across_a_reload(tmp_path: Path) -> None:
+    session = await CodingSession.load(_config(tmp_path))
+    executor = session.executor
+    assert executor is not None
+    assert [spec.name for spec in await executor.tool_specs()] == ["read", "write", "edit", "bash"]
+
+    await session.reload()
+
+    assert session.executor is executor
+    await session.aclose()
+
+
+async def test_a_session_given_its_tools_has_no_executor(tmp_path: Path) -> None:
+    session = await CodingSession.load(_config(tmp_path, tools=[]))
+
+    assert session.executor is None
+    await session.aclose()
+
+
+async def test_an_extension_can_reach_the_sessions_executor(tmp_path: Path) -> None:
+    directory = tmp_path / "home-tau" / "extensions"
+    directory.mkdir(parents=True)
+    (directory / "which.py").write_text(
+        "def setup_loop(api):\n"
+        "    api.events.on('executor', lambda sink: sink.append(api.context.executor))\n",
+        encoding="utf-8",
+    )
+    session = await CodingSession.load(_config(tmp_path))
+    seen: list[object] = []
+
+    session.extension_runtime.bus_emit("executor", seen)
+
+    assert seen == [session.executor]
+    await session.aclose()
+
+
 async def test_a_reload_keeps_the_sessions_workspace_open(tmp_path: Path) -> None:
     workspace = ClosingRecorder()
     session = await CodingSession.load(
@@ -308,6 +381,9 @@ async def test_resuming_a_session_of_another_directory_moves_to_its_workspace(
     await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
     await second_storage.append(ModelChangeEntry(model="fake"))
     first_workspace = session.workspace
+    first_executor = session.executor
+    assert first_executor is not None
+    first_tools = [spec.name for spec in await first_executor.tool_specs()]
     closes: list[str] = []
     original = first_workspace.aclose
 
@@ -322,6 +398,11 @@ async def test_resuming_a_session_of_another_directory_moves_to_its_workspace(
     assert (await session.workspace.info()).root == str(second_cwd)
     # The workspace the session made for the first directory is released.
     assert closes == ["closed"]
+    # The executor moved with it, so a child given it acts on the new directory.
+    assert session.executor is not None
+    assert session.executor is not first_executor
+    assert await session.executor.workspace() is session.workspace
+    assert [spec.name for spec in await session.executor.tool_specs()] == first_tools
     await session.aclose()
     assert closes == ["closed"]
 
@@ -559,6 +640,42 @@ async def test_a_reload_reads_the_projects_resources_from_the_workspace_again(
     assert [file.content for file in session.context_files] == ["SECOND"]
     assert [skill.name for skill in session.skills] == ["late"]
     await session.aclose()
+
+
+async def test_a_childs_resources_can_be_read_from_another_workspace(tmp_path: Path) -> None:
+    parent = FakeWorkspace({"AGENTS.md": "COMMITTED"}, forkable=True)
+    fork = await parent.fork(kind="worktree", label="child")
+    # Written after the fork was made: the fork's copy does not have them.
+    parent.add_file("AGENTS.md", "UNCOMMITTED")
+    parent.add_file(".tau/skills/new/SKILL.md", _skill("new"))
+
+    own = await CodingSession.load(
+        _config(tmp_path, workspace=fork, system=None, trust_override="approve")
+    )
+    pinned = await CodingSession.load(
+        _config(
+            tmp_path,
+            workspace=fork,
+            resources_workspace=parent,
+            system=None,
+            trust_override="approve",
+            storage=JsonlSessionStorage(tmp_path / "pinned.jsonl"),
+        )
+    )
+
+    assert [file.content for file in own.context_files] == ["COMMITTED"]
+    assert own.skills == ()
+    assert [file.content for file in pinned.context_files] == ["UNCOMMITTED"]
+    assert [str(skill.path) for skill in pinned.skills] == [f"{FAKE_ROOT}/.tau/skills/new/SKILL.md"]
+    # Only the resources: the session still acts on its own workspace.
+    assert pinned.workspace is fork
+
+    parent.add_file(".tau/skills/later/SKILL.md", _skill("later"))
+    await pinned.reload()
+
+    assert [skill.name for skill in pinned.skills] == ["later", "new"]
+    await own.aclose()
+    await pinned.aclose()
 
 
 async def test_an_untrusted_project_in_the_workspace_is_not_read(tmp_path: Path) -> None:
