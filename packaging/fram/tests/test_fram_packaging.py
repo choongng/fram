@@ -83,6 +83,13 @@ def test_wheel_declares_tau_subagents_under_the_name_a_checkout_gets() -> None:
     assert project["scripts"]["tau-job"] == "tau_subagents.job_run:main"
 
 
+def test_wheel_installs_the_executor_daemon_tau_installs() -> None:
+    project = _pyproject(PACKAGING / "pyproject.toml")["project"]
+    tau = _pyproject(REPO / "pyproject.toml")["project"]
+    assert isinstance(project, dict) and isinstance(tau, dict)
+    assert project["scripts"]["tau-exec"] == tau["scripts"]["tau-exec"] == "tau_exec.daemon:main"
+
+
 @pytest.mark.parametrize(
     ("switch", "disabled", "expected"),
     [
