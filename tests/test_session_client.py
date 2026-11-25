@@ -251,9 +251,8 @@ async def test_prompt_puts_the_runs_events_to_the_sink_and_ends_it(tmp_path: Pat
     assert events.items == ["a", "b"]
     assert events.ended == [None]
     assert session.closed == ["hello"]
-    assert session.prompts == [
-        ("hello", {"source": "interactive", "custom_type": "note", "details": None})
-    ]
+    # Only what the caller set: a session whose `prompt` takes less still runs.
+    assert session.prompts == [("hello", {"custom_type": "note"})]
 
 
 @pytest.mark.anyio
@@ -317,6 +316,32 @@ async def test_a_runs_end_comes_after_the_state_it_left(tmp_path: Path) -> None:
     await client.prompt("hello", Watching())
 
     assert seen == [(False, TranscriptReplaced)]
+
+
+@pytest.mark.anyio
+async def test_a_run_with_nobody_attached_starts_nothing_to_tell_them(tmp_path: Path) -> None:
+    session = _Session(tmp_path, events=("a",))
+    client = LocalSessionClient(session)
+    loop = asyncio.get_running_loop()
+    started: list[object] = []
+    factory = loop.get_task_factory()
+
+    def counting(loop: asyncio.AbstractEventLoop, coro: Any, **options: Any) -> Any:
+        started.append(coro)
+        if factory is not None:
+            return factory(loop, coro, **options)
+        return asyncio.Task(coro, loop=loop, **options)
+
+    loop.set_task_factory(counting)
+    try:
+        await client.prompt("hello", _Collector())
+    finally:
+        loop.set_task_factory(factory)
+
+    # The end of a run tells whoever is attached what it left. With nobody
+    # there, no task is started to do it.
+    assert started == []
+    assert session.closed == ["hello"]
 
 
 @pytest.mark.anyio
@@ -679,3 +704,88 @@ async def test_attaching_a_frontend_to_a_session_without_extensions_does_nothing
     tmp_path: Path,
 ) -> None:
     await LocalSessionClient(_Session(tmp_path)).attach_frontend(_RecordingFrontend())
+
+
+class _TwoWaySession(_Session):
+    """A session that can hold a selection back, and can also commit one."""
+
+    def __init__(self, cwd: Path) -> None:
+        super().__init__(cwd)
+        self.calls: list[tuple[str, Any]] = []
+
+    def preview_model_choice(self, choice: ModelChoice) -> None:
+        self.calls.append(("preview_model_choice", choice))
+
+    def set_model_choice(self, choice: ModelChoice) -> None:
+        self.calls.append(("set_model_choice", choice))
+
+    def preview_thinking_level(self, level: str) -> str:
+        self.calls.append(("preview_thinking_level", level))
+        return level
+
+    async def set_thinking_level(self, level: str) -> str:
+        self.calls.append(("set_thinking_level", level))
+        return level
+
+
+@pytest.mark.anyio
+async def test_a_selection_is_held_back_unless_the_caller_commits_it(tmp_path: Path) -> None:
+    session = _TwoWaySession(tmp_path)
+    client = LocalSessionClient(session)
+    choice = ModelChoice("acme", "large")
+
+    await client.select_model(choice)
+    await client.select_model(choice, commit=True)
+    await client.set_thinking_level("high")
+    await client.set_thinking_level("high", commit=True)
+
+    assert session.calls == [
+        ("preview_model_choice", choice),
+        ("set_model_choice", choice),
+        ("preview_thinking_level", "high"),
+        ("set_thinking_level", "high"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_model_nothing_describes_is_described_as_a_pi_client_expects(
+    tmp_path: Path,
+) -> None:
+    client = LocalSessionClient(_Session(tmp_path))
+
+    (info,) = await client.describe_models([ModelChoice("acme", "large")])
+
+    assert (info.provider_name, info.model, info.name) == ("acme", "large", "large")
+    assert (info.api, info.input, info.context_window) == ("openai-completions", ("text",), 1000)
+    assert (
+        client.snapshot().model_info
+        == (await client.describe_models([ModelChoice("acme", "small")]))[0]
+    )
+
+
+@pytest.mark.anyio
+async def test_a_session_is_found_by_its_id_or_by_its_file(tmp_path: Path) -> None:
+    @dataclass
+    class _Filed:
+        id: str
+        path: Path
+
+    class _Index:
+        records = [_Filed("s1", tmp_path / "one.jsonl")]
+
+        def get_session(self, reference: str) -> _Filed | None:
+            return next((r for r in self.records if r.id == reference), None)
+
+        def list_sessions(self) -> list[_Filed]:
+            return list(self.records)
+
+    session = _Session(tmp_path)
+    client = LocalSessionClient(session)
+    with pytest.raises(ValueError, match="Session manager is not available"):
+        await client.find_session("s1")
+    session.session_manager = _Index()  # type: ignore[attr-defined]
+
+    assert await client.find_session("s1") == "s1"
+    assert await client.find_session(str(tmp_path / "one.jsonl")) == "s1"
+    with pytest.raises(ValueError, match="Unknown session: nowhere"):
+        await client.find_session("nowhere")

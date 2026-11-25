@@ -25,6 +25,7 @@ from tau_coding.commands import CommandRegistry
 from tau_coding.events import QueueUpdateEvent
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.session_client import (
+    ModelInfo,
     SessionAttachment,
     SessionEvent,
     SessionLook,
@@ -207,8 +208,40 @@ class SessionState:
         return cast("int | None", self._read("auto_compact_token_threshold"))
 
     @property
+    def auto_compaction_enabled(self) -> bool:
+        return cast("bool", self._read("auto_compaction_enabled"))
+
+    @property
     def context_window_tokens(self) -> int:
         return cast("int", self._read("context_window_tokens"))
+
+    @property
+    def declared_context_window_tokens(self) -> int | None:
+        return cast("int | None", self._read("declared_context_window_tokens"))
+
+    @property
+    def reasoning_guard_enabled(self) -> bool:
+        return cast("bool", self._read("reasoning_guard_enabled"))
+
+    @property
+    def reasoning_budget_chars(self) -> int | None:
+        return cast("int | None", self._read("reasoning_budget_chars"))
+
+    @property
+    def queued_message_count(self) -> int:
+        return cast("int", self._read("queued_message_count"))
+
+    @property
+    def session_file(self) -> Path | None:
+        return cast("Path | None", self._read("session_file"))
+
+    @property
+    def active_leaf_id(self) -> str | None:
+        return cast("str | None", self._read("active_leaf_id"))
+
+    @property
+    def model_info(self) -> ModelInfo | None:
+        return cast("ModelInfo | None", self._read("model_info"))
 
     @property
     def session_stats(self) -> SessionStats:

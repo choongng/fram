@@ -30,15 +30,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from tau_agent.messages import AgentMessage, AssistantMessage
+from tau_agent.session.entries import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandRegistry, CommandResult
 from tau_coding.events import QueueUpdateEvent
 from tau_coding.extensions.api import NotifyLevel, Placement, UiBridge
 from tau_coding.prompt_templates import PromptTemplate
+from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
 from tau_coding.session_types import (
+    ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
     SessionTreeBranchResult,
@@ -87,6 +90,27 @@ OPTIONAL_CALLS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class ModelInfo:
+    """What the session's configuration says of one model.
+
+    The answer of `SessionClient.describe_models`. A frontend that lists
+    models with their limits and prices has it from here: the provider
+    settings it would otherwise read are on the session's machine.
+    """
+
+    provider_name: str
+    model: str
+    name: str
+    api: str
+    base_url: str
+    reasoning: bool
+    input: tuple[str, ...]
+    context_window: int
+    max_tokens: int
+    cost: Mapping[str, float]
+
+
+@dataclass(frozen=True, slots=True)
 class SessionSnapshot:
     """Everything a frontend reads from a session, as of one moment.
 
@@ -125,7 +149,19 @@ class SessionSnapshot:
     context_token_estimate: int = 0
     has_provider_context_usage: bool = False
     auto_compact_token_threshold: int | None = None
+    auto_compaction_enabled: bool = True
     context_window_tokens: int = 0
+    #: The model's window where something declares it, `None` when it is a guess.
+    declared_context_window_tokens: int | None = None
+    reasoning_guard_enabled: bool = False
+    #: The per-turn thinking budget in force, `None` when there is none.
+    reasoning_budget_chars: int | None = None
+    queued_message_count: int = 0
+    #: The file the session is kept in, on the machine the loop runs on.
+    session_file: Path | None = None
+    active_leaf_id: str | None = None
+    #: What the configuration says of the selected model.
+    model_info: ModelInfo | None = None
     session_stats: SessionStats = SessionStats()
     command_registry: CommandRegistry | None = None
     resource_diagnostics: tuple[ResourceDiagnostic, ...] = ()
@@ -409,6 +445,16 @@ class SessionClient(Protocol):
 
     async def compact(self, instructions: str | None = None) -> str: ...
 
+    async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
+        """Compact as `compact` does, and answer with what was kept and counted."""
+        ...
+
+    async def set_auto_compaction_enabled(self, enabled: bool) -> None: ...
+
+    async def set_auto_compact_token_threshold(self, threshold: int) -> None: ...
+
+    async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None: ...
+
     async def export(
         self, destination: Path | None = None, *, format: str | None = None
     ) -> Path: ...
@@ -417,7 +463,18 @@ class SessionClient(Protocol):
 
     # -- model ---------------------------------------------------------------
 
-    async def select_model(self, choice: ModelChoice) -> None: ...
+    async def select_model(self, choice: ModelChoice, *, commit: bool = False) -> None:
+        """Select a model.
+
+        A session that can hold a selection back until the next turn does so,
+        which is what a picker wants. With `commit` the selection is in force
+        and recorded when this returns, as a protocol command expects.
+        """
+        ...
+
+    async def describe_models(self, choices: Sequence[ModelChoice]) -> tuple[ModelInfo, ...]:
+        """Say what the session's configuration holds of each of `choices`."""
+        ...
 
     async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None: ...
 
@@ -429,9 +486,13 @@ class SessionClient(Protocol):
 
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None: ...
 
-    async def set_thinking_level(self, level: str) -> None: ...
+    async def set_thinking_level(self, level: str, *, commit: bool = False) -> None:
+        """Set the thinking level. `commit` is as for `select_model`."""
+        ...
 
-    async def cycle_thinking_level(self) -> None: ...
+    async def cycle_thinking_level(self, *, commit: bool = False) -> None:
+        """Go to the next thinking level. `commit` is as for `select_model`."""
+        ...
 
     # -- sessions ------------------------------------------------------------
 
@@ -439,7 +500,18 @@ class SessionClient(Protocol):
 
     async def resume(self, session_id: str) -> str: ...
 
+    async def find_session(self, reference: str) -> str:
+        """Return the id of the session `reference` names, by id or by its file.
+
+        Raises `ValueError` when there is no such session.
+        """
+        ...
+
     async def tree_choices(self) -> tuple[SessionTreeChoice, ...]: ...
+
+    async def session_entries(self) -> tuple[SessionEntry, ...]:
+        """Return every entry of the session's file, in the order written."""
+        ...
 
     async def set_label(self, target_id: str, label: str | None) -> float:
         """Label an entry, or clear its label. Answers with when that was recorded."""
@@ -476,7 +548,9 @@ SessionLook = Callable[[str], object]
 __all__ = [
     "OPTIONAL_CALLS",
     "SNAPSHOT_FIELDS",
+    "Frontend",
     "FrontendHost",
+    "ModelInfo",
     "PromptSource",
     "SessionAttachment",
     "SessionClient",
