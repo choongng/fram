@@ -47,6 +47,8 @@ from tau_coding.session_types import (
     TerminalCommandResult,
 )
 from tau_exec import Sink, Workspace
+from tau_exec.edits import file_lock
+from tau_exec.local import replace_host_file
 
 #: Calls named in `capabilities` when the session has a method of that name.
 _SESSION_CALLS: tuple[str, ...] = (
@@ -402,6 +404,48 @@ class LocalSessionClient:
             return cast(CodingReloadSummary, await _settled(self._session.reload()))
         finally:
             await self.publish()
+
+    async def read_resource_file(self, path: str) -> bytes:
+        workspace, located = self._locate_resource_file(path)
+        if workspace is not None:
+            return (await workspace.read_file(located)).data
+        return await asyncio.to_thread(Path(located).read_bytes)
+
+    async def save_resource_file(self, path: str, data: bytes, *, expected: bytes) -> None:
+        workspace, located = self._locate_resource_file(path)
+        if workspace is not None:
+            await workspace.replace_file(located, data, expected=expected)
+        else:
+            # The lock the editing tools take: a save does not land between
+            # another edit's read of the file and its write.
+            async with file_lock(Path(located)):
+                await asyncio.to_thread(replace_host_file, Path(located), data, expected)
+
+    def _locate_resource_file(self, path: str) -> tuple[Workspace | None, str]:
+        """Return the workspace that holds a resource's file, or `None` for the host's.
+
+        Only a file the session loaded as a resource is found. The frontend
+        names it by the resource's path, or by that path made absolute the way
+        the sidebar shows it.
+        """
+        session = self._session
+        cwd = Path(session.cwd)
+        resources = (
+            *getattr(session, "skills", ()),
+            *getattr(session, "prompt_templates", ()),
+            *getattr(session, "context_files", ()),
+        )
+        for resource in resources:
+            named = Path(resource.path).expanduser()
+            absolute = str(named if named.is_absolute() else cwd / named)
+            if path not in (str(resource.path), absolute):
+                continue
+            if getattr(resource, "origin", "host") == "workspace":
+                workspace = self.workspace
+                if workspace is not None:
+                    return workspace, str(resource.path)
+            return None, absolute
+        raise PermissionError(f"Not a resource of this session: {path}")
 
     async def compact(self, instructions: str | None = None) -> str:
         try:

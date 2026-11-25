@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
@@ -642,6 +642,16 @@ def _stat_of_written(path: Path) -> FileStat:
     return _file_stat(path, path.stat())
 
 
+def _write_staged(handle: BinaryIO, data: bytes) -> None:
+    """Write the whole of a file's new contents to the copy beside it."""
+    remaining = memoryview(data)
+    while remaining:
+        written = handle.write(remaining)
+        if written is None or written <= 0:
+            raise OSError("staged write did not make progress")
+        remaining = remaining[written:]
+
+
 def replace_host_file(path: Path, data: bytes, expected: bytes) -> None:
     """Replace a file of this machine if it was last seen holding `expected`.
 
@@ -677,12 +687,7 @@ def replace_host_file(path: Path, data: bytes, expected: bytes) -> None:
         os.chmod(temporary, target_mode)
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
-            remaining = memoryview(data)
-            while remaining:
-                written = handle.write(remaining)
-                if written is None or written <= 0:
-                    raise OSError("staged write did not make progress")
-                remaining = remaining[written:]
+            _write_staged(handle, data)
             handle.flush()
             os.fsync(handle.fileno())
         # The link may have been pointed elsewhere since, and the file

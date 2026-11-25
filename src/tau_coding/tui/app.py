@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import gc
 import os
 import signal
-import stat
 import sys
-import tempfile
 import threading
 import traceback
 from collections import deque
@@ -21,7 +18,7 @@ from enum import Enum, auto
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import Any, BinaryIO, ClassVar, Literal, Protocol, TypeVar, cast
+from typing import Any, ClassVar, Literal, Protocol, TypeVar, cast
 
 from rich.console import Console, Group, RenderableType
 from rich.style import Style
@@ -1544,84 +1541,6 @@ class PromptTemplateEditorScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-def _write_staged_utf8(handle: BinaryIO, source: str) -> None:
-    """Write complete UTF-8 editor contents to an open staging file."""
-    remaining = memoryview(source.encode("utf-8"))
-    while remaining:
-        written = handle.write(remaining)
-        if written is None or written <= 0:
-            raise OSError("staged write did not make progress")
-        remaining = remaining[written:]
-
-
-@dataclass(frozen=True, slots=True)
-class _SidebarFileSnapshot:
-    """Resolved target and exact bytes observed when a sidebar file was loaded."""
-
-    target: Path
-    content: bytes
-
-
-def _read_sidebar_file(path: Path) -> tuple[str, _SidebarFileSnapshot]:
-    """Read a sidebar file without normalizing its encoded contents."""
-    target = path.resolve(strict=True)
-    content = target.read_bytes()
-    return content.decode("utf-8"), _SidebarFileSnapshot(target=target, content=content)
-
-
-def _atomic_write_sidebar_file(
-    path: Path,
-    source: str,
-    expected: _SidebarFileSnapshot,
-) -> _SidebarFileSnapshot:
-    """Atomically replace an unchanged, writable file and preserve its mode/symlink."""
-    target = path.resolve(strict=True)
-    replacement = source.encode("utf-8")
-    if target != expected.target:
-        raise OSError(f"File target changed on disk; reopen before saving: {path}")
-    # Ask the OS to enforce ownership/ACL rules without truncating the target.
-    authorization = os.open(
-        target,
-        os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
-    )
-    try:
-        target_stat = os.fstat(authorization)
-        # Privileged processes may open 0444 files, but the editor treats an
-        # explicitly read-only resource as not authorized for replacement.
-        if target_stat.st_mode & 0o222 == 0:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
-        target_mode = stat.S_IMODE(target_stat.st_mode)
-    finally:
-        os.close(authorization)
-
-    descriptor = -1
-    temporary: Path | None = None
-    try:
-        descriptor, raw_temporary = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-        )
-        temporary = Path(raw_temporary)
-        os.chmod(temporary, target_mode)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            _write_staged_utf8(handle, source)
-            handle.flush()
-            os.fsync(handle.fileno())
-        current_target = path.resolve(strict=True)
-        if current_target != expected.target or current_target.read_bytes() != expected.content:
-            raise OSError(f"File changed on disk; reopen before saving: {path}")
-        os.replace(temporary, target)
-        temporary = None
-        return _SidebarFileSnapshot(target=target, content=replacement)
-    finally:
-        if descriptor >= 0:
-            with suppress(OSError):
-                os.close(descriptor)
-        if temporary is not None:
-            with suppress(OSError):
-                temporary.unlink()
-
-
 class SidebarFileEditor(Vertical):
     """Main-area editor for a file selected from the session sidebar."""
 
@@ -1638,7 +1557,7 @@ class SidebarFileEditor(Vertical):
         label: str,
         kind: str,
         source: str,
-        snapshot: _SidebarFileSnapshot,
+        content: bytes,
     ) -> None:
         super().__init__(id="sidebar-file-editor")
         self.handle = handle
@@ -1647,7 +1566,8 @@ class SidebarFileEditor(Vertical):
         self.kind = kind
         self.source = source
         self._saved_source = source
-        self._snapshot = snapshot
+        # The exact bytes read, which a save must still find in the file.
+        self._content = content
         self._saving = False
 
     def compose(self) -> ComposeResult:
@@ -1682,19 +1602,17 @@ class SidebarFileEditor(Vertical):
 
     async def _save(self) -> None:
         source = self.query_one("#sidebar-file-editor-input", TextArea).text
+        replacement = source.encode("utf-8")
         try:
-            snapshot = await asyncio.to_thread(
-                _atomic_write_sidebar_file,
-                self.path,
-                source,
-                self._snapshot,
+            await cast(TauTuiApp, self.app).client.save_resource_file(
+                str(self.path), replacement, expected=self._content
             )
         except Exception as exc:  # noqa: BLE001 - filesystem worker boundary
             message = f"Could not save {self.path}: {exc}"
             self.query_one("#sidebar-file-editor-status", Static).update(message)
             cast(TauTuiApp, self.app)._notify(message, severity="error")
         else:
-            self._snapshot = snapshot
+            self._content = replacement
             self._saved_source = source
             message = f"Saved {self.path}"
             self.query_one("#sidebar-file-editor-status", Static).update(message)
@@ -5172,7 +5090,7 @@ class TauTuiApp(App[None]):
         self._update_responsive_layout(event.size.width, event.size.height)
 
     @on(SidebarFileItem.OpenRequested)
-    def on_sidebar_file_open_requested(self, event: SidebarFileItem.OpenRequested) -> None:
+    async def on_sidebar_file_open_requested(self, event: SidebarFileItem.OpenRequested) -> None:
         """Open a sidebar resource file in the main-area editor."""
         event.stop()
         item = event.item
@@ -5188,7 +5106,8 @@ class TauTuiApp(App[None]):
             current.widget.query_one("#sidebar-file-editor-input", TextArea).focus()
             return
         try:
-            source, snapshot = _read_sidebar_file(item.path)
+            content = await self.client.read_resource_file(str(item.path))
+            source = content.decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             self._notify(f"Could not read {item.path}: {exc}", severity="error")
             return
@@ -5199,7 +5118,7 @@ class TauTuiApp(App[None]):
                 label=item.file_label,
                 kind=item.kind,
                 source=source,
-                snapshot=snapshot,
+                content=content,
             )
         )
 
@@ -7261,7 +7180,7 @@ class TauTuiApp(App[None]):
             callback=self._handle_prompt_template_picker_result,
         )
 
-    def _handle_prompt_template_picker_result(
+    async def _handle_prompt_template_picker_result(
         self, result: PromptTemplatePickerResult | None
     ) -> None:
         prompt = self.query_one("#prompt", PromptInput)
@@ -7270,15 +7189,13 @@ class TauTuiApp(App[None]):
             return
         if result.action == "edit":
             try:
-                source = result.template.path.read_text(encoding="utf-8")
+                content = await self.client.read_resource_file(str(result.template.path))
+                source = content.decode("utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 self._notify(f"Could not read /{result.template.name}: {exc}", severity="error")
                 self._open_prompt_template_picker()
                 return
-            self.push_screen(
-                PromptTemplateEditorScreen(result.template, source),
-                callback=lambda edited: self._handle_prompt_template_edit(result.template, edited),
-            )
+            self._open_prompt_template_editor(result.template, source, content)
             return
         invocation = f"/{result.template.name}"
         prompt.text = invocation
@@ -7286,18 +7203,34 @@ class TauTuiApp(App[None]):
         self._completion_state = self._build_completion_state(invocation)
         self._refresh_completions()
 
-    def _handle_prompt_template_edit(self, template: PromptTemplate, source: str | None) -> None:
+    def _open_prompt_template_editor(
+        self, template: PromptTemplate, source: str, shown: bytes
+    ) -> None:
+        """Edit `source`; `shown` is what the file held when it was read."""
+        self.push_screen(
+            PromptTemplateEditorScreen(template, source),
+            callback=lambda edited: self._handle_prompt_template_edit(template, edited, shown),
+        )
+
+    def _handle_prompt_template_edit(
+        self, template: PromptTemplate, source: str | None, shown: bytes
+    ) -> None:
         if source is None:
             self._open_prompt_template_picker()
             return
-        self.run_worker(self._save_prompt_template_edit(template, source), exclusive=False)
+        self.run_worker(self._save_prompt_template_edit(template, source, shown), exclusive=False)
 
-    async def _save_prompt_template_edit(self, template: PromptTemplate, source: str) -> None:
+    async def _save_prompt_template_edit(
+        self, template: PromptTemplate, source: str, shown: bytes
+    ) -> None:
         try:
-            template.path.write_text(source, encoding="utf-8")
+            await self.client.save_resource_file(
+                str(template.path), source.encode("utf-8"), expected=shown
+            )
         except OSError as exc:
             self._notify(f"Could not save /{template.name}: {exc}", severity="error")
-            self._open_prompt_template_picker()
+            # The editor was closed to save: it opens again on what was typed.
+            self._open_prompt_template_editor(template, source, shown)
             return
 
         try:

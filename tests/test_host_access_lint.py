@@ -59,8 +59,6 @@ FRONTEND_PACKAGE = "tau_coding/tui"
 
 ROW_25 = "row 25: reads a host directory for a caller that has no workspace"
 ROW_26 = "row 26: host check kept; a split placement copies the file in (P2b)"
-ROW_28 = "row 28, P2b: the sidebar editor's atomic save"
-ROW_29 = "row 29, P2b: the template editor"
 ROW_30 = "row 30, P2b: project themes"
 ROW_31 = "row 31, P2a: `cwd` as a place and a label, resolved on the host"
 #: Not a row of 10.1: these are not the session's files.
@@ -73,10 +71,6 @@ HOST_FILE_USES = {
     ("tau_coding/tui/autocomplete.py", "HostFiles.children"): ROW_25,
     ("tau_coding/tui/autocomplete.py", "_iter_file_reference_paths"): ROW_25,
     ("tau_coding/tui/file_drop.py", "_token_to_path"): ROW_26,
-    ("tau_coding/tui/app.py", "_read_sidebar_file"): ROW_28,
-    ("tau_coding/tui/app.py", "_atomic_write_sidebar_file"): ROW_28,
-    ("tau_coding/tui/app.py", "TauTuiApp._handle_prompt_template_picker_result"): ROW_29,
-    ("tau_coding/tui/app.py", "TauTuiApp._save_prompt_template_edit"): ROW_29,
     ("tau_coding/tui/app.py", "TauTuiApp._reload_session_themes"): ROW_30,
     ("tau_coding/tui/app.py", "SessionPickerScreen.__init__"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._group_records_by_project"): ROW_31,

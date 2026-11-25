@@ -306,6 +306,28 @@ class SessionClient(Protocol):
 
     async def reload(self) -> CodingReloadSummary: ...
 
+    async def read_resource_file(self, path: str) -> bytes:
+        """Return the file of one of the session's skills, templates or context files.
+
+        `path` is the resource's own, as the snapshot gives it. The session
+        reads the file where the resource is marked as being: in its workspace,
+        or on the machine the loop runs on. Neither need be the frontend's
+        machine, so a frontend never opens such a path itself. A path that is
+        no resource of the session is refused with `PermissionError`.
+        """
+        ...
+
+    async def save_resource_file(self, path: str, data: bytes, *, expected: bytes) -> None:
+        """Write a resource's file back, if it still holds what was read.
+
+        The save of `Workspace.replace_file`, wherever the file is: all at
+        once, keeping the file's mode and its link, and refused with
+        `FileChangedError` when the file no longer holds `expected`. The
+        session is not reloaded; a caller that wants the new text in use
+        calls `reload`.
+        """
+        ...
+
     async def compact(self, instructions: str | None = None) -> str: ...
 
     async def export(

@@ -39,6 +39,7 @@ from textual.widgets import (
 )
 from textual.widgets import Markdown as TextualMarkdown
 
+import tau_exec.local
 from coding_tool_helpers import local_coding_tools
 from conftest import isolate_home
 from tau_agent import (
@@ -5919,11 +5920,11 @@ async def test_tui_sidebar_editor_reports_unexpected_save_failure(
     session.context_files = (ProjectContextFile(path=str(context_path), content="Rules."),)
     app = TauTuiApp(session, tui_settings=TuiSettings(sidebar_visible=True))
 
-    def fail_unexpectedly(*args: object) -> None:
-        del args
+    async def fail_unexpectedly(*args: object, **kwargs: object) -> None:
+        del args, kwargs
         raise RuntimeError("simulated unexpected failure")
 
-    monkeypatch.setattr(tui_app, "_atomic_write_sidebar_file", fail_unexpectedly)
+    monkeypatch.setattr(app.client, "save_resource_file", fail_unexpectedly)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.click("#sidebar-context-content .sidebar-file-item")
         await pilot.pause()
@@ -6013,13 +6014,13 @@ async def test_tui_sidebar_editor_partial_staging_failure_is_safe(
         await pilot.click("#sidebar-context-content .sidebar-file-item")
         await pilot.pause()
 
-        def fail_after_partial_stage(handle: BinaryIO, source: str) -> None:
-            del source
+        def fail_after_partial_stage(handle: BinaryIO, data: bytes) -> None:
+            del data
             handle.write(b"partial")
             handle.flush()
             raise OSError("simulated disk full")
 
-        monkeypatch.setattr(tui_app, "_write_staged_utf8", fail_after_partial_stage)
+        monkeypatch.setattr(tau_exec.local, "_write_staged", fail_after_partial_stage)
         editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
         editor.query_one("#sidebar-file-editor-input", TextArea).text = "Replacement rules.\n"
         await pilot.press("ctrl+s")
@@ -6069,55 +6070,6 @@ async def test_tui_sidebar_editor_rejects_read_only_target(tmp_path: Path) -> No
         assert context_path.read_bytes() == original
         assert context_path.stat().st_mode == original_mode
         assert not tuple(tmp_path.glob(f".{context_path.name}.*.tmp"))
-
-
-def test_sidebar_file_atomic_save_preserves_symlink_and_permissions(tmp_path: Path) -> None:
-    target = tmp_path / "actual.md"
-    target.write_text("Original.\n", encoding="utf-8")
-    target.chmod(0o640)
-    link = tmp_path / "AGENTS.md"
-    link.symlink_to(target.name)
-
-    _, snapshot = tui_app._read_sidebar_file(link)
-    tui_app._atomic_write_sidebar_file(link, "Updated.\n", snapshot)
-
-    assert link.is_symlink()
-    assert link.read_text(encoding="utf-8") == "Updated.\n"
-    assert target.stat().st_mode & 0o777 == 0o640
-    assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
-
-
-def test_sidebar_file_atomic_save_replace_failure_keeps_original(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = tmp_path / "AGENTS.md"
-    original = b"Original.\n"
-    target.write_bytes(original)
-
-    def fail_replace(source: str | Path, destination: str | Path) -> None:
-        del source, destination
-        raise OSError("simulated replace failure")
-
-    monkeypatch.setattr(tui_app.os, "replace", fail_replace)
-    _, snapshot = tui_app._read_sidebar_file(target)
-    with pytest.raises(OSError, match="replace failure"):
-        tui_app._atomic_write_sidebar_file(target, "Updated.\n", snapshot)
-
-    assert target.read_bytes() == original
-    assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
-
-
-def test_sidebar_file_atomic_save_works_without_fchmod(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = tmp_path / "AGENTS.md"
-    target.write_text("Original.\n", encoding="utf-8")
-    _, snapshot = tui_app._read_sidebar_file(target)
-    monkeypatch.delattr(tui_app.os, "fchmod", raising=False)
-
-    tui_app._atomic_write_sidebar_file(target, "Updated.\n", snapshot)
-
-    assert target.read_text(encoding="utf-8") == "Updated.\n"
 
 
 @pytest.mark.anyio
@@ -9273,6 +9225,40 @@ async def test_tui_app_prompts_picker_edits_template_and_reloads(tmp_path: Path)
         assert session.reload_count == 1
         assert isinstance(app.screen, PromptTemplatePickerScreen)
         assert prompt.value == ""
+
+
+@pytest.mark.anyio
+async def test_tui_app_keeps_an_edited_template_whose_save_failed(tmp_path: Path) -> None:
+    template_path = tmp_path / "review.md"
+    template_path.write_text("Original prompt.\n", encoding="utf-8")
+    session = FakeSession()
+    session.prompt_templates = (
+        PromptTemplate(name="review", path=template_path, content="Original prompt."),
+    )
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/prompts"
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("ctrl+e")
+        await pilot.pause()
+
+        editor = app.screen
+        assert isinstance(editor, PromptTemplateEditorScreen)
+        # Someone else changes the file while it is being edited.
+        template_path.write_text("Changed elsewhere.\n", encoding="utf-8")
+        editor.query_one("#prompt-template-editor-input", TextArea).text = "Typed.\n"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        await pilot.pause()
+
+        reopened = app.screen
+        assert isinstance(reopened, PromptTemplateEditorScreen)
+        assert reopened.query_one("#prompt-template-editor-input", TextArea).text == "Typed.\n"
+        assert template_path.read_text(encoding="utf-8") == "Changed elsewhere.\n"
+        assert session.reload_count == 0
 
 
 @pytest.mark.anyio

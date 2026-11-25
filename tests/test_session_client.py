@@ -27,6 +27,8 @@ from tau_coding.session_client import (
 from tau_coding.session_state import SessionState
 from tau_coding.session_stats import SessionStats
 from tau_coding.session_types import ModelChoice
+from tau_coding.system_prompt import ProjectContextFile
+from tau_exec import FileChangedError, FileChunk, FileStat, LocalWorkspace
 
 
 class _Collector[T]:
@@ -41,6 +43,22 @@ class _Collector[T]:
 
     async def end(self, error: str | None = None) -> None:
         self.ended.append(error)
+
+
+class _CountingWorkspace:
+    """A workspace that notes which files were read and replaced through it."""
+
+    def __init__(self, inner: LocalWorkspace) -> None:
+        self.inner = inner
+        self.calls: list[tuple[str, str]] = []
+
+    async def read_file(self, path: str, **options: Any) -> FileChunk:
+        self.calls.append(("read_file", path))
+        return await self.inner.read_file(path, **options)
+
+    async def replace_file(self, path: str, data: bytes, *, expected: bytes) -> FileStat:
+        self.calls.append(("replace_file", path))
+        return await self.inner.replace_file(path, data, expected=expected)
 
 
 @dataclass
@@ -459,3 +477,51 @@ async def test_a_coding_session_runs_through_the_client(
     assert client.frontend_host is session.extension_runtime
     await client.aclose()
     assert changes.ended == [None]
+
+
+@pytest.mark.anyio
+async def test_a_resource_file_is_read_and_saved_where_the_resource_is(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("Project rules.\n")
+    (tmp_path / "home.md").write_text("Home rules.\n")
+    workspace = _CountingWorkspace(LocalWorkspace(project))
+    session = _Session(
+        cwd=project,
+        context_files=(
+            ProjectContextFile(str(project / "AGENTS.md"), "Project rules.", origin="workspace"),
+            ProjectContextFile(str(tmp_path / "home.md"), "Home rules."),
+        ),
+    )
+    session.workspace = workspace  # type: ignore[attr-defined]
+    client = LocalSessionClient(session)
+
+    in_project = await client.read_resource_file(str(project / "AGENTS.md"))
+    await client.save_resource_file(str(project / "AGENTS.md"), b"New.\n", expected=in_project)
+    at_home = await client.read_resource_file(str(tmp_path / "home.md"))
+    await client.save_resource_file(str(tmp_path / "home.md"), b"New home.\n", expected=at_home)
+
+    assert (in_project, at_home) == (b"Project rules.\n", b"Home rules.\n")
+    assert (project / "AGENTS.md").read_text() == "New.\n"
+    assert (tmp_path / "home.md").read_text() == "New home.\n"
+    # Only the project's file went through the workspace.
+    assert workspace.calls == [
+        ("read_file", str(project / "AGENTS.md")),
+        ("replace_file", str(project / "AGENTS.md")),
+    ]
+    with pytest.raises(FileChangedError):
+        await client.save_resource_file(str(tmp_path / "home.md"), b"x", expected=at_home)
+    await workspace.inner.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_file_that_is_no_resource_of_the_session_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "secret.txt").write_text("secret\n")
+    client = LocalSessionClient(_Session(cwd=tmp_path))
+
+    with pytest.raises(PermissionError, match="Not a resource"):
+        await client.read_resource_file(str(tmp_path / "secret.txt"))
+    with pytest.raises(PermissionError, match="Not a resource"):
+        await client.save_resource_file(str(tmp_path / "secret.txt"), b"x", expected=b"secret\n")
+
+    assert (tmp_path / "secret.txt").read_text() == "secret\n"
