@@ -35,6 +35,8 @@ class ResourceEntry:
     name: str
     is_dir: bool
     is_file: bool
+    is_link: bool = False
+    """Whether the entry is itself a link, wherever it leads or fails to lead."""
 
 
 class ResourceReader(Protocol):
@@ -48,7 +50,10 @@ class ResourceReader(Protocol):
         ...
 
     async def list_dir(self, directory: PurePath) -> tuple[ResourceEntry, ...] | None:
-        """List a directory by name, or return ``None`` when it is not one."""
+        """List a directory by name, or return ``None`` when it is not one.
+
+        A directory that is there and cannot be listed raises `OSError`.
+        """
         ...
 
     async def read_texts(self, paths: Sequence[PurePath]) -> list[ReadText]:
@@ -94,7 +99,12 @@ class HostReader:
         if not host_dir.is_dir():
             return None
         return tuple(
-            ResourceEntry(name=entry.name, is_dir=entry.is_dir(), is_file=entry.is_file())
+            ResourceEntry(
+                name=entry.name,
+                is_dir=entry.is_dir(),
+                is_file=entry.is_file(),
+                is_link=entry.is_symlink(),
+            )
             for entry in sorted(host_dir.iterdir(), key=lambda item: item.name)
         )
 
@@ -143,7 +153,7 @@ class WorkspaceReader:
     async def list_dir(self, directory: PurePath) -> tuple[ResourceEntry, ...] | None:
         try:
             listed = await self._workspace.list_dir(str(directory))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return None
         # A listing does not follow links; a skill directory is often one.
         links = [entry for entry in listed if entry.kind == "symlink"]
@@ -157,6 +167,7 @@ class WorkspaceReader:
                     name=self.path(entry.path).name,
                     is_dir=target is not None and target.kind == "dir",
                     is_file=target is not None and target.kind == "file",
+                    is_link=entry.kind == "symlink",
                 )
             )
         return tuple(sorted(entries, key=lambda item: item.name))

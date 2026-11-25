@@ -13,12 +13,20 @@ import tempfile
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import IO, Literal
 
-from tau_coding.paths import TauPaths, project_dirname
+from tau_coding.context import PROJECT_MARKERS
+from tau_coding.paths import TauPaths
 from tau_coding.prompt_templates import is_prompt_template_candidate
-from tau_coding.skills import is_skill_candidate
+from tau_coding.resource_files import (
+    HostReader,
+    ResourceEntry,
+    ResourceReader,
+    WorkspaceReader,
+    run_host,
+)
+from tau_exec import Workspace, WorkspaceInfo
 
 TrustDefault = Literal["ask", "always", "never"]
 TrustDecision = Literal["trusted", "untrusted"]
@@ -44,9 +52,13 @@ class ProjectTrustError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class CanonicalProjectPath:
-    """An existing, canonical project working directory."""
+    """A project's directory, canonical in the place that holds it."""
 
     value: Path
+    workspace: str = ""
+    """Empty for a directory among the host's files. Otherwise the ID of the
+    workspace whose directory this is: the same path in another workspace, or
+    on the host, is another project."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,40 +181,102 @@ def canonicalize_project_path(path: Path, *, base: Path | None = None) -> Canoni
     return CanonicalProjectPath(resolved)
 
 
+def workspace_project_path(info: WorkspaceInfo) -> CanonicalProjectPath:
+    """Return the project path a workspace's root stands for.
+
+    A workspace in this process, or in one beside it, holds the host's files.
+    Its root is then a host directory, named the way `canonicalize_project_path`
+    names one: links followed, so that a link inside a trusted directory does
+    not pass for it, and a decision saved for the directory applies however the
+    root was spelled.
+
+    Any other workspace is not asked where its links lead, and its root is
+    tidied by its spelling alone. So is a root the host cannot find, which is
+    then no directory of the host's and shares none of its saved decisions.
+    """
+    if info.placement in ("in_process", "local_process"):
+        # The root goes in as it was given. Tidying its spelling first would
+        # drop a `..` after a link, and name a directory the link never led to.
+        with suppress(ProjectTrustError):
+            return canonicalize_project_path(Path(info.root))
+    spelled = Path(os.path.normpath(info.root))
+    if sys.platform == "win32":
+        spelled = Path(os.path.normcase(str(spelled)))
+    return CanonicalProjectPath(spelled, info.workspace_id)
+
+
+class _Listings:
+    """The directory listings one detection asks for, each asked for once."""
+
+    def __init__(self, reader: ResourceReader) -> None:
+        self._reader = reader
+        self._listed: dict[PurePath, dict[str, ResourceEntry] | None | OSError] = {}
+
+    async def entries(self, directory: PurePath) -> dict[str, ResourceEntry] | None:
+        """Return a directory's entries by name, or ``None`` when it is not one."""
+        if directory not in self._listed:
+            try:
+                listed = await self._reader.list_dir(directory)
+            except OSError as error:
+                self._listed[directory] = error
+            else:
+                self._listed[directory] = (
+                    None if listed is None else {entry.name: entry for entry in listed}
+                )
+        found = self._listed[directory]
+        if isinstance(found, OSError):
+            raise found
+        return found
+
+
+def _is_candidate(entry: ResourceEntry | None) -> bool:
+    # A link counts wherever it leads: what it names may change after the check.
+    return entry is not None and (entry.is_file or entry.is_link)
+
+
 class ProtectedResourceDetector:
     """Detect protected candidates using names and file metadata only."""
 
-    def __init__(self, *, max_sample_paths: int = 12, project_dirname: str | None = None) -> None:
+    def __init__(self, *, project_dirname: str, max_sample_paths: int = 12) -> None:
         self.max_sample_paths = max_sample_paths
-        # The project folder the loaders read; see TauPaths.project_dirname.
+        # The project folder the loaders read; see TauPaths.project_dirname. It
+        # is always passed, so that this looks in the folder they read from.
         self.project_dirname = project_dirname
 
     def detect(self, cwd: CanonicalProjectPath) -> ProtectedResourceSummary:
-        root = cwd.value
-        project = self.project_dirname or project_dirname()
+        """Detect a host directory's protected inputs."""
+        return run_host(self.detect_in(cwd, HostReader()))
+
+    async def detect_in(
+        self, cwd: CanonicalProjectPath, reader: ResourceReader
+    ) -> ProtectedResourceSummary:
+        """Detect the protected inputs of the directory `reader` reaches."""
+        root = reader.path(cwd.value)
+        listings = _Listings(reader)
+        project = self.project_dirname
         found: dict[str, list[Path]] = {category: [] for category in _RESOURCE_CATEGORIES}
         # Project settings are not supported by a Tau loader, so they cannot
         # trigger trust until that loader exists.
         for namespace in (project, ".agents"):
-            self._glob(
+            await self._skills(found, listings, root / namespace / "skills")
+            await self._named(
                 found,
-                "skills",
-                root / namespace / "skills",
-                "*/SKILL.md",
-                predicate=is_skill_candidate,
-            )
-            self._glob(
-                found,
+                listings,
                 "prompts",
                 root / namespace / "prompts",
-                "*.md",
-                predicate=is_prompt_template_candidate,
+                lambda name: name.endswith(".md") and is_prompt_template_candidate(Path(name)),
             )
-        self._glob(found, "themes", root / project / "themes", "*.json")
-        self._file(found, "system-prompts", root / project / "SYSTEM.md")
-        self._file(found, "system-prompts", root / project / "APPEND_SYSTEM.md")
-        self._context(found, root)
-        self._extensions(found, root / project / "extensions")
+        await self._named(
+            found,
+            listings,
+            "themes",
+            root / project / "themes",
+            lambda name: name.endswith(".json"),
+        )
+        await self._file(found, listings, "system-prompts", root / project / "SYSTEM.md")
+        await self._file(found, listings, "system-prompts", root / project / "APPEND_SYSTEM.md")
+        await self._context(found, listings, reader, root)
+        await self._extensions(found, listings, root / project / "extensions")
         counts = {
             category: len(found[category]) for category in _RESOURCE_CATEGORIES if found[category]
         }
@@ -216,74 +290,99 @@ class ProtectedResourceDetector:
             sample_paths=samples,
         )
 
-    @staticmethod
-    def _is_candidate(path: Path) -> bool:
-        try:
-            return path.is_file() or path.is_symlink()
-        except OSError:
-            return True
-
-    def _file(self, found: dict[str, list[Path]], category: str, path: Path) -> None:
-        if self._is_candidate(path):
-            found[category].append(path)
-
-    def _glob(
-        self,
-        found: dict[str, list[Path]],
-        category: str,
-        directory: Path,
-        pattern: str,
-        *,
-        predicate: Callable[[Path], bool] | None = None,
+    async def _file(
+        self, found: dict[str, list[Path]], listings: _Listings, category: str, path: PurePath
     ) -> None:
         try:
-            entries = tuple(directory.glob(pattern)) if directory.is_dir() else ()
+            entries = await listings.entries(path.parent)
+        except OSError:
+            # What cannot be looked at is taken to be there.
+            found[category].append(Path(path))
+            return
+        if entries is not None and _is_candidate(entries.get(path.name)):
+            found[category].append(Path(path))
+
+    async def _named(
+        self,
+        found: dict[str, list[Path]],
+        listings: _Listings,
+        category: str,
+        directory: PurePath,
+        wanted: Callable[[str], bool],
+    ) -> None:
+        try:
+            entries = await listings.entries(directory)
         except OSError:
             # An unreadable protected directory is itself a meaningful trigger.
-            found[category].append(directory)
+            found[category].append(Path(directory))
             return
         found[category].extend(
-            path
-            for path in entries
-            if self._is_candidate(path) and (predicate is None or predicate(path))
+            Path(directory / name)
+            for name, entry in (entries or {}).items()
+            if wanted(name) and _is_candidate(entry)
         )
 
-    def _context(self, found: dict[str, list[Path]], cwd: Path) -> None:
+    async def _skills(
+        self, found: dict[str, list[Path]], listings: _Listings, directory: PurePath
+    ) -> None:
+        try:
+            entries = await listings.entries(directory)
+        except OSError:
+            found["skills"].append(Path(directory))
+            return
+        for name, entry in (entries or {}).items():
+            if not entry.is_dir:
+                continue
+            try:
+                inside = await listings.entries(directory / name)
+            except OSError:
+                continue
+            if inside is not None and _is_candidate(inside.get("SKILL.md")):
+                found["skills"].append(Path(directory / name / "SKILL.md"))
+
+    async def _context(
+        self,
+        found: dict[str, list[Path]],
+        listings: _Listings,
+        reader: ResourceReader,
+        cwd: PurePath,
+    ) -> None:
         # Match current Tau discovery: nearest project marker through cwd, then
         # cwd-local namespace context files.
-        markers = (".git", "pyproject.toml", "uv.lock", "setup.py", "package.json")
         project_root = cwd
         for candidate in (cwd, *cwd.parents):
-            if any((candidate / marker).exists() for marker in markers):
+            if any(await reader.exists([candidate / marker for marker in PROJECT_MARKERS])):
                 project_root = candidate
                 break
         try:
             relative = cwd.relative_to(project_root)
         except ValueError:
-            relative = Path()
+            relative = PurePath()
         current = project_root
-        self._file(found, "context", current / "AGENTS.md")
+        await self._file(found, listings, "context", current / "AGENTS.md")
         for part in relative.parts:
             current /= part
-            self._file(found, "context", current / "AGENTS.md")
-        project = self.project_dirname or project_dirname()
-        self._file(found, "context", cwd / project / "AGENTS.md")
-        self._file(found, "context", cwd / ".agents" / "AGENTS.md")
+            await self._file(found, listings, "context", current / "AGENTS.md")
+        project = self.project_dirname
+        await self._file(found, listings, "context", cwd / project / "AGENTS.md")
+        await self._file(found, listings, "context", cwd / ".agents" / "AGENTS.md")
 
-    def _extensions(self, found: dict[str, list[Path]], directory: Path) -> None:
+    async def _extensions(
+        self, found: dict[str, list[Path]], listings: _Listings, directory: PurePath
+    ) -> None:
         try:
-            entries = tuple(directory.iterdir()) if directory.is_dir() else ()
+            entries = await listings.entries(directory)
         except OSError:
-            found["extensions"].append(directory)
+            found["extensions"].append(Path(directory))
             return
-        for path in entries:
-            if path.name.startswith((".", "_")):
+        for name, entry in (entries or {}).items():
+            if name.startswith((".", "_")):
                 continue
-            if path.suffix == ".py" and self._is_candidate(path):
-                found["extensions"].append(path)
-            elif path.is_dir():
-                for candidate in (path / "extension.py", path / "pyproject.toml"):
-                    self._file(found, "extensions", candidate)
+            if name.endswith(".py") and _is_candidate(entry):
+                found["extensions"].append(Path(directory / name))
+            elif entry.is_dir:
+                for candidate in ("extension.py", "pyproject.toml"):
+                    await self._file(found, listings, "extensions", directory / name / candidate)
 
 
 class ProjectTrustStore:
@@ -296,6 +395,9 @@ class ProjectTrustStore:
         self.pending_path = self.paths.home / "trust.json.pending"
 
     def nearest(self, cwd: CanonicalProjectPath) -> SavedTrustEntry | None:
+        if cwd.workspace:
+            # The store holds decisions about the host's own directories.
+            return None
         decisions = self.read()
         current = cwd.value
         while True:
@@ -311,12 +413,14 @@ class ProjectTrustStore:
             return self._read_unlocked()
 
     def set(self, path: CanonicalProjectPath, decision: TrustDecision) -> None:
+        _require_host_path(path)
         with self._locked():
             decisions = self._read_unlocked()
             decisions[path.value] = decision
             self._write_unlocked(decisions)
 
     def trust_parent(self, cwd: CanonicalProjectPath) -> CanonicalProjectPath:
+        _require_host_path(cwd)
         parent = CanonicalProjectPath(cwd.value.parent)
         with self._locked():
             decisions = self._read_unlocked()
@@ -326,6 +430,7 @@ class ProjectTrustStore:
         return parent
 
     def remove(self, path: CanonicalProjectPath) -> None:
+        _require_host_path(path)
         with self._locked():
             decisions = self._read_unlocked()
             decisions.pop(path.value, None)
@@ -485,6 +590,14 @@ class ProjectTrustStore:
         return None
 
 
+def _require_host_path(path: CanonicalProjectPath) -> None:
+    if path.workspace:
+        raise ProjectTrustError(
+            f"A project trust decision for {path.value} in workspace {path.workspace} "
+            "cannot be saved: the store holds host directories only"
+        )
+
+
 class ProjectTrustCoordinator:
     """Resolve and cache trust outcomes per canonical cwd for one invocation."""
 
@@ -495,7 +608,7 @@ class ProjectTrustCoordinator:
         self.detector = detector or ProtectedResourceDetector(
             project_dirname=store.paths.project_dirname
         )
-        self._cache: dict[Path, ProjectTrustResolution] = {}
+        self._cache: dict[CanonicalProjectPath, ProjectTrustResolution] = {}
 
     async def resolve(
         self,
@@ -510,15 +623,79 @@ class ProjectTrustCoordinator:
         cache_result: bool = True,
         persist: bool = True,
     ) -> tuple[ProtectedResourceSummary, ProjectTrustResolution]:
+        """Resolve trust for a directory of the host."""
         canonical = canonicalize_project_path(cwd, base=Path.cwd())
-        summary = self.detector.detect(canonical)
+        return await self._resolve(
+            self.detector.detect(canonical),
+            override=override,
+            default=default,
+            interactive=interactive,
+            prompt=prompt,
+            extension_deciders=extension_deciders,
+            refresh=refresh,
+            cache_result=cache_result,
+            persist=persist,
+        )
+
+    async def resolve_workspace(
+        self,
+        workspace: Workspace,
+        *,
+        override: TrustOverride | None = None,
+        default: TrustDefault = "ask",
+        interactive: bool = False,
+        prompt: TrustPrompt | None = None,
+        extension_deciders: Sequence[ExtensionDecider] = (),
+        refresh: bool = False,
+        cache_result: bool = True,
+        persist: bool = True,
+    ) -> tuple[ProtectedResourceSummary, ProjectTrustResolution]:
+        """Resolve trust for the project at a workspace's root.
+
+        The project is looked at through the workspace. A workspace that holds
+        the host's files shares the host's saved decisions. For any other, a
+        decision lasts for this run and is never saved: the store has no key
+        for a directory that is not the host's.
+        """
+        info = await workspace.info()
+        summary = await self.detector.detect_in(
+            workspace_project_path(info), WorkspaceReader(workspace, info)
+        )
+        return await self._resolve(
+            summary,
+            override=override,
+            default=default,
+            interactive=interactive,
+            prompt=prompt,
+            extension_deciders=extension_deciders,
+            refresh=refresh,
+            cache_result=cache_result,
+            persist=persist,
+        )
+
+    async def _resolve(
+        self,
+        summary: ProtectedResourceSummary,
+        *,
+        override: TrustOverride | None,
+        default: TrustDefault,
+        interactive: bool,
+        prompt: TrustPrompt | None,
+        extension_deciders: Sequence[ExtensionDecider],
+        refresh: bool,
+        cache_result: bool,
+        persist: bool,
+    ) -> tuple[ProtectedResourceSummary, ProjectTrustResolution]:
+        canonical = summary.cwd
+        # Only a host directory's decision can be saved.
+        saveable = not canonical.workspace
 
         def finish(result: ProjectTrustResolution) -> ProjectTrustResolution:
             if cache_result:
-                self._cache[canonical.value] = result
+                self._cache[canonical] = result
             return result
 
-        cached = self._cache.get(canonical.value)
+        cached = self._cache.get(canonical)
         if cached is not None and cached.had_candidates:
             return summary, cached
         if cached is not None and not refresh and not summary.categories:
@@ -553,7 +730,7 @@ class ProjectTrustCoordinator:
             trusted = extension_result.decision == "approve"
             saved_path: CanonicalProjectPath | None = None
             needs_persistence = False
-            if extension_result.remember:
+            if extension_result.remember and saveable:
                 saved_path = canonical
                 if persist:
                     try:
@@ -601,12 +778,20 @@ class ProjectTrustCoordinator:
             )
             return summary, finish(result)
 
-        choice = await prompt(ProjectTrustRequest(canonical, summary, inherited))
+        request = ProjectTrustRequest(canonical, summary, inherited)
+        if not saveable:
+            request = ProjectTrustRequest(
+                canonical, summary, inherited, choices=("trust-run", "decline-run")
+            )
+        choice = await prompt(request)
         trusted = choice in {"trust-exact", "trust-parent", "trust-run"}
         saved_path = None
         needs_persistence = False
         try:
-            if choice == "trust-exact":
+            if not saveable:
+                # A frontend that offered a saved choice anyway gets the run's.
+                pass
+            elif choice == "trust-exact":
                 saved_path = canonical
                 if persist:
                     self.store.set(canonical, "trusted")
@@ -649,7 +834,7 @@ class ProjectTrustCoordinator:
                     result.saved_path,
                     "trusted" if result.trusted else "untrusted",
                 )
-        self._cache[cwd.value] = result
+        self._cache[cwd] = result
 
 
 def format_trust_diagnostic(

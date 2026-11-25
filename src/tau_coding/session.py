@@ -131,6 +131,7 @@ from tau_coding.project_trust import (
     TrustDefault,
     TrustOverride,
     TrustPrompt,
+    canonicalize_project_path,
     format_trust_diagnostic,
 )
 from tau_coding.prompt_cache import PromptCacheMissDetector
@@ -313,6 +314,17 @@ async def _finish_adopted_workspace_close(workspace: Workspace) -> None:
     await _await_cleanup_completion(task)
     with suppress(BaseException):
         task.result()
+
+
+def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPath) -> bool:
+    """Return whether the project extensions under `cwd` are the trusted project's.
+
+    Project extension code is imported from the session's directory on this
+    machine, while trust is decided about the root of the workspace. The two
+    are one directory for the workspace a session makes for itself. For a
+    workspace rooted elsewhere, the code under `cwd` is not what was trusted.
+    """
+    return trusted == CanonicalProjectPath(cwd)
 
 
 async def _session_workspace(config: CodingSessionConfig) -> tuple[Workspace, bool]:
@@ -616,6 +628,7 @@ class CodingSession:
         extension_runtime: ExtensionRuntime | None = None,
         image_support: ImageSupportState | None = None,
         project_trust_resolution: ProjectTrustResolution | None = None,
+        project_trust_path: CanonicalProjectPath | None = None,
         workspace: Workspace | None = None,
         owns_workspace: bool = False,
     ) -> None:
@@ -683,6 +696,8 @@ class CodingSession:
         self._runtime_model_limits_key: tuple[str, str] | None = None
         self._model_limits_discovery_error: str | None = None
         self._project_trust_resolution = project_trust_resolution
+        # The project the resolution is about: the root of the workspace.
+        self._project_trust_path = project_trust_path or CanonicalProjectPath(config.cwd)
         self._project_trust_commit_pending = False
         self._persistence_unsubscribe: Callable[[], None] | None = None
         self._persisted_message_ids: set[int] = set()
@@ -708,6 +723,19 @@ class CodingSession:
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
         """Load a coding session from append-only storage."""
+        # A workspace made for the session belongs to nothing until the session
+        # is built and has taken it, so a failure before then closes it here.
+        unheld: list[Workspace] = []
+        try:
+            return await cls._load(config, unheld)
+        except BaseException:
+            for workspace in unheld:
+                await workspace.aclose()
+            raise
+
+    @classmethod
+    async def _load(cls, config: CodingSessionConfig, unheld: list[Workspace]) -> CodingSession:
+        """Load a session, listing in `unheld` a workspace made and not yet held."""
         entries = await config.storage.read_all()
         pending_initial_entries: tuple[SessionEntry, ...] = ()
         if not entries:
@@ -770,8 +798,17 @@ class CodingSession:
                 unfiltered_resource_paths.paths or TauPaths(home=unfiltered_resource_paths.root)
             )
         )
-        summary, trust_resolution = await coordinator.resolve(
-            config.cwd,
+        # The directory is still a host path here, and the workspace made for
+        # it is rooted at its canonical spelling.
+        canonical_cwd = canonicalize_project_path(config.cwd, base=Path.cwd()).value
+        config = replace(config, cwd=canonical_cwd)
+        # The workspace holds the project, so it exists before anything of the
+        # project's is looked at: first to decide trust, then to read it.
+        workspace, owns_workspace = await _session_workspace(config)
+        if owns_workspace:
+            unheld.append(workspace)
+        summary, trust_resolution = await coordinator.resolve_workspace(
+            workspace,
             override=config.trust_override,
             default=config.trust_default,
             interactive=config.trust_interactive,
@@ -780,20 +817,22 @@ class CodingSession:
             cache_result=False,
             persist=not config.defer_authoritative_writes,
         )
-        canonical_cwd = summary.cwd.value
         resource_paths = resource_paths_with_project_trust(
             resource_paths_with_cwd(config.resource_paths, canonical_cwd),
             trusted=trust_resolution.trusted,
         )
         config = replace(
             config,
-            cwd=canonical_cwd,
             resource_paths=resource_paths,
             project_trust_coordinator=coordinator,
             extension_runtime=extension_runtime,
         )
         # Before skills are scanned: an extension can contribute a skill directory.
-        if trust_resolution.trusted and config.project_extensions_enabled:
+        if (
+            trust_resolution.trusted
+            and config.project_extensions_enabled
+            and _project_code_is_the_trusted_project(canonical_cwd, summary.cwd)
+        ):
             extension_runtime.load(
                 resource_paths,
                 include_resource_dirs=True,
@@ -801,9 +840,6 @@ class CodingSession:
                 include_user_dir=False,
             )
 
-        # The workspace holds the project, so it exists before anything of the
-        # project's is read.
-        workspace, owns_workspace = await _session_workspace(config)
         resources = await _load_session_resources(
             resource_paths,
             workspace,
@@ -991,6 +1027,7 @@ class CodingSession:
             extension_runtime=extension_runtime,
             image_support=image_support,
             project_trust_resolution=trust_resolution,
+            project_trust_path=summary.cwd,
             workspace=workspace,
             owns_workspace=owns_workspace,
         )
@@ -1015,6 +1052,8 @@ class CodingSession:
                 ),
             )
         await session._persist_active_tool_history_repairs()
+        # From here a failure closes the session, and the session its workspace.
+        unheld.clear()
         try:
             session._apply_runtime_model_catalogs()
             session._apply_thinking_level_override()
@@ -1857,7 +1896,7 @@ class CodingSession:
         coordinator = self._config.project_trust_coordinator
         resolution = self._project_trust_resolution
         if coordinator is not None and resolution is not None:
-            coordinator.commit(CanonicalProjectPath(self.cwd), resolution)
+            coordinator.commit(self._project_trust_path, resolution)
         self._project_trust_commit_pending = False
 
     def queue_steering_message(
@@ -3130,8 +3169,8 @@ class CodingSession:
         coordinator = self._config.project_trust_coordinator
         trust_summary = None
         if coordinator is not None:
-            trust_summary, staged_resolution = await coordinator.resolve(
-                self.cwd,
+            trust_summary, staged_resolution = await coordinator.resolve_workspace(
+                self._workspace,
                 override=self._config.trust_override,
                 default=self._config.trust_default,
                 interactive=self._config.trust_interactive,
@@ -3143,7 +3182,7 @@ class CodingSession:
             if staged_resolution.cancelled:
                 raise ValueError("Project trust decision cancelled; keeping current resources")
             staged_paths = resource_paths_with_project_trust(
-                resource_paths_with_cwd(self._config.resource_paths, trust_summary.cwd.value),
+                resource_paths_with_cwd(self._config.resource_paths, self.cwd),
                 trusted=staged_resolution.trusted,
             )
 
@@ -3152,6 +3191,7 @@ class CodingSession:
             staged_resolution is not None
             and staged_resolution.trusted
             and self._config.project_extensions_enabled
+            and _project_code_is_the_trusted_project(self.cwd, self._project_trust_path)
         ):
             staged_runtime.load(
                 staged_paths,
@@ -3826,6 +3866,7 @@ class CodingSession:
         self._model_hints_source = replacement._model_hints_source
         self._model_hints_source.bind(self.model_hints)
         self._project_trust_resolution = replacement._project_trust_resolution
+        self._project_trust_path = replacement._project_trust_path
         self._project_trust_commit_pending = False
         self._session_start_pending = False
         self._extension_runtime.bind(self)

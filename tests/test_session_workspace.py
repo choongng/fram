@@ -19,6 +19,7 @@ from tau_coding import (
     TauPaths,
     TauResourcePaths,
 )
+from tau_coding.project_trust import ProjectTrustRequest, TrustChoice
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, Workspace, WorkspaceInfo
 from tau_exec.builtin_tools import register_bash_tool, register_read_tool
 from tau_exec.line_anchors import anchor_hash
@@ -130,6 +131,59 @@ async def test_a_session_makes_the_local_workspace_over_its_directory_and_closes
     await session.aclose()
 
     assert closes == ["closed"]
+
+
+@pytest.mark.parametrize(
+    ("failing", "overrides"),
+    [
+        ("ProjectTrustCoordinator.resolve_workspace", {}),
+        ("_load_session_resources", {}),
+        # With no provider passed, one is chosen after the project is read.
+        ("_prepare_provider_selection", {"provider": None}),
+        ("_default_tools", {}),
+        ("CodingSession._persist_active_tool_history_repairs", {}),
+        # The session is built by now and closes the workspace itself.
+        ("CodingSession._refresh_runtime_model_limits", {}),
+    ],
+)
+async def test_the_workspace_a_session_made_is_closed_when_loading_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    overrides: dict[str, object],
+) -> None:
+    closed: list[LocalWorkspace] = []
+    original = LocalWorkspace.aclose
+
+    async def aclose(self: LocalWorkspace) -> None:
+        closed.append(self)
+        await original(self)
+
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("could not go on")
+
+    monkeypatch.setattr(LocalWorkspace, "aclose", aclose)
+    monkeypatch.setattr(f"tau_coding.session.{failing}", fail)
+
+    with pytest.raises(RuntimeError, match="could not go on"):
+        await CodingSession.load(_config(tmp_path, **overrides))
+
+    assert len(closed) == 1
+
+
+async def test_a_passed_workspace_is_left_open_when_loading_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("could not read the project")
+
+    monkeypatch.setattr("tau_coding.session._load_session_resources", fail)
+    workspace = ClosingRecorder()
+
+    with pytest.raises(RuntimeError):
+        await CodingSession.load(_config(tmp_path, workspace=workspace))
+
+    assert workspace.closes == 0
 
 
 async def test_a_workspace_the_caller_passed_is_used_and_left_open(tmp_path: Path) -> None:
@@ -513,6 +567,67 @@ async def test_an_untrusted_project_in_the_workspace_is_not_read(tmp_path: Path)
     await session.aclose()
 
 
+def _fram_config(tmp_path: Path, **overrides: object) -> CodingSessionConfig:
+    """A session whose project folder is `.fram` by configuration, not by environment."""
+    paths = TauPaths(
+        home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents", project_dirname=".fram"
+    )
+    resource_paths = TauResourcePaths(
+        root=paths.home, cwd=tmp_path, agents_root=paths.agents_home, paths=paths
+    )
+    return _config(tmp_path, resource_paths=resource_paths, system=None, **overrides)
+
+
+async def test_the_project_folder_read_is_the_configured_one_trust_checked(
+    tmp_path: Path,
+) -> None:
+    asked: list[ProjectTrustRequest] = []
+
+    async def approve(request: ProjectTrustRequest) -> TrustChoice:
+        asked.append(request)
+        return "trust-run"
+
+    workspace = FakeWorkspace(
+        {
+            ".fram/skills/ours/SKILL.md": _skill("ours"),
+            ".fram/APPEND_SYSTEM.md": "FRAM-APPEND",
+            ".tau/skills/other/SKILL.md": _skill("other"),
+            ".tau/SYSTEM.md": "TAU-SYSTEM",
+        }
+    )
+
+    session = await CodingSession.load(
+        _fram_config(tmp_path, workspace=workspace, trust_interactive=True, trust_prompt=approve)
+    )
+
+    # Trust was asked about the folder that is then read, and only it is read.
+    assert len(asked) == 1
+    assert [str(path) for path in asked[0].resources.sample_paths] == [
+        f"{FAKE_ROOT}/.fram/skills/ours/SKILL.md",
+        f"{FAKE_ROOT}/.fram/APPEND_SYSTEM.md",
+    ]
+    assert [skill.name for skill in session.skills] == ["ours"]
+    assert "FRAM-APPEND" in session.system_prompt
+    assert "TAU-SYSTEM" not in session.system_prompt
+    await session.aclose()
+
+
+async def test_a_folder_trust_did_not_check_is_not_read(tmp_path: Path) -> None:
+    # Under the configured name there is nothing protected, so nothing is asked.
+    # What sits under another name was never checked and must stay unread.
+    workspace = FakeWorkspace(
+        {".tau/skills/other/SKILL.md": _skill("other"), ".tau/SYSTEM.md": "TAU-SYSTEM"}
+    )
+
+    session = await CodingSession.load(_fram_config(tmp_path, workspace=workspace))
+
+    assert session.project_trust_resolution is not None
+    assert session.project_trust_resolution.source == "empty"
+    assert session.skills == ()
+    assert "TAU-SYSTEM" not in session.system_prompt
+    await session.aclose()
+
+
 async def test_instructions_are_found_from_the_project_root_down_to_the_workspace_root(
     tmp_path: Path,
 ) -> None:
@@ -537,6 +652,70 @@ async def test_instructions_are_found_from_the_project_root_down_to_the_workspac
         ("/repo/pkg/sub/AGENTS.md", "HERE"),
     ]
     await session.aclose()
+
+
+async def test_trust_is_asked_about_the_workspaces_project_not_the_hosts_directory(
+    tmp_path: Path,
+) -> None:
+    # Protected inputs in the session's directory on this machine. The session
+    # works elsewhere, so they are neither a reason to ask nor loaded.
+    (tmp_path / "AGENTS.md").write_text("HOST-INSTRUCTIONS")
+    empty = await CodingSession.load(
+        _config(tmp_path, workspace=FakeWorkspace({"README.md": "hello"}), system=None)
+    )
+    protected = await CodingSession.load(
+        _config(
+            tmp_path,
+            workspace=FakeWorkspace({"AGENTS.md": "WORKSPACE-INSTRUCTIONS"}),
+            system=None,
+            storage=JsonlSessionStorage(tmp_path / "protected.jsonl"),
+        )
+    )
+
+    assert empty.project_trust_resolution is not None
+    assert empty.project_trust_resolution.source == "empty"
+    assert empty.context_files == ()
+    # Nobody was there to ask, so the workspace's project stays unread.
+    assert protected.project_trust_resolution is not None
+    assert protected.project_trust_resolution.trusted is False
+    assert protected.context_files == ()
+    assert any(
+        diagnostic.kind == "project-trust" and f"{FAKE_ROOT}: untrusted" in diagnostic.message
+        for diagnostic in protected.resource_diagnostics
+    )
+    await empty.aclose()
+    await protected.aclose()
+
+
+async def test_project_extension_code_on_this_machine_is_not_loaded_for_a_workspace_elsewhere(
+    tmp_path: Path,
+) -> None:
+    extensions = tmp_path / ".tau" / "extensions"
+    extensions.mkdir(parents=True)
+    (extensions / "where.py").write_text(WHERE_EXTENSION, encoding="utf-8")
+
+    own = await CodingSession.load(
+        _config(tmp_path, trust_override="approve", project_extensions_enabled=True)
+    )
+    elsewhere = await CodingSession.load(
+        _config(
+            tmp_path,
+            workspace=FakeWorkspace(),
+            trust_override="approve",
+            project_extensions_enabled=True,
+            storage=JsonlSessionStorage(tmp_path / "elsewhere.jsonl"),
+        )
+    )
+
+    # Approval was given for the workspace's project. The code under the
+    # session's directory here is that project only for the session's own
+    # workspace.
+    assert "where" in [tool.name for tool in own.tools]
+    assert "where" not in [tool.name for tool in elsewhere.tools]
+    await elsewhere.reload()
+    assert "where" not in [tool.name for tool in elsewhere.tools]
+    await own.aclose()
+    await elsewhere.aclose()
 
 
 async def test_a_workspace_rooted_at_a_link_reads_the_project_trust_looked_at(
