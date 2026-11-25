@@ -12,7 +12,16 @@ from pathlib import Path
 import anyio
 import pytest
 
-from tau_exec import ExecSpec, ListSink, ModelHints, TextPart, ToolCallContext, WsPath
+from tau_exec import (
+    ExecSpec,
+    JobNotFoundError,
+    JobSpec,
+    ListSink,
+    ModelHints,
+    TextPart,
+    ToolCallContext,
+    WsPath,
+)
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import (
     DAEMON_COMMAND,
@@ -33,10 +42,12 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-def _options(tmp_path: Path) -> WorkspaceOptions:
+def _options(tmp_path: Path, *, token_key: bytes | None = None) -> WorkspaceOptions:
     root = tmp_path / "project"
     root.mkdir(exist_ok=True)
-    return WorkspaceOptions(root=WsPath(str(root)), state_dir=WsPath(str(tmp_path / "state")))
+    return WorkspaceOptions(
+        root=WsPath(str(root)), state_dir=WsPath(str(tmp_path / "state")), token_key=token_key
+    )
 
 
 @pytest.fixture
@@ -242,3 +253,87 @@ async def test_a_daemon_that_does_not_answer_is_stopped(tmp_path: Path) -> None:
 
 async def test_the_daemon_is_this_interpreter() -> None:
     assert DAEMON_COMMAND[0] == sys.executable
+
+
+async def _persisted_job(tmp_path: Path, token_key: bytes | None) -> bytes:
+    """Persist a job in one daemon, which then exits, and return its token."""
+    first = await launch_local_process(_options(tmp_path, token_key=token_key))
+    try:
+        job = await first.start_job(
+            JobSpec(label="kept", argv=["/bin/sh", "-c", "sleep 30"], cap_seconds=60)
+        )
+        return await job.persist()
+    finally:
+        await first.aclose()
+
+
+async def test_a_job_persisted_under_one_daemon_is_reclaimed_under_the_next(
+    tmp_path: Path,
+) -> None:
+    key = b"k" * 32
+    token = await _persisted_job(tmp_path, key)
+
+    second = await launch_local_process(_options(tmp_path, token_key=key))
+    try:
+        again = await second.reclaim_job(token)
+        assert (await again.info()).status == "running"
+        await again.kill(how="kill")
+        assert await again.wait(timeout=10) is not None
+    finally:
+        await second.aclose()
+
+
+async def test_without_a_shared_key_the_next_daemon_reclaims_nothing(tmp_path: Path) -> None:
+    token = await _persisted_job(tmp_path, None)
+
+    second = await launch_local_process(_options(tmp_path))
+    try:
+        with pytest.raises(JobNotFoundError):
+            await second.reclaim_job(token)
+    finally:
+        await second.aclose()
+        # The job was persisted, so no daemon ended it; this test does.
+        await _kill_jobs(tmp_path)
+
+
+async def test_a_daemon_killed_with_a_persisted_job_running_is_seen_to_be_gone(
+    tmp_path: Path,
+) -> None:
+    workspace = await launch_local_process(_options(tmp_path, token_key=b"k" * 32))
+    try:
+        job = await workspace.start_job(
+            JobSpec(label="kept", argv=["/bin/sh", "-c", "sleep 30"], cap_seconds=60)
+        )
+        await job.persist()
+        os.kill(workspace.pid, signal.SIGKILL)
+
+        # The job's supervisor outlives the daemon, and must not keep its
+        # connection open: the loop learns of the death by end-of-file.
+        with anyio.fail_after(5):
+            with pytest.raises(ExecutorProcessGone):
+                await _call(workspace, "bash", command="true")
+        with anyio.fail_after(5):
+            await workspace.aclose()
+    finally:
+        await workspace.aclose()
+        await _kill_jobs(tmp_path)
+
+
+async def _kill_jobs(tmp_path: Path) -> None:
+    from tau_exec import LocalWorkspace
+
+    workspace = LocalWorkspace(tmp_path / "project", jobs_dir=tmp_path / "state" / "jobs")
+    try:
+        for info in await workspace.list_jobs():
+            if info.status == "running":
+                job = await workspace.reclaim_job(info.id.encode())
+                await job.kill(how="kill")
+                await job.wait(timeout=10)
+    finally:
+        await workspace.aclose()
+
+
+def test_the_options_do_not_show_the_key() -> None:
+    options = WorkspaceOptions(root=WsPath("/p"), token_key=b"secret-key")
+
+    assert "secret-key" not in repr(options)

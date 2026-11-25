@@ -204,6 +204,7 @@ class ExtensionGeneration:
     """Loads extensions into an executor of their own, over one workspace."""
 
     workspace: Workspace
+    token_key: bytes | None = None
     number: int = field(default_factory=lambda: next(_generations))
     _count: int = 0
     _directory: Path | None = None
@@ -211,7 +212,7 @@ class ExtensionGeneration:
 
     def __post_init__(self) -> None:
         self._executor = LocalExecutor(self.workspace)
-        self._server = ExecutorServer(self._executor)
+        self._server = ExecutorServer(self._executor, token_key=self.token_key)
 
     async def executor(self) -> ExecutorServer:
         return self._server

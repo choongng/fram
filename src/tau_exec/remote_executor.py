@@ -223,16 +223,20 @@ class ExecutorServer:
         *,
         cancel_grace: float = CANCEL_GRACE_SECONDS,
         inline_outcome_bytes: int = INLINE_OUTCOME_BYTES,
+        token_key: bytes | None = None,
     ) -> None:
         self.executor = executor
         self._cancel_grace = cancel_grace
+        self._token_key = token_key
         self._inline_outcome_bytes = inline_outcome_bytes
         self._workspace: WorkspaceServer | None = None
         self._left_to_finish: frozenset[str] | None = None
 
     async def workspace(self) -> WorkspaceServer:
         if self._workspace is None:
-            self._workspace = WorkspaceServer(await self.executor.workspace())
+            self._workspace = WorkspaceServer(
+                await self.executor.workspace(), token_key=self._token_key
+            )
         return self._workspace
 
     async def tool_specs(self) -> Sequence[ToolSpec]:

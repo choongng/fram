@@ -46,7 +46,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -94,6 +94,14 @@ class WorkspaceOptions:
     bash_default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS
     """The `bash` tool's timeout when a call names none; None for no limit."""
 
+    token_key: bytes | None = field(default=None, repr=False)
+    """The key a persisted job's token is signed with; one of its own when None.
+
+    A token is reclaimed only by a daemon holding the key it was signed with,
+    so a loop that wants a job persisted under one daemon reclaimed under the
+    next gives each the same key.
+    """
+
 
 class ExecutorHostCalls(Protocol):
     """One workspace in the daemon, and what serves it."""
@@ -124,9 +132,16 @@ DAEMON: InterfaceSpec[DaemonCalls] = interface(DaemonCalls, methods=("open",), n
 class ExecutorHost:
     """A workspace, the executor over it, and the server for the executor."""
 
-    def __init__(self, workspace: LocalWorkspace, executor: LocalExecutor) -> None:
+    def __init__(
+        self,
+        workspace: LocalWorkspace,
+        executor: LocalExecutor,
+        *,
+        token_key: bytes | None = None,
+    ) -> None:
         self.workspace = workspace
-        self._executor = ExecutorServer(executor)
+        self._token_key = token_key
+        self._executor = ExecutorServer(executor, token_key=token_key)
         self._closed = False
 
     async def executor(self) -> ExecutorServer:
@@ -134,7 +149,7 @@ class ExecutorHost:
 
     async def extensions(self) -> ExtensionGeneration:
         """A generation, which the loop lets go of when it reloads or ends."""
-        return ExtensionGeneration(self.workspace)
+        return ExtensionGeneration(self.workspace, token_key=self._token_key)
 
     async def aclose(self) -> None:
         """Runs when the loop closes the host, lets go of it, or its connection ends."""
@@ -164,7 +179,7 @@ class Daemon:
         except BaseException:
             await workspace.aclose()
             raise
-        return ExecutorHost(workspace, executor)
+        return ExecutorHost(workspace, executor, token_key=options.token_key)
 
 
 def serve_daemon(**options: Any) -> Acceptor:
