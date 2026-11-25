@@ -101,3 +101,67 @@ async def test_stdio_records_carry_no_seq(tmp_path: Path) -> None:
     records = [json.loads(line) for line in stdout.getvalue().splitlines()]
     assert records[-1] == {"type": "agent_settled"}
     assert not any("seq" in record for record in records)
+
+
+@pytest.mark.anyio
+async def test_the_ring_gives_back_the_events_a_client_missed(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([]))
+    core = RpcCore(session, ring_size=3)
+    client = WireClient()
+    core.connect(client.write_line, numbered=True)
+
+    assert core.events_after(0) == []
+    for number in range(1, 6):
+        core.publish({"type": "tick", "n": number})
+
+    assert core.events_after(5) == []
+    missed = core.events_after(2)
+    assert missed is not None
+    assert [seq for seq, _ in missed] == [3, 4, 5]
+    # What is replayed is what was sent, apart from the number a client adds.
+    assert [json.loads(line) for _, line in missed] == [
+        {key: value for key, value in record.items() if key != "seq"}
+        for record in client.records[2:]
+    ]
+    # Older than the ring, or from some other stream: the caller must resync.
+    assert core.events_after(1) is None
+    assert core.events_after(6) is None
+    assert core.events_after(-1) is None
+
+
+@pytest.mark.anyio
+async def test_the_ring_drops_its_oldest_events_to_stay_within_a_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tau_coding.rpc.MAX_EVENT_RING_CHARS", 250)
+    core = RpcCore(await _session(tmp_path, FakeProvider([])), ring_size=100)
+
+    for number in range(1, 7):
+        core.publish({"type": "big", "text": "x" * 70, "n": number})
+
+    # Each is about 100 characters, so two fit and a third does not.
+    assert core.seq == 6
+    assert core.events_after(3) is None
+    kept = core.events_after(4)
+    assert kept is not None
+    assert [(seq, json.loads(line)["n"]) for seq, line in kept] == [(5, 5), (6, 6)]
+
+    # One too large for the budget is not kept, and nothing before it is.
+    core.publish({"type": "huge", "text": "x" * 300})
+    assert core.events_after(6) is None
+    assert core.events_after(7) == []
+    core.publish({"type": "small"})
+    assert [seq for seq, _ in core.events_after(7) or []] == [8]
+
+
+@pytest.mark.anyio
+async def test_rpc_mode_keeps_no_events(tmp_path: Path) -> None:
+    session = await _session(tmp_path, FakeProvider([_one_reply("hello")]))
+    server = RpcServer(
+        session, stdin=StringIO('{"type":"prompt","message":"hi"}\n'), stdout=StringIO()
+    )
+
+    await server.run()
+
+    assert server._core.seq > 0
+    assert server._core.events_after(0) is None

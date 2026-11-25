@@ -43,6 +43,13 @@ from tau_coding.session_manager import SessionManager
 from tau_coding.session_stats import SessionStats
 
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
+# How many of the latest events the core keeps for a client that re-attaches.
+DEFAULT_EVENT_RING_SIZE = 4096
+# And how much those may hold together, in characters of encoded JSON. A run
+# of large events (file contents, tool output) leaves the ring sooner, so that
+# what a server keeps for clients that are away has a size, and not only a
+# count.
+MAX_EVENT_RING_CHARS = 64 * 1024 * 1024
 
 
 class RpcSession(Protocol):
@@ -235,12 +242,17 @@ class RpcCore:
     Events are numbered from 1 in the order they are sent, without gaps. A
     client that asked for numbers sees `seq` on every record: on an event its
     own number, on a response the number of the last event before it.
+
+    The last `ring_size` events are kept, encoded, so that a client that was
+    away can be sent what it missed (`events_after`).
     """
 
-    def __init__(self, session: RpcSession) -> None:
+    def __init__(self, session: RpcSession, *, ring_size: int = DEFAULT_EVENT_RING_SIZE) -> None:
         self._session = session
         self._clients: list[RpcClient] = []
         self._seq = 0
+        self._ring: deque[tuple[int, str]] = deque(maxlen=ring_size)
+        self._ring_chars = 0
         self._tasks: anyio.abc.TaskGroup | None = None
         self._active_prompt_tasks = 0
         # Messages no run would deliver, each waiting for a run of its own:
@@ -274,6 +286,31 @@ class RpcCore:
     def seq(self) -> int:
         """Return the number of the last event sent, 0 before the first."""
         return self._seq
+
+    def events_after(self, seq: int) -> list[tuple[int, str]] | None:
+        """Return the events numbered above `seq`, each with its encoded line.
+
+        None when they cannot all be given: some have left the ring, or `seq`
+        is a number this core has not reached.
+        """
+        if seq < 0 or seq > self._seq:
+            return None
+        missed = self._seq - seq
+        if missed > len(self._ring):
+            return None
+        return list(self._ring)[len(self._ring) - missed :]
+
+    def _remember(self, line: str) -> None:
+        """Put the event just numbered into the ring, dropping the oldest for room."""
+        ring = self._ring
+        if ring.maxlen == 0:
+            return
+        if len(ring) == ring.maxlen:
+            self._ring_chars -= len(ring[0][1])
+        ring.append((self._seq, line))
+        self._ring_chars += len(line)
+        while self._ring_chars > MAX_EVENT_RING_CHARS:
+            self._ring_chars -= len(ring.popleft()[1])
 
     def connect(self, write_line: Callable[[str], None], *, numbered: bool = False) -> RpcClient:
         """Add a client: it receives every event from now on.
@@ -310,6 +347,7 @@ class RpcCore:
         """Number one event and send it to every connected client."""
         line = _encode(value)
         self._seq += 1
+        self._remember(line)
         for client in tuple(self._clients):
             client.send_event(line, self._seq)
 
@@ -853,7 +891,8 @@ class RpcServer:
         stdin: IO[str] | None = None,
         stdout: IO[str] | None = None,
     ) -> None:
-        self._core = RpcCore(session)
+        # Nothing is kept for replay: a pipe cannot be attached to again.
+        self._core = RpcCore(session, ring_size=0)
         self._stdin = stdin or sys.stdin
         self._stdout = stdout or sys.stdout
 
