@@ -23,7 +23,8 @@ from textual.color import Color as TextualColor
 from textual.color import ColorParseError as TextualColorParseError
 from textual.theme import Theme
 
-from tau_coding.resources import ResourceDiagnostic
+from tau_coding.resource_files import HostReader, ResourceDir, run_host
+from tau_coding.resources import ResourceDiagnostic, ThemeFile, read_theme_files
 
 
 class TuiThemeError(ValueError):
@@ -532,49 +533,63 @@ def load_custom_tui_themes(
     from the higher-precedence directory (or earlier file within one directory)
     wins and the loser is reported as a collision.
     """
+    host = HostReader()
+    return parse_custom_tui_themes(
+        run_host(read_theme_files([ResourceDir(host, directory) for directory in theme_dirs]))
+    )
+
+
+def parse_custom_tui_themes(
+    files: Sequence[ThemeFile],
+) -> tuple[dict[str, TuiTheme], list[ResourceDiagnostic]]:
+    """Make themes of theme files given highest precedence first.
+
+    The files are read elsewhere: a session reads its project's through its
+    workspace, which this package, drawing on the frontend's machine, cannot.
+    """
     themes: dict[str, TuiTheme] = {}
     diagnostics: list[ResourceDiagnostic] = []
-    for directory in reversed(list(theme_dirs)):
-        if not directory.is_dir():
+    for file in files:
+        path = file.path
+        try:
+            if file.text is None:
+                raise OSError(file.error)
+            data = loads(file.text)
+        except (OSError, JSONDecodeError) as error:
+            diagnostics.append(
+                ResourceDiagnostic(
+                    kind="invalid-theme",
+                    message=f"could not parse theme JSON: {error}",
+                    path=path,
+                )
+            )
             continue
-        for path in sorted(directory.glob("*.json")):
-            try:
-                data = loads(path.read_text(encoding="utf-8"))
-            except (OSError, JSONDecodeError, UnicodeDecodeError) as error:
-                diagnostics.append(
-                    ResourceDiagnostic(
-                        kind="invalid-theme",
-                        message=f"could not parse theme JSON: {error}",
-                        path=path,
-                    )
+        try:
+            theme = parse_tui_theme_json(data)
+        except TuiThemeError as error:
+            diagnostics.append(
+                ResourceDiagnostic(kind="invalid-theme", message=str(error), path=path)
+            )
+            continue
+        if theme.name in _BUILTIN_THEMES:
+            diagnostics.append(
+                ResourceDiagnostic(
+                    kind="collision",
+                    message=f"theme {theme.name!r} shadows a built-in theme and was ignored",
+                    path=path,
+                    name=theme.name,
                 )
-                continue
-            try:
-                theme = parse_tui_theme_json(data)
-            except TuiThemeError as error:
-                diagnostics.append(
-                    ResourceDiagnostic(kind="invalid-theme", message=str(error), path=path)
+            )
+            continue
+        if theme.name in themes:
+            diagnostics.append(
+                ResourceDiagnostic(
+                    kind="collision",
+                    message=f"theme {theme.name!r} is already defined with higher precedence",
+                    path=path,
+                    name=theme.name,
                 )
-                continue
-            if theme.name in _BUILTIN_THEMES:
-                diagnostics.append(
-                    ResourceDiagnostic(
-                        kind="collision",
-                        message=f"theme {theme.name!r} shadows a built-in theme and was ignored",
-                        path=path,
-                        name=theme.name,
-                    )
-                )
-                continue
-            if theme.name in themes:
-                diagnostics.append(
-                    ResourceDiagnostic(
-                        kind="collision",
-                        message=f"theme {theme.name!r} is already defined with higher precedence",
-                        path=path,
-                        name=theme.name,
-                    )
-                )
-                continue
-            themes[theme.name] = theme
+            )
+            continue
+        themes[theme.name] = theme
     return themes, diagnostics

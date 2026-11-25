@@ -6587,7 +6587,6 @@ async def test_tui_app_removes_source_project_themes_after_resume(
     }
     project_theme = parse_tui_theme_json(theme_data)
     set_custom_tui_themes({"project-theme": project_theme})
-    monkeypatch.setattr(tui_app, "load_custom_tui_themes", lambda _dirs: ({}, []))
     session = FakeSession()
     session.theme_dirs = ()
     app = TauTuiApp(session, tui_settings=TuiSettings(theme="project-theme"))

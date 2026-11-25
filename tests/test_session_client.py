@@ -16,6 +16,7 @@ from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding.commands import CommandResult
 from tau_coding.local_session_client import LocalSessionClient, local_session_client
+from tau_coding.project_trust import TrustOverride
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_client import (
     OPTIONAL_CALLS,
@@ -154,7 +155,6 @@ def test_snapshot_reads_what_the_session_has_and_defaults_the_rest(tmp_path: Pat
     assert snapshot.thinking_level is None
     assert snapshot.can_queue_messages is None
     assert snapshot.queue is None
-    assert snapshot.theme_dirs is None
     assert snapshot.capabilities == frozenset()
 
 
@@ -525,3 +525,62 @@ async def test_a_file_that_is_no_resource_of_the_session_is_refused(tmp_path: Pa
         await client.save_resource_file(str(tmp_path / "secret.txt"), b"x", expected=b"secret\n")
 
     assert (tmp_path / "secret.txt").read_text() == "secret\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trust", ["approve", "decline"])
+async def test_theme_files_are_the_users_and_the_projects_read_through_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust: TrustOverride
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    for directory, name in ((tmp_path / ".tau", "mine"), (project / ".tau", "ours")):
+        (directory / "themes").mkdir(parents=True)
+        (directory / "themes" / f"{name}.json").write_text(f'{{"name": "{name}"}}')
+    (project / ".tau" / "themes" / "notes.txt").write_text("not a theme")
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=project,
+            trust_override=trust,
+        )
+    )
+    listed: list[str] = []
+    list_dir = session.workspace.list_dir
+
+    async def noting_list_dir(path: str) -> Any:
+        listed.append(path)
+        return await list_dir(path)
+
+    monkeypatch.setattr(session.workspace, "list_dir", noting_list_dir)
+    client = LocalSessionClient(session)
+
+    files = await client.read_theme_files()
+
+    # The project's come first: a theme of one name is the project's. A
+    # project that is not trusted is not asked for any.
+    trusted = trust == "approve"
+    assert [(file.path.name, file.text) for file in files] == [
+        *([("ours.json", '{"name": "ours"}')] if trusted else []),
+        ("mine.json", '{"name": "mine"}'),
+    ]
+    assert listed == ([str(project / ".tau" / "themes")] if trusted else [])
+    await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_session_that_reads_no_themes_has_its_directories_read_on_the_host(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "themes").mkdir()
+    (tmp_path / "themes" / "bad.json").write_bytes(b"\xff")
+    session = _Session(cwd=tmp_path)
+    session.theme_dirs = (tmp_path / "themes", tmp_path / "missing")  # type: ignore[attr-defined]
+
+    (file,) = await LocalSessionClient(session).read_theme_files()
+
+    assert (file.path, file.text) == (tmp_path / "themes" / "bad.json", None)
+    assert file.error is not None and "utf-8" in file.error

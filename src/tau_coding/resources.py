@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
@@ -53,6 +54,45 @@ class ResourceDiagnostic:
         if self.path is None:
             return f"{label}: {self.message}"
         return f"{label}: {self.message} ({self.path})"
+
+
+@dataclass(frozen=True, slots=True)
+class ThemeFile:
+    """One TUI theme file as it was read: its text, or why it has none.
+
+    Reading is apart from parsing because the two happen in different places.
+    A session reads the files, the user's on its host and the project's
+    through its workspace; the frontend that draws with them parses them.
+    """
+
+    path: Path
+    text: str | None
+    error: str | None = None
+
+
+async def read_theme_files(directories: Sequence[ResourceDir]) -> tuple[ThemeFile, ...]:
+    """Read the ``*.json`` files of theme directories given in increasing precedence.
+
+    The files come back highest precedence first, and by name within a
+    directory, which is the order a theme of one name is chosen in. A directory
+    that is not there has none.
+    """
+    files: list[ThemeFile] = []
+    for directory in reversed(list(directories)):
+        entries = await directory.reader.list_dir(directory.path)
+        if entries is None:
+            continue
+        paths = [directory.path / entry.name for entry in entries if entry.name.endswith(".json")]
+        texts = await directory.reader.read_texts(paths)
+        for path, text in zip(paths, texts, strict=True):
+            if text is None:
+                # Gone between the listing and the read.
+                continue
+            if isinstance(text, str):
+                files.append(ThemeFile(Path(path), text))
+            else:
+                files.append(ThemeFile(Path(path), None, str(text)))
+    return tuple(files)
 
 
 @dataclass(frozen=True, slots=True)

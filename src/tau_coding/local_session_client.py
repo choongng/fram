@@ -24,6 +24,8 @@ from tau_agent.messages import AssistantMessage
 from tau_agent.types import JSONValue
 from tau_coding.commands import CommandResult, resolve_command_message
 from tau_coding.reload import CodingReloadSummary
+from tau_coding.resource_files import HostReader, ResourceDir
+from tau_coding.resources import TauResourcePaths, ThemeFile, read_theme_files
 from tau_coding.session_client import (
     SNAPSHOT_FIELDS,
     FrontendHost,
@@ -170,7 +172,6 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "session_stats": lambda s: s.session_stats,
     "command_registry": lambda s: getattr(s, "command_registry", None),
     "resource_diagnostics": lambda s: tuple(getattr(s, "resource_diagnostics", ())),
-    "theme_dirs": lambda s: _optional_tuple(s, "theme_dirs"),
     "project_trust_resolution": lambda s: getattr(s, "project_trust_resolution", None),
     "last_diagnostic_log_path": lambda s: _path_or_none(s, "last_diagnostic_log_path"),
     "capabilities": _capabilities,
@@ -446,6 +447,24 @@ class LocalSessionClient:
                     return workspace, str(resource.path)
             return None, absolute
         raise PermissionError(f"Not a resource of this session: {path}")
+
+    async def read_theme_files(self) -> tuple[ThemeFile, ...]:
+        session = self._session
+        read = getattr(session, "read_theme_files", None)
+        if callable(read):
+            return cast("tuple[ThemeFile, ...]", await read())
+        # A session that does not read them itself: the directories it names,
+        # or the ones its directory and its trust decision give, on the host.
+        directories = getattr(session, "theme_dirs", None)
+        if directories is None:
+            trust = getattr(session, "project_trust_resolution", None)
+            cwd = getattr(session, "cwd", None)
+            directories = TauResourcePaths(
+                cwd=None if cwd is None else Path(cwd),
+                project_resources_enabled=trust is None or trust.trusted,
+            ).themes_dirs
+        host = HostReader()
+        return await read_theme_files([ResourceDir(host, directory) for directory in directories])
 
     async def compact(self, instructions: str | None = None) -> str:
         try:

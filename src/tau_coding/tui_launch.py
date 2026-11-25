@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tau_coding.credentials import FileCredentialStore
+from tau_coding.local_session_client import local_session_client
 from tau_coding.project_trust import TrustOverride
 from tau_coding.provider_config import (
     DEFAULT_MODEL,
@@ -29,7 +30,7 @@ from tau_coding.provider_config import (
     resolve_startup_thinking_level,
 )
 from tau_coding.provider_runtime import ClosableModelProvider, create_model_provider
-from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.resources import ResourceDiagnostic
 from tau_coding.session import (
     CodingSession,
     CodingSessionConfig,
@@ -46,7 +47,7 @@ from tau_coding.tui.config import (
 )
 from tau_coding.tui.project_trust import prompt_project_trust
 from tau_coding.tui.themes import (
-    load_custom_tui_themes,
+    parse_custom_tui_themes,
     set_custom_tui_themes,
 )
 
@@ -427,14 +428,9 @@ async def run_tui_app(
         if trust_resolution is not None and trust_resolution.cancelled:
             return None
 
-        theme_dirs = getattr(session, "theme_dirs", None)
-        if theme_dirs is None:
-            trusted = trust_resolution is None or trust_resolution.trusted
-            theme_dirs = TauResourcePaths(
-                cwd=record.cwd,
-                project_resources_enabled=trusted,
-            ).themes_dirs
-        custom_themes, theme_diagnostics = load_custom_tui_themes(theme_dirs)
+        custom_themes, theme_diagnostics = parse_custom_tui_themes(
+            await local_session_client(session).read_theme_files()
+        )
         set_custom_tui_themes(custom_themes)
         legacy_notices = (startup_notice,) if startup_notice else ()
         error_notices = (startup_error_notice,) if startup_error_notice else ()

@@ -52,7 +52,7 @@ from tau_exec import Sink, Workspace
 if TYPE_CHECKING:
     from tau_coding.project_trust import ProjectTrustResolution
     from tau_coding.reload import CodingReloadSummary
-    from tau_coding.resources import ResourceDiagnostic
+    from tau_coding.resources import ResourceDiagnostic, ThemeFile
 
 StreamingBehavior = Literal["steer", "follow_up"]
 PromptSource = Literal["interactive", "extension"]
@@ -129,9 +129,6 @@ class SessionSnapshot:
     session_stats: SessionStats = SessionStats()
     command_registry: CommandRegistry | None = None
     resource_diagnostics: tuple[ResourceDiagnostic, ...] = ()
-    #: Where custom themes are looked for, or `None` when the session does not
-    #: say and the frontend must work it out from `cwd` and the trust decision.
-    theme_dirs: tuple[Path, ...] | None = None
     project_trust_resolution: ProjectTrustResolution | None = None
     last_diagnostic_log_path: Path | None = None
     capabilities: frozenset[str] = frozenset()
@@ -325,6 +322,16 @@ class SessionClient(Protocol):
         `FileChangedError` when the file no longer holds `expected`. The
         session is not reloaded; a caller that wants the new text in use
         calls `reload`.
+        """
+        ...
+
+    async def read_theme_files(self) -> tuple[ThemeFile, ...]:
+        """Return the custom theme files the session's trust allows, best first.
+
+        The user's are read on the machine the loop runs on, and the project's
+        through the workspace, and only when the project is trusted. The
+        frontend parses them: a theme is its own business, but the files are
+        not on its machine.
         """
         ...
 

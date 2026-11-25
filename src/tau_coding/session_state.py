@@ -223,10 +223,6 @@ class SessionState:
         return cast("tuple[ResourceDiagnostic, ...]", self._read("resource_diagnostics"))
 
     @property
-    def theme_dirs(self) -> tuple[Path, ...] | None:
-        return cast("tuple[Path, ...] | None", self._read("theme_dirs"))
-
-    @property
     def project_trust_resolution(self) -> ProjectTrustResolution | None:
         return cast("ProjectTrustResolution | None", self._read("project_trust_resolution"))
 

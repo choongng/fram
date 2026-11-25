@@ -13,9 +13,10 @@ section 10.1 and the tests of P0a):
 The frontend is every module directly in `tau_coding/tui`: the modules section
 10.1 names, and the helpers beside them (`state.py`, `config.py` and the rest),
 so that a module added later is checked without being listed. The `themes`
-package below it is left out. It reads the packaged themes and the directories
-its caller names, and it is the call from the frontend that is listed here
-(row 30).
+package below it is left out. It reads the packaged themes, and its loader
+reads the host directories its caller names. A call of that loader from the
+frontend counts as a use of the host's files, and none is listed: the frontend
+is handed its theme files by the session's client (row 30).
 
 Both checks read the syntax tree and follow imports and their aliases. They do
 not follow a value: `getattr(os, "system")`, or a function kept in a variable
@@ -59,7 +60,6 @@ FRONTEND_PACKAGE = "tau_coding/tui"
 
 ROW_25 = "row 25: reads a host directory for a caller that has no workspace"
 ROW_26 = "row 26: host check kept; a split placement copies the file in (P2b)"
-ROW_30 = "row 30, P2b: project themes"
 ROW_31 = "row 31, P2a: `cwd` as a place and a label, resolved on the host"
 #: Not a row of 10.1: these are not the session's files.
 OWN_SETTINGS = "no row: the user's TUI settings under the Tau home, on the frontend's machine"
@@ -71,7 +71,6 @@ HOST_FILE_USES = {
     ("tau_coding/tui/autocomplete.py", "HostFiles.children"): ROW_25,
     ("tau_coding/tui/autocomplete.py", "_iter_file_reference_paths"): ROW_25,
     ("tau_coding/tui/file_drop.py", "_token_to_path"): ROW_26,
-    ("tau_coding/tui/app.py", "TauTuiApp._reload_session_themes"): ROW_30,
     ("tau_coding/tui/app.py", "SessionPickerScreen.__init__"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._group_records_by_project"): ROW_31,
     ("tau_coding/tui/app.py", "SessionPickerScreen._remove_records"): ROW_31,

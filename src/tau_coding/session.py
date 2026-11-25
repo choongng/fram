@@ -183,12 +183,15 @@ from tau_coding.reasoning_guard import (
 )
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
 from tau_coding.request_gate import RequestQueued, observe_queued_requests
+from tau_coding.resource_files import HostReader, ResourceDir, unique_dirs
 from tau_coding.resources import (
     ResourceDiagnostic,
     ResourceError,
     TauResourcePaths,
+    ThemeFile,
     project_resources,
     read_system_prompt_resources,
+    read_theme_files,
     resource_paths_with_cwd,
     resource_paths_with_project_trust,
 )
@@ -1834,6 +1837,19 @@ class CodingSession:
     def theme_dirs(self) -> tuple[Path, ...]:
         """Return theme directories permitted by this session's trust snapshot."""
         return self._resource_paths.themes_dirs
+
+    async def read_theme_files(self) -> tuple[ThemeFile, ...]:
+        """Read the theme files this session's trust snapshot permits.
+
+        The user's are on the host. The project's are in the workspace, and
+        are read through it.
+        """
+        paths = self._resource_paths
+        directories = [ResourceDir(HostReader(), paths.root / "themes")]
+        if paths.project_resources_enabled:
+            project = await project_resources(self.workspace, dirname=paths.project_dirname)
+            directories.append(ResourceDir(project.reader, project.themes_dir))
+        return await read_theme_files(unique_dirs(directories))
 
     @property
     def resource_diagnostics(self) -> tuple[ResourceDiagnostic, ...]:

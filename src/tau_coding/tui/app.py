@@ -130,7 +130,6 @@ from tau_coding.provider_config import (
     upsert_openai_compatible_provider,
     upsert_saved_provider,
 )
-from tau_coding.resources import TauResourcePaths
 from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
@@ -185,7 +184,7 @@ from tau_coding.tui.terminal_notification import TerminalNotificationController
 from tau_coding.tui.terminal_title import TerminalTitleController
 from tau_coding.tui.themes import (
     available_tui_theme_names,
-    load_custom_tui_themes,
+    parse_custom_tui_themes,
     set_custom_tui_themes,
     textual_theme_for_tui_theme,
     theme_css_variables,
@@ -4856,18 +4855,12 @@ class TauTuiApp(App[None]):
         for theme_name in available_tui_theme_names():
             self.register_theme(_textual_theme_for_tau_theme(theme_name))
 
-    def _reload_session_themes(self) -> None:
+    async def _reload_session_themes(self) -> None:
         """Rebind custom themes to the active session's accepted trust snapshot."""
-        theme_dirs = self.session_state.theme_dirs
-        if theme_dirs is None:
-            trust_resolution = self.session_state.project_trust_resolution
-            trusted = trust_resolution is None or trust_resolution.trusted
-            theme_dirs = TauResourcePaths(
-                cwd=self.session_state.cwd,
-                project_resources_enabled=trusted,
-            ).themes_dirs
         try:
-            custom_themes, diagnostics = load_custom_tui_themes(theme_dirs)
+            custom_themes, diagnostics = parse_custom_tui_themes(
+                await self.client.read_theme_files()
+            )
         except (OSError, RuntimeError) as exc:
             # Theme discovery must fail closed after a trust/cwd transition:
             # never retain themes from the previous project snapshot.
@@ -5279,7 +5272,7 @@ class TauTuiApp(App[None]):
                 except ValueError as exc:
                     command = replace(command, message=f"Could not reload: {exc}")
                 else:
-                    self._reload_session_themes()
+                    await self._reload_session_themes()
                     command = replace(command, message=format_reload_summary(summary))
             if command.new_session_requested:
                 await self._new_session()
@@ -7438,7 +7431,7 @@ class TauTuiApp(App[None]):
         try:
             previous_cwd = Path(self.session_state.cwd).resolve()
             resume_message = await self.client.resume(session_id)
-            self._reload_session_themes()
+            await self._reload_session_themes()
             self.state.clear()
             self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
@@ -7540,7 +7533,7 @@ class TauTuiApp(App[None]):
             return
         try:
             await self.client.new_session()
-            self._reload_session_themes()
+            await self._reload_session_themes()
             self.state.clear()
             self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
