@@ -12,8 +12,21 @@ on the way.
 - `tau_exec.Workspace` has a new method, `fork`. A class that implements the
   interface outside this repository must add it; one that cannot fork raises
   `ForkUnavailableError`.
+- `tau_subagents.worktree` is gone. Its code is `tau_exec.local_worktree`, and
+  an extension reaches it through `ctx.workspace.fork`.
 
 ## Decisions made on the way
+
+- **The vendored copy diverges (9.4).** The design allows older-Tau behaviour in
+  two places: the kept `setup()` and one helper that returns `ctx.workspace` or
+  a local shim. The conversion needs it in more. The extension must import
+  `tau_exec` for the types it passes (`ForkUnavailableError` here, `JobSpec` and
+  `ExecSpec` later), and an older Tau has no such package. The child session is
+  given a workspace handle, which an older `CodingSessionConfig` does not take.
+  And the shim would have to be a second implementation of `fork`, the job
+  registry and its supervisor, which is the code this phase moves out. So the
+  extension is written against this Tau alone from here on. The design doc
+  records the decision, and the guards go, in the phase's tenth commit.
 
 - **`ForkUnavailableError`.** The design gives `fork` no way to fail. It needs
   one: the root may not be a git repository, or the repository may have no

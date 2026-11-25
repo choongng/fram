@@ -45,6 +45,7 @@ from tau_coding.extensions import (
 )
 from tau_coding.provider_runtime import create_model_provider
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
+from tau_exec import ForkedWorkspace, ForkNotSavedError, ForkUnavailableError
 
 from .agents import AgentDefinition, format_agent_type_list, load_agent_definitions
 from .agents_menu import (
@@ -100,16 +101,15 @@ from .tool_log import (
     summarize_args,
     tool_log_details,
 )
-from .worktree import (
-    WORKTREE_ERROR_MESSAGE,
-    Worktree,
-    cleanup_worktree,
-    create_worktree,
-    prune_worktrees,
-)
 
 if TYPE_CHECKING:
     from tau_agent.events import AgentEvent
+
+WORKTREE_ERROR_MESSAGE = (
+    'Cannot run with isolation: "worktree" — not a git repo, no commits yet,'
+    " or git worktree add failed. Initialize git and commit at least once, or"
+    " omit isolation."
+)
 
 # Fit-or-fetch caps for the model-visible completion notifications: a result
 # that fits is included whole; a longer one is omitted entirely (with a
@@ -397,7 +397,7 @@ class AgentRun:
     # Seeded parent message count for fork runs; None for every other agent
     # type. Sizes the output-file skip so the seeded prefix stays out of it.
     fork_inherited: int | None = None
-    worktree: Worktree | None = None
+    worktree: ForkedWorkspace | None = None
     used_worktree: bool = False
     output_writer: OutputFileWriter | None = None
     output_file: str | None = None
@@ -443,7 +443,6 @@ class SubagentManager:
         self._batch_timer: asyncio.TimerHandle | None = None
         self._batch_counter = 0
         self._group_join: GroupJoinManager | None = None
-        self._worktree_repos: set[str] = set()
         self._nudge_timers: dict[str, asyncio.TimerHandle] = {}
         # Terminal notices held while the parent is mid-run, keyed like the
         # nudge timers; flushed as steering at the parent's next turn_end.
@@ -840,10 +839,6 @@ class SubagentManager:
                 await asyncio.gather(*pending, return_exceptions=True)
             for run in self._runs.values():
                 await self.close_run(run)
-            for repo in self._worktree_repos:
-                with contextlib.suppress(Exception):
-                    await prune_worktrees(Path(repo))
-            self._worktree_repos.clear()
         finally:
             self._shutting_down = False
             self._notify_sources()
@@ -922,18 +917,29 @@ class SubagentManager:
         worktree = run.worktree
         run.worktree = None
         assert worktree is not None
+        annotation = ""
         try:
-            result = await cleanup_worktree(worktree, run.description)
+            result = await worktree.conclude(description=run.description)
+        except ForkNotSavedError as error:
+            # The work is still there, uncommitted. Say where, or it is lost
+            # to everyone but the temporary directory.
+            annotation = (
+                "\n\n---\nChanges could NOT be saved to a branch. They are"
+                f" left uncommitted in the worktree at `{error.kept_at}`."
+                f" Reason: {error}"
+            )
         except Exception:  # noqa: BLE001 - worktree cleanup is best-effort
             return
-        if result.has_changes and result.branch:
-            annotation = (
-                f"\n\n---\nChanges saved to branch `{result.branch}`."
-                f" Merge with: `git merge {result.branch}`"
-            )
+        else:
+            if result.has_changes and result.ref:
+                annotation = (
+                    f"\n\n---\nChanges saved to branch `{result.ref}`."
+                    f" Merge with: `git merge {result.ref}`"
+                )
+        if annotation:
             run.result_text += annotation
             # Error terminals surface run.error, not result_text — annotate
-            # both so committed work is never invisible.
+            # both so the work is never invisible.
             if run.status == "error":
                 run.error = (run.error or "subagent failed") + annotation
 
@@ -1015,13 +1021,15 @@ class SubagentManager:
         self._notify_run(run)
         child_cwd = cwd
         if (definition.isolation or run.requested_isolation) == "worktree":
-            worktree = await create_worktree(cwd, run.agent_id)
-            if worktree is None:
-                raise RuntimeError(WORKTREE_ERROR_MESSAGE)
+            try:
+                worktree = await self._api.context.workspace.fork(
+                    kind="worktree", label=run.agent_id
+                )
+            except ForkUnavailableError as error:
+                raise RuntimeError(WORKTREE_ERROR_MESSAGE) from error
             run.worktree = worktree
             run.used_worktree = True
-            self._worktree_repos.add(str(worktree.repo))
-            child_cwd = worktree.work_path
+            child_cwd = Path((await worktree.info()).root)
         if run.output_writer is not None:
             await run.output_writer.write_initial(run.prompt)
         storage = _MemoryStorage()

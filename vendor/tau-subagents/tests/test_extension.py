@@ -25,6 +25,7 @@ from tau_ai import (
 from tau_coding import OpenAICompatibleProviderConfig, TauResourcePaths
 from tau_coding.extensions import ExtensionContext, ExtensionRuntime
 from tau_coding.resources import resource_paths_with_cwd
+from tau_exec import LocalWorkspace
 
 pytestmark = pytest.mark.anyio
 
@@ -87,6 +88,8 @@ class RecordingSession:
 
     def __init__(self, tmp_path: Path, *, running: bool = False) -> None:
         self.cwd = tmp_path
+        # The parent's workspace: where a child's worktree is forked from.
+        self.workspace = LocalWorkspace(tmp_path)
         self.model = "fake"
         self.provider_name = "fake"
         self.session_id = "session-1"
@@ -923,48 +926,6 @@ async def test_spawn_injects_skills_and_append_prompt(tmp_path: Path) -> None:
     assert "Skill body here." in system
 
 
-async def test_worktree_create_and_cleanup_dirty(tmp_path: Path) -> None:
-    _load_runtime(tmp_path)
-    worktree_mod = _submodule("worktree")
-    repo = tmp_path / "repo"
-    _init_git_repo(repo)
-
-    worktree = await worktree_mod.create_worktree(repo, "t1")  # type: ignore[attr-defined]
-    assert worktree is not None
-    assert worktree.branch == "tau-agent-t1"
-    assert worktree.work_path.exists()
-    assert worktree.repo == repo.resolve()
-
-    (worktree.path / "new.txt").write_text("dirty\n")
-    result = await worktree_mod.cleanup_worktree(worktree, "my task")  # type: ignore[attr-defined]
-
-    assert result.has_changes is True
-    assert result.branch == "tau-agent-t1"
-    assert not worktree.path.exists()
-    assert "tau-agent-t1" in _git_stdout(["branch", "--list", "tau-agent-t1"], repo)
-    message = _git_stdout(["log", "-1", "--format=%s", "tau-agent-t1"], repo)
-    assert message.strip() == "tau-agent: my task"
-
-
-async def test_worktree_cleanup_clean_removes_without_branch(tmp_path: Path) -> None:
-    _load_runtime(tmp_path)
-    worktree_mod = _submodule("worktree")
-    repo = tmp_path / "repo"
-    _init_git_repo(repo)
-
-    worktree = await worktree_mod.create_worktree(repo, "t2")  # type: ignore[attr-defined]
-    assert worktree is not None
-    result = await worktree_mod.cleanup_worktree(worktree, "task")  # type: ignore[attr-defined]
-
-    assert result.has_changes is False
-    assert not worktree.path.exists()
-    assert _git_stdout(["branch", "--list", "tau-agent-t2"], repo).strip() == ""
-
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    assert await worktree_mod.create_worktree(plain, "t3") is None  # type: ignore[attr-defined]
-
-
 async def test_worktree_spawn_fails_in_non_git_cwd(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
@@ -1014,6 +975,60 @@ async def test_worktree_isolation_runs_child_in_worktree(tmp_path: Path) -> None
     assert "tau-agent-agent-1" in str(provider.calls[1][2])  # pwd ran in the worktree
     assert "tau-agent" not in _git_stdout(["worktree", "list"], repo)
     assert _git_stdout(["branch", "--list", "tau-agent-agent-1"], repo).strip() == ""
+
+
+async def test_a_fork_that_could_not_be_saved_is_reported_with_its_place(
+    tmp_path: Path,
+) -> None:
+    runtime = _load_runtime(tmp_path)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    # `--no-verify` does not skip this hook, so the commit of the fork fails.
+    hook = repo / ".git" / "hooks" / "prepare-commit-msg"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    runtime.bind(RecordingSession(repo))
+    provider = FakeProvider(
+        [
+            [
+                AssistantStartEvent(partial=AssistantMessage(model="fake")),
+                AssistantDoneEvent(
+                    reason="toolUse",
+                    message=AssistantMessage(
+                        content=[
+                            TextContent(text="writing"),
+                            ToolCall(
+                                id="c1",
+                                name="write",
+                                arguments={"path": "made.txt", "content": "made"},
+                            ),
+                        ],
+                        stop_reason="toolUse",
+                    ),
+                ),
+            ],
+            _text_stream("done"),
+        ]
+    )
+    _patch_provider_factory(_extension_module(), provider)
+
+    result = await _agent_tool(runtime).execute(
+        "call-1",
+        {"prompt": "change it", "description": "change", "isolation": "worktree"},
+    )
+
+    assert "could NOT be saved" in result.text
+    assert "Merge with" not in result.text
+    (kept,) = [
+        line.split()[1]
+        for line in _git_stdout(["worktree", "list", "--porcelain"], repo).splitlines()
+        if line.startswith("worktree ") and "tau-agent" in line
+    ]
+    assert kept in result.text
+    assert (Path(kept) / "made.txt").read_text() == "made"
+    assert not (repo / "made.txt").exists()
+    _git_stdout(["worktree", "remove", "--force", kept], repo)
 
 
 async def test_background_worktree_failure_delivers_error_notification(
