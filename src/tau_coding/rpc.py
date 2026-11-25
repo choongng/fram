@@ -28,8 +28,8 @@ from tau_coding.events import CompactionEndEvent
 from tau_coding.local_session_client import local_session_client
 from tau_coding.reasoning_guard import parse_reasoning_guard
 from tau_coding.rpc_ui import RpcUiBridge
-from tau_coding.session_client import ModelInfo, SessionAttachment, SessionClient, SessionEvent
-from tau_coding.session_state import SessionState
+from tau_coding.session_client import ModelInfo, SessionClient
+from tau_coding.session_state import SessionState, SessionStateFeed
 from tau_coding.session_types import ModelChoice
 
 _MAX_RECORD_BYTES = 16 * 1024 * 1024
@@ -151,35 +151,6 @@ class RpcClient:
         self.send_line(_encode(response))
 
 
-class _StateFeed:
-    """Keep a session's state as its client's events tell it.
-
-    For a client that is not in the session's process, whose state cannot be
-    read where it lives. Events that arrive before the attachment they follow
-    are kept until it is known.
-    """
-
-    def __init__(self) -> None:
-        self._state: SessionState | None = None
-        self._early: list[SessionEvent] = []
-
-    def start(self, attachment: SessionAttachment) -> SessionState:
-        self._state = SessionState(attachment)
-        for event in self._early:
-            self._state.apply(event)
-        self._early.clear()
-        return self._state
-
-    async def put(self, item: SessionEvent) -> None:
-        if self._state is None:
-            self._early.append(item)
-        else:
-            self._state.apply(item)
-
-    async def end(self, error: str | None = None) -> None:
-        del error
-
-
 class _HeldRun:
     """Where the events of a run go: to every client, with a pause after each.
 
@@ -293,7 +264,7 @@ class RpcCore:
         # the core starts running, and its state is what its events say.
         open_state = getattr(self._client, "open_state", None)
         self._session_state: SessionState | None = open_state() if callable(open_state) else None
-        self._feed: _StateFeed | None = None
+        self._feed: SessionStateFeed | None = None
         self._dialogs_wait = detached_dialogs == "wait"
         # The client that was the controller when its input ended, until
         # another takes the role: what it had sent is still carried out.
@@ -373,7 +344,7 @@ class RpcCore:
             self._frontend_attached = True
             await self._client.attach_frontend(self._ui)
         if self._session_state is None:
-            self._feed = _StateFeed()
+            self._feed = SessionStateFeed()
             self._session_state = self._feed.start(await self._client.attach(self._feed))
 
     @property

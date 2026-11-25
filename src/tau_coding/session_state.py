@@ -266,3 +266,33 @@ class SessionState:
     @property
     def capabilities(self) -> frozenset[str]:
         return cast("frozenset[str]", self._read("capabilities"))
+
+
+class SessionStateFeed:
+    """The sink a frontend attaches to keep its session's state.
+
+    For a client that is not in the session's process, whose state cannot be
+    read where it lives: `start(await client.attach(feed))` gives the state,
+    and each event put here afterwards goes into it. Events that arrive
+    before the attachment they follow are kept until it is known.
+    """
+
+    def __init__(self) -> None:
+        self._state: SessionState | None = None
+        self._early: list[SessionEvent] = []
+
+    def start(self, attachment: SessionAttachment) -> SessionState:
+        self._state = SessionState(attachment)
+        for event in self._early:
+            self._state.apply(event)
+        self._early.clear()
+        return self._state
+
+    async def put(self, item: SessionEvent) -> None:
+        if self._state is None:
+            self._early.append(item)
+        else:
+            self._state.apply(item)
+
+    async def end(self, error: str | None = None) -> None:
+        del error
