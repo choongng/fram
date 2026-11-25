@@ -487,6 +487,9 @@ def _file_stat(path: Path, result: os.stat_result) -> FileStat:
         kind=_kind(result.st_mode),
         size=result.st_size,
         mtime_ns=result.st_mtime_ns,
+        # Which file it is, and when it or its inode last changed: a write
+        # cannot put the second back, as it can the modification time.
+        revision=f"{result.st_dev:x}:{result.st_ino:x}:{result.st_ctime_ns:x}",
     )
 
 

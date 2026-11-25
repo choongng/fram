@@ -4,9 +4,9 @@ Each test takes a `Subject`: a workspace and the few facts about it a test
 cannot learn through the interface. Add an implementation by adding a factory to
 `SUBJECTS`; the whole suite then runs against it.
 
-The same suite runs against `RemoteWorkspace`, over a socketpair, serving each
-of the others: what is true of a workspace is true of it from across a
-connection.
+The same suite runs against `RemoteWorkspace`, over a socketpair and over a
+link in memory, serving each of the others: what is true of a workspace is true
+of it from across a connection.
 
 Symbolic links are not here. `FakeWorkspace` has none, so the cases that need
 them are with the implementations that do (`test_exec_local_workspace.py`).
@@ -42,7 +42,7 @@ from tau_exec import (
 from tau_exec.line_anchors import anchored_rows
 from tau_exec.remote import WORKSPACE, RemoteWorkspace, WorkspaceServer
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
-from tau_wire import Acceptor, Served, connect, socketpair_links
+from tau_wire import Acceptor, Served, connect, memory_link_pair, socketpair_links
 
 # Commands the exec cases run. A fake has them scripted; a real one runs them.
 PRINT_HELLO = "printf hello"
@@ -128,9 +128,9 @@ def local_subject(tmp_path: Path) -> Subject:
     )
 
 
-async def remote_subject(served: Subject) -> Subject:
-    """The subject's workspace, reached over a socketpair."""
-    near, far = await socketpair_links()
+async def remote_subject(served: Subject, link: str) -> Subject:
+    """The subject's workspace, reached over a connection on that kind of link."""
+    near, far = memory_link_pair() if link == MEMORY else await socketpair_links()
     acceptor = Acceptor(
         version="test",
         roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served.workspace), WORKSPACE)},
@@ -148,6 +148,7 @@ async def remote_subject(served: Subject) -> Subject:
 
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
 REMOTE = "remote-"
+MEMORY = "memory-"
 
 
 @pytest.fixture
@@ -155,12 +156,18 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.fixture(params=[*sorted(SUBJECTS), *(REMOTE + name for name in sorted(SUBJECTS))])
+@pytest.fixture(
+    params=[
+        *sorted(SUBJECTS),
+        *(link + name for link in (REMOTE, MEMORY) for name in sorted(SUBJECTS)),
+    ]
+)
 async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Subject]:
     name: str = request.param
-    made = SUBJECTS[name.removeprefix(REMOTE)](tmp_path)
-    if name.startswith(REMOTE):
-        made = await remote_subject(made)
+    link, _, kind = name.rpartition("-")
+    made = SUBJECTS[kind](tmp_path)
+    if link:
+        made = await remote_subject(made, link + "-")
     yield made
     await made.workspace.aclose()
     if made.aclose is not None:
@@ -250,6 +257,23 @@ async def test_stat_describes_files_and_directories(workspace: Workspace) -> Non
     assert (file.kind, file.size) == ("file", 6)
     assert directory is not None
     assert directory.kind == "dir"
+
+
+async def test_a_revision_marks_a_file_written_again(workspace: Workspace) -> None:
+    first = await workspace.write_file("notes.txt", b"one")
+    again = await workspace.stat("notes.txt")
+    assert again is not None
+    if first.revision is None:
+        # This workspace cannot tell, and says so every time.
+        assert again.revision is None
+        return
+    # The same until the file changes, and through the listing of its directory.
+    assert again.revision == first.revision
+    assert [entry.revision for entry in await workspace.list_dir(".")] == [first.revision]
+
+    second = await workspace.write_file("notes.txt", b"two")
+
+    assert second.revision != first.revision
 
 
 async def test_relative_paths_resolve_against_the_root(workspace: Workspace) -> None:
@@ -491,6 +515,37 @@ async def test_read_files_answers_each_path_in_order(workspace: Workspace) -> No
 
 async def test_read_files_of_nothing_is_empty(workspace: Workspace) -> None:
     assert list(await workspace.read_files([], max_bytes_each=10)) == []
+
+
+async def test_read_files_refuses_a_negative_size(workspace: Workspace) -> None:
+    await workspace.write_file("one.txt", b"1")
+
+    with pytest.raises(ValueError, match="max_bytes_each must not be negative"):
+        await workspace.read_files(["one.txt"], max_bytes_each=-1)
+    with pytest.raises(ValueError, match="max_bytes_each must not be negative"):
+        await workspace.read_files([], max_bytes_each=-1)
+
+
+async def test_a_name_that_is_not_utf8_is_a_name_like_any_other(workspace: Workspace) -> None:
+    # The bytes `caf\xe9.txt`, as Python carries a file name it could not decode.
+    name = "odd/caf\udce9.txt"
+    try:
+        written = await workspace.write_file(name, b"latin")
+    except OSError:
+        # Only that: an encoding error is the workspace's own to fix.
+        pytest.skip("this file system takes only names that are UTF-8")
+    root = (await workspace.info()).root
+
+    assert written.path == f"{root}/{name}"
+    assert (await workspace.read_file(name)).data == b"latin"
+    stat = await workspace.stat(name)
+    assert stat is not None and stat.path == written.path
+    assert [entry.path for entry in await workspace.list_dir("odd")] == [written.path]
+    assert list(await workspace.glob("odd/*.txt")) == [written.path]
+    assert list(await workspace.glob("*.txt", root=f"{root}/odd")) == [written.path]
+    assert (await workspace.read_files([name], max_bytes_each=2))[0] is not None
+    with pytest.raises(FileNotFoundError):
+        await workspace.read_file("odd/missing\udce9.txt")
 
 
 # -- list_dir -----------------------------------------------------------------

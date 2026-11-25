@@ -22,6 +22,20 @@ whose spec says `abort_on_cancel=False` is left to finish.
 Cancelling the task that awaits `call_tool` does the same, but does not wait
 for the outcome.
 
+Whose workspace a tool acts on
+-----------------------------
+
+A call names a workspace. One that the executor itself serves, which is what
+`RemoteExecutor.workspace` returns, reaches the tool as itself. Any other is
+the caller's own, and the caller's files are not the executor's to read: by
+default the call names no workspace, and the tool acts on the executor's.
+
+``RemoteExecutor(stub, lend_workspace=True)`` lends instead. The caller's
+workspace is served to the executor for the length of the call, and taken
+back when the call ends: a capability the executor kept is refused from then
+on. While it is lent the executor can do with it all the workspace allows;
+nothing confines it to a root (see `tau_exec.remote`).
+
 Sizes
 -----
 
@@ -30,6 +44,14 @@ bytes on a sink the caller passes with every call, and the reply says how
 many to expect. Arguments get no such help: a call whose arguments do not
 fit a frame is refused before it is sent. A partial outcome too large for a
 frame is dropped, as an update a caller may miss.
+
+A tool's bug
+------------
+
+An exception a tool raised that the interface does not name arrives as
+`RemoteToolError`, whose text is the exception's own: the model is shown the
+words it would be shown had the tool run in this process. An executor served
+with `redact_errors=True` sends no words, and the text is "the call failed".
 """
 
 from __future__ import annotations
@@ -116,7 +138,7 @@ class ExecutorCalls(Protocol):
         self,
         tool: str,
         arguments: Mapping[str, object],
-        workspace: Workspace,
+        workspace: Workspace | None,
         tool_call_id: str,
         hints: ModelHints,
         updates: Sink[ToolOutcome] | None,
@@ -124,15 +146,35 @@ class ExecutorCalls(Protocol):
     ) -> ToolOutcome | StreamedOutcome: ...
 
 
-# A protocol is not a concrete class, which is what a type checker wants here.
-_calls: Any = ExecutorCalls
+class RemoteToolError(RemoteError):
+    """An exception the executor's side raised and its interface does not name.
+
+    A tool's bug, for one. It reads as the exception did where it was raised:
+    `str` gives what that one's `str` gave and no more, so that whoever shows
+    it, the loop to the model among them, shows what a tool in this process
+    would have. The type's name is in ``data["type"]`` and in the executor's
+    log.
+    """
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def _error_raised(error: RemoteError) -> BaseException | None:
+    known = error_raised(error)
+    if known is not None or error.code != "failed":
+        return known
+    if isinstance(error.data, Mapping) and isinstance(error.data.get("type"), str):
+        return RemoteToolError(error.code, error.message, error.data)
+    return None
+
 
 EXECUTOR: InterfaceSpec[ExecutorCalls] = interface(
-    _calls,
+    ExecutorCalls,
     methods=("workspace", "tool_specs", "prepare_arguments", "call_tool"),
     name="Executor",
     to_error=error_reply,
-    from_error=error_raised,
+    from_error=_error_raised,
 )
 
 
@@ -216,7 +258,11 @@ class ExecutorServer:
                 if tool not in self._left_to_finish:
                     call.on_cancel(signal.set, abort_after=self._cancel_grace)
             ctx = ToolCallContext(
-                workspace=_local_workspace(workspace),
+                workspace=(
+                    await self.executor.workspace()
+                    if workspace is None
+                    else _local_workspace(workspace)
+                ),
                 tool_call_id=tool_call_id,
                 hints=hints,
                 updates=None if updates is None else _Updates(updates),
@@ -254,9 +300,12 @@ def _local_workspace(workspace: object) -> Workspace:
 def serve_executor(executor: Executor, **options: Any) -> Acceptor:
     """The acceptor that gives each connection `executor` as its root.
 
-    Hand it links with `accept`. `options` are `tau_wire.Acceptor`'s.
+    Hand it links with `accept`. `options` are `tau_wire.Acceptor`'s. A caller
+    reads what a tool's unexpected exception said, as it does a local tool's,
+    unless `redact_errors=True` is among them.
     """
     options.setdefault("version", wire_version())
+    options.setdefault("redact_errors", False)
     return Acceptor(
         roots={EXECUTOR.name: lambda _: Served(ExecutorServer(executor), EXECUTOR)}, **options
     )
@@ -298,7 +347,9 @@ class _Overflow:
         if self._size > self._limit:
             self._parts.clear()
             self._refused = True
-            raise ValueError("too large")
+            raise ValueError(
+                f"the outcome is over the {self._limit} bytes this side will put together"
+            )
         self._parts.append(item)
 
     async def end(self, error: str | None = None) -> None:
@@ -316,11 +367,23 @@ class _Overflow:
 
 
 class RemoteExecutor:
-    """An `Executor` served over a connection."""
+    """An `Executor` served over a connection.
 
-    def __init__(self, stub: ExecutorCalls, *, max_outcome_bytes: int = MAX_OUTCOME_BYTES) -> None:
+    With `lend_workspace`, a call whose context names a workspace of the
+    caller's own serves it to the executor until the call ends. Without, such
+    a call runs on the executor's workspace. See the module's notes.
+    """
+
+    def __init__(
+        self,
+        stub: ExecutorCalls,
+        *,
+        max_outcome_bytes: int = MAX_OUTCOME_BYTES,
+        lend_workspace: bool = False,
+    ) -> None:
         self._stub = stub
         self._max_outcome_bytes = max_outcome_bytes
+        self._lend_workspace = lend_workspace
         self._workspace: RemoteWorkspace | None = None
 
     async def workspace(self) -> Workspace:
@@ -340,12 +403,23 @@ class RemoteExecutor:
         self, tool: str, arguments: Mapping[str, object], ctx: ToolCallContext
     ) -> ToolOutcome:
         workspace = ctx.workspace
-        named: object = (
-            workspace.stub
-            if isinstance(workspace, RemoteWorkspace)
+        lent: WorkspaceServer | None = None
+        named: object = None
+        if isinstance(workspace, RemoteWorkspace):
+            named = workspace.stub
+        elif self._lend_workspace:
             # A workspace of the caller's own: the executor is lent it.
-            else WorkspaceServer(workspace)
-        )
+            named = lent = WorkspaceServer(workspace)
+        try:
+            return await self._call(tool, arguments, named, ctx)
+        finally:
+            if lent is not None:
+                # Whatever the executor kept of it is of no more use.
+                await asyncio.shield(lent.revoke())
+
+    async def _call(
+        self, tool: str, arguments: Mapping[str, object], named: object, ctx: ToolCallContext
+    ) -> ToolOutcome:
         updates = None if ctx.updates is None else _UpdateRelay(ctx.updates)
         overflow = _Overflow(self._max_outcome_bytes)
         call = await begin_call(
@@ -423,6 +497,7 @@ __all__ = [
     "ExecutorCalls",
     "ExecutorServer",
     "RemoteExecutor",
+    "RemoteToolError",
     "StreamedOutcome",
     "connect_executor",
     "serve_executor",

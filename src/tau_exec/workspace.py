@@ -95,6 +95,14 @@ class FileStat:
     kind: FileKind
     size: int
     mtime_ns: int
+    revision: str | None = None
+    """A mark that differs once the file was written to or replaced, or None.
+
+    It is for comparing with another stat of the same path and for nothing
+    else. It sees what the size and the modification time can both miss: a
+    copy that keeps the time, a file renamed into place. A workspace that
+    cannot tell gives None.
+    """
 
 
 @dataclass(frozen=True, slots=True)

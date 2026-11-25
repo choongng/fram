@@ -8,8 +8,10 @@ an exception keeps its type on the way across.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from tau_exec import (
 )
 from tau_exec.remote import (
     OUTPUT_ITEM_BYTES,
+    READ_ATTEMPTS,
     TRAVELLING_ERRORS,
     WORKSPACE,
     RemoteWorkspace,
@@ -42,9 +45,12 @@ from tau_wire import (
     Acceptor,
     Connection,
     Disconnected,
+    EncodeError,
     RemoteError,
     Served,
     connect,
+    decode_payload,
+    encode_payload,
     memory_link_pair,
     socketpair_links,
 )
@@ -74,6 +80,8 @@ async def remote(
     acceptor = Acceptor(
         version=wire_version(),
         roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served, owned=owned), WORKSPACE)},
+        # As `tau-exec` serves: its caller reads what went wrong there.
+        redact_errors=False,
         **options,
     )
     server = await acceptor.accept(far)
@@ -292,6 +300,125 @@ async def test_many_files_are_read_in_batches_that_fit(each: int) -> None:
     assert all(count * each <= 10 or count == 1 for count in fake.batches[:-1])
 
 
+class SwappingWorkspace(FakeWorkspace):
+    """Replaces a file with another of the same length, after a read of part of it."""
+
+    def __init__(self, *args: Any, swaps: int, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.swaps = swaps
+        self.reads = 0
+        self.version = 0
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> Any:
+        chunk = await super().read_file(path, offset=offset, limit=limit)
+        self.reads += 1
+        if offset == 0 and not chunk.eof and self.swaps:
+            self.swaps -= 1
+            self.version += 1
+            await self.write_file(path, bytes([self.version]) * chunk.total_size)
+        return chunk
+
+
+async def test_a_file_replaced_between_pieces_is_read_again_whole() -> None:
+    # One swap after the first look, and one after the first careful piece.
+    fake = SwappingWorkspace({"data.bin": bytes(35)}, swaps=2)
+    async with remote(fake, piece_bytes=10) as far:
+        chunk = await far.workspace.read_file("data.bin")
+        window = await far.workspace.read_file("data.bin", offset=5, limit=25)
+
+    # Never part of one file and part of another.
+    assert chunk.data == bytes([2]) * 35
+    assert (chunk.total_size, chunk.eof) == (35, True)
+    assert window.data == bytes([2]) * 25
+
+
+class QuietlySwapping(LocalWorkspace):
+    """Replaces a file after its first careful piece, keeping its size and its time."""
+
+    how = "in place"
+    starts = 0
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> Any:
+        chunk = await super().read_file(path, offset=offset, limit=limit)
+        self.starts += offset == 0
+        # The first read from the start is the look. The second is a piece.
+        if offset == 0 and self.starts == 2:
+            # Past the tick of a file system that keeps coarse times.
+            time.sleep(0.02)
+            target = Path((await self.info()).root) / path
+            kept = target.stat()
+            if self.how == "in place":
+                # As `cp -p` leaves it: the same file, written over.
+                target.write_bytes(b"N" * kept.st_size)
+            else:
+                # As rsync leaves it: another file, renamed over the first.
+                new = target.with_name("incoming")
+                new.write_bytes(b"N" * kept.st_size)
+                os.replace(new, target)
+            os.utime(target, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+        return chunk
+
+
+@pytest.mark.parametrize("how", ["in place", "renamed over"])
+async def test_a_file_replaced_by_one_of_the_same_size_and_time_is_read_again_whole(
+    tmp_path: Path, how: str
+) -> None:
+    local = QuietlySwapping(tmp_path)
+    local.how = how
+    (tmp_path / "data.bin").write_bytes(b"O" * 35)
+    before = await local.stat("data.bin")
+    async with remote(local, piece_bytes=10) as far:
+        chunk = await far.workspace.read_file("data.bin")
+    after = await local.stat("data.bin")
+    await local.aclose()
+
+    # The size and the time say nothing happened.
+    assert before is not None and after is not None
+    assert (before.size, before.mtime_ns) == (after.size, after.mtime_ns)
+    # Never part of one file and part of the other.
+    assert chunk.data == b"N" * 35
+    assert local.starts == 3
+
+
+async def test_text_that_is_not_unicode_is_refused_as_a_value_the_wire_cannot_carry() -> None:
+    fake = FakeWorkspace({"a.txt": "hello"})
+    async with remote(fake) as far:
+        # A path travels as bytes. A pattern, an argument and a name are text.
+        for call in (
+            far.workspace.glob("caf\udce9*"),
+            far.workspace.which(["caf\udce9"]),
+            far.workspace.exec(ExecSpec(argv=["echo", "caf\udce9"]), ListSink()),
+            far.workspace.exec(ExecSpec(command="true", env={"NAME": "caf\udce9"}), ListSink()),
+        ):
+            with pytest.raises(EncodeError, match="not Unicode") as refused:
+                await call
+            assert not isinstance(refused.value, UnicodeError)
+        # Nothing was sent, and the connection goes on.
+        assert (await far.workspace.read_file("a.txt")).data == b"hello"
+
+
+async def test_a_file_that_keeps_changing_is_an_error_and_not_a_mixture() -> None:
+    fake = SwappingWorkspace({"data.bin": bytes(35), "still.bin": bytes(35)}, swaps=10**6)
+    async with remote(fake, piece_bytes=10) as far:
+        with pytest.raises(OSError, match="changed each of the 4 times"):
+            await far.workspace.read_file("data.bin")
+        reads = fake.reads
+        # Many files, each larger than a piece: the one that cannot be read is None.
+        fake.swaps = 0
+        assert (await far.workspace.read_files(["still.bin"], max_bytes_each=30))[0] is not None
+
+    assert reads == 1 + READ_ATTEMPTS
+
+
+async def test_read_files_refuses_a_negative_size_before_anything_is_sent() -> None:
+    fake = CountingWorkspace({"data.bin": CONTENT})
+    async with remote(fake, piece_bytes=10) as far:
+        with pytest.raises(ValueError, match="max_bytes_each must not be negative"):
+            await far.workspace.read_files(["data.bin"], max_bytes_each=-1)
+
+    assert fake.batches == [] and fake.reads == []
+
+
 async def test_a_write_too_large_for_a_frame_is_refused_before_it_is_sent() -> None:
     fake = FakeWorkspace()
     async with remote(fake, max_frame=4096) as far:
@@ -334,6 +461,78 @@ async def test_a_documented_error_keeps_its_type_and_message(cls: type[Exception
         )
     else:
         assert str(back) == "what went wrong"
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        FileNotFoundError(errno.ENOENT, "No such file or directory", "/work/caf\udce9.txt"),
+        IsADirectoryError(errno.EISDIR, "Is a directory", "/work"),
+        PermissionError(errno.EACCES, "Permission denied", "/root/x"),
+        OSError(errno.ENOSPC, "No space left on device"),
+        ConnectionError(errno.ECONNRESET, "Connection reset by peer"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_a_system_error_keeps_its_number_and_its_file_name(original: OSError) -> None:
+    reply = error_reply(original)
+    assert reply is not None
+    # As it travels: through the payload codec, which takes no stray surrogate.
+    reply = RemoteError(reply.code, reply.message, decode_payload(encode_payload(reply.data)))
+    back = error_raised(reply)
+
+    assert type(back) is type(original)
+    assert isinstance(back, OSError)
+    assert (back.errno, back.strerror, back.filename) == (
+        original.errno,
+        original.strerror,
+        original.filename,
+    )
+    assert str(back) == str(original) == reply.message
+
+
+async def test_a_missing_file_is_the_same_error_from_across_a_connection(tmp_path: Path) -> None:
+    local = LocalWorkspace(tmp_path)
+    with pytest.raises(FileNotFoundError) as near:
+        await local.read_file("absent.txt")
+    async with remote(local) as far:
+        with pytest.raises(FileNotFoundError) as across:
+            await far.workspace.read_file("absent.txt")
+        with pytest.raises(OSError) as directory:
+            await far.workspace.read_file(".")
+
+    assert across.value.errno == near.value.errno == errno.ENOENT
+    assert across.value.filename == near.value.filename
+    assert str(across.value) == str(near.value)
+    assert directory.value.errno == errno.EISDIR
+
+
+async def test_a_workspace_that_was_revoked_refuses_every_call() -> None:
+    fake = FakeWorkspace({"a.txt": "hello"})
+    served = WorkspaceServer(fake)
+    near, far = memory_link_pair()
+    acceptor = Acceptor(version="v", roots={WORKSPACE.name: lambda _: Served(served, WORKSPACE)})
+    await acceptor.accept(far)
+    client, stub = await connect(near, version="v", want=WORKSPACE)
+    workspace = RemoteWorkspace(stub)
+    assert (await workspace.read_file("a.txt")).data == b"hello"
+
+    await served.revoke()
+
+    for refused in (
+        workspace.read_file("a.txt"),
+        workspace.write_file("a.txt", b"changed"),
+        workspace.stat("a.txt"),
+        workspace.info(),
+        workspace.glob("*"),
+        workspace.exec(ExecSpec(command="true"), ListSink()),
+    ):
+        with pytest.raises(PermissionError, match="lent for one call"):
+            await refused
+    assert (await fake.read_file("a.txt")).data == b"hello"
+    await client.aclose()
+    await acceptor.aclose()
+    await no_stray_tasks()
 
 
 def test_the_code_says_what_kind_of_error_it_was() -> None:
@@ -395,8 +594,8 @@ async def test_errors_cross_a_real_connection_as_they_are_documented() -> None:
         with pytest.raises(ToolInputError) as refused:
             await far.workspace.edit_file("x", [])
 
-    # What nobody documented names its type, and says no more to the peer.
-    assert (bug.value.code, bug.value.message) == ("failed", "the call failed")
+    # What nobody documented reaches the caller with what it said.
+    assert (bug.value.code, bug.value.message) == ("failed", "a bug in the workspace")
     assert bug.value.data == {"type": "RuntimeError"}
     assert str(refused.value) == "Written for the model.\nOn two lines."
 

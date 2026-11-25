@@ -9,6 +9,18 @@ suite checks.
 This module is the only part of `tau_exec` that needs `tau_wire`, and
 `tau_exec` does not import it unasked.
 
+Not a sandbox
+-------------
+
+A `WorkspaceServer` does for its peer whatever the workspace behind it does
+for anyone: it reads and writes any path that workspace will, and runs any
+command. It does not confine paths to the workspace root, and it could not
+do so soundly: a path checked and then opened can be made to lead elsewhere
+in between, by a symbolic link. Whoever is given the capability is trusted
+with everything the serving process can reach. What limits that is where the
+server runs, which is meant to be inside the container or machine that is the
+boundary, and who is handed the capability.
+
 Errors
 ------
 
@@ -19,27 +31,48 @@ that names its type, and is raised again as that type on the calling side:
 - `ValueError` and `ToolInputError` as ``bad_arguments``;
 - every other one listed in `TRAVELLING_ERRORS` as ``failed``.
 
-The message travels whole; an `OSError` loses its ``errno``. Anything else a
-call raised arrives as `tau_wire.RemoteError` with the code ``failed``.
+The message travels whole. An `OSError` keeps its ``errno``, ``strerror``
+and ``filename``, so that the caller's `except` clauses and its tests of
+``errno`` work as they do on a local workspace. Anything else a call raised
+arrives as `tau_wire.RemoteError` with the code ``failed``. How much it says
+is up to the connection of the side that raised it (`redact_errors`): what
+it said, with the name of its type beside it, from a side that serves an
+executor, and the name alone from one that lends a workspace of its own.
+
+Paths
+-----
+
+A file name is bytes to the system, and need not be UTF-8. Python carries
+such a name in a `str` with surrogate escapes, which is not text the wire
+will send. So every path, `WsPath` and the path parameters alike, travels as
+bytes, UTF-8 with the escapes turned back into the bytes they stand for, and
+arrives as the same `str`. Glob patterns, command lines, arguments and
+environment values are text, and one that is not UTF-8 is refused before it
+is sent.
 
 Sizes
 -----
 
 A call and its reply are one frame each, so one call moves less than the
 connection's frame bound. `RemoteWorkspace.read_file` and `read_files` stay
-under it by asking for a large read in pieces; the pieces are separate reads,
-so a file that changes between them is seen part old and part new.
+under it by asking for a large read in pieces. The pieces are separate
+reads, so `read_file` looks at the file's size, modification time and
+`FileStat.revision` before the first and after each: if any changed it
+starts again, and after `READ_ATTEMPTS` tries it raises `OSError` rather than
+return a file part old and part new. (`read_files` reports such a file as it
+does any it could not read, with None.) The revision is what sees a file
+replaced by one of the same size and time, as `cp -p` and rsync leave it. A
+workspace that gives no revision is watched by size and time alone.
 `write_file` with more data than a frame holds is refused before it is sent.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from functools import cache
-from typing import Any
+from typing import cast
 
 from tau_exec.errors import ToolInputError
 from tau_exec.stream_end import stream_end
@@ -71,12 +104,16 @@ from tau_wire import (
     RemoteError,
     WireError,
     declare_sink_type,
+    declare_wire_form,
     interface,
     source_version,
 )
 
 PIECE_BYTES = 4 * 1024 * 1024
 """The most one read asks for in a single call."""
+
+READ_ATTEMPTS = 4
+"""How many times a read in pieces is tried on a file that keeps changing."""
 
 OUTPUT_ITEM_BYTES = 64 * 1024
 """The most command output sent as one stream item."""
@@ -123,8 +160,27 @@ def error_reply(error: Exception) -> RemoteError | None:
     data: dict[str, object] = {"type": cls.__name__}
     if isinstance(error, UnicodeDecodeError):
         data.update(encoding=error.encoding, start=error.start, end=error.end, reason=error.reason)
+    if isinstance(error, OSError) and type(error.errno) is int:
+        data["errno"] = error.errno
+        if isinstance(error.strerror, str):
+            data["strerror"] = _text(error.strerror)
+        if isinstance(error.filename, str):
+            data["filename"] = _path_out(error.filename)
     code = next((code for kind, code in _codes if isinstance(error, kind)), "failed")
-    return RemoteError(code, str(error), data)
+    return RemoteError(code, _text(str(error)), data)
+
+
+def _text(message: str) -> str:
+    """`message` as text the wire will carry: a name that is not UTF-8 is spelled out."""
+    return message.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _path_out(path: str) -> bytes:
+    return path.encode("utf-8", "surrogateescape")
+
+
+def _path_in(data: bytes) -> str:
+    return data.decode("utf-8", "surrogateescape")
 
 
 def error_raised(error: RemoteError) -> BaseException | None:
@@ -148,20 +204,25 @@ def error_raised(error: RemoteError) -> BaseException | None:
         ):
             return UnicodeDecodeError(encoding, b"", start, end, reason)
         return UnicodeDecodeError("utf-8", b"", 0, 1, error.message)
+    errno, strerror, filename = data.get("errno"), data.get("strerror"), data.get("filename")
+    if issubclass(cls, OSError) and type(errno) is int and isinstance(strerror, str):
+        # Built as the system builds them, so `errno` and `filename` are there.
+        with suppress(Exception):
+            if isinstance(filename, bytes):
+                return cls(errno, strerror, _path_in(filename))
+            return cls(errno, strerror)
     return cls(error.message)
 
 
 declare_sink_type(Sink)
-
-# A protocol is not a concrete class, which is what a type checker wants here.
-_process: Any = Process
-_workspace: Any = Workspace
+# The same on every host, whatever its file system encoding is.
+declare_wire_form(WsPath, bytes, encode=_path_out, decode=_path_in)
 
 PROCESS: InterfaceSpec[Process] = interface(
-    _process, methods=("wait", "kill"), to_error=error_reply, from_error=error_raised
+    Process, methods=("wait", "kill"), to_error=error_reply, from_error=error_raised
 )
 WORKSPACE: InterfaceSpec[Workspace] = interface(
-    _workspace,
+    Workspace,
     methods=(
         "info",
         "stat",
@@ -177,13 +238,18 @@ WORKSPACE: InterfaceSpec[Workspace] = interface(
     ),
     to_error=error_reply,
     from_error=error_raised,
+    parameter_types={"path": WsPath, "paths": Sequence[WsPath], "root": WsPath | None},
 )
 
 
-@cache
+# Worked out when this module is imported, so that a build with no sources to
+# hash fails when it starts and not at its first connection.
+WIRE_VERSION = source_version("tau_wire", "tau_exec")
+
+
 def wire_version() -> str:
     """The version both ends of a connection must share: a hash of their sources."""
-    return source_version("tau_wire", "tau_exec")
+    return WIRE_VERSION
 
 
 # -- the serving side ---------------------------------------------------------
@@ -232,6 +298,19 @@ class ProcessServer:
         self._on_done(self)
 
 
+REVOKED = "this workspace was lent for one call, and the call has ended"
+
+
+class _Revoked:
+    """What a revoked `WorkspaceServer` serves: every method refuses."""
+
+    def __getattr__(self, name: str) -> Callable[..., Awaitable[object]]:
+        async def refuse(*args: object, **options: object) -> object:
+            raise PermissionError(REVOKED)
+
+        return refuse
+
+
 class WorkspaceServer:
     """Serves a workspace to one connection.
 
@@ -239,6 +318,13 @@ class WorkspaceServer:
     the caller closes the workspace or the connection ends. The workspace
     itself is closed with it only when `owned`: by default it belongs to
     whoever made it, and may be serving others.
+
+    It is not a sandbox. The peer can do through it all that `workspace`
+    allows, on any path: nothing here confines a path to the root. See the
+    module's notes.
+
+    `revoke` takes the workspace back from a peer that still holds the
+    capability: every call after it is refused with `PermissionError`.
     """
 
     def __init__(self, workspace: Workspace, *, owned: bool = False) -> None:
@@ -246,6 +332,13 @@ class WorkspaceServer:
         self._owned = owned
         self._processes: set[ProcessServer] = set()
         self._closed = False
+        self._revoked = False
+
+    async def revoke(self) -> None:
+        """Stop serving: end the commands, and refuse every call from now on."""
+        self._revoked = True
+        await self.aclose()
+        self.workspace = cast(Workspace, _Revoked())
 
     async def info(self) -> WorkspaceInfo:
         return await self.workspace.info()
@@ -297,6 +390,8 @@ class WorkspaceServer:
         return served
 
     def _refuse_when_closed(self) -> None:
+        if self._revoked:
+            raise PermissionError(REVOKED)
         if self._closed:
             raise WorkspaceClosedError("the workspace is closed")
 
@@ -309,6 +404,11 @@ class WorkspaceServer:
 
 
 # -- the calling side ---------------------------------------------------------
+
+
+def _state(stat: FileStat) -> tuple[int, int, str | None]:
+    """What changes when a file does, as far as its workspace can tell."""
+    return stat.size, stat.mtime_ns, stat.revision
 
 
 class _Relay:
@@ -392,7 +492,8 @@ class RemoteProcess:
 class RemoteWorkspace:
     """A `Workspace` served over a connection.
 
-    `stub` is the capability, as `tau_wire` handed it over. Closing the
+    `stub` is the capability, as `tau_wire` handed it over. Whoever serves it
+    has not confined it: see the module's notes. Closing the
     workspace stops the commands started through it and gives the capability
     back; it does not end the connection, which whoever opened it closes.
     """
@@ -421,11 +522,35 @@ class RemoteWorkspace:
         piece = self._piece_bytes
         if limit is not None and limit <= piece:
             return await self._stub.read_file(path, offset=offset, limit=limit)
+        # Most files fit one piece, and one read is whole as a local read is.
+        first = await self._stub.read_file(path, offset=offset, limit=piece)
+        if first.eof or not first.data:
+            return first
+        for _ in range(READ_ATTEMPTS):
+            chunk = await self._read_in_pieces(path, offset, limit)
+            if chunk is not None:
+                return chunk
+        raise OSError(
+            f"{path} changed each of the {READ_ATTEMPTS} times it was read; "
+            "it is too large to read in one piece, and is being written to"
+        )
+
+    async def _read_in_pieces(self, path: str, offset: int, limit: int | None) -> FileChunk | None:
+        """Read across several calls, or return None if the file changed meanwhile."""
+        piece = self._piece_bytes
+        before = await self._stub.stat(path)
+        if before is None:
+            # Gone, or never a file: the read says which, in its own words.
+            await self._stub.read_file(path, offset=offset, limit=0)
+            return None
         parts: list[bytes] = []
         read = 0
         while True:
             want = piece if limit is None else min(piece, limit - read)
             chunk = await self._stub.read_file(path, offset=offset + read, limit=want)
+            after = await self._stub.stat(path)
+            if after is None or _state(after) != _state(before):
+                return None
             parts.append(chunk.data)
             read += len(chunk.data)
             if chunk.eof or not chunk.data or (limit is not None and read >= limit):
@@ -434,6 +559,8 @@ class RemoteWorkspace:
     async def read_files(
         self, paths: Sequence[str], *, max_bytes_each: int
     ) -> Sequence[FileChunk | None]:
+        if max_bytes_each < 0:
+            raise ValueError("max_bytes_each must not be negative")
         paths = list(paths)
         if max_bytes_each > self._piece_bytes:
             return [await self._read_or_none(path, max_bytes_each) for path in paths]

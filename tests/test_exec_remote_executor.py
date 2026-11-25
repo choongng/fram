@@ -13,6 +13,11 @@ from typing import Any
 
 import pytest
 
+from pi_event_helpers import assistant_done, assistant_start, tool_call_end
+from tau_agent import AgentMessage, AssistantMessage, ToolCall, ToolResultMessage, UserMessage
+from tau_agent.loop import run_agent_loop
+from tau_ai import FakeProvider
+from tau_coding.tool_proxy import executor_tool_proxies
 from tau_exec import (
     Executor,
     ImagePart,
@@ -29,11 +34,13 @@ from tau_exec import (
     Workspace,
 )
 from tau_exec.builtin_tools import register_builtin_tools
-from tau_exec.remote import RemoteWorkspace, wire_version
+from tau_exec.remote import RemoteWorkspace, WorkspaceServer, wire_version
 from tau_exec.remote_executor import (
     EXECUTOR,
     ExecutorServer,
     RemoteExecutor,
+    RemoteToolError,
+    StreamedOutcome,
     connect_executor,
     serve_executor,
 )
@@ -74,6 +81,8 @@ async def remote(
     acceptor = Acceptor(
         version="test",
         roots={EXECUTOR.name: lambda _: Served(ExecutorServer(served, **(server or {})), EXECUTOR)},
+        # As `serve_executor` does it: a caller reads what a tool's bug said.
+        redact_errors=False,
         **options,
     )
     accepted = await acceptor.accept(far)
@@ -199,40 +208,183 @@ async def test_failures_arrive_as_the_executor_interface_says() -> None:
             await call(far.executor, "absent")
         with pytest.raises(UnknownToolError):
             await far.executor.prepare_arguments("absent", {})
-        with pytest.raises(RemoteError) as broken:
+        with pytest.raises(RemoteToolError) as broken:
             await call(far.executor, "breaks")
         assert len(far.client.exports) == 0
 
     assert str(refused.value) == "`path` is required.\nGive one."
-    # A tool's bug names its type to the caller. What it said is in the executor's log.
-    assert (broken.value.code, broken.value.message) == ("failed", "the call failed")
-    assert broken.value.data == {"type": "RuntimeError"}
+    # A tool's bug reads as it did where it was raised, with its type beside it.
+    assert str(broken.value) == "a bug in the tool"
+    assert (broken.value.code, broken.value.data) == ("failed", {"type": "RuntimeError"})
+
+
+async def test_the_model_reads_a_remote_tools_bug_as_it_reads_a_local_tools() -> None:
+    local = LocalExecutor(FakeWorkspace())
+
+    async def breaks(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        raise RuntimeError("the index is corrupt at entry 7")
+
+    local.register_tool(spec("breaks"), breaks)
+
+    async def shown(executor: Executor) -> str:
+        """What the model is shown when it calls the tool on `executor`."""
+        tool_call = ToolCall(id="call-1", name="breaks", arguments={})
+        first = AssistantMessage(content=[tool_call], model="fake")
+        provider = FakeProvider(
+            [
+                [assistant_start(), tool_call_end(tool_call), assistant_done(first, "toolUse")],
+                [assistant_start(), assistant_done(AssistantMessage(content="", model="fake"))],
+            ]
+        )
+        messages: list[AgentMessage] = [UserMessage(content="Call it.")]
+        async for _ in run_agent_loop(
+            provider=provider,
+            model="fake",
+            system="",
+            messages=messages,
+            tools=await executor_tool_proxies(executor),
+        ):
+            pass
+        (result,) = (message for message in messages if isinstance(message, ToolResultMessage))
+        assert result.is_error
+        return result.text
+
+    near, far_link = await socketpair_links()
+    acceptor = serve_executor(local)
+    accepted = await acceptor.accept(far_link)
+    assert accepted is not None
+    client, executor = await connect_executor(near)
+    try:
+        over_the_wire = await shown(executor)
+    finally:
+        await client.aclose()
+        await acceptor.aclose()
+        await accepted.wait_closed()
+        await no_stray_tasks()
+
+    in_process = await shown(local)
+    assert over_the_wire == in_process == "the index is corrupt at entry 7"
+
+
+class BuggyWorkspace(FakeWorkspace):
+    async def stat(self, path: str) -> Any:
+        raise RuntimeError("/home/someone/.secret is unreadable")
+
+
+async def test_a_lent_workspaces_bug_names_its_type_to_the_executor_and_no_more(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    local = LocalExecutor(FakeWorkspace())
+    heard: list[RemoteError] = []
+
+    async def looks(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        try:
+            await ctx.workspace.stat("x")
+        except RemoteError as error:
+            heard.append(error)
+        return text("looked")
+
+    local.register_tool(spec("looks"), looks)
+    async with remote(local) as far:
+        lending = RemoteExecutor(far.executor._stub, lend_workspace=True)
+        assert await call(lending, "looks", workspace=BuggyWorkspace()) == text("looked")
+
+    # The caller's side hosts the workspace, and its files are not the executor's to hear of.
+    (error,) = heard
+    assert (error.code, error.message, error.data) == (
+        "failed",
+        "the call failed",
+        {"type": "RuntimeError"},
+    )
+    assert "/home/someone/.secret is unreadable" in caplog.text
 
 
 # -- the workspace a call names -----------------------------------------------
 
 
-async def test_a_tool_acts_on_the_workspace_the_call_names() -> None:
-    served = FakeWorkspace({"where.txt": "the executor's"})
-    callers = FakeWorkspace({"where.txt": "the caller's"})
-    local = LocalExecutor(served)
-    seen: list[Workspace] = []
-
+def where_tool(local: LocalExecutor, seen: list[Workspace]) -> None:
     async def where(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
         seen.append(ctx.workspace)
         return text((await ctx.workspace.read_file("where.txt")).data.decode())
 
     local.register_tool(spec("where"), where)
+
+
+async def test_a_tool_acts_on_the_executors_workspace_unless_the_caller_lends_its_own() -> None:
+    served = FakeWorkspace({"where.txt": "the executor's"})
+    callers = FakeWorkspace({"where.txt": "the caller's"})
+    local = LocalExecutor(served)
+    seen: list[Workspace] = []
+    where_tool(local, seen)
     async with remote(local) as far:
         theirs = await call(far.executor, "where")
-        ours = await call(far.executor, "where", workspace=callers)
+        unlent = await call(far.executor, "where", workspace=callers)
+        # Nothing of the caller's was served: the executor has no way to it.
+        assert not [
+            entry
+            for entry in far.client.exports._entries.values()
+            if isinstance(entry.target, WorkspaceServer)
+        ]
 
     # Its own workspace reaches the tool as itself, with no connection between.
-    assert seen[0] is served
-    assert theirs == text("the executor's")
-    # One the caller hosts is lent for the call, and reached back over the wire.
-    assert isinstance(seen[1], RemoteWorkspace)
-    assert ours == text("the caller's")
+    assert seen == [served, served]
+    assert theirs == unlent == text("the executor's")
+
+
+async def test_a_lent_workspace_is_reached_during_the_call_and_not_after() -> None:
+    callers = FakeWorkspace({"where.txt": "the caller's"})
+    local = LocalExecutor(FakeWorkspace({"where.txt": "the executor's"}))
+    seen: list[Workspace] = []
+    where_tool(local, seen)
+    async with remote(local) as far:
+        lending = RemoteExecutor(far.executor._stub, lend_workspace=True)
+        ours = await call(lending, "where", workspace=callers)
+        theirs = await call(lending, "where")
+
+        # One the caller hosts is lent for the call, and reached back over the wire.
+        assert ours == text("the caller's")
+        assert theirs == text("the executor's")
+        kept = seen[0]
+        assert isinstance(kept, RemoteWorkspace)
+        # The executor kept the capability. The call is over, and so is the loan.
+        with pytest.raises(PermissionError, match="lent for one call"):
+            await kept.read_file("where.txt")
+        with pytest.raises(PermissionError, match="lent for one call"):
+            await kept.write_file("where.txt", b"the executor was here")
+    assert (await callers.read_file("where.txt")).data == b"the caller's"
+
+
+async def test_a_loan_ends_with_a_call_that_failed_or_was_cancelled() -> None:
+    callers = FakeWorkspace({"where.txt": "the caller's"})
+    local = LocalExecutor(FakeWorkspace())
+    kept: list[Workspace] = []
+    started = asyncio.Event()
+
+    async def breaks(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        kept.append(ctx.workspace)
+        raise RuntimeError("a bug in the tool")
+
+    async def hangs(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+        kept.append(ctx.workspace)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    local.register_tool(spec("breaks"), breaks)
+    local.register_tool(spec("hangs"), hangs)
+    async with remote(local, server={"cancel_grace": 0.05}) as far:
+        lending = RemoteExecutor(far.executor._stub, lend_workspace=True)
+        with pytest.raises(RemoteError):
+            await call(lending, "breaks", workspace=callers)
+        hanging = asyncio.create_task(call(lending, "hangs", workspace=callers))
+        await started.wait()
+        hanging.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hanging
+
+        for workspace in kept:
+            with pytest.raises(PermissionError, match="lent for one call"):
+                await workspace.read_file("where.txt")
 
 
 # -- partial outcomes ---------------------------------------------------------
@@ -487,3 +639,63 @@ async def test_two_builds_do_not_talk() -> None:
     )
     assert refused.value.data == {"version": "another build", "offered": wire_version()}
     await server.wait_closed()
+
+
+class NeverEnds:
+    """An executor's side that replies and keeps its streams open, never ending them."""
+
+    def __init__(self, streamed: bool) -> None:
+        self.streamed = streamed
+        self.kept: list[object] = []
+
+    async def call_tool(
+        self,
+        tool: str,
+        arguments: Mapping[str, object],
+        workspace: Workspace | None,
+        tool_call_id: str,
+        hints: ModelHints,
+        updates: Any,
+        overflow: Any,
+    ) -> object:
+        # Held, so that letting go does not end them either.
+        self.kept += [updates, overflow]
+        if self.streamed:
+            await overflow.put(b"part of it")
+            return StreamedOutcome(length=1000)
+        await updates.put(text("working"))
+        return text("done")
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_cancel_still_stops_a_call_whose_streams_never_end(streamed: bool) -> None:
+    near, far = await socketpair_links()
+    served = NeverEnds(streamed)
+    acceptor = Acceptor(version="test", roots={EXECUTOR.name: lambda _: Served(served, EXECUTOR)})
+    accepted = await acceptor.accept(far)
+    assert accepted is not None
+    client, stub = await connect(near, version="test", want=EXECUTOR)
+    executor = RemoteExecutor(stub)
+    try:
+        ctx = ToolCallContext(
+            workspace=FakeWorkspace(), tool_call_id="call-1", hints=HINTS, updates=ListSink()
+        )
+        calling = asyncio.ensure_future(executor.call_tool("tool", {}, ctx))
+        await eventually(lambda: len(served.kept) == 2)
+        await asyncio.sleep(0.2)
+        # Replied, and waiting on the end of a stream that will not come.
+        assert not calling.done()
+
+        ctx.cancel.set()
+        if streamed:
+            # Only part of the outcome came: the call ends as a cancelled one.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(calling, 10)
+        else:
+            # The outcome is whole without the updates still on their way.
+            assert await asyncio.wait_for(calling, 10) == text("done")
+    finally:
+        await client.aclose()
+        await acceptor.aclose()
+        await accepted.wait_closed()
+        await no_stray_tasks()
