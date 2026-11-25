@@ -174,12 +174,22 @@ class RpcSession(Protocol):
 class RpcClient:
     """One connection, as the core sees it: where the records for it go."""
 
-    def __init__(self, write_line: Callable[[str], None]) -> None:
+    def __init__(self, core: RpcCore, write_line: Callable[[str], None], *, numbered: bool) -> None:
+        self._core = core
         self._write_line = write_line
+        self._numbered = numbered
+
+    def send_event(self, line: str, seq: int) -> None:
+        """Send one encoded event, which the core numbered `seq`."""
+        self._write_line(_with_seq(line, seq) if self._numbered else line)
 
     def send_line(self, line: str) -> None:
-        """Send one encoded record."""
-        self._write_line(line)
+        """Send one encoded record that is not an event: a response.
+
+        It takes no number of its own. It carries the number of the last event
+        sent before it, so the client knows where in the stream it stands.
+        """
+        self._write_line(_with_seq(line, self._core.seq) if self._numbered else line)
 
     def respond(
         self,
@@ -221,11 +231,16 @@ class RpcCore:
     held for a run of their own, and sends every event to every connected
     client. It reads and writes no stream: an `RpcConnection` does that, one
     per client. `--mode rpc` is this core with one connection on stdio.
+
+    Events are numbered from 1 in the order they are sent, without gaps. A
+    client that asked for numbers sees `seq` on every record: on an event its
+    own number, on a response the number of the last event before it.
     """
 
     def __init__(self, session: RpcSession) -> None:
         self._session = session
         self._clients: list[RpcClient] = []
+        self._seq = 0
         self._tasks: anyio.abc.TaskGroup | None = None
         self._active_prompt_tasks = 0
         # Messages no run would deliver, each waiting for a run of its own:
@@ -255,9 +270,17 @@ class RpcCore:
                 self._session.cancel()
         await self._session.aclose()
 
-    def connect(self, write_line: Callable[[str], None]) -> RpcClient:
-        """Add a client: it receives every event from now on."""
-        client = RpcClient(write_line)
+    @property
+    def seq(self) -> int:
+        """Return the number of the last event sent, 0 before the first."""
+        return self._seq
+
+    def connect(self, write_line: Callable[[str], None], *, numbered: bool = False) -> RpcClient:
+        """Add a client: it receives every event from now on.
+
+        With `numbered`, each record it is sent carries a `seq`.
+        """
+        client = RpcClient(self, write_line, numbered=numbered)
         self._clients.append(client)
         self._readable_clients += 1
         return client
@@ -284,10 +307,11 @@ class RpcCore:
         self._ui.resolve(response)
 
     def publish(self, value: object) -> None:
-        """Send one event to every connected client."""
+        """Number one event and send it to every connected client."""
         line = _encode(value)
+        self._seq += 1
         for client in tuple(self._clients):
-            client.send_line(line)
+            client.send_event(line, self._seq)
 
     async def handle(self, client: RpcClient, command: dict[str, object]) -> None:
         """Carry out one command and answer the client that sent it."""
@@ -710,7 +734,8 @@ class RpcConnection:
     """One client's transport: lines in, parsed to commands; records out, as lines.
 
     `read_line` returns the next line without its LF, or None at the end of
-    input. `write_line` takes one encoded record and must not block.
+    input. `write_line` takes one encoded record and must not block. With
+    `numbered`, the records carry the core's `seq`.
     """
 
     def __init__(
@@ -718,14 +743,17 @@ class RpcConnection:
         core: RpcCore,
         read_line: Callable[[], Awaitable[str | None]],
         write_line: Callable[[str], None],
+        *,
+        numbered: bool = False,
     ) -> None:
         self._core = core
         self._read_line = read_line
         self._write_line = write_line
+        self._numbered = numbered
 
     async def run(self) -> None:
         """Serve the client until its input ends and its commands are done."""
-        client = self._core.connect(self._write_line)
+        client = self._core.connect(self._write_line, numbered=self._numbered)
         try:
             await self.serve(client)
         finally:
@@ -812,7 +840,11 @@ class RpcConnection:
 
 
 class RpcServer:
-    """`--mode rpc`: one session, one client on stdio, closed when stdin ends."""
+    """`--mode rpc`: one session, one client on stdio, closed when stdin ends.
+
+    Its records carry no `seq`: a pipe cannot be re-attached to, and the
+    records stay exactly Pi's.
+    """
 
     def __init__(
         self,
@@ -870,6 +902,19 @@ def _encode(value: object) -> str:
     except UnicodeEncodeError:
         line = line.encode("utf-8", errors="replace").decode("utf-8")
     return line
+
+
+def _with_seq(line: str, seq: int) -> str:
+    """Add `seq` to an encoded record, an object, in place of one it has."""
+    if line == "{}":
+        return f'{{"seq":{seq}}}'
+    if '"seq":' not in line:
+        return f'{line[:-1]},"seq":{seq}}}'
+    # Somewhere in the record there is a `seq`. If it is the record's own, a
+    # second one would make the line say two things.
+    record = json.loads(line)
+    record.pop("seq", None)
+    return f'{_encode(record)[:-1]},"seq":{seq}}}' if record else f'{{"seq":{seq}}}'
 
 
 def _required_string(command: Mapping[str, object], key: str) -> str:
