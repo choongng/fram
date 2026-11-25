@@ -88,7 +88,6 @@ from tau_coding.extensions import (
     ProviderModel,
 )
 from tau_coding.extensions.runtime import InputHookOutcome
-from tau_coding.line_anchors import strip_row_prefixes
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_config import ProviderModelMetadata, provider_thinking_levels
 from tau_coding.session import (
@@ -101,6 +100,7 @@ from tau_coding.session import (
     parse_terminal_command,
 )
 from tau_coding.session_recall import split_compaction_index
+from tau_exec.line_anchors import strip_row_prefixes
 
 
 async def _collect_session_events(session_stream: object) -> list[object]:

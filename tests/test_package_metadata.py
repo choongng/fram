@@ -15,6 +15,19 @@ BUILTIN_RESOURCE_WHEEL_PATHS = {
     "tau_coding/data/examples/extensions/prompt_section.py",
     "tau_coding/data/examples/extensions/sidebar_status.py",
 }
+# `tau_exec` ships in the same wheel as the packages built on it.
+EXEC_PACKAGE_WHEEL_PATHS = {
+    "tau_exec/__init__.py",
+    "tau_exec/edits.py",
+    "tau_exec/errors.py",
+    "tau_exec/executor.py",
+    "tau_exec/line_anchors.py",
+    "tau_exec/local.py",
+    "tau_exec/local_process.py",
+    "tau_exec/py.typed",
+    "tau_exec/testing.py",
+    "tau_exec/workspace.py",
+}
 
 
 def test_python_version_floor_matches_package_metadata() -> None:
@@ -55,5 +68,6 @@ def test_wheel_includes_release_notes_package_data(tmp_path: Path) -> None:
         wheel_files = set(wheel.namelist())
 
     assert RELEASE_NOTES_WHEEL_PATH in wheel_files
+    assert wheel_files >= EXEC_PACKAGE_WHEEL_PATHS
     assert wheel_files >= BUILTIN_RESOURCE_WHEEL_PATHS
     assert not any(path.startswith("tau_coding/data/skills/") for path in wheel_files)

@@ -60,6 +60,7 @@ packages = ["src/fram"]
 "../../LICENSE" = "fram/LICENSE"
 "../../src/tau_ai" = "tau_ai"
 "../../src/tau_agent" = "tau_agent"
+"../../src/tau_exec" = "tau_exec"
 "../../src/tau_coding" = "tau_coding"
 "../../vendor/tau-subagents/src/tau_subagents" = "tau_subagents"
 "../../vendor/tau-subagents/LICENSE" = "tau_subagents/LICENSE"

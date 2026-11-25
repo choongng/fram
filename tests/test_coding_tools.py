@@ -26,12 +26,12 @@ from tau_coding import (
     create_write_tool,
 )
 from tau_coding.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
-from tau_coding.line_anchors import anchor_hash
 from tau_coding.tools import (
     BASH_TIMEOUT_ENV_VAR,
     DEFAULT_BASH_TIMEOUT_SECONDS,
     ToolInputError,
 )
+from tau_exec.line_anchors import anchor_hash
 
 
 def image_bytes(format_name: str = "PNG", *, size: tuple[int, int] = (8, 6)) -> bytes:

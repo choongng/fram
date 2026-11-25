@@ -8,9 +8,9 @@ import anyio
 
 from tau_agent.messages import TextContent
 from tau_agent.tools import AgentToolResult
-from tau_coding.line_anchors import anchor_hash
 from tau_coding.tool_buffers import BufferLimits, buffer_tool_result, read_first_line
 from tau_coding.tools import create_read_tool
+from tau_exec.line_anchors import anchor_hash
 
 LIMITS = BufferLimits(inline_chars=2_000, window_chars=8_000, window_lines=60)
 

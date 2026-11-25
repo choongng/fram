@@ -11,7 +11,6 @@ from tau_agent.session import JsonlSessionStorage
 from tau_agent.tools import AgentToolResult
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig, TauPaths, load_shell_settings
-from tau_coding.line_anchors import anchor_hash
 from tau_coding.shell_config import shell_settings_path
 from tau_coding.tool_buffers import (
     INLINE_TOKENS_ENV,
@@ -20,6 +19,7 @@ from tau_coding.tool_buffers import (
     read_first_line,
 )
 from tau_coding.tools import create_read_tool
+from tau_exec.line_anchors import anchor_hash
 
 LIMITS = BufferLimits(inline_chars=1_000, window_chars=500, window_lines=10)
 

@@ -22,7 +22,7 @@ RIGHT_FORM = '{"path": "' + FILE + '", "edits": [{"oldText": "...", "newText": "
 
 async def _call(tool: AgentTool, arguments: dict[str, JSONValue]) -> AgentToolResult:
     """Run `arguments` as the loop does: prepared and schema-checked, then executed."""
-    prepared, problems = _checked_arguments(
+    prepared, problems = await _checked_arguments(
         tool, ToolCall(id="call-1", name="edit", arguments=arguments)
     )
     if problems:

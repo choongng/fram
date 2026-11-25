@@ -559,8 +559,13 @@ async def _execute_tool_call(
             result = _error_result(f"Tool {call.name} not found")
             is_error = True
         else:
-            arguments, problems = _checked_arguments(tool, call)
-            if problems:
+            arguments, problems = await _checked_arguments(tool, call, signal)
+            if signal is not None and signal.is_cancelled():
+                # Aborted while the arguments were being prepared: the tool
+                # must not start with a signal that is already cancelled.
+                result = _error_result("Operation aborted")
+                is_error = True
+            elif problems:
                 result = _error_result(invalid_arguments_message(call.name, problems))
                 is_error = True
             else:
@@ -594,8 +599,8 @@ async def _execute_tool_call(
     yield MessageEndEvent(message=message)
 
 
-def _checked_arguments(
-    tool: AgentTool, call: ToolCall
+async def _checked_arguments(
+    tool: AgentTool, call: ToolCall, signal: CancellationToken | None = None
 ) -> tuple[Mapping[str, JSONValue], list[str]]:
     # Arguments that did not parse as JSON arrive as `RAW_ARGUMENTS` alone,
     # and the tool reports those itself.
@@ -604,10 +609,56 @@ def _checked_arguments(
     arguments: Mapping[str, JSONValue] = call.arguments
     if tool.prepare_arguments is not None:
         try:
-            arguments = tool.prepare_arguments(call.arguments)
+            # A preparer may have to ask another process, so its answer is
+            # awaited when it is awaitable; a plain function costs nothing.
+            prepared = tool.prepare_arguments(call.arguments)
+            if isawaitable(prepared):
+                arguments = await _unless_aborted(prepared, signal)
+            else:
+                arguments = prepared
+        except asyncio.CancelledError:
+            # The run being cancelled passes through; a preparer whose own wait
+            # was cancelled, by the other process going away say, has failed.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            return call.arguments, ["argument preparation was cancelled"]
         except Exception as exc:  # noqa: BLE001 - tools are an isolation boundary
             return call.arguments, [str(exc)]
     return arguments, argument_problems(tool.parameters, arguments)
+
+
+#: How often a pending preparer's wait looks at the cancellation signal, which
+#: can be asked whether it is cancelled but cannot be awaited.
+_ABORT_POLL_SECONDS = 0.05
+
+
+class _PreparationAborted(Exception):
+    """The run was aborted while a tool's arguments were being prepared."""
+
+
+async def _unless_aborted(
+    pending: Awaitable[Mapping[str, JSONValue]], signal: CancellationToken | None
+) -> Mapping[str, JSONValue]:
+    """Await `pending`, giving up when `signal` is cancelled first.
+
+    A preparer that asks another process may never answer, and an abort has to
+    end the call all the same, so the wait is abandoned and the preparer is
+    cancelled without waiting for it to finish.
+    """
+    if signal is None:
+        return await pending
+    task = asyncio.ensure_future(pending)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_ABORT_POLL_SECONDS)
+            if done:
+                return task.result()
+            if signal.is_cancelled():
+                raise _PreparationAborted("Operation aborted")
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 async def _run_tool(

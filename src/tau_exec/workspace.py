@@ -1,0 +1,361 @@
+"""The `Workspace` interface: files and processes on an executor, as plain data.
+
+A workspace is where a session's tools act: a directory tree and the commands
+run in it. Everything that touches the project goes through this interface, so
+that the same caller works whether the workspace is in this process, in another
+process, or in a container.
+
+Every method is async and takes and returns plain data. Paths are strings in the
+executor's namespace: a relative path is resolved against the workspace root,
+and a leading ``~`` against the executor's home directory. The interface
+enforces no path policy; an absolute path anywhere the executor can reach is
+accepted, as the built-in tools accept one today.
+
+A path is not tidied beyond what joining it to the root does. ``.`` segments and
+a trailing slash are dropped, but ``..`` segments are kept and left to the
+executor to follow, so ``pkg/../a.py`` is found only where ``pkg`` is a
+directory, and the paths that come back still hold the ``..``. ``~name`` is the
+home directory of that user where the executor has users.
+
+Errors a caller may rely on, raised alike by every implementation:
+
+- `FileNotFoundError` when a path that must exist does not, or when a path
+  starts with ``~`` and there is no such home directory (no home at all, or
+  ``~name`` for an unknown user);
+- `IsADirectoryError` when a file operation is given a directory;
+- `NotADirectoryError` when a directory operation is given a file, or when a
+  path runs through a file (``plain.txt/a/b``);
+- `ValueError` for arguments that cannot be honoured (a negative offset, a glob
+  pattern that is absolute or has a ``.`` or ``..`` segment, an `ExecSpec`
+  naming both a command and an argv);
+- `tau_exec.errors.ToolInputError`, itself a `ValueError`, when `edit_file`
+  cannot apply an edit. Its message is written for the model to read.
+
+`stat` is the exception among the path errors: it answers ``None`` for a path
+that is missing or runs through a file.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal, NewType, Protocol
+
+WsPath = NewType("WsPath", str)
+"""A path in the executor's namespace. It is never opened on the loop's host."""
+
+Placement = Literal["in_process", "local_process", "container", "vm"]
+FileKind = Literal["file", "dir", "symlink", "other"]
+KillHow = Literal["term", "kill"]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceInfo:
+    """What a workspace says about itself. Fetched once and cached by callers."""
+
+    workspace_id: str
+    """Stable for the life of this workspace."""
+    root: WsPath
+    """Absolute; what tools call "the current directory"."""
+    home: WsPath | None
+    """What ``~`` expands to on the executor."""
+    state_dir: WsPath
+    """A directory the executor owns, outside `root`, for its own files."""
+    platform: str
+    """``sys.platform`` as the executor sees it."""
+    shell: str | None
+    """The shell executable `ExecSpec.command` runs under, when one was resolved."""
+    shell_is_bash: bool
+    placement: Placement
+    features: frozenset[str]
+    """Optional abilities, such as ``"jobs"`` or ``"fork:worktree"``."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileStat:
+    """One entry of the tree.
+
+    `Workspace.stat` follows symbolic links, so it reports ``"symlink"`` only
+    for a link that leads nowhere: its target is missing, or it is part of a
+    loop. `Workspace.list_dir` does not follow them, so a link is listed as a
+    ``"symlink"`` whatever it points at.
+    """
+
+    path: WsPath
+    """Absolute, with ``~`` expanded and any ``..`` kept as the caller wrote it."""
+    kind: FileKind
+    size: int
+    mtime_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class FileChunk:
+    """Part of a file's bytes, with enough to tell whether more remain."""
+
+    data: bytes
+    offset: int
+    total_size: int
+    """Size of the whole file when it was read."""
+    eof: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TextEdit:
+    """One exact replacement: `old_text` must occur once in the file."""
+
+    old_text: str
+    new_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class EditResult:
+    """What `Workspace.edit_file` changed."""
+
+    path: WsPath
+    diff: str
+    """The display diff the edit tool returns."""
+    patch: str
+    """The same change as a unified patch."""
+    first_changed_line: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecSpec:
+    """A command to run. Exactly one of `command` and `argv` is set."""
+
+    command: str | None = None
+    """Run under the executor's shell."""
+    argv: Sequence[str] | None = None
+    """Run directly, with no shell."""
+    cwd: WsPath | None = None
+    """Defaults to the workspace root."""
+    env: Mapping[str, str] | None = None
+    """Additions to the executor's environment."""
+    timeout: float | None = None
+    """Seconds the command may run, enforced by the executor. Positive.
+
+    The time a sink takes to accept output is not counted, but only while the
+    output waiting for it fits the executor's buffer (see `Workspace.exec`).
+    """
+    stdin: bytes | None = None
+    """``None`` gives the command an empty standard input."""
+
+    def __post_init__(self) -> None:
+        if (self.command is None) == (self.argv is None):
+            raise ValueError("ExecSpec needs exactly one of command and argv")
+        if self.argv is not None and not self.argv:
+            raise ValueError("ExecSpec.argv must name a program")
+        if self.timeout is not None and self.timeout <= 0:
+            raise ValueError("ExecSpec.timeout must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecStatus:
+    """How a command ended."""
+
+    exit_code: int | None
+    """The command's return code, which on POSIX is negative for a signal."""
+    timed_out: bool
+    killed: bool
+    """The executor stopped it: a timeout, `Process.kill`, or a cancelled wait."""
+    duration_seconds: float
+
+
+class Sink[T](Protocol):
+    """Where a stream is delivered. `put` returns when the receiver has room.
+
+    Whoever feeds a sink ends it exactly once: with no error when the stream is
+    complete, and with one when it was cut short, whether by a failure of the
+    source or by a `put` that raised.
+    """
+
+    async def put(self, item: T) -> None: ...
+
+    async def end(self, error: str | None = None) -> None: ...
+
+
+class Process(Protocol):
+    """A running command.
+
+    Cancelling the task that awaits `wait` kills the command and everything it
+    started. `kill` is for a caller that wants the exit status afterwards.
+    """
+
+    async def wait(self) -> ExecStatus: ...
+
+    async def kill(self, *, how: KillHow = "kill") -> None: ...
+
+
+class Workspace(Protocol):
+    """Files and processes on one executor, rooted at one directory."""
+
+    async def info(self) -> WorkspaceInfo: ...
+
+    async def stat(self, path: str) -> FileStat | None:
+        """Describe `path`, or return ``None`` when nothing is there."""
+        ...
+
+    async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
+        """Return up to `limit` bytes of a file from `offset`."""
+        ...
+
+    async def read_files(
+        self, paths: Sequence[str], *, max_bytes_each: int
+    ) -> Sequence[FileChunk | None]:
+        """Read the head of several files at once.
+
+        The result has one entry per path, in order. A path that cannot be read
+        gives ``None`` instead of failing the others: it is missing, is not a
+        file, or the executor is refused it.
+        """
+        ...
+
+    async def write_file(self, path: str, data: bytes, *, create_parents: bool = True) -> FileStat:
+        """Replace a file's contents, creating it if needed."""
+        ...
+
+    async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
+        """Replace exact pieces of text in a UTF-8 file, all or none.
+
+        Every edit is matched against the file as it was, not against the result
+        of the edits before it. The read and the write happen under one lock, so
+        concurrent edits and writes of one path through this process do not lose
+        each other's work.
+
+        The file is read and written as text. A leading byte-order mark is kept.
+        Line endings are not: ``\\r\\n`` and a lone ``\\r`` are read as ``\\n``,
+        and the file is written back with the line ending of the executor's
+        platform (``\\n`` everywhere but Windows), on every line and not only on
+        the ones edited.
+
+        Raises `ToolInputError` when the file is missing or is a directory, and
+        when an edit's old text is empty, absent or ambiguous, when two edits
+        overlap, or when nothing would change. A file that is not UTF-8 raises
+        `UnicodeDecodeError`. Nothing is written in any of these cases.
+        """
+        ...
+
+    async def list_dir(self, path: str) -> Sequence[FileStat]:
+        """List a directory's entries, sorted by name."""
+        ...
+
+    async def glob(
+        self, pattern: str, *, root: str | None = None, limit: int = 10_000
+    ) -> Sequence[WsPath]:
+        """Return the paths under `root` that match a relative pattern.
+
+        ``*`` and ``?`` match within one name, and a ``**`` segment matches any
+        number of directories. A pattern that ends in ``/`` or in ``**`` matches
+        directories only. A ``.`` or ``..`` segment is refused with
+        `ValueError`: name the directory with `root` instead. The result is
+        sorted, and holds at most `limit` paths.
+        """
+        ...
+
+    async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
+        """Find programs on the executor's ``PATH``.
+
+        A name that is an absolute path, or has a separator in it, is not
+        searched for. It is taken as a path, relative to the workspace root,
+        and found when a program is there.
+        """
+        ...
+
+    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+        """Start a command.
+
+        Its standard output and standard error arrive on `output` as one merged
+        stream of raw bytes, which is ended once when the command has finished.
+        A chunk can end in the middle of a character, so a caller that wants
+        text decodes the stream incrementally.
+
+        The executor reads ahead of the sink by a bounded amount (about a
+        megabyte in `LocalWorkspace`). Within that bound a slow sink delays
+        `Process.wait` and nothing else. Beyond it the command is held back by
+        its own unread output, so a slow sink can push it over `spec.timeout`.
+        When a command is killed, by its timeout or by a caller, the sink gets a
+        short grace to take what was read; output still undelivered after it,
+        or still in a pipe that a surviving process holds open, is dropped, and
+        the sink is ended without an error.
+        """
+        ...
+
+    async def aclose(self) -> None:
+        """Release the workspace, stopping any command still running.
+
+        `exec` raises `RuntimeError` once this has been called.
+        """
+        ...
+
+
+class ListSink[T]:
+    """A sink that keeps what it is given, for callers that want a stream whole."""
+
+    def __init__(self) -> None:
+        self.items: list[T] = []
+        self.ended = False
+        self.error: str | None = None
+
+    async def put(self, item: T) -> None:
+        self.items.append(item)
+
+    async def end(self, error: str | None = None) -> None:
+        self.ended = True
+        self.error = error
+
+
+class OutputStreamError(RuntimeError):
+    """A command's output stream was ended with an error, so it is incomplete."""
+
+
+async def run(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, ExecStatus]:
+    """Run a command to its end and return its whole output with its status.
+
+    Raises `OutputStreamError` when the stream ended with an error: output that
+    may be cut short is not returned as though it were whole.
+    """
+    sink: ListSink[bytes] = ListSink()
+    process = await workspace.exec(spec, sink)
+    status = await process.wait()
+    if sink.error is not None:
+        raise OutputStreamError(sink.error)
+    return b"".join(sink.items), status
+
+
+def split_glob_pattern(pattern: str) -> tuple[list[str], bool]:
+    """Check a `Workspace.glob` pattern and split it into its segments.
+
+    Returns the segments and whether the pattern matches directories only,
+    which a trailing ``/`` asks for. Shared by the implementations so that they
+    refuse the same patterns.
+    """
+    if not pattern:
+        raise ValueError("glob pattern must not be empty")
+    if pattern.startswith("/"):
+        raise ValueError("glob pattern must be relative")
+    segments = [segment for segment in pattern.split("/") if segment]
+    if any(segment in (".", "..") for segment in segments):
+        raise ValueError("glob pattern must not have a '.' or '..' segment")
+    return segments, pattern.endswith("/")
+
+
+__all__ = [
+    "EditResult",
+    "ExecSpec",
+    "ExecStatus",
+    "FileChunk",
+    "FileKind",
+    "FileStat",
+    "KillHow",
+    "ListSink",
+    "OutputStreamError",
+    "Placement",
+    "Process",
+    "Sink",
+    "TextEdit",
+    "Workspace",
+    "WorkspaceInfo",
+    "WsPath",
+    "run",
+    "split_glob_pattern",
+]

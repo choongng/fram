@@ -72,6 +72,9 @@ class ToolExecutor(Protocol):
 
 ToolExecutionMode = Literal["sequential", "parallel"]
 ToolArgumentPreparer = Callable[[object], Mapping[str, JSONValue]]
+#: A preparer that has to wait for its answer, as one that asks another process
+#: does. The loop awaits what a preparer returns when it is awaitable.
+AsyncToolArgumentPreparer = Callable[[object], Awaitable[Mapping[str, JSONValue]]]
 #: Which part of a result too large to show whole a tool asks its host to keep:
 #: both ends, the start, the end, or all of it. The agent loop does not read
 #: it; a host that cuts large results does, and decides what each value costs.
@@ -89,7 +92,9 @@ class AgentTool:
     execute_fn: ToolExecutor
     prompt_snippet: str | None = None
     prompt_guidelines: tuple[str, ...] = ()
-    prepare_arguments: ToolArgumentPreparer | None = None
+    #: Rewrites a model's raw arguments into the shape `parameters` describes,
+    #: before they are checked against it. Sync or async.
+    prepare_arguments: ToolArgumentPreparer | AsyncToolArgumentPreparer | None = None
     execution_mode: ToolExecutionMode = "parallel"
     render_call: ToolCallRenderer | None = None
     render_result: ToolResultRenderer | None = None
@@ -121,6 +126,8 @@ class AgentTool:
 __all__ = [
     "AgentTool",
     "AgentToolResult",
+    "AsyncToolArgumentPreparer",
+    "ToolArgumentPreparer",
     "ToolCall",
     "ToolCallRenderer",
     "ToolCancellationToken",

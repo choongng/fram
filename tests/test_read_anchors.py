@@ -15,9 +15,9 @@ import pytest
 
 from tau_agent.messages import TextContent
 from tau_agent.tools import AgentToolResult
-from tau_coding.line_anchors import WRAP_WIDTH, anchor_hash, strip_row_prefixes
 from tau_coding.tool_buffers import WINDOW_LINES, BufferLimits, buffer_tool_result
 from tau_coding.tools import create_edit_tool, create_read_tool
+from tau_exec.line_anchors import WRAP_WIDTH, anchor_hash, strip_row_prefixes
 
 
 @pytest.fixture
@@ -234,3 +234,20 @@ def test_a_read_is_not_saved(tmp_path: Path) -> None:
     )
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_old_import_path_still_gives_the_same_objects() -> None:
+    import tau_coding.line_anchors as old
+    import tau_exec.line_anchors as new
+
+    assert old.__all__
+    for name in old.__all__:
+        assert getattr(old, name) is getattr(new, name)
+    public = {
+        name
+        for name, value in vars(new).items()
+        if not name.startswith("_")
+        and getattr(value, "__module__", new.__name__) == new.__name__
+        and (callable(value) or name.isupper())
+    }
+    assert public == set(old.__all__)
