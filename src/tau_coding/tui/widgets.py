@@ -9,7 +9,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from subprocess import TimeoutExpired, run
 from typing import Any, ClassVar, Literal, Protocol
 
 from pygments.lexers import get_lexer_by_name
@@ -54,6 +53,7 @@ from tau_coding.system_prompt import (
 )
 from tau_coding.tui.autocomplete import CompletionState
 from tau_coding.tui.config import TAU_DARK_THEME, TuiRoleStyle, TuiTheme
+from tau_coding.tui.git_branch import NO_GIT_BRANCH
 from tau_coding.tui.state import (
     RESULTFUL_FILE_GROUP_NAMES,
     TOOL_TIMER_MIN_SECONDS,
@@ -274,13 +274,14 @@ class CompactSessionInfo(Static):
         session: SessionSummarySource,
         *,
         theme: TuiTheme = TAU_DARK_THEME,
+        git_branch: str = NO_GIT_BRANCH,
     ) -> None:
         """Redraw compact session metadata only when its inputs changed."""
-        fingerprint = _session_summary_fingerprint(session, theme=theme)
+        fingerprint = (*_session_summary_fingerprint(session, theme=theme), git_branch)
         if fingerprint == self._summary_fingerprint:
             return
         self._summary_fingerprint = fingerprint
-        self.update(render_compact_session_info(session, theme=theme))
+        self.update(render_compact_session_info(session, theme=theme, git_branch=git_branch))
 
 
 def _sidebar_resource_title(label: str, detail: str, *, theme: TuiTheme) -> str:
@@ -2689,11 +2690,13 @@ def render_compact_session_info(
     session: SessionSummarySource,
     *,
     theme: TuiTheme = TAU_DARK_THEME,
+    git_branch: str = NO_GIT_BRANCH,
 ) -> RenderableType:
     """Render the session facts below the prompt.
 
-    The first line shows the working directory; the second line shows the model
-    identity on the left and active context usage on the right.
+    The first line shows the working directory and `git_branch`, the branch
+    checked out there; the second line shows the model identity on the left and
+    active context usage on the right.
     """
     model_line = Text(style=theme.muted_text, overflow="fold", no_wrap=False)
     model_line.append(session.provider_name, style=theme.completion_description)
@@ -2712,7 +2715,7 @@ def render_compact_session_info(
     second_line.add_column(ratio=1)
     second_line.add_column(justify="right", no_wrap=True)
     second_line.add_row(model_line, context)
-    return Group(_styled_cwd(session.cwd, theme=theme), second_line)
+    return Group(_styled_cwd(session.cwd, theme=theme, git_branch=git_branch), second_line)
 
 
 def render_chat_item(
@@ -3269,7 +3272,7 @@ def _context_usage(session: SessionSummarySource) -> str:
     return f"{used}/{_compact_token_count(limit)}"
 
 
-def _styled_cwd(cwd: Path, *, theme: TuiTheme) -> Text:
+def _styled_cwd(cwd: Path, *, theme: TuiTheme, git_branch: str = NO_GIT_BRANCH) -> Text:
     """Style the parent path as metadata while emphasizing the working directory."""
     short_path = _short_path(cwd)
     parent, separator, name = short_path.rpartition("/")
@@ -3279,7 +3282,7 @@ def _styled_cwd(cwd: Path, *, theme: TuiTheme) -> Text:
         text.append(name, style=theme.prompt_text)
     else:
         text.append(short_path, style=theme.prompt_text)
-    text.append(f" ({_git_branch(cwd)})", style=theme.completion_description)
+    text.append(f" ({git_branch})", style=theme.completion_description)
     return text
 
 
@@ -3330,82 +3333,6 @@ def _thinking_level(session: SessionSummarySource) -> str | None:
     state = getattr(session, "state", None)
     thinking_level = getattr(state, "thinking_level", None)
     return str(thinking_level) if thinking_level else "--"
-
-
-GIT_BRANCH_RECHECK_SECONDS = 5.0
-
-
-@dataclass(frozen=True, slots=True)
-class _GitBranchLookup:
-    head_stamp: tuple[int, int, int] | None
-    checked_at: float
-    branch: str
-
-
-_GIT_BRANCH_CACHE: dict[Path, _GitBranchLookup] = {}
-
-
-def _git_branch(cwd: Path) -> str:
-    """Return the checked-out branch, re-running git only when it may have changed.
-
-    Session chrome re-renders after every message, and a synchronous git
-    subprocess each time stalls the UI. Checkouts rewrite `HEAD`, so its stamp
-    catches branch switches immediately; the periodic recheck covers setups
-    where `HEAD` cannot be found or does not move (for example reftable repos).
-    """
-    head_stamp = _git_head_stamp(cwd)
-    now = time.monotonic()
-    cached = _GIT_BRANCH_CACHE.get(cwd)
-    if (
-        cached is not None
-        and cached.head_stamp == head_stamp
-        and now - cached.checked_at < GIT_BRANCH_RECHECK_SECONDS
-    ):
-        return cached.branch
-    branch = _read_git_branch(cwd)
-    _GIT_BRANCH_CACHE[cwd] = _GitBranchLookup(head_stamp=head_stamp, checked_at=now, branch=branch)
-    return branch
-
-
-def _git_head_stamp(cwd: Path) -> tuple[int, int, int] | None:
-    """Return the stamp of the `HEAD` file git would use for `cwd`, if found."""
-    for directory in (cwd, *cwd.parents):
-        dot_git = directory / ".git"
-        try:
-            if dot_git.is_dir():
-                head = dot_git / "HEAD"
-            elif dot_git.is_file():
-                # Worktrees and submodules point at their git dir from a file.
-                pointer = dot_git.read_text(encoding="utf-8").strip()
-                if not pointer.startswith("gitdir:"):
-                    return None
-                head = (directory / pointer.removeprefix("gitdir:").strip()) / "HEAD"
-            else:
-                continue
-            stat = head.stat()
-        except OSError:
-            return None
-        return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    return None
-
-
-def _read_git_branch(cwd: Path) -> str:
-    try:
-        result = run(
-            ["git", "-C", str(cwd), "branch", "--show-current"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=0.5,
-        )
-    except OSError:
-        return "--"
-    except TimeoutExpired:
-        return "--"
-    branch = result.stdout.strip()
-    if branch:
-        return branch
-    return "--"
 
 
 def _has_unclosed_fence(text: str) -> bool:

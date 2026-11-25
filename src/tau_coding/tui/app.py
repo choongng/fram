@@ -180,6 +180,7 @@ from tau_coding.tui.config import (
 )
 from tau_coding.tui.file_drop import normalize_dropped_paths
 from tau_coding.tui.file_index import WorkspaceFileIndex
+from tau_coding.tui.git_branch import NO_GIT_BRANCH, WorkspaceGitBranch
 from tau_coding.tui.local_backends import (
     LocalBackendPickerScreen,
     LocalBackendScreen,
@@ -4826,6 +4827,8 @@ class TauTuiApp(App[None]):
         # The workspace's files, for completion. Made on first use, and again
         # if the session comes to act on another workspace.
         self._file_index: WorkspaceFileIndex | None = None
+        # The branch checked out in the workspace, for the session chrome.
+        self._git_branch_watch: WorkspaceGitBranch | None = None
         # Whether the prompt's completion came up empty while the index was
         # still looking, so that what it finds should open the list.
         self._completion_awaits_files = False
@@ -5120,6 +5123,9 @@ class TauTuiApp(App[None]):
         if self._file_index is not None:
             self._file_index.close()
             self._file_index = None
+        if self._git_branch_watch is not None:
+            self._git_branch_watch.close()
+            self._git_branch_watch = None
         gc.unfreeze()
 
     def on_app_blur(self) -> None:
@@ -8279,6 +8285,24 @@ class TauTuiApp(App[None]):
         transcript = self.query_one("#transcript", TranscriptView)
         transcript.update_from_state(self.state, theme=theme)
 
+    def _git_branch(self) -> str:
+        """Return the branch last seen in the session's workspace."""
+        workspace = getattr(self.session, "workspace", None)
+        if workspace is None:
+            # A session with no workspace, as a test double may be.
+            return NO_GIT_BRANCH
+        watch = self._git_branch_watch
+        if watch is None or watch.workspace is not workspace:
+            if watch is not None:
+                watch.close()
+            watch = WorkspaceGitBranch(workspace, on_change=self._on_git_branch_changed)
+            self._git_branch_watch = watch
+        return watch.current()
+
+    def _on_git_branch_changed(self) -> None:
+        with suppress(NoMatches):
+            self._refresh_chrome()
+
     def _refresh_chrome(self, *, theme: TuiTheme | None = None) -> None:
         """Refresh non-transcript chrome without remounting transcript blocks."""
         theme = theme or self.tui_settings.resolved_theme
@@ -8290,7 +8314,7 @@ class TauTuiApp(App[None]):
         if self._extension_sidebar_theme != theme:
             self._rebuild_extension_sidebar_sections(theme=theme)
         compact_info = self.query_one("#compact-session-info", CompactSessionInfo)
-        compact_info.update_from_session(self.session, theme=theme)
+        compact_info.update_from_session(self.session, theme=theme, git_branch=self._git_branch())
         queued_messages = self.query_one("#queued-messages", Static)
         held_prompts = self._waiting_prompt_texts()
         queue_render_key = (
