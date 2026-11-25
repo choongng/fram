@@ -288,9 +288,13 @@ class RpcCore:
         self._transcript: list[object] | None = None
         # The assistant message being streamed, as of the last event about it.
         self._partial: AssistantMessage | None = None
+        self._closing = False
         # A dialog can only be answered while a client can still be read.
         self._readable_clients = 0
-        self._ui = RpcUiBridge(self.publish, can_ask=lambda: self._readable_clients > 0)
+        self._ui = RpcUiBridge(
+            self.publish,
+            can_ask=lambda: self._readable_clients > 0 and not self._closing,
+        )
         # The fakes some tests pass for a session have no extensions.
         runtime = getattr(session, "extension_runtime", None)
         if runtime is not None:
@@ -300,22 +304,35 @@ class RpcCore:
     async def running(self) -> AsyncIterator[None]:
         """Run the session's prompt tasks for as long as the block lasts.
 
-        Leaving the block drops held messages, cancels a run in progress,
-        waits for it to wind down, and closes the session.
+        Leaving the block drops held messages, resolves waiting dialogs as
+        cancelled, cancels a run in progress, waits for it to wind down, and
+        closes the session. It does so however the block is left.
         """
         await self._session.emit_pending_session_start()
-        async with anyio.create_task_group() as tasks:
-            self._tasks = tasks
-            yield
-            self._held_prompts.clear()
-            if self._active_prompt_tasks:
-                self._session.cancel()
-        await self._session.aclose()
+        try:
+            async with anyio.create_task_group() as tasks:
+                self._tasks = tasks
+                try:
+                    yield
+                finally:
+                    self._closing = True
+                    self._held_prompts.clear()
+                    self._ui.cancel_pending()
+                    if self._active_prompt_tasks:
+                        self._session.cancel()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._session.aclose()
 
     @property
     def seq(self) -> int:
         """Return the number of the last event sent, 0 before the first."""
         return self._seq
+
+    @property
+    def streaming(self) -> bool:
+        """Whether a run is in progress."""
+        return self._active_prompt_tasks > 0
 
     def events_after(self, seq: int) -> list[tuple[int, str]] | None:
         """Return the events numbered above `seq`, each with its encoded line.

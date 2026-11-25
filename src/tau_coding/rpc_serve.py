@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import stat
 import struct
@@ -35,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
-from anyio.abc import SocketAttribute, SocketStream
+from anyio.abc import SocketAttribute, SocketStream, TaskStatus
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from tau_coding.branding import BRANDING
@@ -70,11 +71,14 @@ class ServeOptions:
 
     `socket_path` defaults to `<Tau home>/serve/<session id>.sock`. With
     `token_file`, a fresh token is written there and each connection must
-    present it.
+    present it. With `linger`, the server ends once that many seconds have
+    passed with no client connected and no run in progress; without it, it
+    runs until it is stopped.
     """
 
     socket_path: Path | None = None
     token_file: Path | None = None
+    linger: float | None = None
     ring_size: int = DEFAULT_EVENT_RING_SIZE
 
 
@@ -188,7 +192,7 @@ class _Claim:
             raise ServeError(
                 f"{BRANDING.command_name} serve needs Unix sockets, which this platform lacks"
             ) from exc
-        self._socket_path = socket_path
+        self.socket_path = socket_path
         self._lock_path = socket_path.with_name(socket_path.name + ".lock")
         self._bound: tuple[int, int] | None = None
         while True:
@@ -212,12 +216,12 @@ class _Claim:
 
     def bound(self) -> None:
         """Remember the socket now at the path as the one this server bound."""
-        self._bound = _identity(self._socket_path)
+        self._bound = _identity(self.socket_path)
 
     def release(self, token_file: Path | None = None, token: str | None = None) -> None:
         """Remove what this server made, and let the next one have the path."""
-        if self._bound is not None and _identity(self._socket_path) == self._bound:
-            self._socket_path.unlink(missing_ok=True)
+        if self._bound is not None and _identity(self.socket_path) == self._bound:
+            self.socket_path.unlink(missing_ok=True)
         if token_file is not None and token is not None:
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 if token_file.read_text(encoding="ascii").strip() == token:
@@ -391,25 +395,23 @@ async def serve_session(
     stop: anyio.Event | None = None,
     on_ready: Callable[[ServeInfo], None] | None = None,
 ) -> None:
-    """Serve `session` on a Unix socket until `stop` is set, then close it."""
+    """Serve `session` on a Unix socket until `stop` is set, then close it.
+
+    Stopping ends the connections, cancels a run in progress, closes the
+    session, and removes the socket and the token file.
+    """
     options = options or ServeOptions()
     stop = stop or anyio.Event()
-    if options.socket_path is None:
-        socket_path = default_socket_path(session.session_id)
-        prepare_private_dir(socket_path.parent)
-    else:
-        socket_path = options.socket_path
-        require_private_parent(socket_path)
-    if options.token_file is not None:
-        require_private_parent(options.token_file)
-    claim = _Claim(socket_path)
-    token: str | None = None
     try:
-        listener = await bind_socket(socket_path)
+        claim, listener = await _listen(session, options)
     except BaseException:
-        claim.release()
+        # The session is the caller's to have closed, as `RpcCore.running`
+        # closes it once the server has started.
+        with anyio.CancelScope(shield=True):
+            await session.aclose()
         raise
-    claim.bound()
+    socket_path = claim.socket_path
+    token: str | None = None
     try:
         token = None if options.token_file is None else write_token_file(options.token_file)
         core = RpcCore(session, ring_size=options.ring_size)
@@ -424,6 +426,14 @@ async def serve_session(
                         tasks.start_soon(connections.serve, stream)
 
             tasks.start_soon(accept)
+            if options.linger is not None:
+                tasks.start_soon(
+                    _stop_when_idle,
+                    stop,
+                    options.linger,
+                    lambda: connections.any_open or core.streaming,
+                    lambda: connections.changed_at,
+                )
             if on_ready is not None:
                 on_ready(ServeInfo(socket_path, options.token_file, session.session_id))
             await stop.wait()
@@ -434,6 +444,28 @@ async def serve_session(
         with anyio.CancelScope(shield=True):
             await listener.aclose()
         claim.release(options.token_file, token)
+
+
+async def _listen(
+    session: RpcSession, options: ServeOptions
+) -> tuple[_Claim, anyio.abc.SocketListener]:
+    """Claim the socket path and listen on it, or say why that cannot be done."""
+    if options.socket_path is None:
+        socket_path = default_socket_path(session.session_id)
+        prepare_private_dir(socket_path.parent)
+    else:
+        socket_path = options.socket_path
+        require_private_parent(socket_path)
+    if options.token_file is not None:
+        require_private_parent(options.token_file)
+    claim = _Claim(socket_path)
+    try:
+        listener = await bind_socket(socket_path)
+    except BaseException:
+        claim.release()
+        raise
+    claim.bound()
+    return claim, listener
 
 
 async def run_serve(session: RpcSession, options: ServeOptions | None = None) -> None:
@@ -447,7 +479,62 @@ async def run_serve(session: RpcSession, options: ServeOptions | None = None) ->
         sys.stdout.write(json.dumps(info.ready_record(), separators=(",", ":")) + "\n")
         sys.stdout.flush()
 
-    await serve_session(session, options, on_ready=announce)
+    stop = anyio.Event()
+    try:
+        async with anyio.create_task_group() as tasks:
+            await tasks.start(_stop_on_signal, stop)
+            await serve_session(session, options, stop=stop, on_ready=announce)
+            tasks.cancel_scope.cancel()
+    except BaseExceptionGroup as group:
+        # The task group hands on what the server raised inside a group. The
+        # caller is to see the error itself: a `ServeError` says in one line
+        # why the server cannot start.
+        if len(group.exceptions) == 1:
+            raise group.exceptions[0] from None
+        raise
+
+
+async def _stop_on_signal(
+    stop: anyio.Event, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+) -> None:
+    """Set `stop` at the first SIGINT, SIGTERM or SIGHUP.
+
+    SIGHUP is what a server gets when the terminal it was started from goes
+    away; it too must leave no socket and no token behind. The handlers are
+    then put back, so a second signal ends the process at once if the orderly
+    way hangs.
+    """
+    wanted = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        wanted.append(signal.SIGHUP)
+    with anyio.open_signal_receiver(*wanted) as signals:
+        task_status.started()
+        async for _ in signals:
+            stop.set()
+            return
+
+
+async def _stop_when_idle(
+    stop: anyio.Event, linger: float, busy: Callable[[], bool], changed_at: Callable[[], float]
+) -> None:
+    """Set `stop` once nothing has been `busy` for `linger` seconds.
+
+    `busy` is looked at now and then. `changed_at` says when a client last
+    came or went, and the wait starts again from there: a client that came
+    and went between two looks was here all the same.
+    """
+    interval = min(1.0, max(linger / 4, 0.01))
+    idle_since: float | None = None
+    while True:
+        now = anyio.current_time()
+        if busy():
+            idle_since = None
+        else:
+            idle_since = max(now if idle_since is None else idle_since, changed_at())
+            if now - idle_since >= linger:
+                stop.set()
+                return
+        await anyio.sleep(interval)
 
 
 class _Connections:
@@ -458,8 +545,30 @@ class _Connections:
         self._token = token
         self._queue_size = queue_size
         self._open: set[_SocketLines] = set()
+        self._changed_at = anyio.current_time()
         self._none_open = anyio.Event()
         self._none_open.set()
+
+    @property
+    def any_open(self) -> bool:
+        """Whether a client is connected."""
+        return bool(self._open)
+
+    @property
+    def changed_at(self) -> float:
+        """When a client last connected or disconnected, on anyio's clock."""
+        return self._changed_at
+
+    def _add(self, lines: _SocketLines) -> None:
+        self._open.add(lines)
+        self._none_open = anyio.Event()
+        self._changed_at = anyio.current_time()
+
+    def _remove(self, lines: _SocketLines) -> None:
+        self._open.discard(lines)
+        if not self._open:
+            self._none_open.set()
+        self._changed_at = anyio.current_time()
 
     async def serve(self, stream: SocketStream) -> None:
         """Serve one accepted connection to its end.
@@ -478,8 +587,7 @@ class _Connections:
             if uid is None or uid != os.geteuid():
                 return
             lines = _SocketLines(stream, queue_size=self._queue_size)
-            self._open.add(lines)
-            self._none_open = anyio.Event()
+            self._add(lines)
             try:
                 async with anyio.create_task_group() as tasks:
                     tasks.start_soon(lines.pump)
@@ -492,9 +600,7 @@ class _Connections:
                         lines.finish()
                         tasks.cancel_scope.deadline = anyio.current_time() + _DRAIN_TIMEOUT_SECONDS
             finally:
-                self._open.discard(lines)
-                if not self._open:
-                    self._none_open.set()
+                self._remove(lines)
 
     async def close_all(self) -> None:
         """End every connection, giving each a moment to finish what it is at.

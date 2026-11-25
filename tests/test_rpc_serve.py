@@ -4,8 +4,11 @@ import ast
 import contextlib
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -383,6 +386,36 @@ async def test_a_second_server_on_one_path_is_refused_and_takes_nothing_away(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("taken", ["by a server", "by a file"])
+async def test_run_serve_says_why_it_cannot_start_and_closes_the_session(
+    tmp_path: Path, short_tmp: Path, taken: str
+) -> None:
+    options = ServeOptions(socket_path=short_tmp / "s.sock")
+    (tmp_path / "second").mkdir()
+    session = await _session(tmp_path / "second")
+    closed: list[bool] = []
+    close = session.aclose
+
+    async def aclose() -> None:
+        closed.append(True)
+        await close()
+
+    session.aclose = aclose  # type: ignore[method-assign]
+
+    async with contextlib.AsyncExitStack() as stack:
+        if taken == "by a server":
+            await stack.enter_async_context(serving(await _session(tmp_path), options))
+            expected = "already listening"
+        else:
+            (short_tmp / "s.sock").write_text("not a socket")
+            expected = "is not a socket"
+        # The error itself, which the CLI shows in one line, and not a group.
+        with pytest.raises(ServeError, match=expected):
+            await rpc_serve.run_serve(session, options)
+    assert closed == [True]
+
+
+@pytest.mark.anyio
 async def test_a_server_removes_only_the_socket_and_the_token_it_made(
     tmp_path: Path, short_tmp: Path
 ) -> None:
@@ -630,3 +663,152 @@ async def test_a_client_that_drops_in_a_turn_and_attaches_again_converges(
     ]
     assert len(session.messages) == 4
     assert model.resets == 0
+
+
+@pytest.mark.anyio
+async def test_linger_ends_a_server_nobody_is_using(tmp_path: Path, short_tmp: Path) -> None:
+    provider = GatedProvider(tool_turn_streams())
+    provider.hold_before(2)
+    session = await load_session(tmp_path, provider)
+    path = short_tmp / "s.sock"
+    finished = anyio.Event()
+
+    async def run() -> None:
+        await rpc_serve.serve_session(session, ServeOptions(socket_path=path, linger=0.2))
+        finished.set()
+
+    async with anyio.create_task_group() as tasks:
+        with anyio.fail_after(10):
+            tasks.start_soon(run)
+            while not path.exists():
+                await anyio.sleep(0.01)
+            client = await SocketClient.connect(path)
+            # A connected client keeps it up, however quiet.
+            await anyio.sleep(0.5)
+            assert (await client.request({"type": "prompt", "message": "hi"}))["success"] is True
+            await provider.held.wait()
+            await client.aclose()
+            # So does a run, with nobody connected.
+            await anyio.sleep(0.5)
+            assert not finished.is_set()
+            provider.release()
+            await finished.wait()
+
+    assert len(session.messages) == 4
+    assert not path.exists()
+
+
+@pytest.mark.anyio
+async def test_linger_starts_again_when_a_client_comes_and_goes_between_two_looks() -> None:
+    stop = anyio.Event()
+    started = anyio.current_time()
+    changed = [started]
+
+    async with anyio.create_task_group() as tasks:
+        # It looks every 0.1 seconds; nobody is there when it does.
+        tasks.start_soon(rpc_serve._stop_when_idle, stop, 0.4, lambda: False, lambda: changed[0])
+        await anyio.sleep(0.25)
+        changed[0] = anyio.current_time()
+        with anyio.fail_after(5):
+            await stop.wait()
+
+    assert anyio.current_time() - changed[0] >= 0.4
+
+
+@pytest.mark.anyio
+async def test_linger_counts_from_the_last_client_to_leave(tmp_path: Path, short_tmp: Path) -> None:
+    session = await _session(tmp_path)
+    path = short_tmp / "s.sock"
+    finished = anyio.Event()
+    left = 0.0
+
+    async def run() -> None:
+        await rpc_serve.serve_session(session, ServeOptions(socket_path=path, linger=0.4))
+        finished.set()
+
+    async with anyio.create_task_group() as tasks:
+        with anyio.fail_after(10):
+            tasks.start_soon(run)
+            while not path.exists():
+                await anyio.sleep(0.01)
+            for _ in range(4):
+                # Each visit is shorter than the time between two looks.
+                await anyio.sleep(0.15)
+                client = await SocketClient.connect(path)
+                assert (await client.request({"type": "get_state"}))["success"] is True
+                await client.aclose()
+                left = anyio.current_time()
+                assert not finished.is_set()
+            await finished.wait()
+
+    assert anyio.current_time() - left >= 0.35
+
+
+_SERVE_SCRIPT = """
+import sys
+from pathlib import Path
+
+import anyio
+
+from tau_agent.session import JsonlSessionStorage
+from tau_ai import FakeProvider
+from tau_coding import CodingSession, CodingSessionConfig
+from tau_coding.rpc_serve import ServeOptions, run_serve
+
+
+async def main() -> None:
+    work = Path(sys.argv[1])
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(work / "session.jsonl"),
+            cwd=work,
+            session_id="s1",
+        )
+    )
+    await run_serve(
+        session, ServeOptions(socket_path=work / "s.sock", token_file=work / "token")
+    )
+
+
+anyio.run(main)
+"""
+
+
+@pytest.mark.parametrize("signal_number", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_a_signal_stops_the_server_and_removes_what_it_made(
+    short_tmp: Path, signal_number: signal.Signals
+) -> None:
+    server = subprocess.Popen(
+        [sys.executable, "-c", _SERVE_SCRIPT, str(short_tmp)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert server.stdout is not None
+        ready = json.loads(server.stdout.readline())
+        assert ready == {
+            "type": "serve_ready",
+            "socket": str(short_tmp / "s.sock"),
+            "tokenFile": str(short_tmp / "token"),
+            "sessionId": "s1",
+            "pid": server.pid,
+        }
+        token = (short_tmp / "token").read_text().strip()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(10)
+            client.connect(ready["socket"])
+            client.sendall(json.dumps({"type": "get_state", "token": token}).encode() + b"\n")
+            reply = json.loads(client.makefile().readline())
+            assert reply["success"] is True
+            # Stopped with a client still connected.
+            server.send_signal(signal_number)
+            assert server.wait(timeout=20) == 0
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+    assert not (short_tmp / "s.sock").exists()
+    assert not (short_tmp / "token").exists()

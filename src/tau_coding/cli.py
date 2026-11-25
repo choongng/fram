@@ -133,9 +133,12 @@ _EPILOG = """Commands:
 
   {command} profile show [--provider P] [--model M] [--json] - Print stored model profiles.
 
-  {command} serve [--socket PATH] [--token-file PATH] - Serve one session on a Unix socket.
+  {command} serve [--socket PATH] [--token-file PATH] [--linger SECONDS] - Serve one session on a
+  Unix socket.
 """
-SERVE_USAGE = f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH]"
+SERVE_USAGE = (
+    f"Usage: {BRANDING.command_name} serve [--socket PATH] [--token-file PATH] [--linger SECONDS]"
+)
 PROBE_USAGE = f"Usage: {BRANDING.command_name} probe [--provider P] [--model M]"
 PROFILE_SHOW_USAGE = (
     f"Usage: {BRANDING.command_name} profile show [--provider P] [--model M] [--json]"
@@ -902,7 +905,7 @@ def _model_selection_args(
     return provider, model, seen
 
 
-_SERVE_OPTIONS = ("--socket", "--token-file")
+_SERVE_OPTIONS = ("--socket", "--token-file", "--linger")
 
 
 def _serve_requested(positional_args: Sequence[str]) -> bool:
@@ -931,9 +934,18 @@ def _serve_options(args: Sequence[str]) -> ServeOptions:
         values[name] = value
     socket_path = values.get("--socket")
     token_file = values.get("--token-file")
+    linger: float | None = None
+    if "--linger" in values:
+        try:
+            linger = float(values["--linger"])
+        except ValueError:
+            raise typer.BadParameter(SERVE_USAGE) from None
+        if not 0 < linger < float("inf"):
+            raise typer.BadParameter("--linger takes a positive number of seconds")
     return ServeOptions(
         socket_path=None if socket_path is None else Path(socket_path).expanduser(),
         token_file=None if token_file is None else Path(token_file).expanduser(),
+        linger=linger,
     )
 
 

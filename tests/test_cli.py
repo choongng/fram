@@ -2259,6 +2259,8 @@ def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
             "--socket",
             str(tmp_path / "s.sock"),
             f"--token-file={tmp_path / 'token'}",
+            "--linger",
+            "30",
         ],
     )
 
@@ -2269,13 +2271,18 @@ def test_serve_runs_the_rpc_session_setup_with_a_socket_listener(
     assert isinstance(run, partial)
     assert run.func is cli.run_serve
     assert run.keywords["options"] == ServeOptions(
-        socket_path=tmp_path / "s.sock", token_file=tmp_path / "token"
+        socket_path=tmp_path / "s.sock", token_file=tmp_path / "token", linger=30.0
     )
 
 
 @pytest.mark.parametrize(
     "args",
-    [["serve", "--port", "8080"], ["serve", "--socket"], ["serve", "--socket", "a", "--socket=b"]],
+    [
+        ["serve", "--port", "8080"],
+        ["serve", "--socket"],
+        ["serve", "--socket", "a", "--socket=b"],
+        ["serve", "--linger", "soon"],
+    ],
 )
 def test_serve_rejects_options_it_does_not_have(
     monkeypatch: pytest.MonkeyPatch, args: list[str]
