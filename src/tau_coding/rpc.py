@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import IO, Literal, Protocol, cast
 
 import anyio
+from anyio.streams.memory import MemoryObjectSendStream
 from pydantic import BaseModel
 
 from tau_agent.messages import AssistantMessage, UserMessage
@@ -28,6 +30,7 @@ from tau_coding.provider_config import (
     provider_thinking_levels,
 )
 from tau_coding.reasoning_guard import ReasoningGuardSetting, parse_reasoning_guard
+from tau_coding.rpc_ui import RpcUiBridge
 from tau_coding.session import (
     CodingSession,
     ManualCompactionResult,
@@ -185,11 +188,41 @@ class RpcServer:
         # Messages no run would deliver, each waiting for a run of its own:
         # the text, and whether the session has already prepared it.
         self._held_prompts: deque[tuple[str, bool]] = deque()
+        # A dialog can only be answered while the client can still be read.
+        self._input_open = True
+        self._ui = RpcUiBridge(self._write_nowait, can_ask=lambda: self._input_open)
+        # The fakes some tests pass for a session have no extensions.
+        runtime = getattr(session, "extension_runtime", None)
+        if runtime is not None:
+            runtime.set_ui_bridge(self._ui)
 
     async def run(self) -> None:
         """Serve commands until stdin reaches EOF."""
         await self._session.emit_pending_session_start()
+        send, receive = anyio.create_memory_object_stream[dict[str, object] | str](math.inf)
         async with anyio.create_task_group() as tasks:
+            tasks.start_soon(self._read_commands, send)
+            async with receive:
+                async for item in receive:
+                    if isinstance(item, str):
+                        await self._error(None, "parse", item)
+                    else:
+                        await self._dispatch(item, tasks)
+            self._held_prompts.clear()
+            if self._active_prompt_tasks:
+                self._session.cancel()
+        await self._session.aclose()
+
+    async def _read_commands(
+        self, commands: MemoryObjectSendStream[dict[str, object] | str]
+    ) -> None:
+        """Read stdin to EOF, queueing each command, or the parse error it was.
+
+        Commands are dispatched one at a time, in order, by `run`. An answer
+        to an extension dialog is not queued behind them: the command being
+        dispatched may be the one that is waiting for it.
+        """
+        async with commands:
             while True:
                 line = await anyio.to_thread.run_sync(self._stdin.readline)
                 if line == "":
@@ -201,21 +234,22 @@ class RpcServer:
                 if not line:
                     continue
                 if len(line.encode("utf-8")) > _MAX_RECORD_BYTES:
-                    await self._error(None, "parse", "RPC record exceeds 16 MiB")
+                    await commands.send("RPC record exceeds 16 MiB")
                     continue
                 try:
                     value = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    await self._error(None, "parse", f"Failed to parse command: {exc.msg}")
+                    await commands.send(f"Failed to parse command: {exc.msg}")
                     continue
                 if not isinstance(value, dict):
-                    await self._error(None, "parse", "Command must be a JSON object")
+                    await commands.send("Command must be a JSON object")
                     continue
-                await self._dispatch(cast(dict[str, object], value), tasks)
-            self._held_prompts.clear()
-            if self._active_prompt_tasks:
-                self._session.cancel()
-        await self._session.aclose()
+                if value.get("type") == "extension_ui_response":
+                    self._ui.resolve(value)
+                    continue
+                await commands.send(cast(dict[str, object], value))
+            self._input_open = False
+            self._ui.cancel_pending()
 
     async def _dispatch(self, command: dict[str, object], tasks: anyio.abc.TaskGroup) -> None:
         request_id = command.get("id")
@@ -648,10 +682,14 @@ class RpcServer:
         await self._write(response)
 
     async def _write(self, value: object) -> None:
-        payload = json.dumps(_jsonable(value), ensure_ascii=False, separators=(",", ":"))
         async with self._write_lock:
-            self._stdout.write(payload + "\n")
-            self._stdout.flush()
+            self._write_nowait(value)
+
+    def _write_nowait(self, value: object) -> None:
+        """Write one record. A whole line goes out before anything else runs."""
+        payload = json.dumps(_jsonable(value), ensure_ascii=False, separators=(",", ":"))
+        self._stdout.write(payload + "\n")
+        self._stdout.flush()
 
 
 def _required_string(command: Mapping[str, object], key: str) -> str:

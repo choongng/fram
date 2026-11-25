@@ -1295,7 +1295,6 @@ async def run_openai_rpc_mode(
             trust_default=shell_settings.default_project_trust,
         )
     )
-    session.extension_runtime.set_ui_bridge(StderrUiBridge())
     try:
         await RpcServer(session).run()
     finally:

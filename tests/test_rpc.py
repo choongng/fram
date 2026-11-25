@@ -678,3 +678,104 @@ async def test_rpc_splits_only_on_lf_and_accepts_crlf(tmp_path: Path) -> None:
     record = json.loads(stdout.getvalue())
     assert record["success"] is True
     assert record["id"] == "a\u2028b"
+
+
+def _probe_api(session: CodingSession) -> LoopAPI:
+    apis: list[LoopAPI] = []
+    session.extension_runtime._setup_extension(  # noqa: SLF001 - test seam
+        LoadedExtension(
+            name="probe",
+            path=Path("/virtual/probe.py"),
+            source_id="extension:test:probe",
+            setup_loop=apis.append,
+        )
+    )
+    return apis[0]
+
+
+@pytest.mark.anyio
+async def test_rpc_client_answers_an_extension_confirm(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]
+    )
+    session = await _session(tmp_path, provider)
+    answers: list[object] = []
+
+    async def ask_first(event: object, context: object) -> None:
+        del event
+        # Asked while the `prompt` command is still being dispatched: the
+        # answer must not wait in line behind that command.
+        context.ui.notify("about to ask", "warning")  # type: ignore[attr-defined]
+        answers.append(await context.ui.confirm("Run it?", "This starts a turn."))  # type: ignore[attr-defined]
+
+    _probe_api(session).on("input", ask_first)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "one", "type": "prompt", "message": "hi"})
+        records = await _wait_for_records(
+            stdout, lambda records: any(r.get("method") == "confirm" for r in records)
+        )
+        notify, request = records
+        assert notify == {
+            "type": "extension_ui_request",
+            "id": notify["id"],
+            "method": "notify",
+            "message": "about to ask",
+            "notifyType": "warning",
+        }
+        assert request == {
+            "type": "extension_ui_request",
+            "id": request["id"],
+            "method": "confirm",
+            "title": "Run it?",
+            "message": "This starts a turn.",
+        }
+        stdin.send({"type": "extension_ui_response", "id": request["id"], "confirmed": True})
+        records = await _wait_for_records(
+            stdout, lambda records: any(r["type"] == "agent_settled" for r in records)
+        )
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    assert answers == [True]
+    # The answer itself gets no response record, as in Pi.
+    assert [r for r in records if r["type"] == "response"] == [
+        {"type": "response", "command": "prompt", "success": True, "id": "one"}
+    ]
+
+
+@pytest.mark.anyio
+async def test_rpc_dialog_resolves_as_cancelled_when_stdin_closes(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [[assistant_start(model="fake"), assistant_done(AssistantMessage(content="done"))]]
+    )
+    session = await _session(tmp_path, provider)
+    answers: list[object] = []
+
+    async def ask(event: object, context: object) -> None:
+        del event
+        answers.append(await context.ui.select("Pick", ["a", "b"]))  # type: ignore[attr-defined]
+        answers.append(await context.ui.confirm("Sure?", ""))  # type: ignore[attr-defined]
+
+    _probe_api(session).on("input", ask)
+    stdin = _ScriptedStdin()
+    stdout = StringIO()
+    server = asyncio.create_task(RpcServer(session, stdin=stdin, stdout=stdout).run())  # type: ignore[arg-type]
+
+    try:
+        stdin.send({"id": "one", "type": "prompt", "message": "hi"})
+        await _wait_for_records(
+            stdout, lambda records: any(r.get("method") == "select" for r in records)
+        )
+    finally:
+        stdin.send(None)
+        await asyncio.wait_for(server, timeout=5)
+
+    # The first was waiting and is cancelled; the second is never sent.
+    assert answers == [None, False]
+    records = [json.loads(line) for line in stdout.getvalue().split("\n") if line]
+    assert [r["method"] for r in records if r["type"] == "extension_ui_request"] == ["select"]
