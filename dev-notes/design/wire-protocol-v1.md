@@ -501,3 +501,114 @@ mapping for only if it is at most 200 characters and looks like a type's name.
 
 Held by `tests/test_exec_workspace_conformance.py`,
 `tests/test_exec_remote_workspace.py` and `tests/test_exec_remote_executor.py`.
+
+### The session's interfaces
+
+`tau_coding.session_wire` declares two interfaces more, for a frontend that
+holds a session in another process. They are served by `tau serve` on its second
+socket, and the `version` both ends must share there is a hash of the sources of
+`tau_agent`, `tau_ai`, `tau_coding`, `tau_exec` and `tau_wire`
+(`session_wire_version`): a frontend attaches with the build that serves.
+
+`Json` in the tables is `bytes` that hold the UTF-8 JSON text of the value the
+method's Python counterpart in `SessionClient` takes or answers. The session's
+messages, events and records already have a JSON form, which the session file
+and the JSONL protocol use, and they travel in it instead of being declared a
+second time as section 3 types. A reply must fit a frame. What may not fit goes
+to a `Sink[Chunk]` in pieces of at most 1 MiB: a `Chunk` is `kind: str`,
+`data: bytes` and `last: bool`, and the pieces of one value up to the one with
+`last` set are joined before they are parsed. The kinds are `state` (a
+`SessionSnapshot`), `transcript` (the messages), `event` (one event of a run)
+and `entries` (the session's entries).
+
+`Session`, the root the accepting side offers under that name:
+
+| Method | Arguments | Result |
+| --- | --- | --- |
+| `attach` | `events: Sink[Chunk]` | `int` |
+| `detach` | `subscription: int` | `null` |
+| `attach_frontend` | `frontend: Frontend \| None` | `null` |
+| `emit_pending_session_start` | none | `null` |
+| `prompt` | `content: str`, `events: Sink[Chunk]`, `streaming_behavior: str \| None`, `source: str`, `custom_type: str \| None`, `details: Json \| None`, `prepared: bool` | `null` |
+| `queue_prompt` | `content: str`, `streaming_behavior: str`, `source: str`, `prepared: bool` | `Json` |
+| `queue_follow_up_message` | `content: str`, `custom_type: str \| None`, `details: Json \| None` | `null` |
+| `pop_latest_follow_up_message` | none | `str \| None` |
+| `pop_latest_steering_message` | none | `str \| None` |
+| `cancel` | none | `null` |
+| `abandon_settle_hooks` | none | `null` |
+| `will_auto_retry` | `message: Json` | `bool` |
+| `run_terminal_command` | `command: str`, `add_to_context: bool` | `Json` |
+| `handle_command` | `text: str` | `Json` |
+| `reload` | none | `Json` |
+| `read_resource_file` | `path: str` | `bytes` |
+| `save_resource_file` | `path: str`, `data: bytes`, `expected: bytes` | `null` |
+| `read_theme_files` | none | `Json` |
+| `compact` | `instructions: str \| None` | `str` |
+| `compact_detailed` | `instructions: str \| None` | `Json` |
+| `set_auto_compaction_enabled` | `enabled: bool` | `null` |
+| `set_auto_compact_token_threshold` | `threshold: int` | `null` |
+| `set_reasoning_guard` | `enabled: bool`, `chars: int \| None` | `null` |
+| `export` | `destination: str \| None`, `format: str \| None` | `str` |
+| `set_session_name` | `name: str` | `str` |
+| `select_model` | `choice: ModelChoice`, `commit: bool` | `null` |
+| `describe_models` | `choices: Sequence[ModelChoice]` | `Json` |
+| `set_provider` | `provider_name: str`, `persist_default: bool` | `null` |
+| `reload_provider_settings` | none | `null` |
+| `refresh_model_catalogs` | none | `null` |
+| `toggle_scoped_model` | `choice: ModelChoice` | `Sequence[ModelChoice]` |
+| `cycle_scoped_model` | `reverse: bool` | `null` |
+| `set_thinking_level` | `level: str`, `commit: bool` | `null` |
+| `cycle_thinking_level` | `commit: bool` | `null` |
+| `new_session` | none | `str` |
+| `resume` | `session_id: str` | `str` |
+| `find_session` | `reference: str` | `str` |
+| `tree_choices` | none | `Json` |
+| `session_entries` | `entries: Sink[Chunk]` | `null` |
+| `set_label` | `target_id: str`, `label: str \| None` | `float` |
+| `branch_to_entry` | `entry_id: str`, `summarize: bool`, `custom_instructions: str \| None`, `replace_instructions: bool` | `Json` |
+| `list_sessions` | `scope: str` | `Json` |
+| `archive_session` | `session_id: str` | `bool` |
+| `unarchive_session` | `session_id: str` | `bool` |
+| `archive_project` | `cwd: str` | `bool` |
+| `unarchive_project` | `cwd: str` | `bool` |
+
+- `attach` answers a number for `detach`. The first items put to `events` are
+  one `state` and one `transcript`, which together are the attachment. After
+  them, each `state` is a change of the snapshot and each `transcript` replaces
+  the messages.
+- `prompt` answers when the run is over, and the run's events are `event` items
+  put to `events` before that.
+- `cancel` and `abandon_settle_hooks` are calls like the rest. The client does
+  not wait for their answers.
+- In a snapshot a tool is its name, label, description and schemas, and a
+  command is its name, description and usage. Neither can be run by the
+  frontend: a tool runs in the session's process, and a command is carried out
+  by `handle_command`.
+- There is no `aclose`. A frontend leaves by ending its connection, which
+  detaches what it attached. The session is closed by the process that serves
+  it.
+- A frontend that does not read its `state` items is detached once 64 of them
+  wait for it, with an error on the sink.
+
+`Frontend`, which a client passes to `attach_frontend`:
+
+| Method | Arguments | Result |
+| --- | --- | --- |
+| `notify` | `message: str`, `level: str` | `null` |
+| `select` | `title: str`, `options: Sequence[str]`, `timeout: float \| None` | `str \| None` |
+| `confirm` | `title: str`, `message: str`, `timeout: float \| None` | `bool` |
+| `input` | `title: str`, `placeholder: str`, `timeout: float \| None` | `str \| None` |
+| `editor` | `title: str`, `prefill: str`, `timeout: float \| None` | `str \| None` |
+| `set_status` | `key: str`, `text: str \| None` | `null` |
+| `set_widget` | `key: str`, `lines: Sequence[str] \| None`, `placement: str` | `null` |
+| `set_title` | `title: str` | `null` |
+| `set_editor_text` | `text: str` | `null` |
+
+Both map the exceptions of `TRAVELLING_ERRORS` as the interfaces above do, and
+besides them `RuntimeError`, `TypeError`, `KeyError`, `LookupError`,
+`NotImplementedError`, `TimeoutError` and `AttributeError`. Any other is raised
+at the caller as `RemoteSessionError`, which carries the name of the type.
+
+Held by `tests/test_session_wire.py`, `tests/test_serve_wire.py` and
+`tests/test_tui_remote_client.py`.
+
