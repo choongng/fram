@@ -50,7 +50,14 @@ from tau_wire.links import (
     socketpair_links,
 )
 from tau_wire.payload import DEFAULT_LIMITS, Limits, decode_payload, encode_payload
-from tau_wire.schema import Capability, EncodeError, ValidationError, from_wire, to_wire
+from tau_wire.schema import (
+    Capability,
+    EncodeError,
+    ValidationError,
+    declare_wire_form,
+    from_wire,
+    to_wire,
+)
 from tau_wire.streams import RemoteSink, Sink, declare_sink_type
 
 __all__ = [
@@ -101,6 +108,7 @@ __all__ = [
     "check_preamble",
     "current_call",
     "declare_sink_type",
+    "declare_wire_form",
     "decode_payload",
     "encode_payload",
     "from_wire",

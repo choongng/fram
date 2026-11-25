@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -188,6 +189,8 @@ async def resumable(
     )
     # The handshake deals in whole seconds; a test wants less.
     wiring.client.grace_seconds = wiring.server.grace_seconds = grace
+    # The acceptor keeps a connection for a resume once it knows the welcome arrived.
+    await eventually(lambda: wiring.server._confirmed)
     try:
         yield wiring
     finally:
@@ -401,6 +404,24 @@ async def test_a_quiet_link_is_not_taken_for_a_lost_one() -> None:
             assert await wiring.stub.add(1)
             await asyncio.sleep(0.08)
 
+        assert len(wiring.near) == 1
+
+
+async def test_a_frame_still_being_written_is_not_waited_on_for_its_acknowledgement() -> None:
+    async with resumable(ack_timeout=0.1) as wiring:
+        # Only the client's patience is under test.
+        wiring.server._ack_timeout = 30
+        assert await wiring.stub.add(1) == 1
+
+        # The next frame is slow to go out, and while it is, the earlier one
+        # is acknowledged. The slow one is not overdue: the peer has not got it.
+        wiring.near[-1].hold_writes()
+        call = asyncio.create_task(wiring.stub.add(2))
+        await asyncio.sleep(0.3)
+        assert wiring.client.link_up
+        wiring.near[-1].release_writes()
+
+        assert await asyncio.wait_for(call, 10) == 3
         assert len(wiring.near) == 1
 
 
@@ -634,6 +655,35 @@ async def test_looking_for_a_link_backs_off() -> None:
 
 
 # -- ending on purpose --------------------------------------------------------
+
+
+async def test_a_search_for_a_link_that_will_not_stop_does_not_hold_up_the_close() -> None:
+    entered = asyncio.Event()
+    let_go = asyncio.Event()
+
+    async def deaf() -> Link:
+        entered.set()
+        while not let_go.is_set():
+            # A `reconnect` that takes no notice of being cancelled.
+            with contextlib.suppress(asyncio.CancelledError):
+                await let_go.wait()
+        raise ConnectionRefusedError("nothing is listening")
+
+    async with resumable(close_grace=0.1) as wiring:
+        wiring.client._reconnect = deaf
+        await wiring.cut()
+        await entered.wait()
+
+        closing = asyncio.ensure_future(wiring.client.aclose())
+        try:
+            done, _ = await asyncio.wait({closing}, timeout=5)
+
+            assert done, "the close waited on a search that would not stop"
+            assert wiring.client.closed
+        finally:
+            let_go.set()
+            await closing
+            await eventually(lambda: wiring.client._reconnector is None)
 
 
 @pytest.mark.parametrize("closer", ["client", "server"])

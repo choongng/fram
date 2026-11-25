@@ -15,6 +15,7 @@ from tau_wire import (
     RemoteCancelled,
     begin_call,
     current_call,
+    encode_payload,
     interface,
 )
 from wire_support import FunctionTarget, connected, eventually
@@ -49,6 +50,8 @@ class LocalWorker:
         elif mode == "ignores":
             call.on_cancel(lambda: self.log.append("asked"), abort_after=0.05)
         self.started.set()
+        if mode == "quick":
+            return "quick"
         try:
             if mode == "stubborn":
                 try:
@@ -80,7 +83,7 @@ async def test_cancelling_the_caller_stops_the_handler_before_the_caller_resumes
 
 async def test_a_handler_that_will_not_stop_holds_the_caller_only_for_the_grace() -> None:
     local = LocalWorker()
-    async with connected(served=WORKER.serve(local), cancel_grace=0.05) as (client, _):
+    async with connected(served=WORKER.serve(local), cancel_grace=0.05) as (client, server):
         call = asyncio.create_task(WORKER.bootstrap(client).work("stubborn"))
         await local.started.wait()
 
@@ -91,9 +94,13 @@ async def test_a_handler_that_will_not_stop_holds_the_caller_only_for_the_grace(
 
         assert time.monotonic() - began < 0.25
         assert local.log == ["refused"]
+        # The call is forgotten at once: a peer that never answers costs nothing.
+        assert not client._calls
         # The late reply is taken and dropped; the connection is unharmed.
-        await eventually(lambda: not client._calls)
+        await eventually(lambda: not server._handlers)
+        await asyncio.sleep(0.05)
         assert not client.closed
+        assert await WORKER.bootstrap(client).work("quick") == "quick"
 
 
 async def test_a_deadline_cancels_the_call_and_raises_call_timeout() -> None:
@@ -113,6 +120,28 @@ async def test_a_call_that_beats_its_deadline_returns() -> None:
 
     async with connected(served=FunctionTarget(quick=quick)) as (client, _):
         assert await client.call(0, "quick", {}, timeout=30) == 1
+
+
+async def test_a_reply_that_arrives_as_the_deadline_passes_is_the_result() -> None:
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
+    async with connected(served=FunctionTarget(hang=hang)) as (client, server):
+
+        def reply_late() -> None:
+            # The loop is held past the deadline, and the reply is there when
+            # it runs again: the two are seen in one turn of the loop.
+            time.sleep(0.15)
+            client._on_frame(Frame(Kind.RETURN, 0, 1, encode_payload("late")))
+
+        asyncio.get_running_loop().call_later(0.05, reply_late)
+        result = await client.call(0, "hang", {}, timeout=0.1)
+
+        assert result == "late"
+        assert not client._calls
+        # No `CANCEL` went: the handler is still there until the connection ends.
+        await asyncio.sleep(0.05)
+        assert server._handlers
 
 
 async def test_a_soft_cancel_lets_the_handler_return_what_it_has() -> None:

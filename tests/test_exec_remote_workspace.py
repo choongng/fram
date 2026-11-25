@@ -395,7 +395,9 @@ async def test_errors_cross_a_real_connection_as_they_are_documented() -> None:
         with pytest.raises(ToolInputError) as refused:
             await far.workspace.edit_file("x", [])
 
-    assert (bug.value.code, bug.value.message) == ("failed", "a bug in the workspace")
+    # What nobody documented names its type, and says no more to the peer.
+    assert (bug.value.code, bug.value.message) == ("failed", "the call failed")
+    assert bug.value.data == {"type": "RuntimeError"}
     assert str(refused.value) == "Written for the model.\nOn two lines."
 
 

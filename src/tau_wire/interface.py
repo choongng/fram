@@ -22,7 +22,7 @@ import inspect
 import typing
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast, get_args, get_origin
+from typing import Any, cast, get_args, get_origin, overload
 
 import cbor2
 
@@ -96,7 +96,14 @@ class InterfaceSpec[P]:
 
 _specs: dict[object, InterfaceSpec[Any]] = {}
 
+_RESERVED_METHODS = frozenset({"release"})
+"""Names a stub keeps for itself. So are all that begin with an underscore."""
 
+
+# A `Protocol` is not a concrete class, and a type checker will not take one
+# where `type[P]` is declared. The second signature is for those: annotate
+# what it returns, as in ``SPEC: InterfaceSpec[Thing] = interface(Thing, ...)``.
+@overload
 def interface[P](
     protocol: type[P],
     *,
@@ -104,14 +111,45 @@ def interface[P](
     name: str | None = None,
     to_error: Callable[[Exception], RemoteError | None] | None = None,
     from_error: Callable[[RemoteError], BaseException | None] | None = None,
-) -> InterfaceSpec[P]:
+    parameter_types: Mapping[str, object] | None = None,
+) -> InterfaceSpec[P]: ...
+@overload
+def interface(
+    protocol: Any,
+    *,
+    methods: Iterable[str],
+    name: str | None = None,
+    to_error: Callable[[Exception], RemoteError | None] | None = None,
+    from_error: Callable[[RemoteError], BaseException | None] | None = None,
+    parameter_types: Mapping[str, object] | None = None,
+) -> InterfaceSpec[Any]: ...
+def interface(
+    protocol: Any,
+    *,
+    methods: Iterable[str],
+    name: str | None = None,
+    to_error: Callable[[Exception], RemoteError | None] | None = None,
+    from_error: Callable[[RemoteError], BaseException | None] | None = None,
+    parameter_types: Mapping[str, object] | None = None,
+) -> InterfaceSpec[Any]:
     """Declare `protocol` as an interface with the named methods.
 
     The methods are listed, not discovered, so that adding a method to the
     protocol does not put it on the wire unasked. `to_error` chooses the
     error reply for an exception a served method raised; `from_error` turns
     an error reply back into the exception the stub's caller should see.
-    Either may return None to leave the default in place.
+    Either may return None to leave the default in place, which for an
+    exception is a reply that names its type and says nothing else: what an
+    exception says is not shown to the peer unless `to_error` chose to.
+
+    `parameter_types` gives, by parameter name, the type a parameter travels
+    as in every method that has one of that name, in place of the type the
+    protocol declares for it. It is for a protocol that takes a plain type
+    where the wire needs a more exact one.
+
+    A method's parameters are passed by name, so none may be positional
+    only. `release`, and any name that begins with an underscore, belongs to
+    the stub and cannot be a method.
 
     From then on `protocol`, as a declared parameter or result type, is a
     capability position.
@@ -121,10 +159,12 @@ def interface[P](
     declare_capability_type(protocol)
     specs: dict[str, MethodSpec] = {}
     for method in methods:
+        if method.startswith("_") or method in _RESERVED_METHODS:
+            raise TypeError(f"{protocol.__name__}.{method}: the name is kept for the stub")
         function = inspect.getattr_static(protocol, method, None)
         if function is None or not inspect.iscoroutinefunction(function):
             raise TypeError(f"{protocol.__name__}.{method} is not an async method")
-        specs[method] = _method_spec(protocol, method, function)
+        specs[method] = _method_spec(protocol, method, function, parameter_types or {})
     spec = InterfaceSpec(name or protocol.__name__, protocol, specs, to_error, from_error)
     _specs[protocol] = spec
     return spec
@@ -135,13 +175,21 @@ def spec_of(declared: object) -> InterfaceSpec[Any] | None:
     return _specs.get(declared) or _specs.get(get_origin(declared))
 
 
-def _method_spec(protocol: type, name: str, function: Any) -> MethodSpec:
-    hints = typing.get_type_hints(function)
+def _method_spec(
+    protocol: type, name: str, function: Any, parameter_types: Mapping[str, object]
+) -> MethodSpec:
+    hints = {**typing.get_type_hints(function)}
+    for parameter_name, declared in parameter_types.items():
+        if parameter_name in hints and parameter_name != "return":
+            hints[parameter_name] = declared
     signature = inspect.signature(function)
     parameters: list[Parameter] = []
     for parameter in list(signature.parameters.values())[1:]:
         if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
             raise TypeError(f"{protocol.__name__}.{name} takes a variable number of arguments")
+        if parameter.kind is parameter.POSITIONAL_ONLY:
+            # Arguments travel by name, and the method is called with them so.
+            raise TypeError(f"{protocol.__name__}.{name}: {parameter.name} is positional only")
         if parameter.name not in hints:
             raise TypeError(f"{protocol.__name__}.{name}: {parameter.name} has no declared type")
         check_declarable(hints[parameter.name])
@@ -174,6 +222,7 @@ class MessageCodec:
         self.connection = connection
         self.adopted: list[RemoteRef] = []
         self.exported: list[int] = []
+        self.receivers: list[SinkReceiver] = []
 
     def encode_capability(self, value: object, declared: object) -> cbor2.CBORTag:
         connection = self.connection
@@ -193,6 +242,9 @@ class MessageCodec:
             if found is None:
                 raise EncodeError("a capability of any interface is sent as Served(obj, spec)")
             spec, obj = found, value
+        if obj is None:
+            # Not an object to call. An optional position takes it as nothing.
+            raise EncodeError("None is not a capability")
         return hosted_tag(self.export(obj, spec.name, lambda: Dispatcher(obj, spec)), spec.name)
 
     def export(self, key: object, interface: str, make: Callable[[], Target]) -> int:
@@ -241,6 +293,7 @@ class MessageCodec:
             connection.stream_window,
         )
         receiver.capability_id = self.export(receiver, SINK_INTERFACE, lambda: receiver)
+        self.receivers.append(receiver)
         return hosted_tag(receiver.capability_id, SINK_INTERFACE, receiver.window)
 
     def _decode_sink(self, read: Hosted | Yours, declared: object) -> object:
@@ -270,7 +323,7 @@ class MessageCodec:
     def undo_exports(self) -> None:
         """Take back the references of a message that was never sent."""
         for capability_id in self.exported:
-            self.connection.exports.drop(capability_id)
+            self.connection.retract(capability_id)
         self.exported.clear()
 
     def refuse(self, message: object) -> None:

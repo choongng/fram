@@ -11,7 +11,20 @@ Calls come in addressed to a capability, and are run by that capability's
 
 When the connection ends, for whatever reason, every call still waiting raises
 `Disconnected`, every handler still running is cancelled, and every target is
-closed.
+closed. From that moment no frame the peer sent is acted on. A handler that
+does not stop when cancelled, and a target that does not close, are given
+`close_grace` seconds and then left behind with a warning in the log, so
+that ending a connection always ends.
+
+What a peer can make this side hold
+-----------------------------------
+
+A `CALL`, a `RETURN`, a stream `ITEM` and the `ERROR` a handler answers with
+wait for room in the send buffer before they are queued. The other frames are
+small and are queued at once: a refusal, a `CANCEL`, a `RELEASE`, a `CREDIT`,
+the `END` of a stream. A peer that sends calls and does not read the answers
+can therefore grow the buffer with refusals, and when the buffer reaches
+twice its bound and a frame more, the connection ends.
 
 Links and resumption
 --------------------
@@ -41,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import logging
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -65,13 +79,20 @@ from tau_wire.payload import (
     decode_payload,
     encode_payload,
     hosted_in,
+    too_many_items,
 )
 from tau_wire.schema import ValidationError
 
+_log = logging.getLogger(__name__)
+
 DEFAULT_SEND_BUFFER = 4 * DEFAULT_MAX_FRAME
 DEFAULT_MAX_INBOUND_CALLS = 1024
+DEFAULT_MAX_OUTBOUND_CALLS = 65536
+"""Calls this side has made and not yet had the reply to."""
 CLOSE_FLUSH_SECONDS = 1.0
 DEFAULT_CANCEL_GRACE = 2.0
+DEFAULT_CLOSE_GRACE = 5.0
+"""How long a cancelled handler, and a target being closed, have when the connection ends."""
 ACK_DELAY_SECONDS = 1.0
 """A received frame is acknowledged within this long."""
 ACK_BYTES = 64 * 1024
@@ -195,7 +216,14 @@ def current_call() -> InboundCall | None:
 class PendingCall:
     """A call this side made and has not yet had the reply to."""
 
-    __slots__ = ("_cancel_sent", "_future", "capability_id", "connection", "correlation_id")
+    __slots__ = (
+        "_cancel_sent",
+        "_failure",
+        "_future",
+        "capability_id",
+        "connection",
+        "correlation_id",
+    )
 
     def __init__(
         self,
@@ -209,6 +237,16 @@ class PendingCall:
         self.correlation_id = correlation_id
         self._future = future
         self._cancel_sent = False
+        self._failure: BaseException | None = None
+
+    @property
+    def done(self) -> bool:
+        """Whether the call has its reply, or will never have one."""
+        return self._future.done()
+
+    def when_done(self, callback: Callable[[], None]) -> None:
+        """Have `callback` run once the call has its reply or will never have one."""
+        self._future.add_done_callback(lambda _: callback())
 
     def cancel(self) -> None:
         """Ask the peer to stop the call. The reply is still to be waited for."""
@@ -216,6 +254,28 @@ class PendingCall:
             return
         self._cancel_sent = True
         self.connection._send(Frame(Kind.CANCEL, self.capability_id, self.correlation_id))
+
+    def fail(self, error: BaseException) -> None:
+        """Stop the call for a reason of this side's, and have it raise `error`.
+
+        The peer is asked to stop, as by `cancel`. Whatever it answers, and
+        if it has not answered within the connection's grace period, the
+        call fails with `error`.
+        """
+        if self._failure is not None or self._future.done():
+            return
+        self._failure = error
+        self.cancel()
+        loop = asyncio.get_running_loop()
+        loop.call_later(self.connection.cancel_grace, self._give_up)
+
+    def _give_up(self) -> None:
+        if not self._future.done():
+            assert self._failure is not None
+            self.connection._forget_call(self.correlation_id)
+            self._future.set_exception(self._failure)
+            # Nobody may be waiting; the failure is not news to this side.
+            self._future.exception()
 
     async def wait(self, *, timeout: float | None = None) -> object:
         """Return the decoded result, or raise what the call failed with.
@@ -226,18 +286,28 @@ class PendingCall:
         """
         future = self._future
         try:
-            if timeout is None:
-                return await asyncio.shield(future)
-            async with asyncio.timeout(timeout):
-                return await asyncio.shield(future)
-        except TimeoutError:
-            if future.done() and not future.cancelled():
-                raise
-            await self._abandon()
-            raise CallTimeout(f"no reply within {timeout} seconds") from None
+            # Not `asyncio.timeout`: a reply that arrives as the deadline
+            # passes is the call's result, and this way it is not lost.
+            await asyncio.wait({future}, timeout=timeout)
         except asyncio.CancelledError:
             await self._abandon()
             raise
+        if not future.done():
+            await self._abandon()
+            raise CallTimeout(f"no reply within {timeout} seconds")
+        failure = self._failure
+        try:
+            result = future.result()
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            if failure is not None:
+                raise failure from None
+            raise
+        if failure is not None:
+            self.connection.discard(result)
+            raise failure
+        return result
 
     async def _abandon(self) -> None:
         """Send `CANCEL`, wait out the grace period, and let go of the reply."""
@@ -257,6 +327,7 @@ class PendingCall:
         if not future.done():
             # A reply that comes later is dropped when it arrives.
             future.cancel()
+            self.connection._forget_call(self.correlation_id)
         elif not future.cancelled() and future.exception() is None:
             self.connection.discard(future.result())
         if interrupted:
@@ -301,6 +372,13 @@ class Connection:
 
     Give it a link whose preamble has not been exchanged, then `start` it.
     `bootstrap` is the target of capability 0.
+
+    `redact_errors` says what the peer learns of an exception that no interface
+    mapped. Left on, it is told the type's name, and the text goes to the log
+    here: the text may name this side's files and secrets. A side whose callers
+    are meant to read its errors, as a tool executor's are, turns it off, and
+    the peer is sent what the exception said, as `str` gives it. The type's
+    name travels beside the message and not in it, and is in the log here.
     """
 
     def __init__(
@@ -312,14 +390,17 @@ class Connection:
         limits: Limits = DEFAULT_LIMITS,
         send_buffer: int = DEFAULT_SEND_BUFFER,
         max_inbound_calls: int = DEFAULT_MAX_INBOUND_CALLS,
+        max_outbound_calls: int = DEFAULT_MAX_OUTBOUND_CALLS,
         max_exports: int = DEFAULT_MAX_EXPORTS,
         stream_window: int = 256 * 1024,
         cancel_grace: float = DEFAULT_CANCEL_GRACE,
+        close_grace: float = DEFAULT_CLOSE_GRACE,
         ack_delay: float = ACK_DELAY_SECONDS,
         ack_bytes: int = ACK_BYTES,
         ack_timeout: float = ACK_TIMEOUT_SECONDS,
         resume_seconds: float = RESUME_SECONDS,
         reconnect_delay: float = RECONNECT_DELAY_SECONDS,
+        redact_errors: bool = True,
     ) -> None:
         if isinstance(link, FramedLink):
             self._link: _Attached | None = _Attached(link, opened=True)
@@ -329,12 +410,15 @@ class Connection:
         self.limits = limits
         self._send_buffer = send_buffer
         self._max_inbound_calls = max_inbound_calls
+        self._max_outbound_calls = max_outbound_calls
+        self._redact_errors = redact_errors
 
         self.exports = ExportTable(max_exports=max_exports)
         if bootstrap is not None:
             self.exports.set_bootstrap(bootstrap)
         self.stream_window = stream_window
         self.cancel_grace = cancel_grace
+        self.close_grace = close_grace
         self._senders: weakref.WeakValueDictionary[int, CreditTaker] = weakref.WeakValueDictionary()
         self._closers: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -370,6 +454,12 @@ class Connection:
         self._started = False
         self._writing = False
         self._say_closed = False
+        # Whether the peer is known to hold the resume token: see `make_resumable`.
+        self._confirmed = False
+        # The handler whose reply carries the token, and the count of sent
+        # frames that takes in that reply, once it is queued.
+        self._confirming: InboundCall | None = None
+        self._confirm_at = _NEVER
 
         self._teardown: asyncio.Task[None] | None = None
         self._ended: BaseException | None = None
@@ -521,12 +611,21 @@ class Connection:
             handlers = [call.task for call in self._handlers.values() if call.task is not None]
             for task in handlers:
                 task.cancel()
-            if handlers:
-                await asyncio.wait(handlers)
-            if self._closers:
-                await asyncio.wait(self._closers)
+            await self._see_out(handlers, "a handler did not stop when cancelled")
+            # All at once: one that is slow to close does not hold up the rest.
             for target in self.exports.clear():
-                await _close_target(target)
+                self._close_soon(target)
+            closers = list(self._closers)
+            if closers:
+                _, slow = await asyncio.wait(closers, timeout=self.close_grace)
+                for closer in slow:
+                    _log.warning(
+                        "a target did not close within %s seconds; its close is cancelled: %r",
+                        self.close_grace,
+                        closer,
+                    )
+                    closer.cancel()
+                await self._see_out(list(slow), "a target's close did not stop when cancelled")
             link = self._link
             if link is not None:
                 if self._say_closed and link.writer is not None:
@@ -535,12 +634,26 @@ class Connection:
                 self._detach(close=True)
             reconnector = self._reconnector
             if reconnector is not None:
-                await asyncio.wait({reconnector})
+                # Cancelled when the connection ended. What it waits on is the
+                # caller's: a `reconnect` or a link's close that will not stop.
+                await self._see_out([reconnector], "the search for a new link did not stop")
             while self._droppers:
                 await asyncio.wait(set(self._droppers))
             self._outbox.clear()
         finally:
             self._done.set()
+
+    async def _see_out(self, tasks: list[asyncio.Task[None]], complaint: str) -> None:
+        """Wait for cancelled tasks, but not for longer than the close grace.
+
+        A task that will not stop is left to itself: it can send nothing
+        more, and the connection does not wait on it.
+        """
+        if not tasks:
+            return
+        _, left = await asyncio.wait(tasks, timeout=self.close_grace)
+        for task in left:
+            _log.warning("%s within %s seconds; left behind: %r", complaint, self.close_grace, task)
 
     # -- the link -------------------------------------------------------------
 
@@ -568,7 +681,7 @@ class Connection:
         for task in tasks:
             task.cancel()
         dropper = asyncio.create_task(
-            _drop(link.io if close else None, tasks), name="tau-wire-drop"
+            _drop(link.io if close else None, tasks, self.close_grace), name="tau-wire-drop"
         )
         self._droppers.add(dropper)
         dropper.add_done_callback(self._droppers.discard)
@@ -579,7 +692,8 @@ class Connection:
         if self._link is not link or self._ended is not None:
             return
         self._detach(close=True)
-        if not self.resumable:
+        if not self.resumable or not self._confirmed:
+            # Nothing can resume it: there is no token, or the peer may not have it.
             self._end(Disconnected(f"the link was lost: {why}"))
             return
         assert self._loop is not None
@@ -594,21 +708,47 @@ class Connection:
         self._end(Disconnected("the link was lost and none came within the grace period"))
 
     def make_resumable(
-        self, token: bytes, grace_seconds: float, reconnect: Reconnect | None = None
+        self,
+        token: bytes,
+        grace_seconds: float,
+        reconnect: Reconnect | None = None,
+        *,
+        confirmed: bool = True,
     ) -> None:
         """Record what the handshake settled about outliving the link.
 
         `reconnect` is given on the side that opened the connection. Without
         it that side waits out the grace period as the other does.
+
+        The side that issued the token passes ``confirmed=False``: the token
+        is in a reply the peer may never get. Until an `ACK` from the peer
+        covers that reply, a lost link ends the connection as it would one
+        that is not resumable, since nothing could resume it. Called from
+        the handler of that call, the reply is the one it sends; called from
+        elsewhere, it is the next frame queued.
         """
         self.resume_token = token
         self.grace_seconds = grace_seconds
         self._reconnect = reconnect
+        self._confirmed = confirmed
+        if not confirmed:
+            call = _current_call.get()
+            if call is not None and call.connection is self:
+                # The handler whose reply carries the token.
+                self._confirming = call
+            else:
+                # Whatever carries it is queued after what is queued now.
+                self._confirm_at = self._acked + len(self._outbox) + 1
         if not self.resumable or self._ended is not None:
             return
         # What came and went before this moment was not being acknowledged.
-        self._received_some(0)
-        if self._cursor:
+        if confirmed and self._received > self._acked_sent:
+            # The peer is waiting to know that its welcome arrived: tell it now.
+            self._ack_due = True
+            self._outbox_changed.set()
+        else:
+            self._received_some(0)
+        if self._written():
             self._watch_for_ack()
 
     def _room_to_resume_from(self, count: int) -> bool:
@@ -622,7 +762,12 @@ class Connection:
         cannot carry on from there. A link still held is closed: there is
         only ever one.
         """
-        if self._ended is not None or not self.resumable or not self._room_to_resume_from(count):
+        if (
+            self._ended is not None
+            or not self.resumable
+            or not self._confirmed
+            or not self._room_to_resume_from(count)
+        ):
             return False
         if self._link is not None:
             self._detach(close=True)
@@ -694,13 +839,20 @@ class Connection:
     # -- writing --------------------------------------------------------------
 
     def _send(self, frame: Frame) -> None:
-        """Queue a frame. Never waits; see `_room` for the bound."""
+        """Queue a frame. Never waits; see `_room` for the bound.
+
+        The frames that are queued without waiting for room are small, and a
+        peer that reads what it is sent never lets them pile up. One that
+        does not is cut off when the buffer is twice its bound and a frame.
+        """
         if self._ended is not None:
             return
         data = pack_frame(frame, max_frame=self._max_frame)
         self._outbox.append(data)
         self._queued += len(data)
         self._outbox_changed.set()
+        if self._queued > 2 * self._send_buffer + self._max_frame:
+            self._end(Disconnected("the peer is not reading what it is sent"))
 
     async def _room(self) -> None:
         """Wait until the send buffer has room, or raise `Disconnected`.
@@ -732,6 +884,10 @@ class Connection:
         self._cursor = max(0, self._cursor - count)
         self._outbox_changed.set()
 
+    def _written(self) -> int:
+        """How many unacknowledged frames are written whole to the current link."""
+        return self._cursor - (1 if self._writing else 0)
+
     def _watch_for_ack(self) -> None:
         if self._ack_watch is None and self._link is not None:
             assert self._loop is not None
@@ -744,13 +900,21 @@ class Connection:
         self._lost(link, "nothing sent was acknowledged in time")
 
     def _on_ack(self, count: object) -> None:
-        if type(count) is not int or not self._acked <= count <= self._acked + self._cursor:
+        if not self.resumable:
+            # Nothing is kept for it to acknowledge: see the module's notes.
+            raise ProtocolError("an acknowledgement on a connection that is not resumable")
+        # A frame still being written is not acknowledged: the peer cannot have it.
+        if type(count) is not int or not self._acked <= count <= self._acked + self._written():
             raise ProtocolError("an acknowledgement of frames that were not sent")
         self._forget_sent(count - self._acked)
+        if count >= self._confirm_at:
+            # The peer has the welcome, and with it the token.
+            self._confirmed = True
         if self._ack_watch is not None:
             self._ack_watch.cancel()
             self._ack_watch = None
-        if self._cursor:
+        # A frame still being written is not overdue: the peer cannot have it.
+        if self._written():
             self._watch_for_ack()
 
     async def _write_frames(self, link: _Attached) -> None:
@@ -835,6 +999,9 @@ class Connection:
                 link.opened.set()
             while self._ended is None and self._link is link:
                 frame = await io.read_frame()
+                if self._ended is not None:
+                    # Ended while this was being read. Nothing more is acted on.
+                    return
                 if (
                     self._awaiting_hello
                     and frame.kind is Kind.RESUME
@@ -860,6 +1027,10 @@ class Connection:
             self._end(Disconnected(f"the read task failed: {type(error).__name__}"))
 
     def _on_frame(self, frame: Frame) -> None:
+        if self._ended is not None:
+            # The handlers are being stopped and the targets closed: a call
+            # dispatched now would run on what is being taken apart.
+            return
         kind = frame.kind
         if self._awaiting_hello:
             if kind is not Kind.CALL or frame.capability_id != BOOTSTRAP_ID:
@@ -874,7 +1045,7 @@ class Connection:
         elif kind is Kind.RETURN:
             result = decode_payload(frame.payload, self.limits)
             future = self._reply(frame)
-            if future.done():
+            if future is None or future.done():
                 # Nobody will take the capabilities in it, so hand them back.
                 self.discard(result)
             else:
@@ -892,7 +1063,7 @@ class Connection:
                 # An error carries data, not capabilities.
                 self.discard(error.data)
             future = self._reply(frame)
-            if not future.done():
+            if future is not None and not future.done():
                 future.set_exception(error)
         elif kind is Kind.RELEASE:
             count = decode_payload(frame.payload, self.limits)
@@ -933,12 +1104,21 @@ class Connection:
             raise ProtocolError("stream frame for something that is not a sink")
         return cast(StreamTarget, export.target)
 
-    def _reply(self, frame: Frame) -> asyncio.Future[object]:
-        """Close the call a reply answers. Its caller may have stopped waiting."""
+    def _reply(self, frame: Frame) -> asyncio.Future[object] | None:
+        """Close the call a reply answers. None if its caller gave up on it.
+
+        A call whose caller stopped waiting, sent `CANCEL` and waited out the
+        grace period is forgotten, so that a peer that never answers costs
+        nothing. Its reply may still come, and cannot be told from a second
+        reply to a call already answered: both are dropped.
+        """
         future = self._calls.pop(frame.correlation_id, None)
-        if future is None:
-            raise ProtocolError("reply to a call that is not in flight")
+        if future is None and not 0 < frame.correlation_id < self._next_call_id:
+            raise ProtocolError("reply to a call that was never made")
         return future
+
+    def _forget_call(self, correlation_id: int) -> None:
+        self._calls.pop(correlation_id, None)
 
     # -- calls out ------------------------------------------------------------
 
@@ -967,7 +1147,12 @@ class Connection:
             raise ValueError(
                 f"call of {len(payload)} bytes is over the frame bound of {self._max_frame}"
             )
+        if too_many_items(payload, self.limits):
+            raise ValueError(f"call has more than {self.limits.max_items} items")
         await self._room()
+        if len(self._calls) >= self._max_outbound_calls:
+            # Said as the peer says it of its own limit, though nothing was sent.
+            raise RemoteError("overloaded", "too many calls in flight on this connection")
         correlation_id = self._next_call_id
         self._next_call_id += 1
         future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
@@ -1006,10 +1191,14 @@ class Connection:
     def _retract(self, value: object) -> None:
         """Close the capabilities in a message this side built and could not send."""
         for hosted in hosted_in(value):
-            with contextlib.suppress(ProtocolError):
-                target = self.exports.release(hosted.capability_id, 1)
-                if target is not None:
-                    self._close_soon(target)
+            self.retract(hosted.capability_id)
+
+    def retract(self, capability_id: int) -> None:
+        """Take back one reference this side exported and never sent, closing what it held."""
+        with contextlib.suppress(ProtocolError):
+            target = self.exports.release(capability_id, 1)
+            if target is not None:
+                self._close_soon(target)
 
     def _close_soon(self, target: Target) -> None:
         closer = asyncio.create_task(_close_target(target), name="tau-wire-release")
@@ -1020,6 +1209,9 @@ class Connection:
 
     def _on_call(self, frame: Frame) -> None:
         correlation_id = frame.correlation_id
+        if correlation_id == 0:
+            # Zero is the ID of no call: an `ERROR` with it ends the connection.
+            raise ProtocolError("a call's ID is never zero")
         if correlation_id in self._handlers:
             raise ProtocolError("call ID is already in flight")
         decoded = decode_payload(frame.payload, self.limits)
@@ -1061,32 +1253,51 @@ class Connection:
     ) -> None:
         call.started = True
         _current_call.set(call)
+        result: object = None
+        failure: RemoteError | None = None
         try:
             result = await target.invoke(method, arguments, call)
             payload = encode_payload(result)
             if len(payload) > self._max_frame:
                 self._retract(result)
                 raise RemoteError("failed", "the result is over the frame bound")
-        except RemoteError as error:
-            self._reply_error(call, error)
-        except ValidationError as error:
-            self._reply_error(call, RemoteError("bad_arguments", str(error)))
-        except Exception as error:
-            self._reply_error(
-                call, RemoteError("failed", str(error), {"type": type(error).__name__})
-            )
-        else:
-            try:
-                await self._room()
-            except BaseException:
+            if too_many_items(payload, self.limits):
                 self._retract(result)
-                raise
-            call.replied = True
-            self._send(Frame(Kind.RETURN, frame.capability_id, frame.correlation_id, payload))
-
-    def _reply_error(self, call: InboundCall, error: RemoteError) -> None:
+                raise RemoteError("failed", "the result has too many items")
+            reply = Frame(Kind.RETURN, frame.capability_id, frame.correlation_id, payload)
+        except RemoteError as error:
+            failure = error
+        except ValidationError as error:
+            failure = RemoteError("bad_arguments", str(error))
+        except Exception as error:
+            name = type(error).__name__
+            # The type and the traceback are in the log here either way.
+            _log.warning("a call to %r failed", method[:80], exc_info=error)
+            if self._redact_errors:
+                # What it says may be about this side's files, paths or
+                # secrets, so the peer is told the type and no more. An
+                # interface that means its caller to see an error maps it to
+                # a `RemoteError`, as `interface(..., to_error=...)` does.
+                failure = RemoteError("failed", "the call failed", {"type": name})
+            else:
+                # This side's errors are its caller's to read, in the words a
+                # local call's would have.
+                failure = RemoteError("failed", str(error), {"type": name})
+        if failure is not None:
+            reply = self._error_frame(frame, failure)
+        try:
+            # An error waits for room as a result does, so that a peer that
+            # does not read cannot fill this side's memory with them.
+            await self._room()
+        except BaseException:
+            if failure is None:
+                self._retract(result)
+            raise
         call.replied = True
-        self._send_error(Frame(Kind.ERROR, call.capability_id, call.correlation_id), error)
+        self._send(reply)
+        if call is self._confirming:
+            self._confirming = None
+            self._confirm_at = self._acked + len(self._outbox)
 
     def _answered(self, call: InboundCall, task: asyncio.Task[None]) -> None:
         """Runs when a handler task is done, however it ended."""
@@ -1106,6 +1317,9 @@ class Connection:
             self._closer = asyncio.create_task(self.aclose(), name="tau-wire-close")
 
     def _send_error(self, frame: Frame, error: RemoteError) -> None:
+        self._send(self._error_frame(frame, error))
+
+    def _error_frame(self, frame: Frame, error: RemoteError) -> Frame:
         body: dict[str, object] = {"code": error.code, "message": error.message}
         if error.data is not None:
             body["data"] = error.data
@@ -1113,17 +1327,27 @@ class Connection:
             payload = encode_payload(body)
         except Exception:
             payload = b""
-        if not payload or len(payload) > self._max_frame:
+        if not payload or len(payload) > self._max_frame or too_many_items(payload, self.limits):
             payload = encode_payload({"code": error.code, "message": "(error too large to send)"})
-        self._send(Frame(Kind.ERROR, frame.capability_id, frame.correlation_id, payload))
+        return Frame(Kind.ERROR, frame.capability_id, frame.correlation_id, payload)
 
 
-async def _drop(io: FramedLink | None, tasks: list[asyncio.Task[None]]) -> None:
-    """Close a link the connection let go of, and see its tasks out."""
+async def _drop(io: FramedLink | None, tasks: list[asyncio.Task[None]], grace: float) -> None:
+    """Close a link the connection let go of, and see its tasks out.
+
+    Neither is waited for longer than `grace`: a link that will not close is
+    left to whoever made it.
+    """
     if io is not None:
-        await io.close()
+        closing = asyncio.ensure_future(io.close())
+        done, _ = await asyncio.wait({closing}, timeout=grace)
+        if not done:
+            closing.cancel()
+            _log.warning("a link did not close within %s seconds; left behind", grace)
     if tasks:
-        await asyncio.wait(tasks)
+        _, left = await asyncio.wait(tasks, timeout=grace)
+        for task in left:
+            _log.warning("a link's task did not stop within %s seconds: %r", grace, task)
 
 
 async def _close_target(target: Target) -> None:
@@ -1133,6 +1357,7 @@ async def _close_target(target: Target) -> None:
 
 
 _CANCELLED = encode_payload({"code": CANCELLED, "message": ""})
+_NEVER = 2**64
 
 
 def _read_error(payload: bytes, limits: Limits) -> BaseException:

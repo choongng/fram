@@ -68,6 +68,7 @@ from tau_wire import (
     Link,
     ProtocolError,
     RemoteCancelled,
+    RemoteError,
     Served,
     WireError,
     begin_call,
@@ -401,9 +402,18 @@ async def connect_executor(link: Link, **options: Any) -> tuple[Connection, Remo
 
     Returns the connection, for the caller to close, and the executor.
     `options` are `tau_wire.connect`'s.
+
+    An executor of another build refuses: `RemoteError` with the code
+    ``version_mismatch``, whose message names both builds and what to do.
     """
     options.setdefault("version", wire_version())
-    connection, stub = await connect(link, want=EXECUTOR, **options)
+    try:
+        connection, stub = await connect(link, want=EXECUTOR, **options)
+    except RemoteError as error:
+        if error.code != "version_mismatch":
+            raise
+        remedy = "Reinstall the two so that both come from one release"
+        raise RemoteError(error.code, f"{error.message}. {remedy}", error.data) from None
     return connection, RemoteExecutor(stub)
 
 

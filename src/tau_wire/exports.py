@@ -102,16 +102,6 @@ class ExportTable:
         if entry is not None:
             del self._ids[id(entry.key)]
 
-    def drop(self, capability_id: int) -> None:
-        """Take back one reference that was never sent. The target is not closed."""
-        entry = self._entries.get(capability_id)
-        if entry is None:
-            return
-        entry.references -= 1
-        if not entry.references:
-            del self._entries[capability_id]
-            del self._ids[id(entry.key)]
-
     def clear(self) -> list[Target]:
         """Empty the table and return every target, for the connection to close."""
         targets = [entry.target for entry in self._entries.values()]

@@ -14,17 +14,20 @@ from tau_wire import (
     Connection,
     Disconnected,
     Frame,
+    Hello,
     Kind,
     ProtocolError,
     RemoteError,
     Served,
+    Welcome,
     connect,
     encode_payload,
     interface,
     pack_frame,
     source_version,
 )
-from wire_support import make_links, no_stray_tasks
+from tau_wire.connection import HELLO_MAX_FRAME
+from wire_support import eventually, make_links, no_stray_tasks
 
 pytestmark = pytest.mark.anyio
 
@@ -116,7 +119,12 @@ async def test_another_build_is_refused_with_the_receivers_version() -> None:
     with pytest.raises(RemoteError) as caught:
         await connect(near, version="v1", want=ECHO)
 
-    assert (caught.value.code, caught.value.message) == ("version_mismatch", "v2")
+    assert caught.value.code == "version_mismatch"
+    assert caught.value.message == (
+        "this side is build v2, and the caller is build v1; "
+        "the two ends of a connection must be the same build"
+    )
+    assert caught.value.data == {"version": "v2", "offered": "v1"}
     await asyncio.wait_for(served.wait_closed(), 10)
     assert made == []
     await asyncio.sleep(0)
@@ -150,6 +158,84 @@ async def test_an_offer_that_cannot_be_met_is_refused_and_the_connection_closed(
     assert caught.value.code == code
     await asyncio.wait_for(served.wait_closed(), 10)
     assert made == []
+
+
+async def test_a_caller_without_the_secret_is_not_told_the_build() -> None:
+    secret = lambda auth: hmac.compare_digest(auth or b"", b"secret")  # noqa: E731
+    accepting, _ = acceptor(version="v2-private", auth=secret)
+
+    near, far = await make_links("memory")
+    served = await accepting.accept(far)
+    assert served is not None
+    with pytest.raises(RemoteError) as caught:
+        await connect(near, version="v1", want=ECHO, auth=b"wrong")
+    assert caught.value.code == "denied"
+    assert "v2-private" not in f"{caught.value.message} {caught.value.data!r}"
+    await asyncio.wait_for(served.wait_closed(), 10)
+
+    # One that has it is told both builds, to say what to reinstall.
+    near, far = await make_links("memory")
+    served = await accepting.accept(far)
+    assert served is not None
+    with pytest.raises(RemoteError) as caught:
+        await connect(near, version="v1", want=ECHO, auth=b"secret")
+    assert caught.value.code == "version_mismatch"
+    assert caught.value.data == {"version": "v2-private", "offered": "v1"}
+    await asyncio.wait_for(served.wait_closed(), 10)
+    await accepting.aclose()
+    await asyncio.sleep(0.05)
+    await no_stray_tasks()
+
+
+def hello_frame(version: str = "v1", correlation_id: int = 1) -> Frame:
+    offer = {"version": version, "max_frame": 65536, "grace_seconds": 0, "auth": None}
+    body = ["hello", {"offer": {**offer, "want": "BootstrapEcho"}}]
+    return Frame(Kind.CALL, 0, correlation_id, encode_payload(body))
+
+
+async def test_a_hello_over_the_bound_before_the_handshake_is_not_read() -> None:
+    accepting, made = acceptor()
+    near, far = await make_links("memory")
+    served = await accepting.accept(far)
+    assert served is not None
+
+    # Under the frame bound of the connection, far over that of a hello.
+    big = hello_frame(version="v" * (HELLO_MAX_FRAME + 1))
+    await near.write(PREAMBLE + pack_frame(big))
+
+    await asyncio.wait_for(served.wait_closed(), 10)
+    assert isinstance(served.end_reason, ProtocolError)
+    assert "over the bound" in str(served.end_reason)
+    assert made == []
+    await accepting.aclose()
+    await no_stray_tasks()
+
+
+async def test_nothing_after_the_hello_is_read_until_the_caller_is_let_in() -> None:
+    read_by_then: list[int] = []
+    served: Connection | None = None
+
+    def check(auth: bytes | None) -> bool:
+        assert served is not None
+        read_by_then.append(served._received)
+        return auth == b"secret"
+
+    accepting, _ = acceptor(auth=check)
+    near, far = await make_links("memory")
+    served = await accepting.accept(far)
+    assert served is not None
+
+    # A call sent on the heels of the hello, in the same write.
+    after = Frame(Kind.CALL, 99, 2, encode_payload(["anything", {}]))
+    await near.write(PREAMBLE + pack_frame(hello_frame()) + pack_frame(after))
+
+    await asyncio.wait_for(served.wait_closed(), 10)
+    # Denied, and the call behind the hello was never decoded.
+    assert read_by_then == [1]
+    assert served._received == 1
+    await accepting.aclose()
+    await asyncio.sleep(0.05)
+    await no_stray_tasks()
 
 
 async def test_the_right_secret_is_let_in() -> None:
@@ -238,3 +324,49 @@ def test_the_source_version_follows_the_sources(tmp_path: Any, monkeypatch: Any)
     assert source_version("tau_wire") != source_version("tau_wire", "wire_version_probe")
     with pytest.raises(ValueError):
         source_version("no_such_package_anywhere")
+
+
+def test_a_package_without_sources_has_no_source_version(tmp_path: Any, monkeypatch: Any) -> None:
+    # As a build shipped compiled is: every such build would hash alike.
+    package = tmp_path / "wire_compiled_probe"
+    package.mkdir()
+    (package / "__init__.pyc").write_bytes(b"compiled")
+    (tmp_path / "wire_sourced_probe").mkdir()
+    (tmp_path / "wire_sourced_probe" / "__init__.py").write_text("A = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    with pytest.raises(ValueError, match="no source files"):
+        source_version("wire_compiled_probe")
+    with pytest.raises(ValueError, match="no source files"):
+        source_version("wire_sourced_probe", "wire_compiled_probe")
+
+
+def test_secrets_are_not_in_what_repr_shows() -> None:
+    hello = Hello("v1", 65536, 0, b"the-secret-auth", "BootstrapEcho")
+    welcome = Welcome("v1", 65536, 0, b"the-secret-token", None)  # type: ignore[arg-type]
+
+    assert "the-secret" not in repr(hello) + repr(welcome)
+    assert "v1" in repr(hello) and "v1" in repr(welcome)
+
+
+async def test_a_link_lost_before_the_welcome_is_known_to_have_arrived_ends_the_connection() -> (
+    None
+):
+    accepting, made = acceptor(grace_limit=30)
+    near, far = await make_links("memory")
+    served = await accepting.accept(far)
+    assert served is not None
+    offer = {"version": "v1", "max_frame": 65536, "grace_seconds": 30, "auth": None}
+    hello = Frame(
+        Kind.CALL, 0, 1, encode_payload(["hello", {"offer": {**offer, "want": "BootstrapEcho"}}])
+    )
+    await near.write(PREAMBLE + pack_frame(hello))
+    await eventually(lambda: len(made) == 1 and served.resumable)
+
+    # The welcome may never have been read: nothing holds the token.
+    await near.close()
+
+    await asyncio.wait_for(served.wait_closed(), 2)
+    assert made[0].closed == 1
+    assert accepting.connections == set() and not accepting._resumable
+    await no_stray_tasks()

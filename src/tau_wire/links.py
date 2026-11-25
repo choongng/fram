@@ -19,6 +19,8 @@ from typing import Protocol
 from tau_wire.frames import DEFAULT_MAX_FRAME, PREAMBLE, Frame, FrameDecoder, check_preamble
 
 READ_SIZE = 64 * 1024
+CLOSE_SECONDS = 2.0
+"""How long closing a stream waits for what is written to be taken."""
 
 
 class Link(Protocol):
@@ -40,9 +42,16 @@ class Link(Protocol):
 class StreamLink:
     """A link over an asyncio stream pair."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        close_seconds: float = CLOSE_SECONDS,
+    ) -> None:
         self._reader = reader
         self._writer = writer
+        self._close_seconds = close_seconds
 
     async def read(self, limit: int) -> bytes:
         return await self._reader.read(limit)
@@ -52,11 +61,27 @@ class StreamLink:
         await self._writer.drain()
 
     async def close(self) -> None:
-        if self._writer.is_closing():
+        """Close the stream, giving up on what a peer that is not reading has not taken."""
+        writer = self._writer
+        if writer.is_closing():
             return
-        self._writer.close()
-        with contextlib.suppress(OSError):
-            await self._writer.wait_closed()
+        writer.close()
+        # A transport closes once its buffer is written, which a peer that
+        # has stopped reading never lets happen. Waited for through a task,
+        # because giving up on `wait_closed` itself would cancel the stream's
+        # own record of having closed.
+        closed = asyncio.ensure_future(writer.wait_closed())
+        try:
+            done, _ = await asyncio.wait({closed}, timeout=self._close_seconds)
+            if not done:
+                writer.transport.abort()
+                await asyncio.wait({closed}, timeout=self._close_seconds)
+        finally:
+            if not closed.done():
+                closed.cancel()
+            elif not closed.cancelled():
+                # How the stream ended is not news to whoever is closing it.
+                closed.exception()
 
 
 async def socket_link(sock: socket.socket) -> StreamLink:

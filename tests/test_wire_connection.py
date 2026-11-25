@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
+import socket
 import struct
+import time
 
 import pytest
 
@@ -18,8 +22,10 @@ from tau_wire import (
     RemoteError,
     ValidationError,
     encode_payload,
+    memory_link_pair,
     pack_frame,
 )
+from tau_wire.links import StreamLink
 from wire_support import LINKS, FunctionTarget, connected, eventually, make_links, no_stray_tasks
 
 pytestmark = pytest.mark.anyio
@@ -85,12 +91,12 @@ async def test_a_large_payload_crosses_in_pieces() -> None:
         assert await client.call(0, "echo", {"data": blob}) == blob
 
 
-async def test_error_replies_become_remote_errors() -> None:
+async def test_error_replies_become_remote_errors(caplog: pytest.LogCaptureFixture) -> None:
     async def denied() -> None:
         raise RemoteError("denied", "not for you", {"why": "policy"})
 
     async def broken() -> None:
-        raise KeyError("lost")
+        raise KeyError("/home/someone/.secret is lost")
 
     async def picky() -> None:
         raise ValidationError("expected int, got str")
@@ -111,9 +117,47 @@ async def test_error_replies_become_remote_errors() -> None:
         "not for you",
         {"why": "policy"},
     )
-    assert (failed.value.code, failed.value.data) == ("failed", {"type": "KeyError"})
+    # What an exception says stays on the side that raised it, in its log.
+    assert (failed.value.code, failed.value.message, failed.value.data) == (
+        "failed",
+        "the call failed",
+        {"type": "KeyError"},
+    )
+    assert "/home/someone/.secret is lost" in caplog.text
     assert (bad.value.code, bad.value.message) == ("bad_arguments", "expected int, got str")
     assert missing.value.code == "no_such_capability"
+
+
+async def test_a_side_that_does_not_redact_sends_what_its_exception_said(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def broken() -> None:
+        raise LookupError("no such row")
+
+    near, far = await make_links("memory")
+    client = Connection(near, bootstrap=FunctionTarget(broken=broken))
+    server = Connection(far, bootstrap=FunctionTarget(broken=broken), redact_errors=False)
+    client.start()
+    server.start()
+    try:
+        with pytest.raises(RemoteError) as told:
+            await client.call(0, "broken", {})
+        # Redaction is each side's own: this one still says only the type.
+        with pytest.raises(RemoteError) as untold:
+            await server.call(0, "broken", {})
+    finally:
+        await client.aclose()
+        await server.aclose()
+        await no_stray_tasks()
+
+    assert (told.value.code, told.value.message, told.value.data) == (
+        "failed",
+        "no such row",
+        {"type": "LookupError"},
+    )
+    assert (untold.value.message, untold.value.data) == ("the call failed", {"type": "LookupError"})
+    # Each side has the type and the text of its own in its log.
+    assert caplog.text.count("LookupError: no such row") == 2
 
 
 async def test_a_call_that_is_not_a_method_and_a_map_is_bad_arguments() -> None:
@@ -210,6 +254,8 @@ async def raw_peer(first: bytes) -> tuple[Connection, asyncio.Task[bytes]]:
         PREAMBLE + pack_frame(Frame(Kind.CALL, 0, 1, b"\xff\xff")),
         PREAMBLE + pack_frame(Frame(Kind.CALL, 0, 1, b"\x81" * 500 + b"\x00")),
         PREAMBLE + pack_frame(Frame(Kind.RETURN, 0, 5, encode_payload(None))),
+        PREAMBLE + pack_frame(Frame(Kind.RETURN, 0, 0, encode_payload(None))),
+        PREAMBLE + pack_frame(Frame(Kind.CALL, 0, 0, encode_payload(["add", {"a": 1, "b": 2}]))),
         PREAMBLE + pack_frame(Frame(Kind.ERROR, 0, 5, encode_payload({"code": "failed"}))),
     ],
 )
@@ -263,3 +309,199 @@ async def test_closing_twice_and_closing_before_any_call_are_harmless() -> None:
         await client.aclose()
         await client.aclose()
         await server.wait_closed()
+
+
+# -- the end of a connection --------------------------------------------------
+
+
+async def test_a_call_that_arrives_once_the_end_has_begun_is_not_run() -> None:
+    stopping, let_go = asyncio.Event(), asyncio.Event()
+    ran: list[str] = []
+
+    async def slow_to_stop() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopping.set()
+            await let_go.wait()
+            raise
+
+    async def late() -> None:
+        ran.append("late")
+
+    target = FunctionTarget(slow_to_stop=slow_to_stop, late=late)
+    async with connected(served=target) as (client, server):
+        first = asyncio.create_task(client.call(0, "slow_to_stop", {}))
+        await eventually(lambda: bool(server._handlers))
+
+        server.fail(ProtocolError("made up for the test"))
+        await stopping.wait()
+        # The server is waiting for its handler, and its link is still up.
+        second = asyncio.create_task(client.call(0, "late", {}))
+        await asyncio.sleep(0.05)
+        let_go.set()
+
+        for call in (first, second):
+            with pytest.raises(Disconnected):
+                await call
+        await server.wait_closed()
+
+    assert ran == []
+    assert target.closed == 1
+
+
+async def test_closing_a_stream_link_does_not_wait_for_a_peer_that_is_not_reading() -> None:
+    ours, theirs = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=ours)
+    link = StreamLink(reader, writer, close_seconds=0.1)
+
+    async def fill() -> None:
+        # asyncio lets a write that was cut off by the close return quietly.
+        with contextlib.suppress(OSError):
+            await link.write(b"x" * (32 * 1024 * 1024))
+
+    filling = asyncio.create_task(fill())
+    await asyncio.sleep(0.05)
+    assert not filling.done()
+
+    began = time.monotonic()
+    await asyncio.wait_for(link.close(), 10)
+    await asyncio.wait_for(filling, 10)
+
+    assert time.monotonic() - began < 5
+    theirs.close()
+
+
+async def test_closing_does_not_wait_for_a_handler_that_will_not_stop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    release = asyncio.Event()
+
+    async def deaf() -> None:
+        while not release.is_set():
+            # A handler that swallows its cancellation, which none should.
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    near, far = await make_links("memory")
+    target = FunctionTarget(deaf=deaf)
+    client = Connection(near)
+    server = Connection(far, bootstrap=target, close_grace=0.1)
+    client.start()
+    server.start()
+    waiting = asyncio.create_task(client.call(0, "deaf", {}))
+    await eventually(lambda: bool(server._handlers))
+
+    with caplog.at_level(logging.WARNING, logger="tau_wire.connection"):
+        await asyncio.wait_for(server.aclose(), 10)
+
+    assert "a handler did not stop when cancelled" in caplog.text
+    # The rest of the end was not held up by it.
+    assert target.closed == 1
+    with pytest.raises(Disconnected):
+        await waiting
+    await client.aclose()
+    release.set()
+    await eventually(lambda: not server._handlers)
+    await no_stray_tasks()
+
+
+async def test_a_target_that_will_not_close_does_not_keep_the_others_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Stuck(FunctionTarget):
+        async def aclose(self) -> None:
+            await asyncio.Event().wait()
+
+    stuck, fine = Stuck(), FunctionTarget()
+    near, far = await make_links("memory")
+    client = Connection(near)
+    server = Connection(far, bootstrap=stuck, close_grace=0.1)
+    server.exports.add(fine, "Thing", lambda: fine)
+    client.start()
+    server.start()
+
+    with caplog.at_level(logging.WARNING, logger="tau_wire.connection"):
+        await asyncio.wait_for(server.aclose(), 10)
+
+    assert fine.closed == 1
+    assert "a target did not close" in caplog.text
+    await client.aclose()
+    await no_stray_tasks()
+
+
+# -- what a peer that does not read can make this side hold --------------------
+
+
+async def test_an_error_reply_waits_for_room_in_the_send_buffer() -> None:
+    async def broken() -> None:
+        raise RuntimeError("no")
+
+    async with connected(served=FunctionTarget(broken=broken)) as (client, server):
+        # As it is when the peer has stopped reading.
+        server._queued += 10**9
+        failing = asyncio.create_task(client.call(0, "broken", {}))
+        await eventually(lambda: bool(server._handlers))
+        await asyncio.sleep(0.05)
+
+        assert server._handlers and not server._outbox
+        assert not failing.done()
+
+        server._queued -= 10**9
+        server._outbox_changed.set()
+        with pytest.raises(RemoteError):
+            await failing
+
+
+async def test_a_peer_that_reads_no_refusals_is_cut_off_at_a_bound() -> None:
+    near, far = memory_link_pair(high_water=1024)
+    connection = Connection(near, max_frame=1024, send_buffer=4096)
+    connection.start()
+    refused = pack_frame(Frame(Kind.CALL, 99, 1, encode_payload(["anything", {}])))
+    held = 0
+
+    async def flood() -> None:
+        nonlocal held
+        await far.write(PREAMBLE)
+        number = 1
+        while True:
+            # Every call is to a capability that is not there, and is refused
+            # at once. The refusals are never read.
+            frame = Frame(Kind.CALL, 99, number, encode_payload(["anything", {}]))
+            await far.write(pack_frame(frame))
+            number += 1
+            held = max(held, connection.unacknowledged_bytes)
+
+    flooding = asyncio.create_task(flood())
+    await asyncio.wait_for(connection.wait_closed(), 10)
+    flooding.cancel()
+    with contextlib.suppress(asyncio.CancelledError, OSError):
+        await flooding
+
+    assert isinstance(connection.end_reason, Disconnected)
+    assert "not reading" in str(connection.end_reason)
+    assert held <= 2 * 4096 + 1024 + len(refused) + 64
+    await far.close()
+    await no_stray_tasks()
+
+
+async def test_calls_in_flight_are_bounded_and_the_bound_is_said_locally() -> None:
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        await release.wait()
+
+    target = FunctionTarget(hold=hold)
+    async with connected(served=target, max_outbound_calls=2) as (client, server):
+        held = [asyncio.create_task(client.call(0, "hold", {})) for _ in range(2)]
+        await eventually(lambda: len(server._handlers) == 2)
+
+        with pytest.raises(RemoteError) as caught:
+            await client.call(0, "hold", {})
+
+        assert caught.value.code == "overloaded"
+        # Nothing was sent for it.
+        assert len(target.calls) == 2
+        release.set()
+        await asyncio.gather(*held)
+        assert await client.call(0, "hold", {}) is None

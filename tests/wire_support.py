@@ -72,7 +72,8 @@ class FaultyLink:
     `mute` makes it half open: what is written goes nowhere and nothing more
     is read, with no error on either side. `cut_after` lets that many more
     bytes be written and then closes the link in the middle of the write.
-    `fail_writes` makes every write fail while reads go on.
+    `fail_writes` makes every write fail while reads go on. `hold_writes`
+    makes each write wait, as into a full pipe, until `release_writes`.
     """
 
     def __init__(self, link: Link) -> None:
@@ -83,6 +84,14 @@ class FaultyLink:
         self._failing = False
         self._budget: int | None = None
         self._never = asyncio.Event()
+        self._flowing = asyncio.Event()
+        self._flowing.set()
+
+    def hold_writes(self) -> None:
+        self._flowing.clear()
+
+    def release_writes(self) -> None:
+        self._flowing.set()
 
     def mute(self) -> None:
         self._muted = True
@@ -109,6 +118,7 @@ class FaultyLink:
                 task.cancel()
 
     async def write(self, data: bytes) -> None:
+        await self._flowing.wait()
         if self._muted:
             return
         if self._failing:

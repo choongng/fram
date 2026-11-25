@@ -29,7 +29,7 @@ from tau_exec import (
     Workspace,
 )
 from tau_exec.builtin_tools import register_builtin_tools
-from tau_exec.remote import RemoteWorkspace
+from tau_exec.remote import RemoteWorkspace, wire_version
 from tau_exec.remote_executor import (
     EXECUTOR,
     ExecutorServer,
@@ -204,7 +204,9 @@ async def test_failures_arrive_as_the_executor_interface_says() -> None:
         assert len(far.client.exports) == 0
 
     assert str(refused.value) == "`path` is required.\nGive one."
-    assert (broken.value.code, broken.value.message) == ("failed", "a bug in the tool")
+    # A tool's bug names its type to the caller. What it said is in the executor's log.
+    assert (broken.value.code, broken.value.message) == ("failed", "the call failed")
+    assert broken.value.data == {"type": "RuntimeError"}
 
 
 # -- the workspace a call names -----------------------------------------------
@@ -477,5 +479,11 @@ async def test_two_builds_do_not_talk() -> None:
     with pytest.raises(RemoteError) as refused:
         await connect_executor(near)
 
-    assert (refused.value.code, refused.value.message) == ("version_mismatch", "another build")
+    assert refused.value.code == "version_mismatch"
+    assert refused.value.message == (
+        f"this side is build another build, and the caller is build {wire_version()}; "
+        "the two ends of a connection must be the same build. "
+        "Reinstall the two so that both come from one release"
+    )
+    assert refused.value.data == {"version": "another build", "offered": wire_version()}
     await server.wait_closed()

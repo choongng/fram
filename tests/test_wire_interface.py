@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NewType, Protocol
 
 import pytest
 
 from tau_wire import (
     Capability,
     Connection,
+    InterfaceSpec,
     RemoteError,
     RemoteRef,
     Served,
     ValidationError,
+    declare_wire_form,
     interface,
     memory_link_pair,
     ref_of,
@@ -50,6 +52,7 @@ class Shop(Protocol):
     async def counter(self, start: int) -> Counter: ...
     async def bump(self, counter: Counter, amount: int) -> int: ...
     async def same(self, counter: Counter) -> bool: ...
+    async def label(self, counter: Counter, text: str) -> int: ...
     async def anything(self) -> Capability: ...
     async def fail(self, how: str) -> None: ...
     async def not_on_the_wire(self) -> None: ...
@@ -74,7 +77,7 @@ def _from_error(error: RemoteError) -> BaseException | None:
 COUNTER = interface(Counter, methods=("add", "total", "aclose"))
 SHOP = interface(
     Shop,
-    methods=("move", "names", "counter", "bump", "same", "anything", "fail"),
+    methods=("move", "names", "counter", "bump", "same", "label", "anything", "fail"),
     to_error=_to_error,
     from_error=_from_error,
 )
@@ -119,6 +122,9 @@ class LocalShop:
 
     async def same(self, counter: Counter) -> bool:
         return any(counter is known for known in self.counters)
+
+    async def label(self, counter: Counter, text: str) -> int:
+        return len(text)
 
     async def anything(self) -> Capability:
         self.counters.append(LocalCounter(40))
@@ -224,7 +230,8 @@ async def test_errors_are_mapped_by_the_interface_or_left_as_remote_errors() -> 
             await shop.fail("other")
 
     assert denied.value.code == "denied"
-    assert (failed.value.code, failed.value.message) == ("failed", "boom")
+    # What an exception nobody mapped says stays on the side that raised it.
+    assert (failed.value.code, failed.value.message) == ("failed", "the call failed")
     assert failed.value.data == {"type": "RuntimeError"}
 
 
@@ -292,7 +299,20 @@ async def test_arguments_that_cannot_be_encoded_leave_nothing_exported() -> None
         with pytest.raises(EncodeError):
             await shop_of(client).bump(mine, 2**70)
         assert len(client.exports) == 0
-        assert mine.closed == 0
+        # It was handed to the call, and is closed as if the call had ended.
+        await eventually(lambda: mine.closed == 1)
+
+
+async def test_none_in_an_optional_capability_position_is_none_and_not_an_export() -> None:
+    async with connected(served=SHOP.serve(LocalShop())) as (client, _):
+        codec = MessageCodec(client)
+        assert to_wire(None, Counter | None, codec) is None
+        assert to_wire(None, Capability | None, codec) is None
+        with pytest.raises(EncodeError):
+            to_wire(None, Counter, codec)
+        with pytest.raises(EncodeError):
+            to_wire(Served(None, COUNTER), Capability, codec)
+        assert len(client.exports) == 0
 
 
 async def test_a_capability_of_the_wrong_interface_is_refused() -> None:
@@ -357,3 +377,54 @@ def test_declarations_are_checked_when_made() -> None:
             interface(Vague, methods=(method,), name=f"Vague-{method}")
     with pytest.raises(ValueError):
         interface(Counter, methods=("add",))
+
+
+def test_a_method_must_take_its_arguments_by_name_and_leave_the_stubs_names_alone() -> None:
+    class Awkward(Protocol):
+        async def positional(self, value: int, /) -> None: ...
+        async def release(self) -> None: ...
+        async def _call(self, value: int) -> None: ...
+        async def _hidden(self) -> None: ...
+        async def fine(self, value: int) -> None: ...
+
+    for method in ("positional", "release", "_call", "_hidden", "__init__"):
+        with pytest.raises(TypeError):
+            interface(Awkward, methods=(method,), name=f"Awkward-{method}")
+    assert interface(Awkward, methods=("fine",), name="Awkward-fine").methods
+
+
+async def test_a_parameter_can_travel_as_a_more_exact_type_than_the_protocol_names() -> None:
+    Even = NewType("Even", int)
+    declare_wire_form(Even, str, encode=lambda value: "e" * value, decode=len)
+
+    class Halver(Protocol):
+        async def half(self, number: int) -> int: ...
+        async def both(self, number: int, other: int) -> int: ...
+
+    class Local:
+        async def half(self, number: int) -> int:
+            return number // 2
+
+        async def both(self, number: int, other: int) -> int:
+            return number + other
+
+    halver: InterfaceSpec[Halver] = interface(
+        Halver, methods=("half", "both"), parameter_types={"number": Even, "absent": str}
+    )
+    async with connected(served=halver.serve(Local())) as (client, _):
+        assert await halver.bootstrap(client).half(8) == 4
+        assert await halver.bootstrap(client).both(2, 3) == 5
+        assert await client.call(0, "both", {"number": "ee", "other": 3}) == 5
+        with pytest.raises(RemoteError) as caught:
+            await client.call(0, "half", {"number": 8})
+        assert caught.value.code == "bad_arguments"
+
+
+async def test_a_call_that_could_not_be_sent_closes_what_it_exported() -> None:
+    mine = LocalCounter()
+    async with connected(served=SHOP.serve(LocalShop()), max_frame=4096) as (client, _):
+        # The arguments encode, and then the frame is over the bound.
+        with pytest.raises(ValueError, match="over the frame bound"):
+            await shop_of(client).label(mine, "x" * 10_000)
+        await eventually(lambda: mine.closed == 1)
+        assert len(client.exports) == 0
