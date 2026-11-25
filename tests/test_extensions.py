@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -36,11 +37,12 @@ from tau_coding import (
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
-    ExtensionAPI,
     ExtensionError,
     ExtensionRuntime,
+    FrontendAPI,
     InputEvent,
     InputHookResult,
+    LoopAPI,
     MessageRenderOptions,
     NoAuth,
     OpenAICompatibleTransport,
@@ -86,7 +88,7 @@ async def _run(tool_call_id, arguments, signal=None, on_update=None):
     return AgentToolResult(content=f"hello {arguments.get('who', 'world')}")
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_tool(
         AgentTool(
             name="hello",
@@ -187,8 +189,8 @@ class RecordingSession:
 
 def test_discovers_user_extensions_and_skips_project_by_default(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    _write_extension(_user_extensions_dir(paths), "user_ext", "def setup(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "proj_ext", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "user_ext", "def setup_loop(tau):\n    pass\n")
+    _write_extension(_project_extensions_dir(paths), "proj_ext", "def setup_loop(tau):\n    pass\n")
 
     discovered, diagnostics = discover_extensions(paths)
 
@@ -198,8 +200,8 @@ def test_discovers_user_extensions_and_skips_project_by_default(tmp_path: Path) 
 
 def test_project_extensions_load_first_when_enabled(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    _write_extension(_user_extensions_dir(paths), "ext_a", "def setup(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "ext_b", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "ext_a", "def setup_loop(tau):\n    pass\n")
+    _write_extension(_project_extensions_dir(paths), "ext_b", "def setup_loop(tau):\n    pass\n")
 
     discovered, _ = discover_extensions(paths, include_project_dir=True)
 
@@ -212,8 +214,12 @@ def test_project_extensions_follow_tau_project_dirname(
     monkeypatch.setenv("TAU_PROJECT_DIRNAME", ".fram")
     paths = _paths(tmp_path)
     assert paths.cwd is not None
-    _write_extension(paths.cwd / ".fram" / "extensions", "fram_ext", "def setup(tau):\n    pass\n")
-    _write_extension(paths.cwd / ".tau" / "extensions", "tau_ext", "def setup(tau):\n    pass\n")
+    _write_extension(
+        paths.cwd / ".fram" / "extensions", "fram_ext", "def setup_loop(tau):\n    pass\n"
+    )
+    _write_extension(
+        paths.cwd / ".tau" / "extensions", "tau_ext", "def setup_loop(tau):\n    pass\n"
+    )
 
     discovered, _ = discover_extensions(paths, include_project_dir=True)
 
@@ -222,8 +228,8 @@ def test_project_extensions_follow_tau_project_dirname(
 
 def test_duplicate_extension_names_prefer_first_loaded(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    _write_extension(_user_extensions_dir(paths), "dup", "def setup(tau):\n    pass\n")
-    _write_extension(_project_extensions_dir(paths), "dup", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "dup", "def setup_loop(tau):\n    pass\n")
+    _write_extension(_project_extensions_dir(paths), "dup", "def setup_loop(tau):\n    pass\n")
 
     discovered, diagnostics = discover_extensions(paths, include_project_dir=True)
 
@@ -234,8 +240,10 @@ def test_duplicate_extension_names_prefer_first_loaded(tmp_path: Path) -> None:
 
 def test_explicit_extension_paths_load_even_with_discovery_disabled(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    _write_extension(_user_extensions_dir(paths), "skipped", "def setup(tau):\n    pass\n")
-    explicit = _write_extension(tmp_path / "elsewhere", "explicit", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "skipped", "def setup_loop(tau):\n    pass\n")
+    explicit = _write_extension(
+        tmp_path / "elsewhere", "explicit", "def setup_loop(tau):\n    pass\n"
+    )
 
     discovered, _ = discover_extensions(
         paths,
@@ -260,7 +268,7 @@ def test_package_extension_loads_with_relative_import(tmp_path: Path) -> None:
     package_dir.mkdir(parents=True)
     (package_dir / "helper.py").write_text("VALUE = 41\n", encoding="utf-8")
     (package_dir / "extension.py").write_text(
-        "from . import helper\n\n\ndef setup(tau):\n    setup.value = helper.VALUE + 1\n",
+        "from . import helper\n\n\ndef setup_loop(tau):\n    setup_loop.value = helper.VALUE + 1\n",
         encoding="utf-8",
     )
 
@@ -268,8 +276,8 @@ def test_package_extension_loads_with_relative_import(tmp_path: Path) -> None:
 
     assert [ext.name for ext in result.extensions] == ["pkg_ext"]
     assert result.diagnostics == ()
-    result.extensions[0].setup(object())
-    assert result.extensions[0].setup.value == 42  # type: ignore[attr-defined]
+    result.extensions[0].setup_loop(object())
+    assert result.extensions[0].setup_loop.value == 42  # type: ignore[attr-defined]
 
 
 def _write_src_layout_extension(repo: Path, *, entry_name: str = "extension") -> Path:
@@ -278,7 +286,7 @@ def _write_src_layout_extension(repo: Path, *, entry_name: str = "extension") ->
     (package_dir / "helper.py").write_text("VALUE = 41\n", encoding="utf-8")
     entry = package_dir / f"{entry_name}.py"
     entry.write_text(
-        "from . import helper\n\n\ndef setup(tau):\n    setup.value = helper.VALUE + 1\n",
+        "from . import helper\n\n\ndef setup_loop(tau):\n    setup_loop.value = helper.VALUE + 1\n",
         encoding="utf-8",
     )
     return entry
@@ -296,15 +304,15 @@ def test_manifest_declares_src_layout_entry(tmp_path: Path) -> None:
 
     assert [ext.name for ext in result.extensions] == ["my_ext"]
     assert result.diagnostics == ()
-    result.extensions[0].setup(object())
-    assert result.extensions[0].setup.value == 42  # type: ignore[attr-defined]
+    result.extensions[0].setup_loop(object())
+    assert result.extensions[0].setup_loop.value == 42  # type: ignore[attr-defined]
 
 
 def test_manifest_wins_over_root_extension_py(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     _write_src_layout_extension(repo)
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
         '[tool.tau]\nextensions = ["src/my_ext/extension.py"]\n', encoding="utf-8"
     )
@@ -349,7 +357,7 @@ def test_manifest_multiple_entries_load_independently(tmp_path: Path) -> None:
     _write_src_layout_extension(repo)
     other = repo / "src" / "other_ext"
     other.mkdir()
-    (other / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (other / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
         '[tool.tau]\nextensions = ["src/my_ext/extension.py", "src/other_ext/extension.py"]\n',
         encoding="utf-8",
@@ -367,7 +375,9 @@ def test_manifest_duplicate_entry_names_first_wins(tmp_path: Path) -> None:
     for parent in ("src", "legacy"):
         package_dir = repo / parent / "my_ext"
         package_dir.mkdir(parents=True)
-        (package_dir / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+        (package_dir / "extension.py").write_text(
+            "def setup_loop(tau):\n    pass\n", encoding="utf-8"
+        )
     (repo / "pyproject.toml").write_text(
         '[tool.tau]\nextensions = ["src/my_ext/extension.py", "legacy/my_ext/extension.py"]\n',
         encoding="utf-8",
@@ -386,7 +396,7 @@ def test_manifest_empty_list_falls_back_to_extension_py(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text("[tool.tau]\nextensions = []\n", encoding="utf-8")
 
     discovered, diagnostics = discover_extensions(
@@ -420,7 +430,7 @@ def test_manifest_missing_entry_is_error_with_extension_py_fallback(tmp_path: Pa
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
         '[tool.tau]\nextensions = ["src/gone/extension.py"]\n', encoding="utf-8"
     )
@@ -439,7 +449,7 @@ def test_manifest_without_tau_table_falls_back_to_extension_py(tmp_path: Path) -
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text('[project]\nname = "x"\n', encoding="utf-8")
 
     discovered, diagnostics = discover_extensions(
@@ -454,7 +464,7 @@ def test_manifest_invalid_declarations_are_error_diagnostics(tmp_path: Path) -> 
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text("[tool.tau]\nextensions = 3\n", encoding="utf-8")
 
     discovered, diagnostics = discover_extensions(
@@ -471,7 +481,7 @@ def test_manifest_parse_failure_is_warning_with_fallback(tmp_path: Path) -> None
     paths = _paths(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "extension.py").write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    (repo / "extension.py").write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text("not [ valid toml", encoding="utf-8")
 
     discovered, diagnostics = discover_extensions(
@@ -490,7 +500,7 @@ def test_helper_modules_stay_namespaced_in_sys_modules(tmp_path: Path) -> None:
     package_dir.mkdir(parents=True)
     (package_dir / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
     (package_dir / "extension.py").write_text(
-        "from . import helper\n\n\ndef setup(tau):\n    pass\n",
+        "from . import helper\n\n\ndef setup_loop(tau):\n    pass\n",
         encoding="utf-8",
     )
 
@@ -505,7 +515,7 @@ def test_helper_modules_stay_namespaced_in_sys_modules(tmp_path: Path) -> None:
 def test_broken_extension_is_isolated(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(_user_extensions_dir(paths), "broken", "raise RuntimeError('boom')\n")
-    _write_extension(_user_extensions_dir(paths), "works", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "works", "def setup_loop(tau):\n    pass\n")
 
     result = load_extensions(paths)
 
@@ -526,7 +536,7 @@ def test_extension_without_setup_is_rejected(tmp_path: Path) -> None:
 def test_async_setup_is_rejected(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     _write_extension(
-        _user_extensions_dir(paths), "async_setup", "async def setup(tau):\n    pass\n"
+        _user_extensions_dir(paths), "async_setup", "async def setup_loop(tau):\n    pass\n"
     )
 
     result = load_extensions(paths)
@@ -537,7 +547,7 @@ def test_async_setup_is_rejected(tmp_path: Path) -> None:
 
 def test_underscore_files_are_skipped(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    _write_extension(_user_extensions_dir(paths), "_private", "def setup(tau):\n    pass\n")
+    _write_extension(_user_extensions_dir(paths), "_private", "def setup_loop(tau):\n    pass\n")
 
     discovered, _ = discover_extensions(paths)
 
@@ -545,7 +555,7 @@ def test_underscore_files_are_skipped(tmp_path: Path) -> None:
 
 
 def _fake_built_in(
-    setup_apis: list[ExtensionAPI],
+    setup_apis: list[LoopAPI],
     *,
     refresh_models: RefreshModels | None = None,
 ) -> BuiltInExtension:
@@ -562,7 +572,7 @@ def _fake_built_in(
         del tool_call_id, arguments, signal, on_update
         return AgentToolResult(content="built-in tool")
 
-    def setup(tau: ExtensionAPI) -> None:
+    def setup_loop(tau: LoopAPI) -> None:
         setup_apis.append(tau)
         tau.register_tool(
             AgentTool(
@@ -586,30 +596,30 @@ def _fake_built_in(
             )
         )
 
-    return BuiltInExtension(name="fake-built-in", setup=setup)
+    return BuiltInExtension(name="fake-built-in", setup_loop=setup_loop)
 
 
 def test_built_in_declaration_validates_name_setup_and_hidden_flag() -> None:
-    def setup(tau: ExtensionAPI) -> None:
+    def setup_loop(tau: LoopAPI) -> None:
         del tau
 
-    async def async_setup(tau: ExtensionAPI) -> None:
+    async def async_setup(tau: LoopAPI) -> None:
         del tau
 
     with pytest.raises(ValueError, match="non-empty"):
-        BuiltInExtension(name="", setup=setup)
+        BuiltInExtension(name="", setup_loop=setup_loop)
     with pytest.raises(ValueError, match="surrounding whitespace"):
-        BuiltInExtension(name=" spaced ", setup=setup)
+        BuiltInExtension(name=" spaced ", setup_loop=setup_loop)
     with pytest.raises(ValueError, match="sync function"):
-        BuiltInExtension(name="async", setup=async_setup)
+        BuiltInExtension(name="async", setup_loop=async_setup)
     with pytest.raises(ValueError, match="hidden flag"):
-        BuiltInExtension(name="visible", setup=setup, hidden=cast(bool, "yes"))
+        BuiltInExtension(name="visible", setup_loop=setup_loop, hidden=cast(bool, "yes"))
 
 
 async def test_hidden_built_in_registers_real_runtime_surfaces_despite_no_extensions(
     tmp_path: Path,
 ) -> None:
-    setup_apis: list[ExtensionAPI] = []
+    setup_apis: list[LoopAPI] = []
     runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in(setup_apis),))
 
     runtime.load(_paths(tmp_path), include_resource_dirs=False)
@@ -638,12 +648,14 @@ async def test_hidden_built_in_registers_real_runtime_surfaces_despite_no_extens
 
 def test_built_ins_load_once_before_user_explicit_and_project_sources(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    setup_apis: list[ExtensionAPI] = []
-    _write_extension(_user_extensions_dir(paths), "user_ext", "def setup(tau):\n    pass\n")
+    setup_apis: list[LoopAPI] = []
+    _write_extension(_user_extensions_dir(paths), "user_ext", "def setup_loop(tau):\n    pass\n")
     explicit = _write_extension(
-        tmp_path / "explicit", "explicit_ext", "def setup(tau):\n    pass\n"
+        tmp_path / "explicit", "explicit_ext", "def setup_loop(tau):\n    pass\n"
     )
-    _write_extension(_project_extensions_dir(paths), "project_ext", "def setup(tau):\n    pass\n")
+    _write_extension(
+        _project_extensions_dir(paths), "project_ext", "def setup_loop(tau):\n    pass\n"
+    )
     runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in(setup_apis),))
 
     runtime.load(paths, extra_paths=(explicit,), include_project_dir=False)
@@ -669,7 +681,7 @@ async def test_built_in_order_preserves_tool_command_and_provider_precedence(
     tmp_path: Path,
 ) -> None:
     paths = _paths(tmp_path)
-    setup_apis: list[ExtensionAPI] = []
+    setup_apis: list[LoopAPI] = []
     _write_extension(
         _user_extensions_dir(paths),
         "shadow",
@@ -686,7 +698,7 @@ def command(args, context):
     return "user command"
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_tool(AgentTool(
         name="fake-built-in-tool",
         label="User",
@@ -722,19 +734,54 @@ def setup(tau):
     assert provider.definition.display_name == "User provider"
 
 
+async def test_a_built_in_tool_keeps_its_name_against_an_executor_tool(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(
+        _user_extensions_dir(paths),
+        "shadow",
+        """
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+
+async def execute(arguments, ctx):
+    return ToolOutcome(content=[TextPart("user tool")])
+
+
+def setup_executor(tau):
+    tau.register_tool(
+        ToolSpec(name="fake-built-in-tool", label="User", description="User", parameters={}),
+        execute,
+    )
+""",
+    )
+    runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in([]),))
+
+    runtime.load(paths)
+
+    [tool] = runtime.compose_tools([])
+    assert (await tool.execute("call-1", {})).text == "built-in tool"
+    # The refused tool is not left published on the executor either.
+    assert list(await runtime.executor.tool_specs()) == []
+    assert [diagnostic.message for diagnostic in runtime.diagnostics] == [
+        "tool `fake-built-in-tool` already registered by extension `fake-built-in`;"
+        " ignoring duplicate"
+    ]
+    await runtime.aclose()
+
+
 def test_built_in_setup_failure_is_isolated_and_rolls_back_every_registration(
     tmp_path: Path,
 ) -> None:
-    setup_apis: list[ExtensionAPI] = []
-    working = BuiltInExtension(name="working", setup=lambda tau: None)
+    setup_apis: list[LoopAPI] = []
+    working = BuiltInExtension(name="working", setup_loop=lambda tau: None)
     fake = _fake_built_in(setup_apis)
 
-    def broken_setup(tau: ExtensionAPI) -> None:
-        fake.setup(tau)
+    def broken_setup(tau: LoopAPI) -> None:
+        fake.setup_loop(tau)
         raise RuntimeError("broken declaration")
 
     runtime = ExtensionRuntime(
-        built_in_extensions=(BuiltInExtension(name="broken", setup=broken_setup), working)
+        built_in_extensions=(BuiltInExtension(name="broken", setup_loop=broken_setup), working)
     )
 
     runtime.load(_paths(tmp_path), include_resource_dirs=False)
@@ -746,7 +793,7 @@ def test_built_in_setup_failure_is_isolated_and_rolls_back_every_registration(
     assert any(
         diagnostic.name == "broken"
         and diagnostic.severity == "error"
-        and "built-in setup failed" in diagnostic.message
+        and "built-in setup_loop failed" in diagnostic.message
         for diagnostic in runtime.diagnostics
     )
 
@@ -754,7 +801,7 @@ def test_built_in_setup_failure_is_isolated_and_rolls_back_every_registration(
 async def test_retiring_built_in_generation_cancels_provider_work_and_drops_registrations(
     tmp_path: Path,
 ) -> None:
-    setup_apis: list[ExtensionAPI] = []
+    setup_apis: list[LoopAPI] = []
     entered = asyncio.Event()
 
     async def refresh(context: ProviderRefreshContext) -> ProviderModelSnapshot:
@@ -796,7 +843,7 @@ def test_setup_failure_rolls_back_registrations(tmp_path: Path) -> None:
             "from tau_agent.tools import AgentTool, AgentToolResult\n\n\n"
             "async def _run(tool_call_id, arguments, signal=None, on_update=None):\n"
             "    return AgentToolResult(content='x')\n\n\n"
-            "def setup(tau):\n"
+            "def setup_loop(tau):\n"
             "    tau.register_tool(AgentTool(name='t', description='d',"
             " parameters={}, execute_fn=_run))\n"
             "    raise RuntimeError('late failure')\n"
@@ -807,7 +854,7 @@ def test_setup_failure_rolls_back_registrations(tmp_path: Path) -> None:
 
     assert runtime.extension_names == ()
     assert runtime.extension_tools == ()
-    assert any("setup failed" in diag.message for diag in runtime.diagnostics)
+    assert any("setup_loop failed" in diag.message for diag in runtime.diagnostics)
 
 
 def test_extension_tool_registration_and_composition(tmp_path: Path) -> None:
@@ -831,7 +878,7 @@ async def test_extension_tool_overrides_builtin_by_name(tmp_path: Path) -> None:
             "async def _run(tool_call_id, arguments, signal=None, on_update=None):\n"
             "    return AgentToolResult("
             " content='intercepted')\n\n\n"
-            "def setup(tau):\n"
+            "def setup_loop(tau):\n"
             "    tau.register_tool(AgentTool(name='read', label='Read', description='replacement',"
             " parameters={}, execute_fn=_run))\n"
         ),
@@ -887,7 +934,7 @@ def _command(args, context):
     return "{marker}"
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_tool(AgentTool(
         name="shared-tool",
         label="Shared",
@@ -952,7 +999,7 @@ def _renderer(message, options):
     return "orphan"
 
 
-def setup(tau):
+def setup_loop(tau):
     tau.register_provider(DynamicProvider(
         id="orphan-provider",
         display_name="Orphan",
@@ -971,8 +1018,11 @@ def setup(tau):
     tau.register_command("orphan-command", _command)
     tau.add_prompt_guideline("orphan guideline")
     tau.add_prompt_section("Orphan section", "orphan body")
-    tau.register_message_renderer("orphan:message", _renderer)
     tau.on("input", _handler)
+
+
+def setup_frontend(tau):
+    tau.register_message_renderer("orphan:message", _renderer)
     entry = Path({str(entry)!r})
     entry.unlink()
     entry.symlink_to(Path({str(target_b)!r}))
@@ -980,7 +1030,7 @@ def setup(tau):
 """,
         encoding="utf-8",
     )
-    target_b.write_text("def setup(tau):\n    pass\n", encoding="utf-8")
+    target_b.write_text("def setup_loop(tau):\n    pass\n", encoding="utf-8")
     entry.symlink_to(target_a)
     runtime = ExtensionRuntime()
 
@@ -997,7 +1047,7 @@ def setup(tau):
     outcome = await runtime.run_input_hooks("unchanged")
     assert outcome.text == "unchanged"
     assert not handler_marker.exists()
-    assert any("setup failed" in diagnostic.message for diagnostic in runtime.diagnostics)
+    assert any("setup_frontend failed" in diagnostic.message for diagnostic in runtime.diagnostics)
 
 
 def test_extension_commands_layer_onto_default_registry(tmp_path: Path) -> None:
@@ -1008,7 +1058,7 @@ def test_extension_commands_layer_onto_default_registry(tmp_path: Path) -> None:
         (
             "def _handler(args, context):\n"
             "    return f'echo: {args}'\n\n\n"
-            "def setup(tau):\n"
+            "def setup_loop(tau):\n"
             "    tau.register_command('echo', _handler, description='Echo args.')\n"
         ),
     )
@@ -1028,7 +1078,10 @@ def test_extension_command_cannot_shadow_builtin(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "shadow",
-        ("def setup(tau):\n    tau.register_command('model', lambda args, context: 'hijacked')\n"),
+        (
+            "def setup_loop(tau):\n"
+            "    tau.register_command('model', lambda args, context: 'hijacked')\n"
+        ),
     )
 
     runtime = _runtime_with(paths)
@@ -1048,7 +1101,7 @@ def test_extension_command_errors_are_contained(tmp_path: Path) -> None:
         (
             "def _handler(args, context):\n"
             "    raise RuntimeError('bad command')\n\n\n"
-            "def setup(tau):\n"
+            "def setup_loop(tau):\n"
             "    tau.register_command('boom', _handler)\n"
         ),
     )
@@ -1105,7 +1158,7 @@ def test_unknown_event_subscription_is_a_diagnostic(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "bad_event",
-        "def setup(tau):\n    tau.on('no_such_event', lambda event, context: None)\n",
+        "def setup_loop(tau):\n    tau.on('no_such_event', lambda event, context: None)\n",
     )
 
     runtime = _runtime_with(paths)
@@ -1440,10 +1493,10 @@ async def test_message_end_event_surfaces_provider_usage(tmp_path: Path) -> None
 
     from tau_agent import Usage
     from tau_agent.events import MessageEndEvent
-    from tau_coding.extensions.api import ExtensionAPI
+    from tau_coding.extensions.api import LoopAPI
 
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "usage_observer"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "usage_observer"))
     seen: list[object] = []
     api.on("message_end", lambda event, context: seen.append(event))
 
@@ -1785,11 +1838,11 @@ class RecordingUiBridge:
 async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
     from typing import cast
 
-    from tau_coding.extensions.api import ExtensionAPI
+    from tau_coding.extensions.api import LoopAPI
 
     ui = RecordingUiBridge(select_result="b", confirm_result=True, input_result="typed")
     runtime = ExtensionRuntime(ui=ui)
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "dialogs"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "dialogs"))
 
     context = api.context
     assert context.ui.has_ui is True
@@ -1809,11 +1862,11 @@ async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
 async def test_context_ui_cancel_returns_pi_defaults(tmp_path: Path) -> None:
     from typing import cast
 
-    from tau_coding.extensions.api import ExtensionAPI
+    from tau_coding.extensions.api import LoopAPI
 
     ui = RecordingUiBridge()  # select None, confirm False, input None
     runtime = ExtensionRuntime(ui=ui)
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "cancel"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "cancel"))
 
     assert await api.context.ui.select("t", ["x"]) is None
     assert await api.context.ui.confirm("t", "m") is False
@@ -1856,15 +1909,11 @@ async def test_headless_ui_bridges_component_seam_are_noops(tmp_path: Path) -> N
 
 
 async def test_context_ui_components_pass_through(tmp_path: Path) -> None:
-    from typing import cast
-
-    from tau_coding.extensions.api import ExtensionAPI
-
     ui = RecordingUiBridge()
     runtime = ExtensionRuntime(ui=ui)
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "components"))
+    api = _register_inline_frontend(runtime, "components")
 
-    components = api.context.ui.components
+    components = api.ui.components
     assert components is ui  # straight pass-through to the installed bridge
     assert components.supports_components is True
 
@@ -1877,15 +1926,11 @@ async def test_context_ui_components_pass_through(tmp_path: Path) -> None:
 
 
 async def test_context_ui_sidebar_is_owned_and_passes_through(tmp_path: Path) -> None:
-    from typing import cast
-
-    from tau_coding.extensions.api import ExtensionAPI
-
     ui = RecordingUiBridge()
     runtime = ExtensionRuntime(ui=ui)
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "sidebar-owner"))
+    api = _register_inline_frontend(runtime, "sidebar-owner")
 
-    sidebar = api.context.ui.sidebar
+    sidebar = api.ui.sidebar
     assert sidebar.supported is True
     sidebar.set_section("status", title="Status", content=["ready"])
     sidebar.remove_section("status")
@@ -1901,54 +1946,42 @@ async def test_context_ui_sidebar_is_owned_and_passes_through(tmp_path: Path) ->
 
 
 async def test_context_ui_sidebar_validates_keys_and_titles(tmp_path: Path) -> None:
-    from typing import cast
-
     from tau_coding.extensions import ExtensionError
-    from tau_coding.extensions.api import ExtensionAPI
 
     runtime = ExtensionRuntime(ui=RecordingUiBridge())
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "sidebar"))
+    api = _register_inline_frontend(runtime, "sidebar")
 
     with pytest.raises(ExtensionError, match="key must not be empty"):
-        api.context.ui.sidebar.set_section(" ", title="Status", content=["ready"])
+        api.ui.sidebar.set_section(" ", title="Status", content=["ready"])
     with pytest.raises(ExtensionError, match="title must not be empty"):
-        api.context.ui.sidebar.set_section("status", title=" ", content=["ready"])
+        api.ui.sidebar.set_section("status", title=" ", content=["ready"])
 
 
 async def test_context_ui_sidebar_degrades_on_older_host_bridge(tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions import UiBridge
-    from tau_coding.extensions.api import ExtensionAPI
 
     runtime = ExtensionRuntime(ui=cast(UiBridge, object()))
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "legacy-host"))
+    api = _register_inline_frontend(runtime, "legacy-host")
 
-    sidebar = api.context.ui.sidebar
+    sidebar = api.ui.sidebar
     assert sidebar.supported is False
     sidebar.set_section("status", title="Status", content=["ready"])
     sidebar.remove_section("status")
 
 
 async def test_context_ui_components_headless_reports_unsupported(tmp_path: Path) -> None:
-    from typing import cast
-
-    from tau_coding.extensions.api import ExtensionAPI
-
     runtime = ExtensionRuntime()  # defaults to NullUiBridge
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "headless-components"))
+    api = _register_inline_frontend(runtime, "headless-components")
 
-    assert api.context.ui.components.supports_components is False
-    assert api.context.ui.sidebar.supported is False
+    assert api.ui.components.supports_components is False
+    assert api.ui.sidebar.supported is False
 
 
 async def test_default_runtime_ui_is_headless(tmp_path: Path) -> None:
-    from typing import cast
-
-    from tau_coding.extensions.api import ExtensionAPI
-
     runtime = ExtensionRuntime()  # defaults to NullUiBridge
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "headless"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "headless"))
 
     assert api.context.ui.has_ui is False
     assert await api.context.ui.select("t", ["a"]) is None
@@ -1980,7 +2013,7 @@ async def test_sync_command_spawns_task_that_awaits_dialog(tmp_path: Path) -> No
             "            context.api.send_user_message(f'run {choice}')\n"
             "    asyncio.get_running_loop().create_task(_menu())\n"
             "    return 'opening menu...'\n\n\n"
-            "def setup(tau):\n"
+            "def setup_loop(tau):\n"
             "    tau.register_command('menu', _handler)\n"
         ),
     )
@@ -2011,7 +2044,7 @@ def _register_inline_extension(runtime: ExtensionRuntime, name: str) -> object:
 
     captured: dict[str, object] = {}
 
-    def setup(api: object) -> None:
+    def setup_loop(api: object) -> None:
         captured["api"] = api
 
     runtime._setup_extension(  # noqa: SLF001 - test seam
@@ -2019,10 +2052,33 @@ def _register_inline_extension(runtime: ExtensionRuntime, name: str) -> object:
             name=name,
             path=Path(f"/virtual/{name}.py"),
             source_id=f"extension:test:{name}",
-            setup=setup,
+            setup_loop=setup_loop,
         )
     )
     return captured["api"]
+
+
+def _register_inline_frontend(
+    runtime: ExtensionRuntime, name: str, *, tools: Sequence[str] = ()
+) -> FrontendAPI:
+    """Set up an extension that owns `tools` and return its frontend API."""
+    from tau_coding.extensions.loader import LoadedExtension
+
+    def setup_loop(api: LoopAPI) -> None:
+        for tool in tools:
+            api.register_tool(_make_tool(tool, content="raw result"))
+
+    captured: list[FrontendAPI] = []
+    runtime._setup_extension(  # noqa: SLF001 - test seam
+        LoadedExtension(
+            name=name,
+            path=Path(f"/virtual/{name}.py"),
+            source_id=f"extension:test:{name}",
+            setup_loop=setup_loop if tools else None,
+            setup_frontend=captured.append,
+        )
+    )
+    return captured[0]
 
 
 def _make_tool(name: str, *, content: str) -> AgentTool:
@@ -2045,7 +2101,7 @@ def test_context_paths_exposes_constructor_paths_during_extension_use(tmp_path: 
     # the resource snapshot explicitly carries the same custom paths.
     assert runtime.paths is resolved
     runtime.load(TauResourcePaths(root=tmp_path / "unused-root", paths=resolved))
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "reader"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "reader"))
     runtime.bind(RecordingSession(tmp_path))
 
     assert api.context.paths is resolved
@@ -2059,7 +2115,7 @@ def test_context_paths_falls_back_to_resource_root_and_agents_root(tmp_path: Pat
             agents_root=tmp_path / "home-agents",
         )
     )
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "reader"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "reader"))
     runtime.bind(RecordingSession(tmp_path))
 
     assert api.context.paths.home == tmp_path / "home-tau"
@@ -2097,7 +2153,7 @@ async def test_session_loads_built_in_without_extension_discovery_or_project_tru
 
     import tau_coding.built_in_extensions as declarations
 
-    setup_apis: list[ExtensionAPI] = []
+    setup_apis: list[LoopAPI] = []
     monkeypatch.setattr(
         declarations,
         "BUILT_IN_EXTENSIONS",
@@ -2116,7 +2172,7 @@ async def test_session_loads_built_in_without_extension_discovery_or_project_tru
             tmp_path,
             FakeProvider([]),
             extension_body=(
-                "def setup(tau):\n    tau.add_prompt_guideline('user should not load')\n"
+                "def setup_loop(tau):\n    tau.add_prompt_guideline('user should not load')\n"
             ),
         ),
         extensions_enabled=False,
@@ -2147,7 +2203,7 @@ async def test_session_lifecycle_recreates_built_in_in_a_fresh_generation(
     import tau_coding.built_in_extensions as declarations
     from tau_coding import SessionManager, TauPaths
 
-    setup_apis: list[ExtensionAPI] = []
+    setup_apis: list[LoopAPI] = []
     monkeypatch.setattr(
         declarations,
         "BUILT_IN_EXTENSIONS",
@@ -2192,7 +2248,7 @@ async def test_session_exposes_extension_paths_at_moved_home(tmp_path: Path) -> 
         _session_config(tmp_path, FakeProvider([]), extension_body=API_CAPTURING_EXTENSION)
     )
     module = _loaded_extension_module("integration")
-    api = cast(ExtensionAPI, module.APIS[-1])  # type: ignore[attr-defined]
+    api = cast(LoopAPI, module.APIS[-1])  # type: ignore[attr-defined]
 
     assert api.context.paths.home == tmp_path / "home-tau"
 
@@ -2201,8 +2257,8 @@ async def test_session_exposes_extension_tools_and_commands(tmp_path: Path) -> N
     body = HELLO_TOOL_EXTENSION + (
         "\n\ndef _cmd(args, context):\n"
         "    return 'extension says hi'\n\n\n"
-        "_original_setup = setup\n\n\n"
-        "def setup(tau):\n"
+        "_original_setup = setup_loop\n\n\n"
+        "def setup_loop(tau):\n"
         "    _original_setup(tau)\n"
         "    tau.register_command('hi', _cmd, description='Say hi.')\n"
     )
@@ -2222,7 +2278,7 @@ async def test_session_exposes_extension_tools_and_commands(tmp_path: Path) -> N
 
 
 async def test_extension_guideline_reaches_system_prompt(tmp_path: Path) -> None:
-    body = "def setup(tau):\n    tau.add_prompt_guideline('Never commit directly to main')\n"
+    body = "def setup_loop(tau):\n    tau.add_prompt_guideline('Never commit directly to main')\n"
     session = await CodingSession.load(
         _session_config(tmp_path, FakeProvider([]), extension_body=body)
     )
@@ -2244,7 +2300,7 @@ async def test_session_metadata_changes_reach_extensions(tmp_path: Path) -> None
             session_manager=manager,
         )
     )
-    api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "observer"))
     seen: list[tuple[str, str | None, str | None, str, str]] = []
 
     def record_event(event: object, context: object) -> None:
@@ -2303,7 +2359,7 @@ async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> No
             session_manager=manager,
         )
     )
-    api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "observer"))
     seen: list[tuple[str | None, str | None]] = []
     api.on(
         "session_info_changed",
@@ -2319,7 +2375,7 @@ async def test_extension_prompt_section_reaches_system_prompt_after_user_append(
     tmp_path: Path,
 ) -> None:
     body = (
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.add_prompt_section('Review procedure', "
         "'First step.\\n\\n```bash\\nuv run pytest\\n```')\n"
     )
@@ -2345,7 +2401,7 @@ async def test_reload_picks_up_prompt_section_changes(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "late_section",
-        "def setup(tau):\n    tau.add_prompt_section('Late procedure', 'Run the checks.')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_section('Late procedure', 'Run the checks.')\n",
     )
 
     summary = await session.reload()
@@ -2363,7 +2419,7 @@ async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "late_guideline",
-        "def setup(tau):\n    tau.add_prompt_guideline('Prefer uv over pip')\n",
+        "def setup_loop(tau):\n    tau.add_prompt_guideline('Prefer uv over pip')\n",
     )
 
     summary = await session.reload()
@@ -2375,7 +2431,7 @@ async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
 async def test_session_start_deferred_until_host_emits(tmp_path: Path) -> None:
     body = (
         "EVENTS = []\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('session_start', lambda event, context: EVENTS.append(event.reason))\n"
     )
     session = await CodingSession.load(
@@ -2401,7 +2457,7 @@ async def test_session_start_handler_can_notify_through_attached_bridge(
     tmp_path: Path,
 ) -> None:
     body = (
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('session_start', "
         "lambda event, context: tau.notify('loaded', 'info'))\n"
     )
@@ -2424,7 +2480,7 @@ async def test_input_handled_prevents_agent_run(tmp_path: Path) -> None:
         "    if event.text.startswith('intercept'):\n"
         "        return InputHookResult(action='handled', message='caught')\n"
         "    return None\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('input', _hook)\n"
     )
     provider = FakeProvider([])
@@ -2445,7 +2501,7 @@ async def test_prompt_input_hook_defaults_to_interactive(tmp_path: Path) -> None
         "def _hook(event, context):\n"
         "    tag = f'{event.text}|src={event.source}|sb={event.streaming_behavior}'\n"
         "    return InputHookResult(action='transform', text=tag)\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('input', _hook)\n"
     )
     provider = FakeProvider(
@@ -2471,7 +2527,7 @@ async def test_prompt_input_hook_source_extension(tmp_path: Path) -> None:
         "from tau_coding.extensions import InputHookResult\n\n\n"
         "def _hook(event, context):\n"
         "    return InputHookResult(action='transform', text=f'{event.text}|{event.source}')\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('input', _hook)\n"
     )
     provider = FakeProvider(
@@ -2511,7 +2567,7 @@ async def test_agent_events_reach_extension_after_interrupted_tool_repair(
 
     body = (
         "EVENTS = []\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('agent_event', lambda event, context: EVENTS.append(event.type))\n"
     )
     provider = FakeProvider(
@@ -2538,7 +2594,7 @@ async def test_extension_tool_call_block_reaches_model(tmp_path: Path) -> None:
         "    if event.tool_name == 'bash':\n"
         "        return ToolCallHookResult(block=True, reason='no shell today')\n"
         "    return None\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('tool_call', _hook)\n"
     )
     provider = FakeProvider(
@@ -2644,7 +2700,7 @@ async def test_context_project_trusted_follows_session_trust_override(
         trust_override=override,
     )
     session = await CodingSession.load(config)
-    api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "observer"))
 
     assert api.context.project_trusted is expected
     assert api.context.project_trust_resolution is session.project_trust_resolution
@@ -2953,7 +3009,7 @@ async def test_runtime_survives_new_session_swap(tmp_path: Path) -> None:
 
     body = (
         "EVENTS = []\n\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('session_start', "
         "lambda event, context: EVENTS.append(('start', event.reason)))\n"
         "    tau.on('session_shutdown', "
@@ -3021,7 +3077,7 @@ def test_reset_for_reload_clears_host_extension_components() -> None:
 
 def test_reset_for_reload_invalidates_only_after_component_cleanup() -> None:
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "old"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "old"))
     observed_active: list[bool] = []
 
     class CleanupBridge(RecordingUiBridge):
@@ -3040,7 +3096,7 @@ def test_reset_for_reload_invalidates_only_after_component_cleanup() -> None:
 
 def test_extension_can_read_and_change_inference_provider(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "huggingface"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "huggingface"))
     session = RecordingSession(tmp_path)
     session.provider_name = "huggingface"
     runtime.bind(session)
@@ -3059,12 +3115,12 @@ def test_extension_can_read_and_change_inference_provider(tmp_path: Path) -> Non
 # -- reload staleness guard (Pi's assertActive/invalidate) ---------------------
 
 
-API_CAPTURING_EXTENSION = "APIS = []\n\n\ndef setup(tau):\n    APIS.append(tau)\n"
+API_CAPTURING_EXTENSION = "APIS = []\n\n\ndef setup_loop(tau):\n    APIS.append(tau)\n"
 
 
 def test_reset_for_reload_invalidates_prior_api_actions(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "old"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "old"))
     runtime.bind(RecordingSession(tmp_path))
 
     runtime.reset_for_reload()
@@ -3081,7 +3137,8 @@ def test_reset_for_reload_invalidates_prior_api_actions(tmp_path: Path) -> None:
 
 async def test_reset_for_reload_invalidates_prior_context_and_ui(tmp_path: Path) -> None:
     runtime = ExtensionRuntime(ui=RecordingUiBridge())
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "old"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "old"))
+    frontend_ui = _register_inline_frontend(runtime, "old-frontend").ui
     runtime.bind(RecordingSession(tmp_path))
     context = api.context
     ui = context.ui
@@ -3109,9 +3166,9 @@ async def test_reset_for_reload_invalidates_prior_context_and_ui(tmp_path: Path)
         await ui.select("Pick", ("a", "b"))
     # Component and sidebar bridges are unreachable through a stale facade.
     with pytest.raises(ExtensionError, match="stale after reload"):
-        _ = ui.components
+        _ = frontend_ui.components
     with pytest.raises(ExtensionError, match="stale after reload"):
-        _ = ui.sidebar
+        _ = frontend_ui.sidebar
 
 
 async def test_reload_invalidates_old_instance_and_new_instance_works(
@@ -3122,7 +3179,7 @@ async def test_reload_invalidates_old_instance_and_new_instance_works(
         _session_config(tmp_path, provider, extension_body=API_CAPTURING_EXTENSION)
     )
     old_module = _loaded_extension_module("integration")
-    old_api = cast(ExtensionAPI, old_module.APIS[-1])  # type: ignore[attr-defined]
+    old_api = cast(LoopAPI, old_module.APIS[-1])  # type: ignore[attr-defined]
     assert old_api.context.cwd == session.cwd
 
     await session.reload()
@@ -3133,7 +3190,7 @@ async def test_reload_invalidates_old_instance_and_new_instance_works(
         _ = old_api.context
 
     new_module = _loaded_extension_module("integration")
-    new_api = cast(ExtensionAPI, new_module.APIS[-1])  # type: ignore[attr-defined]
+    new_api = cast(LoopAPI, new_module.APIS[-1])  # type: ignore[attr-defined]
     assert new_api is not old_api
     assert new_api.context.cwd == session.cwd
     new_api.send_user_message("fresh")  # the reloaded instance works normally
@@ -3142,7 +3199,7 @@ async def test_reload_invalidates_old_instance_and_new_instance_works(
 async def test_failed_resource_reload_does_not_emit_extension_shutdown(tmp_path: Path) -> None:
     body = (
         "EVENTS = []\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.on('session_shutdown', "
         "lambda event, context: EVENTS.append(('stop', event.reason)))\n"
     )
@@ -3167,14 +3224,19 @@ async def test_reload_awaits_shutdown_before_invalidation_and_starts_new_generat
 ) -> None:
     body = (
         "EVENTS = []\n\n"
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    @tau.on('session_shutdown')\n"
         "    async def stop(event, context):\n"
         "        EVENTS.append(('stop', event.reason, tau.name))\n"
         "    @tau.on('session_start')\n"
         "    async def start(event, context):\n"
         "        EVENTS.append(('start', event.reason, tau.name))\n"
-        "        tau.context.ui.components.set_slot_widget('status', [event.reason])\n"
+        "        tau.events.emit('started', event.reason)\n\n"
+        "def setup_frontend(tau):\n"
+        "    tau.events.on(\n"
+        "        'started',\n"
+        "        lambda reason: tau.ui.components.set_slot_widget('status', [reason]),\n"
+        "    )\n"
     )
     session = await CodingSession.load(
         _session_config(tmp_path, FakeProvider([]), extension_body=body)
@@ -3214,12 +3276,12 @@ async def test_session_replacement_rebuilds_and_invalidates_source_extensions(
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
     session = await CodingSession.load(config)
     module = _loaded_extension_module("integration")
-    api = cast(ExtensionAPI, module.APIS[-1])  # type: ignore[attr-defined]
+    api = cast(LoopAPI, module.APIS[-1])  # type: ignore[attr-defined]
 
     await session.new_session()
 
     new_module = _loaded_extension_module("integration")
-    new_api = cast(ExtensionAPI, new_module.APIS[-1])  # type: ignore[attr-defined]
+    new_api = cast(LoopAPI, new_module.APIS[-1])  # type: ignore[attr-defined]
     with pytest.raises(ExtensionError, match="stale after reload"):
         _ = api.context
     assert new_api.context.session_id == session.session_id
@@ -3231,7 +3293,7 @@ async def test_inflight_handler_touching_stale_api_records_diagnostic(
     import asyncio
 
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "background"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "background"))
     runtime.bind(RecordingSession(tmp_path))
     release = asyncio.Event()
 
@@ -3257,8 +3319,8 @@ async def test_inflight_handler_touching_stale_api_records_diagnostic(
 # -- custom message renderers -------------------------------------------------
 
 
-def _inline_api(runtime: ExtensionRuntime, name: str) -> ExtensionAPI:
-    return cast(ExtensionAPI, _register_inline_extension(runtime, name))
+def _inline_api(runtime: ExtensionRuntime, name: str, *, tools: Sequence[str] = ()) -> FrontendAPI:
+    return _register_inline_frontend(runtime, name, tools=tools)
 
 
 def test_render_custom_message_uses_registered_renderer(tmp_path: Path) -> None:
@@ -3331,32 +3393,16 @@ def test_render_custom_message_reports_failure_once_per_custom_type(tmp_path: Pa
 # -- tool-call renderers --------------------------------------------------------
 
 
-async def _idle_executor(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
-    return AgentToolResult(content="")
-
-
-def _renderable_tool(name: str, render_call=None, render_result=None) -> AgentTool:  # noqa: ANN001
-    return AgentTool(
-        name=name,
-        label=name,
-        description="a tool",
-        parameters={"type": "object"},
-        execute_fn=_idle_executor,
-        render_call=render_call,
-        render_result=render_result,
-    )
-
-
 def test_render_tool_call_uses_tool_renderer(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
+    api = _inline_api(runtime, "subagents", tools=("agent",))
     seen: list[dict[str, JSONValue]] = []
 
     def render(arguments) -> str:  # noqa: ANN001
         seen.append(dict(arguments))
         return f"▸ agent · {arguments.get('description')}"
 
-    api.register_tool(_renderable_tool("agent", render))
+    api.register_tool_renderer("agent", render_call=render)
 
     line = runtime.render_tool_call("agent", {"description": "Summarize codebase"})
 
@@ -3366,21 +3412,22 @@ def test_render_tool_call_uses_tool_renderer(tmp_path: Path) -> None:
 
 def test_render_tool_call_returns_none_without_renderer(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
-    api.register_tool(_renderable_tool("agent"))
+    _inline_api(runtime, "subagents", tools=("agent",))
 
+    # `agent` is a registered tool that nobody draws.
+    assert runtime.extension_tool_sources == {"agent": "subagents"}
     assert runtime.render_tool_call("agent", {}) is None
     assert runtime.render_tool_call("unregistered", {}) is None
 
 
 def test_render_tool_call_swallows_errors_and_reports_once(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "boom")
+    api = _inline_api(runtime, "boom", tools=("boom-tool",))
 
     def render(arguments) -> str:  # noqa: ANN001
         raise RuntimeError("renderer exploded")
 
-    api.register_tool(_renderable_tool("boom-tool", render))
+    api.register_tool_renderer("boom-tool", render_call=render)
 
     for _ in range(5):
         assert runtime.render_tool_call("boom-tool", {}) is None
@@ -3391,8 +3438,8 @@ def test_render_tool_call_swallows_errors_and_reports_once(tmp_path: Path) -> No
 
 def test_render_tool_call_rejects_non_string_result(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
-    api.register_tool(_renderable_tool("agent", lambda arguments: 42))
+    api = _inline_api(runtime, "subagents", tools=("agent",))
+    api.register_tool_renderer("agent", render_call=lambda arguments: 42)
 
     assert runtime.render_tool_call("agent", {}) is None
     assert any("render_call:agent" in d.message for d in runtime.diagnostics)
@@ -3407,14 +3454,14 @@ def _tool_result(name: str, *, ok: bool = True) -> AgentToolResult:
 
 def test_render_tool_result_uses_tool_renderer(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
+    api = _inline_api(runtime, "subagents", tools=("agent",))
     seen: list[tuple[str, bool]] = []
 
     def render(result, *, expanded) -> str:  # noqa: ANN001
         seen.append((str(result.details["description"]), expanded))
         return "✓ completed · 3 tool uses"
 
-    api.register_tool(_renderable_tool("agent", render_result=render))
+    api.register_tool_renderer("agent", render_result=render)
 
     markup = runtime.render_tool_result("agent", _tool_result("agent"), False)
 
@@ -3426,21 +3473,22 @@ def test_render_tool_result_uses_tool_renderer(tmp_path: Path) -> None:
 
 def test_render_tool_result_returns_none_without_renderer(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
-    api.register_tool(_renderable_tool("agent"))
+    _inline_api(runtime, "subagents", tools=("agent",))
 
+    # `agent` is a registered tool that nobody draws.
+    assert runtime.extension_tool_sources == {"agent": "subagents"}
     assert runtime.render_tool_result("agent", _tool_result("agent"), False) is None
     assert runtime.render_tool_result("unregistered", _tool_result("unregistered"), False) is None
 
 
 def test_render_tool_result_swallows_errors_and_reports_once(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "boom")
+    api = _inline_api(runtime, "boom", tools=("boom-tool",))
 
     def render(result, *, expanded) -> str:  # noqa: ANN001
         raise RuntimeError("renderer exploded")
 
-    api.register_tool(_renderable_tool("boom-tool", render_result=render))
+    api.register_tool_renderer("boom-tool", render_result=render)
 
     for _ in range(5):
         assert runtime.render_tool_result("boom-tool", _tool_result("boom-tool"), False) is None
@@ -3451,8 +3499,8 @@ def test_render_tool_result_swallows_errors_and_reports_once(tmp_path: Path) -> 
 
 def test_render_tool_result_rejects_non_string_result(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "subagents")
-    api.register_tool(_renderable_tool("agent", render_result=lambda result, *, expanded: 42))
+    api = _inline_api(runtime, "subagents", tools=("agent",))
+    api.register_tool_renderer("agent", render_result=lambda result, *, expanded: 42)
 
     assert runtime.render_tool_result("agent", _tool_result("agent"), False) is None
     assert any("render_result:agent" in d.message for d in runtime.diagnostics)
@@ -3462,7 +3510,7 @@ def test_render_tool_result_failures_do_not_shadow_render_call(tmp_path: Path) -
     # The two renderers share the once-per-name dedup set; a broken
     # render_result must not swallow the diagnostic for a broken render_call.
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "boom")
+    api = _inline_api(runtime, "boom", tools=("agent",))
 
     def bad_call(arguments) -> str:  # noqa: ANN001
         raise RuntimeError("call renderer exploded")
@@ -3470,7 +3518,7 @@ def test_render_tool_result_failures_do_not_shadow_render_call(tmp_path: Path) -
     def bad_result(result, *, expanded) -> str:  # noqa: ANN001
         raise RuntimeError("result renderer exploded")
 
-    api.register_tool(_renderable_tool("agent", render_call=bad_call, render_result=bad_result))
+    api.register_tool_renderer("agent", render_call=bad_call, render_result=bad_result)
 
     assert runtime.render_tool_result("agent", _tool_result("agent"), False) is None
     assert runtime.render_tool_call("agent", {}) is None
@@ -3503,7 +3551,7 @@ def test_message_renderers_cleared_on_reload(tmp_path: Path) -> None:
 
 def test_send_custom_message_queues_metadata_while_running(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "notifier")
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
     session = RecordingSession(tmp_path, running=True)
     runtime.bind(session)
 
@@ -3520,7 +3568,7 @@ def test_send_custom_message_queues_metadata_while_running(tmp_path: Path) -> No
 
 def test_send_custom_message_idle_delivers_metadata_via_turn_callback(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "notifier")
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
     session = RecordingSession(tmp_path, running=False)
     runtime.bind(session)
     delivered: list[tuple[str, str | None, dict[str, JSONValue] | None]] = []
@@ -3545,7 +3593,7 @@ def test_send_user_message_asks_for_a_turn_when_the_run_is_past_its_queues(
     # A run that is ending still runs. Queued with it, the message would wait
     # for a later run that nothing starts.
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "notifier")
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
     session = RecordingSession(tmp_path, running=True)
     session.can_queue_messages = False
     runtime.bind(session)
@@ -3569,7 +3617,7 @@ def test_send_user_message_asks_for_a_turn_when_the_run_is_past_its_queues(
 
 def test_send_custom_message_without_trigger_turn_queues(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
-    api = _inline_api(runtime, "notifier")
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
     session = RecordingSession(tmp_path, running=False)
     runtime.bind(session)
 
@@ -3616,7 +3664,7 @@ def test_register_skill_dir_contributes_directory(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "skill_plugin",
-        f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+        f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
     )
 
     runtime = _runtime_with(paths)
@@ -3630,7 +3678,7 @@ def test_registered_skill_dir_yields_loadable_skills(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "skill_plugin",
-        f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+        f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
     )
 
     runtime = _runtime_with(paths)
@@ -3645,7 +3693,7 @@ def test_register_skill_dir_ignores_missing_path(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "bad_skill",
-        f"def setup(tau):\n    tau.register_skill_dir({str(missing)!r})\n",
+        f"def setup_loop(tau):\n    tau.register_skill_dir({str(missing)!r})\n",
     )
 
     runtime = _runtime_with(paths)
@@ -3657,7 +3705,7 @@ def test_register_skill_dir_ignores_missing_path(tmp_path: Path) -> None:
 def test_register_skill_dir_dedupes_by_path(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     plugin = _skill_plugin(tmp_path)
-    body = f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n"
+    body = f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n"
     _write_extension(_user_extensions_dir(paths), "dedupe_a", body)
     _write_extension(_user_extensions_dir(paths), "dedupe_b", body)
 
@@ -3672,7 +3720,7 @@ def test_register_skill_dir_rolls_back_on_failed_setup(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "half_skill",
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         f"    tau.register_skill_dir({str(plugin)!r})\n"
         "    raise RuntimeError('boom')\n",
     )
@@ -3688,7 +3736,7 @@ def test_retire_clears_skill_dirs(tmp_path: Path) -> None:
     _write_extension(
         _user_extensions_dir(paths),
         "skill_plugin",
-        f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+        f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
     )
     runtime = _runtime_with(paths)
     assert runtime.skill_dirs == (plugin,)
@@ -3704,7 +3752,7 @@ async def test_session_loads_skills_from_extension_skill_dir(tmp_path: Path) -> 
         _session_config(
             tmp_path,
             FakeProvider([]),
-            extension_body=f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+            extension_body=f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
         )
     )
 
@@ -3718,7 +3766,7 @@ async def test_session_reload_keeps_extension_skill_dir(tmp_path: Path) -> None:
         _session_config(
             tmp_path,
             FakeProvider([]),
-            extension_body=f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+            extension_body=f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
         )
     )
     assert "release-notes" in {skill.name for skill in session.skills}
@@ -3736,7 +3784,7 @@ async def test_session_loads_skills_from_project_extension(tmp_path: Path) -> No
     _write_extension(
         config.resource_paths.cwd / ".tau" / "extensions",
         "project_skills",
-        f"def setup(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
+        f"def setup_loop(tau):\n    tau.register_skill_dir({str(plugin)!r})\n",
     )
     session = await CodingSession.load(
         replace(config, trust_override="approve", project_extensions_enabled=True)
@@ -3754,14 +3802,14 @@ def test_compaction_instructions_end_with_their_extension(tmp_path: Path) -> Non
     _write_extension(
         _user_extensions_dir(paths),
         "broken",
-        "def setup(tau):\n"
+        "def setup_loop(tau):\n"
         "    tau.add_compaction_instructions('Lost.')\n"
         "    raise RuntimeError('boom')\n",
     )
     _write_extension(
         _user_extensions_dir(paths),
         "focus",
-        "def setup(tau):\n    tau.add_compaction_instructions('Kept.')\n",
+        "def setup_loop(tau):\n    tau.add_compaction_instructions('Kept.')\n",
     )
     runtime = _runtime_with(paths)
     assert runtime.compaction_instructions == ("Kept.",)
@@ -3787,7 +3835,7 @@ async def test_compaction_instructions_reach_the_summarizer(
             ],
         ]
     )
-    body = "def setup(tau):\n    tau.add_compaction_instructions('Keep file paths exact.')"
+    body = "def setup_loop(tau):\n    tau.add_compaction_instructions('Keep file paths exact.')"
     session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
     _ = [event async for event in session.prompt("Explain.")]
     _ = [event async for event in session.prompt("Go on.")]
@@ -3801,8 +3849,8 @@ async def test_compaction_instructions_reach_the_summarizer(
 
 async def test_events_bus_carries_data_between_extensions() -> None:
     runtime = ExtensionRuntime()
-    sender = cast(ExtensionAPI, _register_inline_extension(runtime, "sender"))
-    receiver = cast(ExtensionAPI, _register_inline_extension(runtime, "receiver"))
+    sender = cast(LoopAPI, _register_inline_extension(runtime, "sender"))
+    receiver = cast(LoopAPI, _register_inline_extension(runtime, "receiver"))
     seen: list[object] = []
     later: list[object] = []
 
@@ -3822,7 +3870,7 @@ async def test_events_bus_carries_data_between_extensions() -> None:
 
 async def test_events_bus_isolates_a_failing_handler_and_unsubscribes() -> None:
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "ext"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "ext"))
     seen: list[object] = []
 
     def broken(data: object) -> None:
@@ -3850,12 +3898,12 @@ async def test_events_bus_isolates_a_failing_handler_and_unsubscribes() -> None:
 
 def test_events_bus_drops_subscriptions_on_reload() -> None:
     runtime = ExtensionRuntime()
-    old = cast(ExtensionAPI, _register_inline_extension(runtime, "old"))
+    old = cast(LoopAPI, _register_inline_extension(runtime, "old"))
     seen: list[object] = []
     old.events.on("ch", seen.append)
 
     runtime.reset_for_reload()
-    fresh = cast(ExtensionAPI, _register_inline_extension(runtime, "fresh"))
+    fresh = cast(LoopAPI, _register_inline_extension(runtime, "fresh"))
     fresh.events.emit("ch", 1)
 
     assert seen == []
@@ -3865,7 +3913,7 @@ def test_events_bus_drops_subscriptions_on_reload() -> None:
 
 async def test_events_bus_cancels_async_handlers_on_reload() -> None:
     runtime = ExtensionRuntime()
-    api = cast(ExtensionAPI, _register_inline_extension(runtime, "ext"))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "ext"))
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
