@@ -2336,3 +2336,53 @@ def test_serve_followed_by_words_is_a_prompt() -> None:
     assert cli._serve_requested(["serve", "--socket", "/tmp/s.sock"])
     assert not cli._serve_requested(["serve", "the", "files"])
     assert not cli._serve_requested(["please", "serve"])
+
+
+def test_attach_opens_the_tui_on_the_served_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tau_coding import tui_attach
+
+    calls: list[tuple[Path, Path | None]] = []
+
+    async def fake_run_attached_tui(socket_path: Path, *, token_file: Path | None = None) -> None:
+        calls.append((socket_path, token_file))
+
+    monkeypatch.setattr(tui_attach, "run_attached_tui", fake_run_attached_tui)
+
+    result = CliRunner().invoke(
+        app, ["attach", "--socket", str(tmp_path / "s.sock"), f"--token-file={tmp_path / 'token'}"]
+    )
+
+    assert result.exit_code == 0
+    assert calls == [(tmp_path / "s.sock", tmp_path / "token")]
+
+
+def test_attach_says_when_no_server_is_there(tmp_path: Path) -> None:
+    result = CliRunner().invoke(app, ["attach", "--socket", str(tmp_path / "none.sock")])
+
+    assert result.exit_code == 1
+    assert "No server is listening" in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["attach", "--token-file", "t"],
+        ["attach", "--socket"],
+        ["attach", "--socket", "a", "--socket=b"],
+        ["attach", "--port", "8080"],
+    ],
+)
+def test_attach_rejects_options_it_does_not_have(args: list[str]) -> None:
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2
+    assert "attach --socket PATH" in _panel_text(result.output)
+
+
+def test_attach_followed_by_words_is_a_prompt() -> None:
+    assert cli._attach_requested(["attach", "--socket", "/tmp/s.sock"])
+    assert not cli._attach_requested(["attach"])
+    assert not cli._attach_requested(["attach", "the", "file"])

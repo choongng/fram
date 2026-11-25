@@ -17,9 +17,15 @@ from tau_agent import AssistantMessage  # noqa: E402
 from tau_coding.rpc_serve import ServeOptions, wire_socket_path  # noqa: E402
 from tau_coding.session_state import SessionStateFeed  # noqa: E402
 from tau_coding.session_wire import RemoteSessionClient  # noqa: E402
-from tau_coding.tui_attach import AttachError, connect_served_session  # noqa: E402
+from tau_coding.tui_attach import (  # noqa: E402
+    AttachError,
+    TauTuiApp,
+    connect_served_session,
+    run_attached_tui,
+)
 from test_rpc_attach import load_session  # noqa: E402
 from test_rpc_serve import _one_reply, _session  # noqa: E402
+from test_shared_session import _Asked  # noqa: E402
 
 
 @pytest.fixture
@@ -204,6 +210,23 @@ async def test_a_server_that_never_answers_the_handshake_is_said_plainly(
 
 
 @pytest.mark.anyio
+async def test_an_error_the_session_raises_while_the_tui_starts_is_said_plainly(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tau_coding.local_session_client import LocalSessionClient
+
+    async def unreadable(self: object) -> tuple[()]:
+        raise ValueError("the themes directory is not a directory")
+
+    monkeypatch.setattr(LocalSessionClient, "read_theme_files", unreadable)
+    session = await _session(tmp_path)
+
+    async with serving(session, ServeOptions(socket_path=short_tmp / "s.sock")) as info:
+        with pytest.raises(AttachError, match="ValueError: the themes directory"):
+            await run_attached_tui(info.socket_path)
+
+
+@pytest.mark.anyio
 async def test_a_run_goes_on_when_the_client_that_started_it_leaves(
     tmp_path: Path, short_tmp: Path
 ) -> None:
@@ -235,3 +258,57 @@ async def test_a_run_goes_on_when_the_client_that_started_it_leaves(
             await asyncio.sleep(0.05)
         assert replies == ["finished without them"]
         await later.aclose()
+
+
+@pytest.mark.anyio
+async def test_the_attached_tui_is_started_on_the_served_session_and_says_when_it_is_cut_off(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await _session(tmp_path)
+    seen: list[str] = []
+    cut_off = False
+
+    async def run_async(app: TauTuiApp) -> None:
+        # In place of a terminal: what the app was given, and how it is left.
+        seen.append(app.session_state.session_id)
+        if cut_off:
+            connection = app.client.connection
+            await connection.aclose()
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(TauTuiApp, "run_async", run_async)
+    options = ServeOptions(socket_path=short_tmp / "s.sock", token_file=short_tmp / "token")
+
+    async with serving(session, options) as info:
+        await run_attached_tui(info.socket_path, token_file=info.token_file)
+        assert seen == ["s1"]
+
+        cut_off = True
+        with pytest.raises(AttachError, match="connection to the session was lost"):
+            await run_attached_tui(info.socket_path, token_file=info.token_file)
+
+
+@pytest.mark.anyio
+async def test_a_question_asked_with_no_frontend_there_is_put_to_the_one_that_attaches(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    """The run went on after its frontend left, and now needs an answer."""
+    session = await _session(tmp_path)
+
+    async with serving(session, ServeOptions(socket_path=short_tmp / "s.sock")) as info:
+        gone = await connect_served_session(info.socket_path)
+        await gone.attach_frontend(_Asked())
+        await gone.aclose()
+
+        asking = asyncio.create_task(session.extension_runtime.ui.confirm("Sure?", "really"))
+        await asyncio.sleep(0.1)
+        assert not asking.done()  # `--detached-dialogs wait`: it is kept
+
+        client = await connect_served_session(info.socket_path)
+        frontend = _Asked()
+        await client.attach_frontend(frontend)
+        await asyncio.wait_for(frontend.asked.wait(), 5)
+        frontend.answer.set_result(True)
+
+        assert await asyncio.wait_for(asking, 5) is True
+        await client.aclose()

@@ -9,6 +9,7 @@ running for whoever attaches next.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -72,24 +73,74 @@ async def attached_tui_app(client: SessionClient, **options: Any) -> TauTuiApp:
     """
     feed = SessionStateFeed()
     state = feed.start(await client.attach(feed))
-    return TauTuiApp(client, session_state=state, **options)
+    app = TauTuiApp(client, session_state=state, **options)
+    if isinstance(client, RemoteSessionClient):
+        # What the connection delivers reaches widgets, and Textual finds the
+        # app they belong to through the context of the task that touches them.
+        client.deliver_within(app._context)
+    return app
+
+
+#: What the app's return code is when it left because the connection ended.
+_DISCONNECTED = 70
+
+
+async def leave_when_disconnected(app: TauTuiApp, client: RemoteSessionClient) -> None:
+    """Leave the app when the connection to its session ends.
+
+    Without a connection every call the app makes would fail, one by one.
+    """
+    connection = client.connection
+    if connection is None:
+        return
+    await connection.wait_closed()
+    app.exit(return_code=_DISCONNECTED)
 
 
 async def run_attached_tui(socket_path: Path, *, token_file: Path | None = None) -> None:
-    """Run the TUI on the session served at `socket_path` until the person leaves it."""
+    """Run the TUI on the session served at `socket_path` until the person leaves it.
+
+    Raises `AttachError` when the session cannot be reached, and when the
+    connection to it ends while the TUI is open.
+    """
     _configure_herdr_textual_mouse()
     client = await connect_served_session(socket_path, token_file=token_file)
     try:
-        themes, diagnostics = parse_custom_tui_themes(await client.read_theme_files())
-        set_custom_tui_themes(themes)
-        app = await attached_tui_app(
-            client,
-            tui_settings=load_tui_settings(),
-            startup_notices=tuple(diagnostic.format() for diagnostic in diagnostics),
-        )
-        await app.run_async()
+        try:
+            try:
+                files = await client.read_theme_files()
+            except WireError:
+                raise
+            except Exception as exc:
+                # Raised by the session, and raised again here as its type.
+                raise AttachError(
+                    f"The session could not read its themes: {type(exc).__name__}: {exc}"
+                ) from exc
+            themes, diagnostics = parse_custom_tui_themes(files)
+            set_custom_tui_themes(themes)
+            app = await attached_tui_app(
+                client,
+                tui_settings=load_tui_settings(),
+                startup_notices=tuple(diagnostic.format() for diagnostic in diagnostics),
+            )
+        except WireError as exc:
+            raise AttachError(f"The connection to the session was lost: {exc}") from exc
+        watching = asyncio.create_task(leave_when_disconnected(app, client))
+        try:
+            await app.run_async()
+        finally:
+            watching.cancel()
+            await asyncio.wait({watching})
+        if app.return_code == _DISCONNECTED:
+            raise AttachError("The connection to the session was lost.")
     finally:
         await client.aclose()
 
 
-__all__ = ["AttachError", "attached_tui_app", "connect_served_session", "run_attached_tui"]
+__all__ = [
+    "AttachError",
+    "attached_tui_app",
+    "connect_served_session",
+    "leave_when_disconnected",
+    "run_attached_tui",
+]

@@ -76,7 +76,8 @@ import dataclasses
 import functools
 import typing
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -1206,11 +1207,16 @@ def serve_session_wire(
 # -- the calling side ---------------------------------------------------------
 
 
+#: Makes the context in which what arrives is handed over.
+type _Within = Callable[[], AbstractContextManager[object]]
+
+
 class _StateIn:
     """The sink a `RemoteSessionClient` hosts for one attached frontend sink."""
 
-    def __init__(self, sink: Sink[SessionEvent]) -> None:
+    def __init__(self, sink: Sink[SessionEvent], within: _Within) -> None:
         self._sink = sink
+        self._within = within
         self._assembler = _Assembler()
         self._snapshot: SessionSnapshot | None = None
         self.subscription = 0
@@ -1224,13 +1230,15 @@ class _StateIn:
         if kind == "state":
             snapshot = snapshot_from_json(data)
             if self.first.done():
-                await self._sink.put(SessionStateChanged(snapshot))
+                with self._within():
+                    await self._sink.put(SessionStateChanged(snapshot))
             else:
                 self._snapshot = snapshot
         elif kind == "transcript":
             messages = cast("tuple[AgentMessage, ...]", _load(_MESSAGES, data))
             if self.first.done():
-                await self._sink.put(TranscriptReplaced(messages))
+                with self._within():
+                    await self._sink.put(TranscriptReplaced(messages))
             elif self._snapshot is not None:
                 self.first.set_result(SessionAttachment(self._snapshot, messages))
                 # Whoever awaits the attachment runs before the next event is
@@ -1243,27 +1251,31 @@ class _StateIn:
                 ConnectionError(error or "the session ended the stream before its state arrived")
             )
             return
-        await self._sink.end(error)
+        with self._within():
+            await self._sink.end(error)
 
 
 class _EventsIn:
     """The sink a `RemoteSessionClient` hosts for the events of one run."""
 
-    def __init__(self, sink: Sink[Any]) -> None:
+    def __init__(self, sink: Sink[Any], within: _Within) -> None:
         self._sink = sink
+        self._within = within
         self._assembler = _Assembler()
         self.ended = False
 
     async def put(self, item: Chunk) -> None:
         whole = self._assembler.take(item)
         if whole is not None:
-            await self._sink.put(_load(_EVENT, whole[1]))
+            with self._within():
+                await self._sink.put(_load(_EVENT, whole[1]))
 
     async def end(self, error: str | None = None) -> None:
         # Once: a lost connection ends the stream, and so does the failed call.
         if not self.ended:
             self.ended = True
-            await self._sink.end(error)
+            with self._within():
+                await self._sink.end(error)
 
 
 class _Collected:
@@ -1285,37 +1297,47 @@ class _Collected:
 class _FrontendServer:
     """Answers `FrontendCalls` by calling a `Frontend`."""
 
-    def __init__(self, frontend: Frontend) -> None:
+    def __init__(self, frontend: Frontend, within: _Within) -> None:
         self._frontend = frontend
+        self._within = within
 
     async def notify(self, message: str, level: str) -> None:
-        self._frontend.notify(message, cast(NotifyLevel, level))
+        with self._within():
+            self._frontend.notify(message, cast(NotifyLevel, level))
 
     async def select(self, title: str, options: Sequence[str], timeout: float | None) -> str | None:
-        return await self._frontend.select(title, list(options), timeout=timeout)
+        with self._within():
+            return await self._frontend.select(title, list(options), timeout=timeout)
 
     async def confirm(self, title: str, message: str, timeout: float | None) -> bool:
-        return await self._frontend.confirm(title, message, timeout=timeout)
+        with self._within():
+            return await self._frontend.confirm(title, message, timeout=timeout)
 
     async def input(self, title: str, placeholder: str, timeout: float | None) -> str | None:
-        return await self._frontend.input(title, placeholder, timeout=timeout)
+        with self._within():
+            return await self._frontend.input(title, placeholder, timeout=timeout)
 
     async def editor(self, title: str, prefill: str, timeout: float | None) -> str | None:
-        return await self._frontend.editor(title, prefill, timeout=timeout)
+        with self._within():
+            return await self._frontend.editor(title, prefill, timeout=timeout)
 
     async def set_status(self, key: str, text: str | None) -> None:
-        self._frontend.set_status(key, text)
+        with self._within():
+            self._frontend.set_status(key, text)
 
     async def set_widget(self, key: str, lines: Sequence[str] | None, placement: str) -> None:
-        self._frontend.set_widget(
-            key, None if lines is None else list(lines), placement=cast(Placement, placement)
-        )
+        with self._within():
+            self._frontend.set_widget(
+                key, None if lines is None else list(lines), placement=cast(Placement, placement)
+            )
 
     async def set_title(self, title: str) -> None:
-        self._frontend.set_title(title)
+        with self._within():
+            self._frontend.set_title(title)
 
     async def set_editor_text(self, text: str) -> None:
-        self._frontend.set_editor_text(text)
+        with self._within():
+            self._frontend.set_editor_text(text)
 
 
 class RemoteSessionClient:
@@ -1332,6 +1354,19 @@ class RemoteSessionClient:
         self._states: list[tuple[Sink[SessionEvent], _StateIn]] = []
         self._sending: set[asyncio.Task[None]] = set()
         self._closed = False
+        self._within: _Within = contextlib.nullcontext
+
+    def deliver_within(self, context: _Within) -> None:
+        """Hand over what arrives inside `context()`.
+
+        Events and a frontend's calls arrive in the connection's tasks, which
+        were started before the frontend was. A frontend whose code must run
+        in a context of its own (a Textual app's, say) names it here.
+        """
+        self._within = context
+
+    def _delivering(self) -> AbstractContextManager[object]:
+        return self._within()
 
     @property
     def workspace(self) -> Workspace | None:
@@ -1349,7 +1384,7 @@ class RemoteSessionClient:
     # -- state ---------------------------------------------------------------
 
     async def attach(self, events: Sink[SessionEvent]) -> SessionAttachment:
-        state = _StateIn(events)
+        state = _StateIn(events, self._delivering)
         state.subscription = await self._calls.attach(state)
         self._states.append((events, state))
         return await state.first
@@ -1363,7 +1398,9 @@ class RemoteSessionClient:
 
     async def attach_frontend(self, frontend: Frontend | None) -> None:
         await self._calls.attach_frontend(
-            None if frontend is None else cast(FrontendCalls, _FrontendServer(frontend))
+            None
+            if frontend is None
+            else cast(FrontendCalls, _FrontendServer(frontend, self._delivering))
         )
 
     # -- running -------------------------------------------------------------
@@ -1382,7 +1419,7 @@ class RemoteSessionClient:
         details: dict[str, JSONValue] | None = None,
         prepared: bool = False,
     ) -> None:
-        incoming = _EventsIn(events)
+        incoming = _EventsIn(events, self._delivering)
         try:
             await self._calls.prompt(
                 content,
