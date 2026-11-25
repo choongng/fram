@@ -439,6 +439,9 @@ class Stub:
         except BaseException:
             codec.undo_exports()
             raise
+        for receiver in codec.receivers:
+            # A sink of the caller's that fails takes the call down with it.
+            receiver.carrier = pending
         return StubCall(self._spec, method, pending)
 
 
