@@ -4,6 +4,10 @@ Each test takes a `Subject`: a workspace and the few facts about it a test
 cannot learn through the interface. Add an implementation by adding a factory to
 `SUBJECTS`; the whole suite then runs against it.
 
+The same suite runs against `RemoteWorkspace`, over a socketpair, serving each
+of the others: what is true of a workspace is true of it from across a
+connection.
+
 Symbolic links are not here. `FakeWorkspace` has none, so the cases that need
 them are with the implementations that do (`test_exec_local_workspace.py`).
 """
@@ -13,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -36,7 +40,9 @@ from tau_exec import (
     run,
 )
 from tau_exec.line_anchors import anchored_rows
+from tau_exec.remote import WORKSPACE, RemoteWorkspace, WorkspaceServer
 from tau_exec.testing import FAKE_ROOT, FakeExecResult, FakeWorkspace
+from tau_wire import Acceptor, Served, connect, socketpair_links
 
 # Commands the exec cases run. A fake has them scripted; a real one runs them.
 PRINT_HELLO = "printf hello"
@@ -70,6 +76,8 @@ class Subject:
     """A program `which` must find."""
     add_program: Callable[[str], None]
     """Put a runnable program at a path relative to the root."""
+    aclose: Callable[[], Awaitable[None]] | None = None
+    """Take down what the subject stands on, after its workspace is closed."""
 
 
 def fake_subject(tmp_path: Path) -> Subject:
@@ -120,7 +128,26 @@ def local_subject(tmp_path: Path) -> Subject:
     )
 
 
+async def remote_subject(served: Subject) -> Subject:
+    """The subject's workspace, reached over a socketpair."""
+    near, far = await socketpair_links()
+    acceptor = Acceptor(
+        version="test",
+        roots={WORKSPACE.name: lambda _: Served(WorkspaceServer(served.workspace), WORKSPACE)},
+    )
+    await acceptor.accept(far)
+    connection, stub = await connect(near, version="test", want=WORKSPACE)
+
+    async def aclose() -> None:
+        await connection.aclose()
+        await acceptor.aclose()
+        await served.workspace.aclose()
+
+    return Subject(RemoteWorkspace(stub), served.known_program, served.add_program, aclose)
+
+
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
+REMOTE = "remote-"
 
 
 @pytest.fixture
@@ -128,11 +155,16 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.fixture(params=sorted(SUBJECTS))
+@pytest.fixture(params=[*sorted(SUBJECTS), *(REMOTE + name for name in sorted(SUBJECTS))])
 async def subject(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Subject]:
-    made = SUBJECTS[request.param](tmp_path)
+    name: str = request.param
+    made = SUBJECTS[name.removeprefix(REMOTE)](tmp_path)
+    if name.startswith(REMOTE):
+        made = await remote_subject(made)
     yield made
     await made.workspace.aclose()
+    if made.aclose is not None:
+        await made.aclose()
 
 
 @pytest.fixture

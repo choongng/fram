@@ -26,8 +26,11 @@ PACKAGE_DIR = Path(tau_exec.__file__).resolve().parent
 # under. Pillow (`PIL`) is there for `tau_exec.image_processing`: the `read`
 # tool shrinks an image where the file is, so the bytes that travel to the loop
 # are the ones a model is sent.
-DECLARED_DEPENDENCIES: frozenset[str] = frozenset({"PIL"})
-ALLOWED_ROOTS = sys.stdlib_module_names | DECLARED_DEPENDENCIES | {"tau_exec"}
+# `tau_exec.remote` serves a workspace over `tau_wire`, which sits below this
+# package, imports nothing of Tau, and brings `cbor2` (`_cbor2` is its
+# compiled half).
+DECLARED_DEPENDENCIES: frozenset[str] = frozenset({"PIL", "cbor2", "_cbor2"})
+ALLOWED_ROOTS = sys.stdlib_module_names | DECLARED_DEPENDENCIES | {"tau_exec", "tau_wire"}
 
 
 def imported_roots(source: str) -> set[str]:
