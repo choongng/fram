@@ -4,7 +4,7 @@ import re
 import sys
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
@@ -203,6 +203,8 @@ from tau_coding.tui.widgets import (
     render_session_sidebar,
     transcript_item_selection_text,
 )
+from tau_exec import FileStat
+from tau_exec.testing import FAKE_ROOT, FakeWorkspace
 
 ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -5247,6 +5249,56 @@ async def test_tui_submit_multiple_large_pastes_sends_all_full_content() -> None
         await pilot.pause()
 
     assert session.prompt_texts == [f"{first}\nthen\n{second}"]
+
+
+@pytest.mark.anyio
+async def test_tui_file_completion_comes_from_the_sessions_workspace() -> None:
+    session = FakeSession()
+    workspace = FakeWorkspace({"src/app.py": "print('hi')\n"})
+    session.workspace = workspace  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        assert app._file_index is not None
+        await app._file_index.wait()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.insert("look at @ap")
+        await pilot.pause()
+        assert [item.display for item in app._completion_state.items] == ["@src/app.py"]
+
+    assert not Path(FAKE_ROOT).exists()
+
+
+class _HeldListings(FakeWorkspace):
+    """A workspace whose directory listings wait until the test lets them go."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        super().__init__(files)
+        self.release = asyncio.Event()
+
+    async def list_dir(self, path: str) -> Sequence[FileStat]:
+        await self.release.wait()
+        return await super().list_dir(path)
+
+
+@pytest.mark.anyio
+async def test_tui_file_completion_opens_when_the_index_catches_up() -> None:
+    session = FakeSession()
+    workspace = _HeldListings({"src/app.py": "print('hi')\n"})
+    session.workspace = workspace  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.insert("@ap")
+        await pilot.pause()
+        assert app._completion_state.items == ()
+
+        workspace.release.set()
+        assert app._file_index is not None
+        await app._file_index.wait()
+        await pilot.pause()
+        assert [item.display for item in app._completion_state.items] == ["@src/app.py"]
 
 
 @pytest.mark.anyio
