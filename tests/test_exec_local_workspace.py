@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ import pytest
 import tau_exec.local as local_module
 import tau_exec.local_process
 import tau_exec.local_worktree as worktree_module
+from fifo_helpers import writerless_fifo
 from tau_coding.tools import create_edit_tool
 from tau_exec import (
     EditResult,
@@ -932,6 +935,49 @@ async def test_a_write_or_an_edit_of_a_pipe_is_refused_before_it_is_opened(
     assert str(write_error.value) == f"[Errno 22] Not a regular file: '{tmp_path}/fifo'"
     assert str(edit_error.value) == f"Could not edit file: {tmp_path}/fifo. Not a regular file."
     await workspace.aclose()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_read_of_a_pipe_is_refused_without_waiting_for_a_writer(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "link").symlink_to(tmp_path / "fifo")
+    (tmp_path / "plain.txt").write_bytes(b"ok")
+    workspace = LocalWorkspace(tmp_path)
+    async with writerless_fifo(tmp_path / "fifo"):
+        with pytest.raises(OSError) as read_error:
+            await asyncio.wait_for(workspace.read_file("fifo"), 5)
+        with pytest.raises(OSError) as link_error:
+            await asyncio.wait_for(workspace.read_file("link", limit=4), 5)
+        chunks = await asyncio.wait_for(
+            workspace.read_files(["fifo", "link", "plain.txt"], max_bytes_each=10), 5
+        )
+
+    # A timeout is an `OSError` too, but with no errno.
+    assert read_error.value.errno == link_error.value.errno == errno.EINVAL
+    assert str(read_error.value) == f"[Errno 22] Not a regular file: '{tmp_path}/fifo'"
+    assert chunks[0] is None
+    assert chunks[1] is None
+    assert chunks[2] is not None
+    assert chunks[2].data == b"ok"
+    await workspace.aclose()
+
+
+@needs_posix
+async def test_a_read_of_a_socket_or_a_device_is_refused(tmp_path: Path) -> None:
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(tmp_path / "sock"))
+        workspace = LocalWorkspace(tmp_path)
+        for path in (str(tmp_path / "sock"), os.devnull):
+            with pytest.raises(OSError) as error:
+                await asyncio.wait_for(workspace.read_file(path), 5)
+            assert error.value.errno == errno.EINVAL
+        chunks = await workspace.read_files(["sock", os.devnull], max_bytes_each=10)
+        assert list(chunks) == [None, None]
+        await workspace.aclose()
+    finally:
+        listener.close()
 
 
 async def test_a_cancelled_write_has_landed_by_the_time_it_is_reported(

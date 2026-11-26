@@ -24,6 +24,10 @@ Errors a caller may rely on, raised alike by every implementation:
   ``~name`` for an unknown user). The second carries `NO_HOME_DIRECTORY` as
   its message;
 - `IsADirectoryError` when a file operation is given a directory;
+- `OSError` with ``errno.EINVAL`` when `read_file` or `write_file` is given
+  something that is neither a file nor a directory (a pipe, a socket, a
+  device), which a read or a write could wait on for ever. It is refused
+  before any is begun;
 - `NotADirectoryError` when a directory operation is given a file, or when a
   path runs through a file (``plain.txt/a/b``);
 - `ValueError` for arguments that cannot be honoured (a negative offset, a glob
@@ -365,7 +369,11 @@ class Workspace(Protocol):
         ...
 
     async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
-        """Return up to `limit` bytes of a file from `offset`."""
+        """Return up to `limit` bytes of a file from `offset`.
+
+        Only a regular file is read. A pipe, a socket or a device is refused,
+        as the module's notes say, and a link is followed to what it leads to.
+        """
         ...
 
     async def read_files(
@@ -375,7 +383,7 @@ class Workspace(Protocol):
 
         The result has one entry per path, in order. A path that cannot be read
         gives ``None`` instead of failing the others: it is missing, is not a
-        file, or the executor is refused it.
+        regular file, or the executor is refused it.
         """
         ...
 

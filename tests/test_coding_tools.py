@@ -5,6 +5,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import threading
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +18,7 @@ import tau_coding.tool_proxy
 import tau_exec.local
 import tau_exec.local_process
 from coding_tool_helpers import local_coding_tools
+from fifo_helpers import writerless_fifo
 from tau_agent import ImageContent
 from tau_agent.tool_arguments import argument_problems
 from tau_agent.tools import ToolReportedError
@@ -760,13 +762,21 @@ async def test_non_string_path_still_says_must_be_a_string(tmp_path: Path) -> No
 async def test_a_read_that_cannot_finish_can_be_cancelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Nothing writes to the FIFO, so opening it never returns.
-    os.mkfifo(tmp_path / "fifo")
+    # A read held up by the disk: it returns only once the test lets it.
+    (tmp_path / "slow.txt").write_text("late\n")
+    released = threading.Event()
+    read_now = tau_exec.local._read
+
+    def read_slowly(path: Path, offset: int, limit: int | None) -> FileChunk:
+        released.wait(10)
+        return read_now(path, offset, limit)
+
+    monkeypatch.setattr(tau_exec.local, "_read", read_slowly)
     monkeypatch.setattr(tau_coding.tool_proxy, "CANCEL_GRACE_SECONDS", 0.02)
     tool = create_read_tool(cwd=tmp_path)
     token = FakeCancellationToken()
 
-    running = asyncio.ensure_future(tool.execute("call", {"path": "fifo"}, token))
+    running = asyncio.ensure_future(tool.execute("call", {"path": "slow.txt"}, token))
     try:
         await asyncio.sleep(0.05)
         assert not running.done()
@@ -774,10 +784,20 @@ async def test_a_read_that_cannot_finish_can_be_cancelled(
         with pytest.raises(ToolReportedError, match="^Operation aborted$"):
             await asyncio.wait_for(running, 5)
     finally:
-        # Let the thread that is opening the FIFO go, or the test run waits for it.
-        os.close(os.open(tmp_path / "fifo", os.O_WRONLY | os.O_NONBLOCK))
+        # Let the thread that is reading go, or the test run waits for it.
+        released.set()
 
     assert READ_TOOL_SPEC.abort_on_cancel is True
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_read_of_a_pipe_is_refused_at_once(tmp_path: Path) -> None:
+    tool = create_read_tool(cwd=tmp_path)
+
+    async with writerless_fifo(tmp_path / "fifo"):
+        with pytest.raises(OSError, match="Not a regular file"):
+            await asyncio.wait_for(tool.execute("call", {"path": "fifo"}), 5)
 
 
 @pytest.mark.anyio

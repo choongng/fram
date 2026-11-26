@@ -641,8 +641,41 @@ def _stat(path: Path) -> FileStat | None:
         return None
 
 
+# Opening a pipe with no writer waits for one, unless the open does not block.
+# The flag changes nothing for a regular file, and Windows has neither.
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_OPEN_TO_READ = (
+    os.O_RDONLY
+    | _NONBLOCK
+    | getattr(os, "O_NOCTTY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
 def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
-    with path.open("rb") as file:
+    # What is checked is what was opened, so nothing can be put in its place
+    # between the check and the read.
+    try:
+        descriptor = os.open(path, _OPEN_TO_READ)
+    except OSError as error:
+        if error.errno != errno.ENXIO:
+            raise
+        # A socket, or a device with nothing behind it: never a regular file.
+        raise OSError(errno.EINVAL, "Not a regular file", str(path)) from error
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if stat_module.S_ISDIR(mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        if not stat_module.S_ISREG(mode):
+            # A pipe, a socket or a device: a read of one can wait for ever.
+            raise OSError(errno.EINVAL, "Not a regular file", str(path))
+        if _NONBLOCK:
+            os.set_blocking(descriptor, True)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with os.fdopen(descriptor, "rb") as file:
         total_size = os.fstat(file.fileno()).st_size
         file.seek(offset)
         data = file.read() if limit is None else file.read(limit)
