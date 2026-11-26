@@ -49,8 +49,8 @@ from tau_subagents.ui.viewer import ConversationViewer
 
 # Sibling test modules (pytest prepend import mode puts tests/ on sys.path).
 from test_extension import (  # noqa: E402
+    RecordingSession,
     _agent_tool,
-    _extension_module,
     _load_runtime,
     _patch_provider_factory,
     _text_stream,
@@ -128,6 +128,11 @@ class _FakeSession:
         self.queued_steering_messages: tuple[str, ...] = ()
         self.queued_follow_up_messages: tuple[str, ...] = ()
         self.session_start_emissions = 0
+
+    # The provider surface the extension reads, as the runtime tests fake it.
+    provider_settings = None
+    resolve_model_choice = RecordingSession.resolve_model_choice
+    create_model_provider = RecordingSession.create_model_provider
 
     @property
     def extension_runtime(self):  # noqa: ANN201
@@ -288,7 +293,7 @@ async def test_real_spawn_lights_strip_and_keyboard_opens_viewer(tmp_path) -> No
         await pilot.pause()
 
         release = asyncio.Event()
-        _patch_provider_factory(_extension_module(), _GatedProvider(release))
+        _patch_provider_factory(_GatedProvider(release))
         agent_tool = _agent_tool(session.extension_runtime)
 
         # Spawn through the REAL agent tool, in the background so it returns at once
@@ -485,7 +490,7 @@ async def test_journey_switch_viewers_then_back_to_main(tmp_path) -> None:  # no
         await pilot.pause()
 
         release = asyncio.Event()
-        _patch_provider_factory(_extension_module(), _GatedProvider(release))
+        _patch_provider_factory(_GatedProvider(release))
         agent_tool = _agent_tool(session.extension_runtime)
         for description, agent_type in (("survey the repo", "explore"), ("plan work", "general")):
             result = await agent_tool.execute(
@@ -689,7 +694,6 @@ async def test_foreground_result_renders_completion_card(tmp_path) -> None:  # n
         await pilot.pause()
 
         _patch_provider_factory(
-            _extension_module(),
             FakeProvider([_text_stream("Subagent report: all good.")]),
         )
         agent_tool = _agent_tool(session.extension_runtime)

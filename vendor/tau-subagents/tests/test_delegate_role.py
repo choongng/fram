@@ -7,7 +7,6 @@ from test_extension import (
     CapturingProvider,
     RecordingSession,
     _agent_tool,
-    _extension_module,
     _fork_parent,
     _load_runtime,
     _patch_fork_resolution,
@@ -42,7 +41,7 @@ async def _spawn_system_prompt(
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
     provider = CapturingProvider([_text_stream("done")])
-    _patch_provider_factory(_extension_module(), provider)
+    _patch_provider_factory(provider)
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "go", "description": "d", **arguments}
     )
@@ -182,7 +181,7 @@ async def test_a_fork_is_told_in_its_task_and_keeps_the_parent_prompt(
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
     provider = CapturingProvider([_text_stream("done")])
-    _patch_fork_resolution(_extension_module(), provider)
+    _patch_fork_resolution(provider)
 
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "go", "description": "d", "subagent_type": "fork"}

@@ -143,9 +143,8 @@ def test_phase_text_for_each_phase(tmp_path: Path) -> None:
 async def test_get_result_reports_phase_details_while_running(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     release = asyncio.Event()
-    _patch_provider_factory(module, BlockingProvider(release, "done"))
+    _patch_provider_factory(BlockingProvider(release, "done"))
 
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d", "run_in_background": True}
@@ -225,14 +224,13 @@ def test_tool_log_keeps_the_last_calls_and_their_outcomes(tmp_path: Path) -> Non
 
 
 async def test_get_result_peeks_at_recent_tool_calls(tmp_path: Path) -> None:
-    from tau_ai import FakeProvider
     from test_extension import _bash_call_stream, _stop_tool, _text_stream
+
+    from tau_ai import FakeProvider
 
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     _patch_provider_factory(
-        module,
         FakeProvider([_bash_call_stream("sleep 30", "c1"), _text_stream("never")]),
     )
     await _agent_tool(runtime).execute(

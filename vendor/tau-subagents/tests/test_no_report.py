@@ -35,7 +35,7 @@ async def test_an_empty_ending_gets_one_reprompt_and_the_report(
     runtime.bind(RecordingSession(tmp_path))
     module = _extension_module()
     provider = CapturingProvider([_text_stream(""), _text_stream("The report")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d"}
@@ -53,7 +53,6 @@ async def test_still_empty_after_the_reprompt_falls_back_and_says_so(
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     # Three responses: a remark with a tool call, then empty twice. A second
     # re-prompt would ask for a fourth and fail the run.
     provider = CapturingProvider(
@@ -63,7 +62,7 @@ async def test_still_empty_after_the_reprompt_falls_back_and_says_so(
             _text_stream(""),
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d", "run_in_background": True}
@@ -93,11 +92,10 @@ async def test_still_empty_after_the_reprompt_falls_back_and_says_so(
 async def test_a_tool_call_ending_is_not_an_empty_report(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider(
         [_tool_call_stream("", "c1"), _text_stream("Done")]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d"}

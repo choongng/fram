@@ -9,7 +9,6 @@ from tau_coding.extensions.api import NullUiBridge
 from test_extension import (
     RecordingSession,
     _agent_tool,
-    _extension_module,
     _load_runtime,
     _patch_provider_factory,
     _text_stream,
@@ -39,7 +38,7 @@ async def _finish_in_background(tmp_path: Path, *, running: bool):  # noqa: ANN2
     runtime.bind(session)
     ui = _ToastUi()
     runtime.set_ui_bridge(ui)
-    _patch_provider_factory(_extension_module(), FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d", "run_in_background": True}
     )

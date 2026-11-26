@@ -132,7 +132,6 @@ async def test_a_wedged_background_agent_triggers_the_notice(tmp_path: Path) -> 
 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     _patch_provider_factory(
-        module,
         FakeProvider([_bash_call_stream("sleep 30", "c1"), _text_stream("never")]),
     )
     await _agent_tool(runtime).execute(

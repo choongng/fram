@@ -28,8 +28,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from tau_coding.resources import parse_markdown_resource
-from tau_coding.thinking import THINKING_LEVELS
+from tau_coding.extensions import THINKING_LEVELS, parse_markdown_resource
 from tau_exec import Workspace
 
 from .paths import project_tau_dirname, tau_home

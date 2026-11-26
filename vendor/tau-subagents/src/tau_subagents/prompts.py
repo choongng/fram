@@ -19,17 +19,14 @@ another agent, as its parent did.
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from tau_coding import TauResourcePaths
-from tau_coding.resources import ResourceError, project_resources
-from tau_coding.skills import Skill, format_skill_invocation, read_skills
+from tau_coding.extensions import Skill, format_skill_invocation
 from tau_exec import ExecSpec, Workspace, run
 
-from .paths import tau_home
-
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .agents import AgentDefinition
 
 GIT_TIMEOUT_SECONDS = 5
@@ -121,40 +118,17 @@ def build_parent_context(transcript: object) -> str:
     return PARENT_CONTEXT_HEADER + "\n\n".join(parts) + PARENT_CONTEXT_FOOTER
 
 
-async def load_available_skills(
-    workspace: Workspace, home: Path | None = None
-) -> list[Skill]:
-    """Load the skills a session in `workspace` sees.
-
-    The user's are read from the Tau home on this machine and the project's
-    (`.tau/skills`, which override the user's) through the workspace.
-    """
-    paths = user_resource_paths(home)
-    project = await project_resources(workspace, dirname=paths.project_dirname)
-    skills, diagnostics = await read_skills(paths, project)
-    for diagnostic in diagnostics:
-        if diagnostic.severity == "error":
-            raise ResourceError(diagnostic.message)
-    return skills
-
-
-def user_resource_paths(home: Path | None = None) -> TauResourcePaths:
-    """The user's resource folders; a project's are read through a workspace."""
-    return TauResourcePaths(root=tau_home(home))
-
-
-async def resolve_skill_blocks(
-    names: tuple[str, ...] | None, workspace: Workspace, home: Path | None = None
+def resolve_skill_blocks(
+    names: tuple[str, ...] | None, skills: Iterable[Skill]
 ) -> list[tuple[str, str]]:
-    """Resolve named skills to (name, block) pairs; missing → placeholder."""
+    """Resolve named skills to (name, block) pairs; missing → placeholder.
+
+    `skills` are the ones the parent session loaded (`tau.context.skills`),
+    so a preload finds what `/skill:<name>` would, under the same trust.
+    """
     if not names:
         return []
-    try:
-        available = {
-            skill.name: skill for skill in await load_available_skills(workspace, home)
-        }
-    except Exception:  # noqa: BLE001 - unreadable skill dirs degrade to placeholders
-        available = {}
+    available = {skill.name: skill for skill in skills}
     blocks: list[tuple[str, str]] = []
     for name in names:
         skill = available.get(name)

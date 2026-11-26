@@ -12,7 +12,6 @@ from test_extension import (
     RecordingSession,
     _agent_tool,
     _bash_call_stream,
-    _extension_module,
     _load_runtime,
     _patch_provider_factory,
     _stop_tool,
@@ -36,9 +35,7 @@ def _entries(path: Path) -> list[dict[str, object]]:
 async def test_tool_call_is_on_disk_while_the_tool_runs(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     _patch_provider_factory(
-        module,
         FakeProvider([_bash_call_stream("sleep 30", "c1"), _text_stream("never")]),
     )
 
@@ -85,9 +82,8 @@ def test_entries_carry_the_message_time_not_the_flush_time(tmp_path: Path) -> No
 async def test_a_resumed_run_appends_to_its_output_file(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     _patch_provider_factory(
-        module, FakeProvider([_text_stream("First"), _text_stream("Second")])
+        FakeProvider([_text_stream("First"), _text_stream("Second")])
     )
     agent_tool = _agent_tool(runtime)
     first = await agent_tool.execute("call-1", {"prompt": "start", "description": "d"})

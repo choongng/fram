@@ -30,22 +30,14 @@ from typing import TYPE_CHECKING, Literal
 
 from tau_agent.session import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult
-from tau_coding import (
-    CodingSession,
-    CodingSessionConfig,
-    FileCredentialStore,
-    auto_compaction_threshold_for_context_window,
-    load_provider_settings,
-    provider_has_usable_credentials,
-    resolve_provider_selection,
-)
+from tau_coding import CodingSession, CodingSessionConfig
 from tau_coding.extensions import (
+    DEFAULT_THINKING_LEVEL,
+    THINKING_LEVELS,
+    ModelChoice,
     SessionShutdownEvent,
     SessionStartEvent,
 )
-from tau_coding.project_trust import workspace_project_path
-from tau_coding.provider_runtime import create_model_provider
-from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
 from tau_exec import (
     ForkedWorkspace,
     ForkNotSavedError,
@@ -311,21 +303,6 @@ class _MemoryStorage:
         return list(self.entries)
 
 
-def _child_compact_threshold(selection: object) -> int | None:
-    """Where a child compacts, from its model's configured context window.
-
-    A child session carries no provider settings, so Tau would size it by its
-    128k default; for a smaller local model that point lies past what the
-    server accepts, and the child would only compact after a refused request.
-    """
-    provider = getattr(selection, "provider", None)
-    windows = getattr(provider, "context_windows", None) or {}
-    window = windows.get(getattr(selection, "model", None))
-    if not isinstance(window, int) or window <= 0:
-        return None
-    return auto_compaction_threshold_for_context_window(window)
-
-
 @dataclass(slots=True)
 class AgentRun:
     """State of one spawned subagent."""
@@ -425,7 +402,7 @@ class AgentRun:
     # Provider selection checked by the agent tool before it reported the
     # spawn. None for forks (resolved from their capture) and for scheduled
     # runs; _execute resolves those itself.
-    selection: object | None = None
+    selection: ModelChoice | None = None
     # Per-run push listeners (component seam): fired when this run's content or
     # status changes so an open conversation viewer can re-render. The direct
     # analog of pi's ``session.subscribe(() => tui.requestRender())``. Safe to
@@ -562,7 +539,7 @@ class SubagentManager:
         bypass_queue: bool = False,
         fork_capture: ForkCapture | None = None,
         isolated: bool = False,
-        selection: object | None = None,
+        selection: ModelChoice | None = None,
     ) -> AgentRun:
         self._counter += 1
         run = AgentRun(
@@ -621,7 +598,7 @@ class SubagentManager:
         *,
         provider: str | None,
         model: str | None,
-    ) -> object:
+    ) -> ModelChoice:
         """Resolve the provider and model a non-fork run will use.
 
         Frontmatter wins over the tool param, per pi precedence. When neither
@@ -629,17 +606,12 @@ class SubagentManager:
         active selection, not the durable Tau settings default. The parent's
         model is only inherited on the parent's provider: another provider
         gets its own default model, since the parent's is rarely configured
-        there. Raises ProviderConfigError for an unknown provider or model.
+        there (both are `resolve_model`'s defaults). Raises
+        ProviderConfigError for an unknown provider or model, and for another
+        provider that has no credentials.
         """
-        parent_provider = self._api.context.provider_name
-        provider_name = provider or parent_provider
-        inherited_model = (
-            self._api.context.model if provider_name == parent_provider else None
-        )
-        return resolve_provider_selection(
-            load_provider_settings(),
-            provider_name=provider_name,
-            model=definition.model or model or inherited_model,
+        return self._api.context.resolve_model(
+            provider=provider, model=definition.model or model
         )
 
     def check_spawn_target(
@@ -648,13 +620,13 @@ class SubagentManager:
         *,
         provider: str | None,
         model: str | None,
-    ) -> tuple[object | None, str | None]:
+    ) -> tuple[ModelChoice | None, str | None]:
         """Resolve and check a run's provider before the spawn is reported.
 
         Returns (selection, None) when the run can start, or (None, error)
-        with an error text that names the providers that have credentials.
-        The credential check is skipped for the parent's own provider: the
-        parent session is using it, so it works.
+        with an error text that names the providers this session can use.
+        The parent's own provider always passes: the parent session is using
+        it, so it works.
         """
         try:
             selection = self.resolve_selection(
@@ -663,20 +635,21 @@ class SubagentManager:
         except Exception as exc:  # noqa: BLE001 - reported as a tool error
             return None, (
                 f"Cannot start the subagent: {exc}."
-                f" {_authenticated_providers_text()}"
-                " Omit provider and model to use the calling session's."
-            )
-        chosen = getattr(selection, "provider", None)
-        name = getattr(chosen, "name", None)
-        if name != self._api.context.provider_name and not _provider_is_usable(
-            chosen
-        ):
-            return None, (
-                f"Cannot start the subagent: provider {name} has no credentials."
-                f" {_authenticated_providers_text()}"
+                f" {self._available_providers_text()}"
                 " Omit provider and model to use the calling session's."
             )
         return selection, None
+
+    def _available_providers_text(self) -> str:
+        try:
+            names = self._api.context.available_providers
+        except Exception:  # noqa: BLE001 - best-effort listing
+            names = ()
+        # Configured providers with credentials, and the ones extensions
+        # registered, which take none Tau checks.
+        if not names:
+            return "No provider is available to this session."
+        return f"Providers this session can use: {', '.join(names)}."
 
     def _get_group_join(self) -> GroupJoinManager:
         if self._group_join is None:
@@ -1010,9 +983,9 @@ class SubagentManager:
         # A child session is labelled as its parent is, by its workspace's
         # root, unless it acts on a fork with a root of its own (below).
         cwd = Path(self._api.context.workspace_label)
-        # Create the provider before the first await so concurrent spawns
-        # claim providers in spawn order (tests script provider sequences).
-        # See resolve_selection for the precedence rules.
+        # Create the provider before anything else awaits, so concurrent
+        # spawns claim providers in spawn order (tests script provider
+        # sequences). See resolve_selection for the precedence rules.
         if definition.fork:
             capture = run.fork_capture
             assert capture is not None
@@ -1020,10 +993,8 @@ class SubagentManager:
             # not the live parent: a queued fork must run the model the
             # parent had when it forked (a /model switch in between would
             # otherwise break the shared prompt cache).
-            selection = resolve_provider_selection(
-                load_provider_settings(),
-                provider_name=capture.provider_name,
-                model=capture.model,
+            selection = ModelChoice(
+                provider_name=capture.provider_name, model=capture.model
             )
         elif run.selection is not None:
             # Checked by the agent tool before it reported the spawn.
@@ -1032,8 +1003,8 @@ class SubagentManager:
             selection = self.resolve_selection(
                 definition, provider=run.requested_provider, model=run.requested_model
             )
-        provider = create_model_provider(
-            selection.provider,
+        created = await self._api.context.create_model_provider(
+            provider=selection.provider_name,
             model=selection.model,
             # Forks run the parent's live thinking level (captured at
             # tool-call time). Any other level would put a different thinking
@@ -1047,8 +1018,9 @@ class SubagentManager:
                 or DEFAULT_THINKING_LEVEL
             ),
         )
+        provider = created.provider
         run.provider = provider
-        run.model = selection.model
+        run.model = created.model
         # A viewer opened on the queued run painted its header without a
         # model; push so it picks the resolved one up immediately.
         self._notify_run(run)
@@ -1067,10 +1039,16 @@ class SubagentManager:
             run.used_worktree = True
             child_workspace = worktree
             # A session is still labelled with a directory of this machine.
-            # A fork made here has one; one made elsewhere keeps the parent's.
-            fork_root = workspace_project_path(await worktree.info())
-            if not fork_root.workspace:
-                child_cwd = fork_root.value
+            # A fork made here, in this process or one beside it, has one
+            # (links followed, as Tau names a project directory: for the
+            # absolute roots Tau's workspaces report, the same choice
+            # `workspace_project_path` makes); one made elsewhere, or whose
+            # root this host cannot find, keeps the parent's.
+            info = await worktree.info()
+            if info.placement in ("in_process", "local_process"):
+                root = Path(info.root)
+                if root.is_dir():
+                    child_cwd = root.resolve()
         if run.output_writer is not None:
             await run.output_writer.write_initial(run.prompt)
         storage = _MemoryStorage()
@@ -1091,9 +1069,9 @@ class SubagentManager:
             # The snapshot pins a full transcript copy; the seed has it now.
             run.fork_capture = None
         else:
-            skill_blocks = await resolve_skill_blocks(
+            skill_blocks = resolve_skill_blocks(
                 definition.skills if isinstance(definition.skills, tuple) else None,
-                workspace,
+                self._api.context.skills,
             )
             if definition.memory is not None:
                 memory_rw = definition.tools is None or bool(
@@ -1147,7 +1125,7 @@ class SubagentManager:
         session = await CodingSession.load(
             CodingSessionConfig(
                 provider=provider,
-                model=selection.model,
+                model=created.model,
                 cwd=child_cwd,
                 executor=self._api.context.executor,
                 workspace=child_workspace,
@@ -1163,10 +1141,19 @@ class SubagentManager:
                 # workspace, which matters under worktree isolation where the
                 # default would use the worktree copy.
                 resources_workspace=workspace if definition.skills is True else None,
-                provider_name=selection.provider.name,
-                # Long unattended tasks outgrow any window, so children compact
-                # like the parent: between turns once past the threshold.
-                auto_compact_token_threshold=_child_compact_threshold(selection),
+                provider_name=created.provider_name,
+                # The parent's provider settings: the child sizes its context
+                # by them, so it compacts like the parent (between turns once
+                # past the threshold) and before its model refuses a request,
+                # and reads its thinking budget and its served model's output
+                # cap from them. The provider made above stays the child's own.
+                provider_settings=self._api.context.provider_settings,
+                # The parent's home, so the child's credentials, extensions
+                # and user skills are the parent's, not `TAU_HOME`'s.
+                resource_paths=self._api.context.resource_paths,
+                # The settings above are the parent's merged with the model
+                # catalogs it found running; a child's choice saves none.
+                persist_provider_settings=False,
                 # Children load extensions natively (pi parity), so subagents
                 # can spawn subagents and a fork's tool pool matches the
                 # parent's (shared prompt cache). `isolated: true` opts a
@@ -1175,14 +1162,6 @@ class SubagentManager:
                 **extra_config,
             )
         )
-        # Tau sends an output-limit nudge through a twin of the provider with
-        # thinking off, and builds the twin from this config; a child without
-        # it sends every nudge with thinking on. It is set here, after the
-        # load, and not passed as CodingSessionConfig.runtime_provider_config:
-        # given the config at load, Tau makes the session's provider from it
-        # at the session's thinking level, in place of the one made above at
-        # the agent's.
-        session._runtime_provider_config = selection.provider  # noqa: SLF001
         run.session = session
         for message in run.pending_steers:
             session.queue_steering_message(message)
@@ -1195,18 +1174,14 @@ class SubagentManager:
             allowed = set(definition.tools)
             if memory_block is not None:
                 allowed |= {"read", "write", "edit"} if memory_rw else {"read"}
-            session._harness.config.tools = [  # noqa: SLF001 - scoped tool gating
-                tool for tool in session._harness.config.tools if tool.name in allowed
-            ]
+            session.remove_tools(
+                tool.name for tool in session.tools if tool.name not in allowed
+            )
         if not definition.fork and self.nesting.depth + 1 >= self.max_depth:
             # The backstop: a child at the nesting limit cannot spawn. A fork
             # keeps its tools, which must match the parent's, and has the
             # call refused instead (see run_agent_tool).
-            session._harness.config.tools = [  # noqa: SLF001 - scoped tool gating
-                tool
-                for tool in session._harness.config.tools
-                if tool.name not in SPAWN_TOOLS
-            ]
+            session.remove_tools(SPAWN_TOOLS)
         # A session learns its project's agent types when it starts, and a
         # child is loaded and prompted without that event. So a child that
         # can spawn is told them here. One whose prompt is its parent's (a
@@ -1214,7 +1189,7 @@ class SubagentManager:
         if (
             not definition.fork
             and not append_active
-            and any(tool.name == "agent" for tool in session._harness.config.tools)  # noqa: SLF001
+            and any(tool.name == "agent" for tool in session.tools)
         ):
             project_types = await load_project_agent_definitions(child_workspace)
             if project_types:
@@ -1224,10 +1199,6 @@ class SubagentManager:
                     PROJECT_TYPES_TITLE,
                     project_types_section(project_types),
                 )
-        # Tau listed the tools in the system prompt during the load, before
-        # any were removed above, so it is rebuilt.
-        if not definition.fork:
-            session.refresh_system_prompt()
         final_text: list[str] = []
         async for event in session.prompt(run.prompt):
             self._observe(run, event, final_text)
@@ -1670,39 +1641,6 @@ def _effective_max_turns(
     if raw is None or raw <= 0:
         return None
     return max(1, raw)
-
-
-def _provider_is_usable(provider: object) -> bool:
-    """Whether Tau has credentials for a provider (stored, OAuth, or env).
-
-    Fails open: when the check itself breaks, the run starts and a missing
-    credential surfaces as a run error with a stub transcript instead.
-    """
-    try:
-        return provider_has_usable_credentials(
-            provider,  # type: ignore[arg-type]
-            credential_reader=FileCredentialStore(),
-        )
-    except Exception:  # noqa: BLE001 - never block a spawn on the check itself
-        return True
-
-
-def authenticated_provider_names() -> list[str]:
-    """Names of the configured providers that have usable credentials."""
-    try:
-        providers = load_provider_settings().providers
-    except Exception:  # noqa: BLE001 - best-effort listing
-        return []
-    return [
-        provider.name for provider in providers if _provider_is_usable(provider)
-    ]
-
-
-def _authenticated_providers_text() -> str:
-    names = authenticated_provider_names()
-    if not names:
-        return "No provider has credentials configured."
-    return f"Providers with credentials: {', '.join(names)}."
 
 
 def format_background_spawn(run: AgentRun, max_concurrent: int) -> str:
@@ -2760,10 +2698,6 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
         manager._notify_sources()  # noqa: SLF001 - same-module teardown signal
 
     type_list = format_agent_type_list(load_user_agent_definitions())
-    authenticated = authenticated_provider_names()
-    provider_hint = (
-        f" (at session start: {', '.join(authenticated)})" if authenticated else ""
-    )
     tau.register_tool(
         AgentTool(
             name="agent",
@@ -2795,9 +2729,10 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
                         "description": "Omit this unless the user named a"
                         " provider; never guess one. Default: the calling"
                         " session's provider. When set, it must be an exact"
-                        " configured Tau provider ID that has credentials"
-                        f"{provider_hint}; an unknown or unauthenticated"
-                        " provider fails the call.",
+                        " Tau provider ID this session can use: a configured"
+                        " one with credentials, or one an extension"
+                        " registered. Any other fails the call, and the"
+                        " error names the ones that work.",
                     },
                     "model": {
                         "type": "string",
