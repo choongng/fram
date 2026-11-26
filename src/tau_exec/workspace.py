@@ -409,6 +409,18 @@ class Workspace(Protocol):
         """
         ...
 
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        """Remove a file, or a link: never a directory.
+
+        A link at the end of the path is not followed. It is the link that
+        goes, whatever it leads to, as ``rm`` removes one; links earlier in
+        the path are followed as they are for any call.
+
+        Raises `FileNotFoundError` when nothing is there, unless `missing_ok`,
+        and `IsADirectoryError` for a directory, which is left as it was.
+        """
+        ...
+
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         """Replace exact pieces of text in a UTF-8 file, all or none.
 

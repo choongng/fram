@@ -273,6 +273,25 @@ class FakeWorkspace:
         self._store(key, bytes(data))
         return self._stat(key, absolute)
 
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        absolute = self._absolute(path)
+        try:
+            key = self._locate(absolute)
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        # As an edit does, so that one cannot write back a file removed under it.
+        async with self._edit_locks.setdefault(key, asyncio.Lock()):
+            if key in self._dirs:
+                raise IsADirectoryError(absolute)
+            if key not in self._files:
+                if missing_ok:
+                    return
+                raise FileNotFoundError(absolute)
+            del self._files[key]
+            del self._mtimes[key]
+
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         absolute = self._absolute(path)
         try:

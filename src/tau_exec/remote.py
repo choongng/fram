@@ -299,6 +299,7 @@ _WORKSPACE_METHODS = (
     "read_files",
     "write_file",
     "replace_file",
+    "remove_file",
     "edit_file",
     "list_dir",
     "glob",
@@ -582,6 +583,9 @@ class WorkspaceServer:
 
     async def replace_file(self, path: str, data: bytes, expected: bytes) -> FileStat:
         return await self.workspace.replace_file(path, data, expected=expected)
+
+    async def remove_file(self, path: str, missing_ok: bool = False) -> None:
+        await self.workspace.remove_file(path, missing_ok=missing_ok)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         return await self.workspace.edit_file(path, edits)
@@ -1061,6 +1065,9 @@ class RemoteWorkspace:
         # The comparison is made where the file is, so the contents the caller
         # was shown travel with the new ones: one call carries both.
         return await self._stub.replace_file(path, data, expected=expected)
+
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        await self._stub.remove_file(path, missing_ok=missing_ok)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         return await self._stub.edit_file(path, edits)

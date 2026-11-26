@@ -24,7 +24,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -176,6 +176,19 @@ class LocalWorkspace:
         async with file_lock(resolved):
             await _to_thread_to_the_end(replace_host_file, resolved, data, expected)
             return await asyncio.to_thread(_stat_of_written, resolved)
+
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        resolved = self._resolve(path)
+        lock: AbstractAsyncContextManager[None]
+        try:
+            # Held so that an edit cannot write back a file removed under it.
+            lock = file_lock(resolved)
+        except (OSError, RuntimeError):
+            # A link that leads back to itself, which the lock cannot follow.
+            # It is the link that is removed, and nothing writes through it.
+            lock = nullcontext()
+        async with lock:
+            await _to_thread_to_the_end(_remove, resolved, missing_ok)
 
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         resolved = self._resolve(path)
@@ -809,6 +822,24 @@ def replace_host_file(path: Path, data: bytes, expected: bytes) -> None:
         if temporary is not None:
             with suppress(OSError):
                 temporary.unlink()
+
+
+def _remove(path: Path, missing_ok: bool) -> None:
+    try:
+        # Removes a link itself, and never a directory.
+        os.unlink(path)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+    except OSError as error:
+        # Said alike everywhere: some systems answer a directory with EPERM.
+        try:
+            is_dir = stat_module.S_ISDIR(os.lstat(path).st_mode)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path)) from error
+        raise
 
 
 def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:

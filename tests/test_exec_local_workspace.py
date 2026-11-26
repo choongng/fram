@@ -980,6 +980,50 @@ async def test_a_read_of_a_socket_or_a_device_is_refused(tmp_path: Path) -> None
         listener.close()
 
 
+@needs_symlinks
+async def test_remove_file_removes_a_link_and_not_what_it_leads_to(tmp_path: Path) -> None:
+    (tmp_path / "target.txt").write_bytes(b"kept")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "to-file").symlink_to(tmp_path / "target.txt")
+    (tmp_path / "to-dir").symlink_to(tmp_path / "dir")
+    (tmp_path / "nowhere").symlink_to(tmp_path / "missing")
+    (tmp_path / "first").symlink_to(tmp_path / "second")
+    (tmp_path / "second").symlink_to(tmp_path / "first")
+    workspace = LocalWorkspace(tmp_path)
+
+    for name in ("to-file", "to-dir", "nowhere", "first"):
+        await workspace.remove_file(name)
+
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["dir", "second", "target.txt"]
+    assert (tmp_path / "target.txt").read_bytes() == b"kept"
+    await workspace.aclose()
+
+
+@needs_symlinks
+async def test_remove_file_follows_a_link_earlier_in_the_path(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.txt").write_bytes(b"a")
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    workspace = LocalWorkspace(tmp_path)
+
+    await workspace.remove_file("alias/a.txt")
+
+    assert list((tmp_path / "real").iterdir()) == []
+    assert (tmp_path / "alias").is_symlink()
+    await workspace.aclose()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_remove_file_removes_a_pipe_without_opening_it(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "fifo")
+    workspace = LocalWorkspace(tmp_path)
+
+    await asyncio.wait_for(workspace.remove_file("fifo"), 5)
+
+    assert not (tmp_path / "fifo").exists()
+    await workspace.aclose()
+
+
 async def test_a_cancelled_write_has_landed_by_the_time_it_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

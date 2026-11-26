@@ -499,6 +499,10 @@ async def test_the_home_of_an_unknown_user_is_not_found(workspace: Workspace) ->
         await workspace.read_file("~no-such-user-here/notes.txt")
     with pytest.raises(FileNotFoundError):
         await workspace.write_file("~no-such-user-here/notes.txt", b"x")
+    with pytest.raises(FileNotFoundError):
+        # Not a file that is missing, which would be all right, but a path
+        # that leads nowhere.
+        await workspace.remove_file("~no-such-user-here/notes.txt", missing_ok=True)
     unread = await workspace.read_files(["~no-such-user-here/notes.txt"], max_bytes_each=4)
     assert unread == [None]
 
@@ -575,6 +579,56 @@ async def test_write_below_a_file_is_refused(workspace: Workspace) -> None:
         await workspace.write_file("plain.txt/child.txt", b"x")
     with pytest.raises(NotADirectoryError):
         await workspace.write_file("plain.txt/child.txt", b"x", create_parents=False)
+
+
+async def test_remove_file_removes_a_file(workspace: Workspace) -> None:
+    await workspace.write_file("pkg/gone.txt", b"bye")
+    await workspace.write_file("pkg/kept.txt", b"stay")
+
+    assert await workspace.remove_file("pkg/gone.txt") is None
+
+    assert await workspace.stat("pkg/gone.txt") is None
+    with pytest.raises(FileNotFoundError):
+        await workspace.read_file("pkg/gone.txt")
+    assert (await workspace.read_file("pkg/kept.txt")).data == b"stay"
+
+
+async def test_remove_file_of_nothing_raises_unless_that_is_all_right(
+    workspace: Workspace,
+) -> None:
+    with pytest.raises(FileNotFoundError):
+        await workspace.remove_file("missing.txt")
+    with pytest.raises(FileNotFoundError):
+        await workspace.remove_file("absent/missing.txt")
+
+    await workspace.remove_file("missing.txt", missing_ok=True)
+    await workspace.remove_file("absent/missing.txt", missing_ok=True)
+
+
+async def test_remove_file_leaves_a_directory_alone(workspace: Workspace) -> None:
+    await workspace.write_file("pkg/module.py", b"")
+    await workspace.write_file("empty/placeholder", b"")
+    await workspace.remove_file("empty/placeholder")
+
+    for path in ("pkg", "empty"):
+        with pytest.raises(IsADirectoryError):
+            await workspace.remove_file(path)
+        with pytest.raises(IsADirectoryError):
+            await workspace.remove_file(path, missing_ok=True)
+        stat = await workspace.stat(path)
+        assert stat is not None
+        assert stat.kind == "dir"
+    assert (await workspace.read_file("pkg/module.py")).data == b""
+
+
+async def test_remove_file_below_a_file_is_refused(workspace: Workspace) -> None:
+    await workspace.write_file("plain.txt", b"hi")
+
+    with pytest.raises(NotADirectoryError):
+        await workspace.remove_file("plain.txt/child.txt")
+    with pytest.raises(NotADirectoryError):
+        await workspace.remove_file("plain.txt/child.txt", missing_ok=True)
+    assert (await workspace.read_file("plain.txt")).data == b"hi"
 
 
 async def test_read_returns_the_requested_window(workspace: Workspace) -> None:
@@ -1447,6 +1501,16 @@ async def test_concluding_a_dirty_fork_saves_its_changes_under_a_ref(
         await fork.fork(kind="worktree", label="t2")
     assert await repository.stat("new.txt") is None
     assert await fork.conclude(description="again") == result
+
+
+async def test_a_file_removed_in_a_fork_is_a_change_it_saves(repository: Workspace) -> None:
+    fork = await repository.fork(kind="worktree", label="t1")
+    await fork.remove_file("README.md")
+
+    result = await fork.conclude(description="drop the readme")
+
+    assert (result.has_changes, result.ref) == (True, "tau-agent-t1")
+    assert (await repository.read_file("README.md")).data == b"hello\n"
 
 
 async def test_a_second_fork_with_a_label_saves_under_another_ref(
