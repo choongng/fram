@@ -12,8 +12,8 @@ and decides itself whether its commands get it.
 
 ## Why it exists
 
-The executor runs in a process of its own by default, and it is started before
-most extension handlers run. A variable an extension put in `os.environ` at
+The executor can run in a process of its own, and then it is started before most
+extension handlers run. A variable an extension put in `os.environ` at
 `setup_loop` reached `bash` only because the daemon happened to start after it.
 One set at `session_start`, such as the session's id, never did. After a restart
 the daemon took whatever `os.environ` held at that moment. Sending the set with
