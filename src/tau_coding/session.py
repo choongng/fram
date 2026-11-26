@@ -736,8 +736,8 @@ class CodingSession:
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
         self._prompt_cache_misses = PromptCacheMissDetector()
         self._recall_source = LateRecallSource()
-        self._model_hints_source = LateModelHints()
-        self._model_hints_source.bind(self.model_hints)
+        self._tool_call_source = LateSession()
+        self._tool_call_source.bind(self)
         self._text_call_nudge: UserMessage | None = None
         self._output_limit_nudges = OutputLimitNudges(
             queued=lambda: self._harness.queued_messages.follow_up
@@ -1004,7 +1004,7 @@ class CodingSession:
             supported=_configured_model_supports_images(config, active_model)
         )
         recall_source = LateRecallSource()
-        model_hints_source = LateModelHints()
+        tool_call_source = LateSession()
         # A session given its tools has no executor of its own to publish any.
         executor = None if config.tools is not None else await _session_executor(config, workspace)
         base_tools = (
@@ -1013,7 +1013,7 @@ class CodingSession:
             else await _default_tools(
                 executor=executor,
                 workspace=workspace,
-                hints=model_hints_source,
+                source=tool_call_source,
                 recall_source=recall_source,
             )
         )
@@ -1095,8 +1095,8 @@ class CodingSession:
         harness.config.before_tool_call = session._refuse_unproductive_call
         session._recall_source = recall_source
         recall_source.bind(session.recall_branch)
-        session._model_hints_source = model_hints_source
-        model_hints_source.bind(session.model_hints)
+        session._tool_call_source = tool_call_source
+        tool_call_source.bind(session)
         if config.owns_initial_provider:
             # Ownership starts before any repair/discovery work so every
             # failure path has exactly one closer for the candidate.
@@ -3460,7 +3460,7 @@ class CodingSession:
             base_tools = await _default_tools(
                 executor=self._executor,
                 workspace=self._workspace,
-                hints=self._model_hints_source,
+                source=self._tool_call_source,
                 recall_source=self._recall_source,
             )
         staged_tools = _filter_tools(
@@ -4114,8 +4114,8 @@ class CodingSession:
         # point it at this session, which outlives the replacement object.
         self._recall_source = replacement._recall_source
         self._recall_source.bind(self.recall_branch)
-        self._model_hints_source = replacement._model_hints_source
-        self._model_hints_source.bind(self.model_hints)
+        self._tool_call_source = replacement._tool_call_source
+        self._tool_call_source.bind(self)
         self._project_trust_resolution = replacement._project_trust_resolution
         self._project_trust_path = replacement._project_trust_path
         self._project_trust_commit_pending = False
@@ -5723,8 +5723,8 @@ def _summary_reply_text(text: str, *, stop_reason: str | None) -> str:
     return text
 
 
-class LateModelHints:
-    """The model hints of a session, asked for by tools built before it exists.
+class LateSession:
+    """The session a tool call is for, asked for by tools built before it exists.
 
     A session's tool list is built before the session object is, so the
     proxies of its executor's tools hold this and the session binds itself to
@@ -5733,13 +5733,13 @@ class LateModelHints:
     """
 
     def __init__(self) -> None:
-        self._read: Callable[[], ModelHints] | None = None
+        self._session: CodingSession | None = None
 
-    def bind(self, read: Callable[[], ModelHints]) -> None:
-        self._read = read
+    def bind(self, session: CodingSession) -> None:
+        self._session = session
 
-    def __call__(self) -> ModelHints:
-        return DEFAULT_MODEL_HINTS if self._read is None else self._read()
+    def model_hints(self) -> ModelHints:
+        return DEFAULT_MODEL_HINTS if self._session is None else self._session.model_hints()
 
 
 async def _session_executor(config: CodingSessionConfig, workspace: Workspace) -> Executor:
@@ -5768,7 +5768,7 @@ async def _default_tools(
     *,
     executor: Executor,
     workspace: Workspace,
-    hints: Callable[[], ModelHints],
+    source: LateSession,
     recall_source: RecallSource,
 ) -> list[AgentTool]:
     """The workspace tools plus `history`, which reads this session's own file.
@@ -5782,7 +5782,9 @@ async def _default_tools(
         return workspace
 
     return [
-        *await executor_tool_proxies(executor, workspace=session_workspace, hints=hints),
+        *await executor_tool_proxies(
+            executor, workspace=session_workspace, hints=source.model_hints
+        ),
         create_history_tool(recall_source),
     ]
 
