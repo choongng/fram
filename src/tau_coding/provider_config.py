@@ -1782,6 +1782,10 @@ def _detected_compat(provider: ProviderConfig, model: str) -> dict[str, Any]:
         # answered after (or refused) by most hosted APIs, so no route is
         # assumed to take one.
         "supportsAssistantPrefill": False,
+        # A system message after the first is refused or moved by some chat
+        # templates and gateways, so a system note is user text unless a route
+        # says it takes one.
+        "supportsSystemNotes": False,
     }
 
 

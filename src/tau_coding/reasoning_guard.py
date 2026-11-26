@@ -26,6 +26,7 @@ from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
     AssistantMessageDiagnostic,
+    CustomMessage,
     TextContent,
     ThinkingContent,
     Usage,
@@ -361,7 +362,7 @@ def is_budget_cut_follow_up(messages: list[AgentMessage]) -> bool:
     """Whether `messages` end with the nudge sent after a turn cut at its
     thinking budget, so the request is that nudge's reply."""
     last = messages[-1] if messages else None
-    return isinstance(last, UserMessage) and last.text in (
+    return isinstance(last, (UserMessage, CustomMessage)) and last.text in (
         BUDGET_CUT_NUDGE,
         BUDGET_CUT_WRITE_NUDGE,
     )

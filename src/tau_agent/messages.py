@@ -259,6 +259,12 @@ class BashExecutionMessage(WireModel):
     exclude_from_context: bool = False
 
 
+#: The `custom_type` of a harness instruction that is sent as a system message
+#: where it falls, for a provider whose chat format takes one mid-conversation;
+#: any other provider sends it as user text, as every custom message is.
+SYSTEM_NOTE = "system_note"
+
+
 class CustomMessage(WireModel):
     role: Literal["custom"] = "custom"
     custom_type: str

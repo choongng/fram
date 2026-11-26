@@ -13,6 +13,7 @@ import httpx
 from tau_agent.messages import (
     AgentMessage,
     AssistantMessage,
+    CustomMessage,
     ImageContent,
     TextContent,
     ThinkingContent,
@@ -517,6 +518,9 @@ def _messages_to_responses_input(
                     "output": output,
                 }
             )
+        elif isinstance(message, CustomMessage) and message.text:
+            # A harness instruction, such as a system note, goes as user text.
+            items.append({"role": "user", "content": message.text})
     return items
 
 
