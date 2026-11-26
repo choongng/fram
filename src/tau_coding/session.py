@@ -2213,6 +2213,9 @@ class CodingSession:
         message = event.message
         if not isinstance(message, AssistantMessage) or self._harness.cancel_requested:
             return
+        if event.continuation == "end":
+            # The run sends nothing more, so a nudge would wait for the next run.
+            return
         if message.stop_reason != "length" or message.tool_calls:
             # Another queued message went first, and this reply settled the turn
             # a waiting nudge was about.

@@ -357,3 +357,24 @@ async def test_extensions_see_whether_the_run_continues_past_a_turn(tmp_path: Pa
     # where a message queued now would still be sent.
     assert seen == [(True, False), (True, False), (True, False), (False, False)]
 
+
+@pytest.mark.anyio
+async def test_a_reply_cut_off_on_the_turn_a_run_ends_gets_no_follow_up(tmp_path: Path) -> None:
+    # Past the turn cap the final report is the run's last request: a nudge
+    # queued after it would wait for the next run.
+    provider = FakeProvider([_acts(), _truncated()])
+    session = await _session(tmp_path, provider, max_turns=1)
+    api = _register_inline_extension(session.extension_runtime, "observer")
+    seen: list[tuple[bool, bool, int]] = []
+    api.on(  # type: ignore[attr-defined]
+        "turn_end",
+        lambda event, context: seen.append(
+            (event.run_continues, event.run_ends, len(session.queued_follow_up_messages))
+        ),
+    )
+
+    await _run(session)
+
+    assert len(provider.calls) == 2
+    assert seen[-1] == (False, True, 0)
+    assert _nudges(session) == []
