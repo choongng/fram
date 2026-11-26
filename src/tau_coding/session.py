@@ -2227,7 +2227,7 @@ class CodingSession:
         if (nudge := self._output_limit_nudges.undelivered()) is not None:
             self._withdraw_follow_up(nudge)
 
-    def _withdraw_follow_up(self, message: UserMessage) -> None:
+    def _withdraw_follow_up(self, message: AgentMessage) -> None:
         if message in self._harness.queued_messages.follow_up:
             self._harness.discard_follow_up(message)
             self._message_origins.pop(id(message), None)

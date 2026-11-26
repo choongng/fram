@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from tau_agent.loop import RAW_ARGUMENTS
 from tau_agent.messages import (
     REASONING_BUDGET_CUT,
+    SYSTEM_NOTE,
     AgentMessage,
     AssistantMessage,
+    CustomMessage,
     TextContent,
     ToolCall,
     UserMessage,
@@ -101,19 +103,25 @@ LOOP_CUT_NUDGE = (
     "dropped. Do not work the whole problem out again in your head: take the next "
     "concrete step now with a tool call, or answer briefly."
 )
-#: The follow-up to a turn cut at its thinking budget.
+#: The follow-up to a turn cut at its thinking budget. Sent as a system note
+#: (`SYSTEM_NOTE`): a local server cannot change the thinking level for one
+#: request, and an instruction in the system role shortens the next reply's
+#: reasoning where the same words from the user do less. It stays in the
+#: history where it falls, so the cached prefix is kept, and says it is for
+#: that one reply.
 BUDGET_CUT_NUDGE = (
-    "Your last reply used up its thinking budget without acting and was stopped. "
-    "Do not start your reasoning over. Take the next concrete step now with a tool "
-    "call: run what you were working out, or write what you have, then check it."
+    "The last reply used up its thinking budget without acting and was stopped. "
+    "For the next reply only: keep the reasoning to a few sentences and do not "
+    "start it over. Take the next concrete step with a tool call: run what you "
+    "were working out, or write what you have, then check it."
 )
 #: The follow-up to each later budget cut in a row, when the first nudge's reply
 #: also thought to its budget: this one asks for the write itself.
 BUDGET_CUT_WRITE_NUDGE = (
-    "You were stopped again: your thinking budget ran out. Do not think it "
-    "through again: no more reasoning. Reply now with only a tool call that "
-    "writes what you have so far, even partial, to the file you are working on; "
-    "then run it."
+    "The reply was stopped again: its thinking budget ran out. For the next "
+    "reply only: do not think it through again, no more reasoning. Reply now "
+    "with only a tool call that writes what you have so far, even partial, to "
+    "the file you are working on; then run it."
 )
 #: Budget-cut follow-ups allowed in a row: their replies think on a share of the
 #: budget, so several take no more than one full turn.
@@ -271,7 +279,7 @@ class OutputLimitNudges:
         self._in_a_row = 0
         self._budget_cuts_in_a_row = 0
         self._unanswered_this_run = 0
-        self._nudge: UserMessage | None = None
+        self._nudge: UserMessage | CustomMessage | None = None
         self._awaiting_reply = False
 
     def reset(self) -> None:
@@ -286,7 +294,7 @@ class OutputLimitNudges:
             self._nudge = None
             self._awaiting_reply = True
 
-    def after_turn(self, message: AssistantMessage) -> UserMessage | None:
+    def after_turn(self, message: AssistantMessage) -> UserMessage | CustomMessage | None:
         """The follow-up to queue after `message`, if it needs one."""
         if self._awaiting_reply:
             self._awaiting_reply = False
@@ -306,7 +314,11 @@ class OutputLimitNudges:
             return None
         self._in_a_row += 1
         self._budget_cuts_in_a_row = self._budget_cuts_in_a_row + 1 if budget_cut else 0
-        self._nudge = UserMessage(content=text)
+        self._nudge = (
+            CustomMessage(custom_type=SYSTEM_NOTE, content=text)
+            if budget_cut
+            else UserMessage(content=text)
+        )
         return self._nudge
 
     def _follow_up(self, message: AssistantMessage) -> str:
@@ -317,7 +329,7 @@ class OutputLimitNudges:
             return OUTPUT_LIMIT_NUDGE
         return BUDGET_CUT_WRITE_NUDGE if self._budget_cuts_in_a_row else BUDGET_CUT_NUDGE
 
-    def undelivered(self) -> UserMessage | None:
+    def undelivered(self) -> UserMessage | CustomMessage | None:
         """Take the nudge still waiting, if any, for the session to withdraw."""
         nudge, self._nudge = self._nudge, None
         return nudge
@@ -347,6 +359,11 @@ class ToolCallGuards:
         self._repeat_quoted: set[str] = set()
         #: The latest result digest of each `bash` command, kept across clears.
         self._bash_digests: dict[str, int] = {}
+        #: Counts the changes changing tools made this run, and holds each
+        #: changing call's count as of its latest run: a change is only made
+        #: already when no other change came after it.
+        self._changes = 0
+        self._changes_at: dict[str, int] = {}
         self._refused_in_a_row = 0
         #: The calls this guard let through, so the only ones that can have run.
         self._cleared_call_ids: set[str] = set()
@@ -368,6 +385,8 @@ class ToolCallGuards:
         self._recent_heads.clear()
         self._repeat_quoted.clear()
         self._bash_digests.clear()
+        self._changes = 0
+        self._changes_at.clear()
         self._refused_in_a_row = 0
         self._cleared_call_ids.clear()
         self._template_cut_notes.clear()
@@ -471,6 +490,13 @@ class ToolCallGuards:
         bash_changed = call.name == "bash" and self._bash_digests.get(key) != digest
         if call.name == "bash":
             self._bash_digests[key] = digest
+        # Only a changing tool counts here: a shell command's result moves with
+        # every test run or timing, and counting it would let a write repeated
+        # between test runs through.
+        if call.name in changing and not is_error:
+            self._changes += 1
+        if call.name in changing:
+            self._changes_at[key] = self._changes
         if call.name in changing or bash_changed:
             # A change can alter what any read gives, so earlier results no
             # longer count. The changing calls themselves are kept, so one
@@ -491,6 +517,8 @@ class ToolCallGuards:
         for stale in [seen for seen in self._recent_heads if seen not in live]:
             del self._recent_heads[stale]
         self._repeat_quoted &= live
+        for stale in [seen for seen in self._changes_at if seen not in live]:
+            del self._changes_at[stale]
 
     def _quote(self, text: str, shown: AgentToolResult, result: AgentToolResult) -> str:
         """The part of a result worth repeating in its refusal."""
@@ -585,6 +613,10 @@ class ToolCallGuards:
         results = [digest for seen, digest in self._recent_calls if seen == key]
         latest = results[-REPEATED_CALL_LIMIT:]
         if len(latest) < REPEATED_CALL_LIMIT or len(set(latest)) > 1:
+            return None
+        if key in self._changes_at and self._changes_at[key] != self._changes:
+            # Another change came after this one's last run, so the workspace
+            # is not as it left it, and running it again does change it.
             return None
         head, step = self._recent_heads.get(key, ("", REPEATED_CALL_STEP))
         if step != REPEATED_CALL_STEP:

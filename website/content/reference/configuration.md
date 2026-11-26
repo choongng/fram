@@ -267,6 +267,26 @@ message while thinking is on, turn the value off. Models that the built-in
 llama.cpp extension adds take no compat values, so the prefill is not available
 for them.
 
+### System notes
+
+`supportsSystemNotes` (default `false`) says that the server takes a system
+message after the first one in a chat-completions request. When it is set, the
+request to act after a turn cut at its thinking budget is sent in the system
+role where it falls, which shortens the next reply's reasoning more than the
+same words as user text. Without it, the request goes as user text. Requests
+sent to `/v1/responses` always send it as user text. Set it per model on a
+provider you declare in configuration, together with the prefill above:
+
+```toml
+[providers.model_metadata."qwen3-30b-a3b"]
+compat = { thinkingFormat = "qwen-chat-template", supportsAssistantPrefill = true, supportsSystemNotes = true }
+```
+
+Some chat templates and gateways refuse a system message that is not first, or
+move it to the top of the prompt. If the server answers that follow-up with an
+error, turn the value off. As with the prefill, models that the built-in
+llama.cpp extension adds take no compat values.
+
 ### Anthropic prompt-cache compat keys
 
 Providers using the `anthropic-messages` API accept three `compat` booleans

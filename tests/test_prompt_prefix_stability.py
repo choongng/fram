@@ -30,7 +30,7 @@ from tau_coding.guards import BUDGET_CUT_NUDGE
 from tau_coding.reasoning_guard import TURN_REASONING_TOKENS_ENV
 from test_session_output_limit import _session, _streamed_reasoning
 
-COMPAT = {"thinkingFormat": "qwen-chat-template"}
+COMPAT = {"thinkingFormat": "qwen-chat-template", "supportsSystemNotes": True}
 
 
 def _calls(n: int, thought: str) -> list[object]:
@@ -130,8 +130,10 @@ async def test_every_request_extends_the_one_before_it(
         _payload(level, system, messages, tools)
         for level, (_model, system, messages, tools) in zip(levels, main.calls, strict=True)
     ]
-    # The third request is the follow-up to the cut at the thinking budget.
-    assert payloads[2]["messages"][-1] == {"role": "user", "content": BUDGET_CUT_NUDGE}
+    # The third request is the follow-up to the cut at the thinking budget: a
+    # system note, a one-turn instruction in the system role, kept where it
+    # falls so the next request still extends this one.
+    assert payloads[2]["messages"][-1] == {"role": "system", "content": BUDGET_CUT_NUDGE}
 
     for before, after in zip(payloads, payloads[1:], strict=False):
         assert {k: v for k, v in after.items() if k != "messages"} == {

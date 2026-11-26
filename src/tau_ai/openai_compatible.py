@@ -19,10 +19,12 @@ from typing import Any, Protocol
 import httpx
 
 from tau_agent.messages import (
+    SYSTEM_NOTE,
     TOOL_CALL_LOOP_CUT,
     AgentMessage,
     AssistantMessage,
     AssistantMessageDiagnostic,
+    CustomMessage,
     ImageContent,
     ThinkingContent,
     ToolResultMessage,
@@ -932,7 +934,11 @@ def _build_chat_payload(
         "stream": True,
         "messages": [
             _system_message(system),
-            *_messages_to_openai_chat(messages, supports_images=supports_images),
+            *_messages_to_openai_chat(
+                messages,
+                supports_images=supports_images,
+                system_notes=resolved_compat.get("supportsSystemNotes") is True,
+            ),
         ],
     }
     if prompt_cache_key is not None:
@@ -1129,6 +1135,9 @@ def _messages_to_responses_input(
                     "output": output,
                 }
             )
+        elif isinstance(message, CustomMessage) and message.text:
+            # A harness instruction, such as a system note, goes as user text.
+            items.append({"role": "user", "content": message.text})
     return items
 
 
@@ -1260,8 +1269,14 @@ def _system_message(system: str) -> dict[str, JSONValue]:
 
 
 def _messages_to_openai_chat(
-    messages: list[AgentMessage], *, supports_images: bool
+    messages: list[AgentMessage], *, supports_images: bool, system_notes: bool = False
 ) -> list[dict[str, JSONValue]]:
+    """The chat-completions messages for `messages`.
+
+    A system note takes the system role where it falls when `system_notes` is
+    set, and is user text otherwise: not every template or gateway accepts a
+    system message after the first.
+    """
     converted: list[dict[str, JSONValue]] = []
     pending_tool_images: list[ImageContent] = []
     for message in messages:
@@ -1305,7 +1320,7 @@ def _messages_to_openai_chat(
             )
             pending_tool_images.extend(images)
             continue
-        converted.append(_message_to_openai(message))
+        converted.append(_message_to_openai(message, system_notes=system_notes))
     if pending_tool_images:
         converted.append(_openai_tool_image_message(pending_tool_images))
     return converted
@@ -1323,9 +1338,14 @@ def _openai_tool_image_message(images: list[ImageContent]) -> dict[str, JSONValu
     return {"role": "user", "content": content}
 
 
-def _message_to_openai(message: AgentMessage) -> dict[str, JSONValue]:
+def _message_to_openai(
+    message: AgentMessage, *, system_notes: bool = False
+) -> dict[str, JSONValue]:
     if isinstance(message, UserMessage):
         return {"role": "user", "content": message.text}
+
+    if system_notes and isinstance(message, CustomMessage) and message.custom_type == SYSTEM_NOTE:
+        return _system_message(message.text)
 
     if isinstance(message, AssistantMessage):
         item: dict[str, JSONValue] = {"role": "assistant", "content": message.text}

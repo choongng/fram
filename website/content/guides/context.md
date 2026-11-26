@@ -197,7 +197,10 @@ When a model exposes its reasoning, Tau watches it as it streams. If the
 reasoning starts going round the same text, or passes a budget, Tau ends that
 reply and asks the model to act on what it has. A looped passage is left out of
 the follow-up request; reasoning cut by a budget is kept so the model can build
-on it.
+on it. After a budget cut, the request to act says it applies to the next reply
+only, and stays in the history so the cached prefix is kept. It is sent as user
+text, or as a system message where it falls on a chat completions route that
+takes one: see [system notes](/reference/configuration/#system-notes).
 
 Any reply that holds reasoning and no answer or tool call, whether Tau cut it or
 it ended that way by itself, carries a short bracketed line in later requests
