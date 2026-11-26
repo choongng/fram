@@ -100,6 +100,22 @@ async def test_the_bash_tool_takes_the_options_shell_prefix(
     assert "yes" in await _call(executor, "bash", command="echo $TAU_PREFIXED")
 
 
+async def test_the_bash_tool_runs_with_the_calls_environment(
+    daemon: DaemonCalls, tmp_path: Path
+) -> None:
+    host = await daemon.open(_options(tmp_path))
+    executor = RemoteExecutor(await host.executor())
+    workspace = await executor.workspace()
+
+    async def echo(env: dict[str, str]) -> str:
+        ctx = ToolCallContext(workspace=workspace, tool_call_id="c", hints=HINTS, env=env)
+        outcome = await executor.call_tool("bash", {"command": "echo ${TAU_CALL_ENV-unset}"}, ctx)
+        return "".join(part.text for part in outcome.content if isinstance(part, TextPart))
+
+    assert "from-the-loop" in await echo({"TAU_CALL_ENV": "from-the-loop"})
+    assert "unset" in await echo({})
+
+
 async def test_closing_the_host_stops_its_commands(daemon: DaemonCalls, tmp_path: Path) -> None:
     host = await daemon.open(_options(tmp_path))
     executor = RemoteExecutor(await host.executor())

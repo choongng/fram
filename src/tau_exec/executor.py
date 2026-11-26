@@ -182,6 +182,8 @@ class ToolCallContext:
     """Where partial results go, when the caller wants them."""
     cancel: CancelSignal = field(default_factory=CancelSignal)
     """Set when the caller wants the tool to stop and return what it has."""
+    env: Mapping[str, str] = field(default_factory=dict)
+    """Additions to the executor's environment for the commands the tool runs."""
 
 
 class Executor(Protocol):

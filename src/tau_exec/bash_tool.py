@@ -146,7 +146,9 @@ def bash_tool(
 
         start = monotonic()
         output, status, cancelled = await _run(
-            ctx.workspace, ExecSpec(command=shell_command, timeout=timeout), ctx.cancel
+            ctx.workspace,
+            ExecSpec(command=shell_command, env=ctx.env or None, timeout=timeout),
+            ctx.cancel,
         )
         # A cancelled command was killed by this call, not by its timeout.
         timed_out = status.timed_out and not cancelled
