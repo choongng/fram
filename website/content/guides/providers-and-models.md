@@ -325,6 +325,9 @@ Use these slash commands inside Tau:
 Saved credentials take precedence over environment variables. `/logout` only
 edits saved credentials — it never touches your environment or `providers.json`.
 
+A session that does not save provider settings, such as a child session, refuses
+`/login` and saves nothing; log in from your main session instead.
+
 ### Multiple account profiles
 
 Tau stores one saved credential per provider in its user-data home. To use

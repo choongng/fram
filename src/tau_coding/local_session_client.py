@@ -32,6 +32,7 @@ from tau_coding.paths import TauPaths
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
+    ProviderConfigError,
     provider_thinking_levels,
 )
 from tau_coding.provider_login import CustomProviderLogin, LogoutResult
@@ -274,6 +275,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "project_trust_resolution": lambda s: getattr(s, "project_trust_resolution", None),
     "last_diagnostic_log_path": lambda s: _path_or_none(s, "last_diagnostic_log_path"),
     "capabilities": _capabilities,
+    "saves_provider_settings": lambda s: bool(getattr(s, "saves_provider_settings", True)),
 }
 assert set(_READERS) == set(SNAPSHOT_FIELDS)
 
@@ -723,15 +725,30 @@ class LocalSessionClient:
     async def stored_credential_names(self) -> tuple[str, ...]:
         return provider_login.stored_credential_names(self._home())
 
+    def _refuse_login_unless_saving(self) -> None:
+        """Refuse a login, having written nothing, in a session that saves no settings.
+
+        A login is a credential and the provider's entry in `providers.json`,
+        which such a session must leave as it is; keeping the credential alone
+        would be half a login, kept where every session of the home sees it.
+        """
+        if not getattr(self._session, "saves_provider_settings", True):
+            raise ProviderConfigError(
+                "This session does not save provider settings; log in from a session that does"
+            )
+
     async def save_api_key_login(self, provider_name: str, api_key: str) -> None:
+        self._refuse_login_unless_saving()
         provider_login.save_api_key_login(provider_name, api_key, paths=self._home())
         await self.reload_provider_settings()
 
     async def save_oauth_login(self, provider_name: str, credential: OAuthCredential) -> None:
+        self._refuse_login_unless_saving()
         provider_login.save_oauth_login(provider_name, credential, paths=self._home())
         await self.reload_provider_settings()
 
     async def save_custom_provider(self, login: CustomProviderLogin) -> None:
+        self._refuse_login_unless_saving()
         provider_login.save_custom_provider(login, paths=self._home())
         await self.reload_provider_settings()
 

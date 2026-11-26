@@ -170,6 +170,9 @@ class SessionSnapshot:
     project_trust_resolution: ProjectTrustResolution | None = None
     last_diagnostic_log_path: Path | None = None
     capabilities: frozenset[str] = frozenset()
+    #: False for a session that writes no `providers.json`, as a child
+    #: session does not; it refuses a login, so a frontend asks first.
+    saves_provider_settings: bool = True
 
 
 SNAPSHOT_FIELDS: tuple[str, ...] = tuple(field.name for field in fields(SessionSnapshot))
@@ -487,7 +490,8 @@ class SessionClient(Protocol):
     # A login is kept in the session's home, which need not be the frontend's:
     # one attached with `tau attach` holds a session another process serves.
     # Each save reloads the session's provider settings; choosing the provider
-    # is left to `set_provider`.
+    # is left to `set_provider`. A session that saves no provider settings, as
+    # a child session does not, refuses each save with `ValueError`.
 
     async def stored_credential_names(self) -> tuple[str, ...]:
         """Return the names of the credentials the session's home keeps."""

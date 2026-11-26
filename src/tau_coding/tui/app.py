@@ -214,6 +214,10 @@ COMPLETION_MAX_VISIBLE_LINES = 16
 COMPLETION_MIN_TRANSCRIPT_LINES = 4
 # The completion list's top and bottom border.
 COMPLETION_WIDGET_CHROME_LINES = 2
+LOGIN_REFUSED_MESSAGE = (
+    "This session does not save provider settings, so it cannot keep a login; "
+    "log in from a session that does."
+)
 NO_STORED_CREDENTIALS_MESSAGE = (
     "No stored credentials to remove. /logout only removes credentials saved by /login; "
     "environment variables and providers.json config are unchanged."
@@ -7699,7 +7703,20 @@ class TauTuiApp(App[None]):
             )
         )
 
+    def _refuses_login(self) -> bool:
+        """Say so, and return True, when the session would refuse a login.
+
+        Asked before a dialog opens, so that a subscription login's browser
+        flow is not run only for the session to refuse what it got.
+        """
+        if self.session_state.saves_provider_settings:
+            return False
+        self._notify(LOGIN_REFUSED_MESSAGE, severity="error")
+        return True
+
     def _open_login_picker(self) -> None:
+        if self._refuses_login():
+            return
         self.push_screen(
             LoginMethodPickerScreen(theme=self.tui_settings.resolved_theme),
             callback=self._handle_login_method_result,
@@ -7745,6 +7762,8 @@ class TauTuiApp(App[None]):
             self._open_login(provider_name, method=method)
 
     def _open_custom_provider_login(self) -> None:
+        if self._refuses_login():
+            return
         self.push_screen(
             CustomProviderLoginScreen(theme=self.tui_settings.resolved_theme),
             callback=self._handle_custom_provider_login_result,
@@ -7781,6 +7800,8 @@ class TauTuiApp(App[None]):
         self._refresh()
 
     def _open_login(self, provider_name: str, *, method: str | None = None) -> None:
+        if self._refuses_login():
+            return
         entry = builtin_provider_entry(provider_name)
         if entry is None:
             self._notify(f"Unknown provider: {provider_name}", severity="error")

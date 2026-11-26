@@ -11711,6 +11711,41 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("command", ["/login", "/login openai-codex", "/login custom"])
+async def test_tui_login_in_a_session_that_saves_no_settings_is_refused_before_any_flow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+
+    class FakeOAuthProvider:
+        async def login(self, _callbacks: object) -> OAuthCredential:
+            raise AssertionError("the browser flow must not start")
+
+    monkeypatch.setattr(tui_app, "get_oauth_provider", lambda _name: FakeOAuthProvider())
+    session = FakeSession()
+    session.saves_provider_settings = False  # type: ignore[attr-defined]
+    app = TauTuiApp(session)
+    notifications: list[tuple[str, str | None]] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notifications.append((message, severity if isinstance(severity, str) else None))
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        screen = app.screen
+        prompt = app.query_one("#prompt")
+        prompt.value = command
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.screen is screen
+    assert notifications == [(tui_app.LOGIN_REFUSED_MESSAGE, "error")]
+    assert not (tmp_path / ".tau" / "credentials.json").exists()
+
+
+@pytest.mark.anyio
 async def test_tui_login_opens_method_picker() -> None:
     app = TauTuiApp(FakeSession())
 

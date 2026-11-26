@@ -609,6 +609,60 @@ async def test_the_server_refuses_a_custom_provider_the_dialog_would_and_writes_
     await session.aclose()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_session_that_saves_no_provider_settings_refuses_a_login_and_writes_nothing(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    home = tmp_path / "home"
+    paths = TauPaths(home=home)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=paths),
+            persist_provider_settings=False,
+        )
+    )
+    oauth = OAuthCredential(access="access", refresh="refresh", expires=123)
+    custom = CustomProviderLogin(
+        provider_name="nebius",
+        display_name="Nebius",
+        base_url="https://api.example.test/v1",
+        api_key_env="NEBIUS_API_KEY",
+        models=("m1",),
+        default_model="m1",
+        api_key="sk-nebius",
+    )
+
+    async def refused(client: SessionClient) -> None:
+        for login in (
+            client.save_api_key_login("openrouter", "sk-router"),
+            client.save_oauth_login("openai-codex", oauth),
+            client.save_custom_provider(custom),
+        ):
+            with pytest.raises(ValueError, match="does not save provider settings"):
+                await login
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            # What a frontend asks before it starts a login's dialog.
+            attached = await remote.attach(_Collector())
+            assert attached.snapshot.saves_provider_settings is False
+            await refused(remote)
+    else:
+        assert local.snapshot().saves_provider_settings is False
+        await refused(local)
+    assert not credentials_path(paths).exists()
+    assert not (home / "providers.json").exists()
+    assert not user_catalog_path(paths).exists()
+    await session.aclose()
+
+
 @dataclass
 class _ReloadFails(_Session):
     """A session whose provider settings no longer load."""

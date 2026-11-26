@@ -208,6 +208,11 @@ class SessionState:
         return cast("int | None", self._read("auto_compact_token_threshold"))
 
     @property
+    def saves_provider_settings(self) -> bool:
+        """Whether the session writes its `providers.json`, and so takes a login."""
+        return cast("bool", self._read("saves_provider_settings"))
+
+    @property
     def auto_compaction_enabled(self) -> bool:
         return cast("bool", self._read("auto_compaction_enabled"))
 
