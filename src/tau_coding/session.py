@@ -1233,6 +1233,11 @@ class CodingSession:
         return default
 
     @property
+    def tool_env(self) -> dict[str, str]:
+        """Return what extensions add to the environment of this session's tool calls."""
+        return self._extension_runtime.tool_env
+
+    @property
     def path_map(self) -> PathMap:
         """Return the map from a host-only file to the executor's path for it.
 
@@ -4302,6 +4307,7 @@ class CodingSession:
             # need a bound to get control back.
             default_timeout=None,
             hints=self.model_hints,
+            env=lambda: self.tool_env,
         )
         result = self._buffer_result(
             await bash_tool.execute("terminal-command", {"command": normalized_command}),
@@ -5729,7 +5735,7 @@ class LateSession:
     A session's tool list is built before the session object is, so the
     proxies of its executor's tools hold this and the session binds itself to
     it once constructed. Each call then carries the hints of the model active
-    when it runs.
+    when it runs, and the environment the session's extensions set by then.
     """
 
     def __init__(self) -> None:
@@ -5740,6 +5746,9 @@ class LateSession:
 
     def model_hints(self) -> ModelHints:
         return DEFAULT_MODEL_HINTS if self._session is None else self._session.model_hints()
+
+    def tool_env(self) -> Mapping[str, str]:
+        return {} if self._session is None else self._session.tool_env
 
 
 async def _session_executor(config: CodingSessionConfig, workspace: Workspace) -> Executor:
@@ -5783,7 +5792,7 @@ async def _default_tools(
 
     return [
         *await executor_tool_proxies(
-            executor, workspace=session_workspace, hints=source.model_hints
+            executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
         ),
         create_history_tool(recall_source),
     ]

@@ -4116,6 +4116,33 @@ def test_register_skill_dir_rolls_back_on_failed_setup(tmp_path: Path) -> None:
     assert runtime.skill_dirs == ()
 
 
+def test_tool_env_is_dropped_with_the_extension_that_set_it(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(
+        _user_extensions_dir(paths),
+        "a_env",
+        "def setup_loop(tau):\n"
+        "    tau.set_tool_env('KEPT', 'yes')\n"
+        "    tau.set_tool_env('GONE', 'soon')\n"
+        "    tau.set_tool_env('GONE', None)\n",
+    )
+    _write_extension(
+        _user_extensions_dir(paths),
+        "b_half_env",
+        "def setup_loop(tau):\n"
+        "    tau.set_tool_env('HALF', 'set')\n"
+        "    raise RuntimeError('boom')\n",
+    )
+    runtime = _runtime_with(paths)
+    assert runtime.tool_env == {"KEPT": "yes"}
+
+    with pytest.raises(ValueError, match="not an environment variable name"):
+        runtime.set_tool_env("x", "A=B", "1")
+    runtime.retire()
+
+    assert runtime.tool_env == {}
+
+
 def test_retire_clears_skill_dirs(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     plugin = _skill_plugin(tmp_path)

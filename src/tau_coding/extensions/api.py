@@ -1558,6 +1558,23 @@ class LoopAPI:
         self._generation.assert_active()
         self._runtime.set_prompt_section(self._source_id, self._extension_name, title, body)
 
+    def set_tool_env(self, name: str, value: str | None) -> None:
+        """Set an environment variable for the commands the session's tools run.
+
+        From the next tool call on, `bash` runs its commands, the model's and
+        the user's `!` commands alike, with `name` set to `value`, and an
+        extension tool that runs in the executor finds it in its call's
+        `ToolCallContext.env`. None removes the addition; it cannot unset a
+        variable the executor inherited. It reaches the executor whether that
+        runs in this process or in its own, and survives that process
+        restarting. This process's own environment is not changed. The
+        variable belongs to the extension that set it last, and is dropped on
+        its failed setup, on reload, and on runtime retirement. A child
+        session does not inherit it.
+        """
+        self._generation.assert_active()
+        self._runtime.set_tool_env(self._source_id, name, value)
+
     def register_skill_dir(self, path: str | Path) -> None:
         """Contribute a directory of skills, loaded from disk without copying.
 

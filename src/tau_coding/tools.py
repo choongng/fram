@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -170,6 +170,7 @@ def create_bash_tool(
     shell_command_prefix: str | None = None,
     default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
     hints: Callable[[], ModelHints] = lambda: STANDALONE_MODEL_HINTS,
+    env: Callable[[], Mapping[str, str]] = dict,
 ) -> AgentTool:
     """Create an `AgentTool` for executing shell commands with captured output.
 
@@ -179,7 +180,8 @@ def create_bash_tool(
     be one on this machine. `tau_exec.builtin_tools.register_bash_tool` asks
     the workspace instead. `hints` says, at each call, what the tool is told
     about the model. Left out, the executor keeps no copy of a large output
-    (see `STANDALONE_MODEL_HINTS`); a session passes its own.
+    (see `STANDALONE_MODEL_HINTS`); a session passes its own. `env`, read at
+    each call too, is added to the environment of the commands.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
     _shell, is_bash = resolve_shell()
@@ -188,4 +190,4 @@ def create_bash_tool(
     )
     execute = bash_tool(shell_command_prefix=shell_command_prefix, default_timeout=default_timeout)
     executor.register_tool(spec, refusing_cut_off_arguments(spec, execute))
-    return executor_tool_proxy(executor, spec, hints=hints)
+    return executor_tool_proxy(executor, spec, hints=hints, env=env)
