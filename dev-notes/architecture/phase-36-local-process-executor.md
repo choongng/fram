@@ -71,11 +71,26 @@ tau_coding/workspace_placement.py  --workspace, WorkspaceDescriptor, the key
 ## When the daemon dies
 
 The daemon never outlives the loop: it exits when its connection ends. The other
-way round, every call made after the daemon has gone raises
-`ExecutorProcessGone`, whose message says how it ended (its exit status or
-signal) and where its log is. The agent loop turns that into a tool error, so
-the turn ends normally and the session goes on; its tools keep failing the same
-way until a new session starts. Nothing restarts the daemon.
+way round, the call in flight when the daemon goes raises `ExecutorProcessGone`,
+whose message says how it ended (its exit status or signal) and where its log
+is. The agent loop turns that into a tool error, so the turn ends normally and
+the session goes on. That call is not made again, since it may have taken
+effect.
+
+The next call starts a new daemon. `LocalProcessWorkspace` holds one incarnation
+(the daemon, its connection, the workspace and executor opened in it) and,
+finding it dead, swaps in a fresh one under a lock. The workspace object the
+session holds stays the same: its `stub`, which a tool call names, is read from
+the current incarnation at each call. Each open extension generation replays the
+`setup_executor` loads and project directories it had loaded, so extension tools
+come back too. Persisted jobs outlive the daemon, and the new one reclaims them
+with the shared token key.
+
+The reason is a sandbox with a memory limit: there, and under the kernel's OOM
+killer in ordinary development, losing the daemon is an expected event, and it
+should cost one tool call, not the session. A daemon that keeps dying is let go:
+after `RESTART_LIMIT` (3) restarts within `RESTART_WINDOW_SECONDS` (ten
+minutes), every call says it is gone and why.
 
 ## Measurements
 
@@ -135,8 +150,10 @@ uv run python scripts/bench_workspace_placement.py
 The workspace conformance suite runs against a real daemon (the `process`
 subject), and `test_session_in_both_placements.py` runs a session's tools,
 turns, resources and extensions in both placements. It also kills the daemon
-under a turn, and soaks three long sessions, checking that no child process or
-descriptor is left behind. The daemon's log is `~/.tau/logs/tau-exec.log`.
+under a turn, checks that the next turn runs in its replacement, and that
+extension tools are loaded there again, and soaks three long sessions, checking
+that no child process or descriptor is left behind. The daemon's log is
+`~/.tau/logs/tau-exec.log`.
 
 ## What is left
 

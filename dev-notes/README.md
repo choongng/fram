@@ -40,5 +40,7 @@ User-facing documentation lives in `website/content/` and is published at
   the stamp-validated caches and scheduling changes that fixed them.
 - `tui-transcript-spacing-and-tool-runs.md` — the uniform one-blank-line block
   rhythm, invisible whitespace-only blocks, and same-tool run continuation.
+- `workspace-restarted-event.md` — restarting a `tau-exec` process that died,
+  and the `workspace_restarted` event that tells extensions and frontends.
 
 The roadmap is tracked in [GitHub issue #1](https://github.com/huggingface/tau/issues/1).

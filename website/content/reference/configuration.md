@@ -509,9 +509,13 @@ The tools do the same in either placement, on the same files. What changes:
 - Extensions loaded there import from Tau's own environment. An extension whose
   imports are missing says so when it loads.
 - If that process cannot start, the session runs the workspace in Tau's process
-  and shows a warning. If it dies during a session, each tool call after that
-  fails with an error naming how it ended; it is not restarted, so start a new
-  session.
+  and shows a warning. If it dies during a session, for example killed for
+  running out of memory, the tool call it was running fails with an error naming
+  how it ended, and the next call starts a new one. Extension tools are loaded
+  again in it. Tau shows a warning when it starts one, naming any extension that
+  did not load again, and extensions get a `workspace_restarted` event. A
+  process that dies more than three times in ten minutes is not started again,
+  and every tool call after that says so.
 - Its log is `~/.tau/logs/tau-exec.log`. Jobs a session keeps running in the
   background are reclaimed across Tau runs with a key kept in
   `~/.tau/tau-exec.key`, readable only by you. If that file is a symbolic link,

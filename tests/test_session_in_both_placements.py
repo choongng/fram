@@ -26,7 +26,14 @@ from tau_agent.messages import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig, TauResourcePaths
-from tau_exec.launcher import LocalProcessWorkspace
+from tau_coding.events import WorkspaceRestartedEvent
+from tau_coding.extensions import NullUiBridge, StderrUiBridge
+from tau_coding.extensions.api import NotifyLevel
+from tau_coding.paths import TauPaths
+from tau_coding.session_manager import SessionManager
+from tau_exec import WsPath
+from tau_exec.daemon import WorkspaceOptions
+from tau_exec.launcher import LocalProcessWorkspace, launch_local_process
 from tau_exec.line_anchors import anchor_hash
 from wire_support import eventually
 
@@ -244,9 +251,240 @@ async def test_an_extensions_tool_runs_beside_the_workspace(tmp_path: Path, plac
 
 
 # -- what only a daemon can do --------------------------------------------------
+async def test_extension_tools_are_loaded_again_in_a_replacement_daemon(tmp_path: Path) -> None:
+    for directory in (tmp_path / "home-tau" / "extensions", tmp_path / ".tau" / "extensions"):
+        directory.mkdir(parents=True)
+    (tmp_path / "home-tau" / "extensions" / "where.py").write_text(EXTENSION)
+    (tmp_path / ".tau" / "extensions" / "nearby.py").write_text(
+        EXTENSION.replace('"where"', '"nearby"')
+    )
+    session = await _load(
+        tmp_path, "local_process", trust_override="approve", project_extensions_enabled=True
+    )
+    workspace = session.workspace
+    assert isinstance(workspace, LocalProcessWorkspace)
+    dead = workspace.pid
+    os.kill(dead, signal.SIGKILL)
+    await eventually(lambda: workspace.returncode is not None)
+
+    for name in ("where", "nearby"):
+        result = await _tool(session, name).execute("call-1", {})
+        assert result.text == f"{tmp_path} {workspace.pid}"
+    assert workspace.pid != dead
+    assert workspace.restarts == 1
+    await session.aclose()
 
 
-async def test_a_daemon_killed_under_a_turn_ends_the_call_and_not_the_session(
+RESTART_LISTENER = """
+held = {}
+
+
+def setup_loop(api):
+    api.events.on("restart-probe", lambda probe: held.update(probe=probe))
+
+    async def heard(event, ctx):
+        probe = held["probe"]
+        probe.events.append(event)
+        # Waits for the call that restarted the daemon: awaited under the
+        # restart, this would never return.
+        await probe.release.wait()
+        probe.events.append("handled")
+        probe.done.set()
+
+    def shutdown(event, ctx):
+        if "probe" in held:
+            held["probe"].events.append(("shutdown", event.reason))
+
+    api.on("workspace_restarted", heard)
+    api.on("session_shutdown", shutdown)
+"""
+
+REFUSING = """
+import os
+
+
+def setup_executor(api):
+    if os.path.exists(FLAG):
+        raise RuntimeError("refused")
+"""
+
+
+class _Probe:
+    """What the listening extension is handed, and fills in."""
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+        self.release = asyncio.Event()
+        self.done = asyncio.Event()
+
+    async def heard(self) -> WorkspaceRestartedEvent:
+        """Let the handler finish, and return the one event it was given."""
+        self.release.set()
+        await asyncio.wait_for(self.done.wait(), 20)
+        [event] = self.restarts()
+        return event
+
+    def restarts(self) -> list[WorkspaceRestartedEvent]:
+        return [event for event in self.events if isinstance(event, WorkspaceRestartedEvent)]
+
+
+class _Notices(NullUiBridge):
+    def __init__(self) -> None:
+        self.notices: list[tuple[str, NotifyLevel]] = []
+
+    def notify(self, message: str, level: NotifyLevel = "info") -> None:
+        self.notices.append((message, level))
+
+
+async def _listening(
+    tmp_path: Path, **overrides: object
+) -> tuple[CodingSession, LocalProcessWorkspace, _Probe]:
+    directory = tmp_path / "home-tau" / "extensions"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "listener.py").write_text(RESTART_LISTENER)
+    session = await _load(tmp_path, "local_process", **overrides)
+    workspace = session.workspace
+    assert isinstance(workspace, LocalProcessWorkspace)
+    probe = _Probe()
+    session.extension_runtime.bus_emit("restart-probe", probe)
+    return session, workspace, probe
+
+
+async def _kill(workspace: LocalProcessWorkspace) -> int:
+    dead = workspace.pid
+    os.kill(dead, signal.SIGKILL)
+    await eventually(lambda: workspace.returncode is not None)
+    return dead
+
+
+async def test_a_restart_is_told_to_the_extensions_and_the_user(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session, workspace, probe = await _listening(tmp_path)
+    session.extension_runtime.set_ui_bridge(StderrUiBridge())
+    dead = await _kill(workspace)
+
+    ran = await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "echo ok"}), 20)
+    assert ran.text.strip() == "ok"
+    event = await probe.heard()
+
+    assert (event.pid, event.restarts, event.reload_problems) == (workspace.pid, 1, ())
+    assert event.ended.startswith(f"the executor process ({dead}) was killed by SIGKILL")
+    assert capsys.readouterr().err == f"[extension:warning] {event.status_text}\n"
+    await session.aclose()
+
+
+async def test_a_restart_from_a_call_in_a_thread_does_not_deadlock(tmp_path: Path) -> None:
+    session, workspace, probe = await _listening(tmp_path)
+    notices = _Notices()
+    session.extension_runtime.set_ui_bridge(notices)
+    await _kill(workspace)
+    loop = asyncio.get_running_loop()
+
+    def in_a_thread() -> str:
+        call = _tool(session, "bash").execute("c1", {"command": "echo ok"})
+        return asyncio.run_coroutine_threadsafe(call, loop).result(timeout=20).text
+
+    assert (await asyncio.to_thread(in_a_thread)).strip() == "ok"
+    event = await probe.heard()
+
+    assert event.pid == workspace.pid
+    assert notices.notices == [(event.status_text, "warning")]
+    await session.aclose()
+
+
+async def test_a_restart_just_before_the_close_reaches_the_extensions_first(
+    tmp_path: Path,
+) -> None:
+    flag = tmp_path / "refuse"
+    directory = tmp_path / "home-tau" / "extensions"
+    directory.mkdir(parents=True)
+    (directory / "refusing.py").write_text(f"FLAG = {str(flag)!r}\n" + REFUSING)
+    session, workspace, probe = await _listening(tmp_path)
+    flag.touch()
+    await _kill(workspace)
+
+    await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "true"}), 20)
+    asyncio.get_running_loop().call_later(0.2, probe.release.set)
+    await asyncio.wait_for(session.aclose(), 20)
+
+    [event] = probe.restarts()
+    assert event.reload_problems == ("refusing did not load: RuntimeError('refused')",)
+    assert probe.events == [event, "handled", ("shutdown", "quit")]
+
+
+async def test_a_restart_just_before_a_reload_reaches_the_old_extensions_first(
+    tmp_path: Path,
+) -> None:
+    session, workspace, probe = await _listening(tmp_path)
+    await _kill(workspace)
+
+    await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "true"}), 20)
+    asyncio.get_running_loop().call_later(0.2, probe.release.set)
+    await asyncio.wait_for(session.reload(), 20)
+
+    [event] = probe.restarts()
+    assert probe.events == [event, "handled", ("shutdown", "reload")]
+    await asyncio.wait_for(session.aclose(), 20)
+
+
+async def test_a_closed_session_hears_no_more_restarts(tmp_path: Path) -> None:
+    workspace = await launch_local_process(WorkspaceOptions(root=WsPath(str(tmp_path))))
+    try:
+        session, _, probe = await _listening(tmp_path, workspace=workspace)
+        notices = _Notices()
+        session.extension_runtime.set_ui_bridge(notices)
+        await session.aclose()
+
+        await _kill(workspace)
+        await workspace.info()
+        await asyncio.sleep(0.1)
+
+        assert notices.notices == []
+        assert probe.restarts() == []
+    finally:
+        await workspace.aclose()
+
+
+async def test_a_new_session_hears_each_restart_once_after_the_last_reaches_the_old(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    workspace = await launch_local_process(WorkspaceOptions(root=WsPath(str(tmp_path))))
+    try:
+        session, _, probe = await _listening(
+            tmp_path,
+            workspace=workspace,
+            session_manager=manager,
+            session_id=record.id,
+            storage=JsonlSessionStorage(record.path),
+        )
+        await _kill(workspace)
+        await workspace.info()
+        asyncio.get_running_loop().call_later(0.2, probe.release.set)
+        await asyncio.wait_for(session.new_session(), 20)
+
+        [event] = probe.restarts()
+        assert probe.events == [event, "handled", ("shutdown", "new")]
+
+        notices = _Notices()
+        session.extension_runtime.set_ui_bridge(notices)
+        after = _Probe()
+        session.extension_runtime.bus_emit("restart-probe", after)
+        await _kill(workspace)
+        await workspace.info()
+        again = await after.heard()
+
+        assert again.restarts == 2
+        assert notices.notices == [(again.status_text, "warning")]
+        assert probe.restarts() == [event]
+        await asyncio.wait_for(session.aclose(), 20)
+    finally:
+        await workspace.aclose()
+
+
+async def test_a_daemon_killed_under_a_turn_fails_that_call_and_is_replaced(
     tmp_path: Path,
 ) -> None:
     command = "echo $$ > started; exec sleep 30"
@@ -270,15 +508,18 @@ async def test_a_daemon_killed_under_a_turn_ends_the_call_and_not_the_session(
     try:
         await asyncio.wait_for(_prompt(session, "Run it."), 20)
         await killer
+        dead = workspace.pid
         [(text, failed)] = _results(session)
         assert failed
-        assert f"the executor process ({workspace.pid}) was killed by SIGKILL" in text
+        assert f"the executor process ({dead}) was killed by SIGKILL" in text
 
-        # The session goes on; its tools say the executor process is gone.
+        # The session goes on, and its next call runs in a new daemon.
         await asyncio.wait_for(_prompt(session, "And again."), 20)
         [_, (text, failed)] = _results(session)
-        assert failed
-        assert f"the executor process ({workspace.pid})" in text
+        assert not failed
+        assert text.strip().endswith(started.read_text().strip())
+        assert workspace.pid != dead
+        assert workspace.restarts == 1
         await asyncio.wait_for(session.aclose(), 20)
     finally:
         killer.cancel()

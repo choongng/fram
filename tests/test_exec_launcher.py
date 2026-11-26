@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import signal
 import stat
@@ -23,11 +25,13 @@ from tau_exec import (
     WsPath,
 )
 from tau_exec.daemon import WorkspaceOptions
+from tau_exec.extension_host import ExtensionRequest, ShippedFile
 from tau_exec.launcher import (
     DAEMON_COMMAND,
     ExecutorProcessGone,
     LaunchError,
     LocalProcessWorkspace,
+    WorkspaceRestart,
     launch_local_process,
 )
 from wire_support import eventually
@@ -163,16 +167,358 @@ async def test_a_command_the_daemon_runs_can_be_interrupted(
     assert "status 130" in output
 
 
-async def test_a_dead_daemon_is_named_in_the_error(
+async def _kill_under_a_call(workspace: LocalProcessWorkspace, root: Path) -> tuple[int, str]:
+    """Kill the daemon while a `bash` call is in it; return its PID and the call's error.
+
+    The call is the one in flight when it dies, so it must fail.
+    """
+    started = root / "started"
+    started.unlink(missing_ok=True)
+    killed: list[int] = []
+
+    async def kill_when_started() -> None:
+        await eventually(lambda: started.is_file() and started.read_text().strip() != "")
+        # Read now: the call may have started a new daemon in place of a dead one.
+        killed.append(workspace.pid)
+        os.kill(workspace.pid, signal.SIGKILL)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(kill_when_started)
+        with pytest.raises(ExecutorProcessGone) as caught:
+            await _call(workspace, "bash", command="echo $$ > started; exec sleep 30")
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(int(started.read_text()), signal.SIGKILL)
+    [pid] = killed
+    caught.match(rf"\({pid}\) was killed by SIGKILL")
+    return pid, str(caught.value)
+
+
+async def test_a_call_in_flight_when_the_daemon_dies_names_it(
     placed: LocalProcessWorkspace, tmp_path: Path
 ) -> None:
-    os.kill(placed.pid, signal.SIGKILL)
-
-    with pytest.raises(ExecutorProcessGone) as caught:
-        await _call(placed, "bash", command="true")
-    message = str(caught.value)
-    assert f"({placed.pid}) was killed by SIGKILL" in message
+    _, message = await _kill_under_a_call(placed, tmp_path / "project")
     assert str(tmp_path / "exec.log") in message
+    assert "the next call starts a new one" in message
+
+
+async def test_the_next_call_runs_in_a_new_daemon(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    dead, _ = await _kill_under_a_call(placed, tmp_path / "project")
+
+    assert await _call(placed, "bash", command="echo $PPID") == f"{placed.pid}\n"
+    assert placed.pid != dead
+    assert placed.restarts == 1
+    # The workspace's own calls reach the new daemon too.
+    assert (await placed.info()).root == str(tmp_path / "project")
+
+
+async def test_a_daemon_dead_between_calls_is_replaced_before_the_next(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    dead = placed.pid
+    os.kill(dead, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+
+    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert placed.pid != dead
+
+
+async def test_each_restart_is_told_to_the_restart_listeners(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    heard: list[WorkspaceRestart] = []
+    stop = placed.add_restart_listener(heard.append)
+    log = tmp_path / "exec.log"
+
+    first, _ = await _kill_under_a_call(placed, tmp_path / "project")
+    assert heard == []
+    # This call starts the second daemon, and is killed in it.
+    second, _ = await _kill_under_a_call(placed, tmp_path / "project")
+    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+
+    assert heard == [
+        WorkspaceRestart(
+            ended=f"the executor process ({first}) was killed by SIGKILL; its log is {log}",
+            pid=second,
+            restarts=1,
+            reload_problems=(),
+        ),
+        WorkspaceRestart(
+            ended=f"the executor process ({second}) was killed by SIGKILL; its log is {log}",
+            pid=placed.pid,
+            restarts=2,
+            reload_problems=(),
+        ),
+    ]
+    stop()
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert len(heard) == 2
+
+
+def _refusing(flag: Path) -> str:
+    """An extension's source whose `setup_executor` fails once `flag` exists."""
+    return (
+        f"import os\n\ndef setup_executor(api):\n    if os.path.exists({str(flag)!r}):\n"
+        "        raise RuntimeError('refused')\n"
+    )
+
+
+def _held(flag: Path, started: Path, go: Path) -> str:
+    """One whose `setup_executor`, once `flag` exists, writes its PID to `started`
+    and waits for `go`."""
+    return (
+        "import os, time\n\ndef setup_executor(api):\n"
+        f"    if os.path.exists({str(flag)!r}):\n"
+        f"        with open({str(started)!r}, 'w') as handle:\n"
+        "            handle.write(str(os.getpid()))\n"
+        f"        while not os.path.exists({str(go)!r}):\n"
+        "            time.sleep(0.02)\n"
+    )
+
+
+def _request(name: str, source: str) -> ExtensionRequest:
+    return ExtensionRequest(
+        name=name,
+        source_id=name,
+        files=(ShippedFile(f"{name}.py", source.encode()),),
+        entry=f"{name}.py",
+    )
+
+
+async def test_a_restart_says_what_did_not_load_again(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    flag = tmp_path / "refuse"
+    project = tmp_path / "project" / "extensions"
+    (project / "packaged").mkdir(parents=True)
+    (project / "refusing.py").write_text(_refusing(flag))
+    manifest = project / "packaged" / "pyproject.toml"
+    manifest.write_text("")
+    (project / "packaged" / "extension.py").write_text("def setup_executor(api):\n    pass\n")
+    extensions = await placed.open_extensions()
+    assert (await extensions.load(_request("flaky", _refusing(flag)))).failed is None
+    assert (await extensions.load_project(str(project))).problems == ()
+    heard: list[WorkspaceRestart] = []
+    placed.add_restart_listener(heard.append)
+    flag.touch()
+    manifest.write_text("[not toml")
+
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+    await placed.info()
+
+    [restart] = heard
+    flaky, unparsed, refusing = restart.reload_problems
+    assert flaky == "flaky did not load: RuntimeError('refused')"
+    assert unparsed.startswith(f"{manifest}: could not parse pyproject.toml: ")
+    assert refusing == "refusing did not load: RuntimeError('refused')"
+    await extensions.aclose()
+
+
+async def test_a_reload_cut_short_by_a_cancel_is_still_told(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    flag, started, go = tmp_path / "refuse", tmp_path / "started", tmp_path / "go"
+    extensions = await placed.open_extensions()
+    for request in (_request("flaky", _refusing(flag)), _request("held", _held(flag, started, go))):
+        assert (await extensions.load(request)).failed is None
+    heard: list[WorkspaceRestart] = []
+    placed.add_restart_listener(heard.append)
+    flag.touch()
+    dead = placed.pid
+    os.kill(dead, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+
+    try:
+        call = asyncio.create_task(placed.info())
+        await eventually(started.is_file)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        [restart] = heard
+        assert (restart.pid, restart.restarts) == (placed.pid, 1)
+        assert placed.pid != dead
+        assert restart.reload_problems == ("flaky did not load: RuntimeError('refused')",)
+    finally:
+        # Lets the held reload finish, so that the daemon can be closed.
+        go.touch()
+    await extensions.aclose()
+
+
+async def test_a_generation_that_cannot_be_loaded_again_is_told(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    flag, started, go = tmp_path / "refuse", tmp_path / "started", tmp_path / "go"
+    extensions = await placed.open_extensions()
+    assert (await extensions.load(_request("held", _held(flag, started, go)))).failed is None
+    heard: list[WorkspaceRestart] = []
+    placed.add_restart_listener(heard.append)
+    flag.touch()
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+
+    async def kill_the_new_one() -> None:
+        await eventually(lambda: started.is_file() and started.read_text() != "")
+        os.kill(int(started.read_text()), signal.SIGKILL)
+
+    killer = asyncio.create_task(kill_the_new_one())
+    with pytest.raises(ExecutorProcessGone):
+        await placed.info()
+    await killer
+
+    [restart] = heard
+    [lost] = restart.reload_problems
+    assert lost.startswith(
+        "the executor process was restarted, and the extension tools it ran"
+        " could not be loaded in the new one: "
+    )
+    await extensions.aclose()
+
+
+async def test_a_generation_lost_in_one_daemon_is_loaded_in_the_next(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    flag, started, go = tmp_path / "refuse", tmp_path / "started", tmp_path / "go"
+    extensions = await placed.open_extensions()
+    assert (await extensions.load(_request("held", _held(flag, started, go)))).failed is None
+    flag.touch()
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+
+    async def kill_the_new_one() -> None:
+        await eventually(lambda: started.is_file() and started.read_text() != "")
+        flag.unlink()
+        os.kill(int(started.read_text()), signal.SIGKILL)
+
+    killer = asyncio.create_task(kill_the_new_one())
+    with pytest.raises(ExecutorProcessGone):
+        await placed.info()
+    await killer
+
+    # The third daemon loads it again, and its tools answer.
+    await placed.info()
+    assert placed.restarts == 2
+    await extensions.executor.tool_specs()
+    await extensions.aclose()
+
+
+async def test_a_reload_cut_short_by_a_cancel_is_finished_by_the_next_call(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    flag, started, go = tmp_path / "refuse", tmp_path / "started", tmp_path / "go"
+    extensions = await placed.open_extensions()
+    assert (await extensions.load(_request("held", _held(flag, started, go)))).failed is None
+    flag.touch()
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+    call = asyncio.create_task(placed.info())
+    await eventually(started.is_file)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    go.touch()
+
+    await extensions.executor.tool_specs()
+    assert placed.restarts == 1
+    await extensions.aclose()
+
+
+def _slow_relaunch(workspace: LocalProcessWorkspace) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the workspace's next restart before it starts a daemon.
+
+    Returns an event set once a restart is held, and one that lets it go.
+    """
+    entered, release = asyncio.Event(), asyncio.Event()
+    relaunch = workspace._relaunch
+
+    async def held() -> object:
+        entered.set()
+        await release.wait()
+        return await relaunch()
+
+    workspace._relaunch = held  # type: ignore[assignment]
+    return entered, release
+
+
+async def test_a_restart_cancelled_while_it_starts_is_not_counted(tmp_path: Path) -> None:
+    workspace = await launch_local_process(_options(tmp_path), restart_limit=1)
+    try:
+        entered, release = _slow_relaunch(workspace)
+        os.kill(workspace.pid, signal.SIGKILL)
+        await eventually(lambda: workspace.returncode is not None)
+        call = asyncio.create_task(workspace.info())
+        await entered.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        release.set()
+        assert (await workspace.info()).root == str(tmp_path / "project")
+        assert workspace.restarts == 1
+    finally:
+        await workspace.aclose()
+
+
+async def test_a_restart_that_ends_after_the_close_leaves_no_daemon(tmp_path: Path) -> None:
+    workspace = await launch_local_process(_options(tmp_path))
+    entered, release = _slow_relaunch(workspace)
+    started: list[int] = []
+    held = workspace._relaunch
+
+    async def noted() -> object:
+        fresh = await held()
+        started.append(fresh.daemon.pid)  # type: ignore[attr-defined]
+        return fresh
+
+    workspace._relaunch = noted  # type: ignore[assignment]
+    os.kill(workspace.pid, signal.SIGKILL)
+    await eventually(lambda: workspace.returncode is not None)
+    call = asyncio.create_task(workspace.info())
+    await entered.wait()
+
+    await workspace.aclose()
+    release.set()
+
+    with pytest.raises(ExecutorProcessGone, match="the workspace has been closed"):
+        await call
+    [pid] = started
+    assert not _alive(pid)
+
+
+async def test_a_listener_that_raises_does_not_fail_the_call(
+    placed: LocalProcessWorkspace,
+) -> None:
+    def broken(restart: WorkspaceRestart) -> None:
+        raise RuntimeError("listener")
+
+    heard: list[WorkspaceRestart] = []
+    placed.add_restart_listener(broken)
+    placed.add_restart_listener(heard.append)
+    os.kill(placed.pid, signal.SIGKILL)
+    await eventually(lambda: placed.returncode is not None)
+
+    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert [restart.pid for restart in heard] == [placed.pid]
+
+
+async def test_a_daemon_that_keeps_dying_is_let_go(tmp_path: Path) -> None:
+    workspace = await launch_local_process(
+        _options(tmp_path), log_file=tmp_path / "exec.log", restart_limit=1
+    )
+    try:
+        await _kill_under_a_call(workspace, tmp_path / "project")
+        _, message = await _kill_under_a_call(workspace, tmp_path / "project")
+        assert "restarted too often to be started again" in message
+
+        with pytest.raises(ExecutorProcessGone, match="is not restarted again"):
+            await _call(workspace, "bash", command="true")
+        assert workspace.restarts == 1
+    finally:
+        await workspace.aclose()
 
 
 async def test_a_daemon_that_stops_answering_does_not_hold_the_close(
@@ -314,7 +660,7 @@ async def test_without_a_shared_key_the_next_daemon_reclaims_nothing(tmp_path: P
         await _kill_jobs(tmp_path)
 
 
-async def test_a_daemon_killed_with_a_persisted_job_running_is_seen_to_be_gone(
+async def test_a_job_persisted_before_the_daemon_died_is_reclaimed_by_its_successor(
     tmp_path: Path,
 ) -> None:
     workspace = await launch_local_process(_options(tmp_path, token_key=b"k" * 32))
@@ -322,14 +668,16 @@ async def test_a_daemon_killed_with_a_persisted_job_running_is_seen_to_be_gone(
         job = await workspace.start_job(
             JobSpec(label="kept", argv=["/bin/sh", "-c", "sleep 30"], cap_seconds=60)
         )
-        await job.persist()
+        token = await job.persist()
         os.kill(workspace.pid, signal.SIGKILL)
 
         # The job's supervisor outlives the daemon, and must not keep its
         # connection open: the loop learns of the death by end-of-file.
         with anyio.fail_after(5):
-            with pytest.raises(ExecutorProcessGone):
-                await _call(workspace, "bash", command="true")
+            await eventually(lambda: workspace.returncode is not None)
+        with anyio.fail_after(10):
+            again = await workspace.reclaim_job(token)
+        assert (await again.info()).status == "running"
         with anyio.fail_after(5):
             await workspace.aclose()
     finally:

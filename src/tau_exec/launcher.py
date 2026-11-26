@@ -15,16 +15,22 @@ When the daemon dies
 --------------------
 
 The daemon exits when its connection ends, so it never outlives the loop. The
-other way round, a daemon that dies leaves the loop running: every call made
-after that, to the executor or to the workspace, raises
-`ExecutorProcessGone`, whose message says how the daemon ended and where its
-log is. Nothing restarts it.
+other way round, a daemon that dies leaves the loop running. The call it was
+serving raises `ExecutorProcessGone`, whose message says how the daemon ended
+and where its log is; that call may or may not have taken effect, so it is
+not made again. The next call starts a new daemon over the same workspace,
+and extension generations load again in it; then each restart listener is
+told, with a `WorkspaceRestart`. An out-of-memory kill, which a
+sandbox with a memory limit makes likely, costs one tool call, not the
+session. A daemon that keeps dying is restarted `RESTART_LIMIT` times within
+`RESTART_WINDOW_SECONDS`, and after that every call says it is gone.
 
 Starting it can fail: the interpreter may not start, the daemon may exit
 before it answers, or answer as another build. Each raises `LaunchError`, as
 does anything else that goes wrong before the workspace is open, and
 the caller decides what to do instead; a coding session runs the workspace
-in its own process and says why.
+in its own process and says why. A restart that fails in any of these ways
+makes the call that asked for it raise `ExecutorProcessGone`, saying why.
 """
 
 from __future__ import annotations
@@ -36,7 +42,10 @@ import os
 import signal
 import socket
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -71,6 +80,12 @@ EXIT_SECONDS = 5.0
 
 LOG_BYTES = 5 * 1024 * 1024
 """How large the daemon's log may grow before a launch moves it aside."""
+
+RESTART_LIMIT = 3
+"""How many daemons are started in place of dead ones within `RESTART_WINDOW_SECONDS`."""
+
+RESTART_WINDOW_SECONDS = 600.0
+"""The window `RESTART_LIMIT` counts restarts in: a daemon that keeps dying is let go."""
 
 DAEMON_COMMAND: tuple[str, ...] = (sys.executable, "-P", "-m", "tau_exec.daemon")
 """How the daemon is started, before ``--fd N``.
@@ -137,109 +152,238 @@ class _Daemon:
             await self.process.wait()
 
 
-class LocalProcessExecutor:
-    """The executor in the daemon, whose calls say so when the daemon has gone."""
+@dataclass(slots=True)
+class _Incarnation:
+    """One daemon, and the workspace and executor opened in it."""
 
-    def __init__(self, remote: RemoteExecutor, daemon: _Daemon) -> None:
+    daemon: _Daemon
+    connection: Connection
+    host: ExecutorHostCalls
+    remote: RemoteExecutor
+    stub: Workspace
+
+    @property
+    def gone(self) -> bool:
+        """Whether the daemon is known to have ended, without asking it."""
+        return self.connection.closed or self.daemon.process.returncode is not None
+
+    async def discard(self) -> None:
+        """Let go of a daemon that has ended, and reap it."""
+        await self.connection.aclose()
+        await self.daemon.stop(1.0)
+
+
+class LocalProcessExecutor:
+    """An executor in the daemon, whose calls say so when the daemon has gone.
+
+    Each call is made in the daemon the workspace has now, so after a
+    restart the same object reaches the new one.
+    """
+
+    def __init__(
+        self,
+        workspace: LocalProcessWorkspace,
+        remote: Callable[[_Incarnation], Awaitable[RemoteExecutor]],
+        last: Callable[[], RemoteExecutor],
+    ) -> None:
+        self._owner = workspace
         self._remote = remote
-        self._daemon = daemon
+        self._last = last
 
     async def workspace(self) -> Workspace:
-        async with self._translated():
-            return await self._remote.workspace()
+        return self._owner
 
     async def tool_specs(self) -> Sequence[ToolSpec]:
-        async with self._translated():
-            return await self._remote.tool_specs()
+        async with self._owner._translated() as live:
+            return await (await self._remote(live)).tool_specs()
 
     async def prepare_arguments(
         self, tool: str, arguments: Mapping[str, object]
     ) -> Mapping[str, object]:
-        async with self._translated():
-            return await self._remote.prepare_arguments(tool, arguments)
+        async with self._owner._translated() as live:
+            return await (await self._remote(live)).prepare_arguments(tool, arguments)
 
     async def call_tool(
         self, tool: str, arguments: Mapping[str, object], ctx: ToolCallContext
     ) -> ToolOutcome:
-        async with self._translated():
-            return await self._remote.call_tool(tool, arguments, ctx)
+        async with self._owner._translated() as live:
+            return await (await self._remote(live)).call_tool(tool, arguments, ctx)
 
     async def aclose(self) -> None:
-        with contextlib.suppress(WireError):
-            await self._remote.aclose()
+        # Closing never starts a daemon, or loads a generation, only to close it.
+        with contextlib.suppress(WireError, ExecutorProcessGone):
+            await self._last().aclose()
 
-    @contextlib.asynccontextmanager
-    async def _translated(self) -> AsyncIterator[None]:
-        try:
-            yield
-        except Disconnected as error:
-            # The connection ends a moment before the process is reaped.
-            await self._daemon.settle(1.0)
-            raise ExecutorProcessGone(self._daemon.describe_exit()) from error
+
+async def _executor_of(live: _Incarnation) -> RemoteExecutor:
+    return live.remote
 
 
 class RemoteExtensions:
     """A generation of extensions loaded in the daemon, and the executor of their tools.
 
     Closing it, which a reload or the session's end does, withdraws the
-    tools and forgets the extensions' modules in the daemon.
+    tools and forgets the extensions' modules in the daemon. What it loaded
+    is remembered, so that a daemon started in place of one that died loads
+    it again.
     """
 
     def __init__(
-        self, generation: ExtensionGenerationCalls, executor: LocalProcessExecutor
+        self,
+        workspace: LocalProcessWorkspace,
+        generation: ExtensionGenerationCalls,
+        remote: RemoteExecutor,
+        live: _Incarnation,
     ) -> None:
+        self._owner = workspace
         self._generation = generation
-        self.executor: Executor = executor
-        self._executor = executor
+        self._remote = remote
+        self._loaded: list[ExtensionRequest | str] = []
+        """Each extension request, and each project directory, in the order loaded."""
+        self._in = live
+        """The daemon `_generation` and `_remote` are in, or were last tried in."""
+        self._lost: str | None = None
+        """Why this generation could not be loaded again in `_in`, if it could not."""
+        self._reloading = asyncio.Lock()
+        self._executor = LocalProcessExecutor(workspace, self._remote_in, lambda: self._remote)
+        self.executor: Executor = self._executor
         self._closed = False
+
+    async def _remote_in(self, live: _Incarnation) -> RemoteExecutor:
+        await self._kept_in(live)
+        return self._remote
+
+    async def _kept_in(self, live: _Incarnation) -> None:
+        """Load this generation again in `live` if it is not loaded there yet,
+        and raise if it could not be."""
+        if self._in is not live:
+            # A restart cut short, by a cancel, left it in the daemon before.
+            await self._reload_in(live, [])
+        if self._lost is not None:
+            raise ExecutorProcessGone(self._lost)
 
     async def load(self, request: ExtensionRequest) -> ExtensionOutcome:
         """Load one extension, running its `setup_executor` in the daemon."""
-        async with self._executor._translated():
-            return await self._generation.load(request)
+        async with self._owner._translated() as live:
+            await self._kept_in(live)
+            outcome = await self._generation.load(request)
+        self._loaded.append(request)
+        return outcome
 
     async def load_project(self, directory: str) -> ProjectExtensions:
         """Load the project extensions in `directory`, of the workspace, in the daemon."""
-        async with self._executor._translated():
-            return await self._generation.load_project(directory)
+        async with self._owner._translated() as live:
+            await self._kept_in(live)
+            found = await self._generation.load_project(directory)
+        self._loaded.append(directory)
+        return found
+
+    async def _reload_in(self, live: _Incarnation, problems: list[str]) -> None:
+        """Load what this generation had loaded again, in a new daemon.
+
+        Called with the workspace's restart under way, or by the next call
+        when that was cut short. What does not load again is logged and added
+        to `problems` as it is found, so that a reload cut short still says
+        what it found; if the generation cannot be opened at all, its tools
+        say so when they are called, until it is loaded in a later daemon. A
+        reload cancelled part way leaves the generation where it was, so the
+        next call loads it again.
+        """
+
+        def problem(text: str) -> None:
+            _log.warning("after a restart, %s", text)
+            problems.append(text)
+
+        async with self._reloading:
+            if self._in is live:
+                return
+            try:
+                generation = await live.host.extensions()
+                remote = RemoteExecutor(await generation.executor())
+                for item in self._loaded:
+                    if isinstance(item, str):
+                        found = await generation.load_project(item)
+                        for trouble in found.problems:
+                            problem(f"{trouble.name or trouble.path}: {trouble.message}")
+                        for extension in found.extensions:
+                            failed = extension.outcome.unloadable or extension.outcome.failed
+                            if failed is not None:
+                                problem(f"{extension.name} did not load: {failed}")
+                    else:
+                        outcome = await generation.load(item)
+                        failed = outcome.unloadable or outcome.failed
+                        if failed is not None:
+                            problem(f"{item.name} did not load: {failed}")
+            except (WireError, OSError) as error:
+                self._in = live
+                self._lost = (
+                    "the executor process was restarted, and the extension tools it ran"
+                    f" could not be loaded in the new one: {error}"
+                )
+                problem(self._lost)
+                return
+            self._generation, self._remote = generation, remote
+            self._in, self._lost = live, None
 
     async def aclose(self) -> None:
         if self._closed:
             return
         self._closed = True
+        with contextlib.suppress(ValueError):
+            self._owner._generations.remove(self)
         await self._executor.aclose()
         with contextlib.suppress(WireError):
             await self._generation.aclose()
 
 
-class _GoneStub:
-    """The workspace capability, whose calls say so when the daemon has gone.
+@dataclass(frozen=True, slots=True)
+class WorkspaceRestart:
+    """What a restart listener is told when a new daemon replaced one that died."""
 
-    Closing is passed through as it is: a workspace whose connection has
-    gone is as closed as it will get.
+    ended: str
+    """How the daemon that died ended, as `describe_exit` says it."""
+    pid: int
+    """The new daemon's process ID."""
+    restarts: int
+    """How many daemons have been started in place of dead ones, this one included."""
+    reload_problems: tuple[str, ...]
+    """What the extension generations could not load again in the new daemon."""
+
+
+type RestartListener = Callable[[WorkspaceRestart], None]
+
+
+class _LiveStub:
+    """The workspace capability of whichever daemon is the workspace's now.
+
+    `RemoteWorkspace` calls this as it would the capability itself. Each
+    call starts a new daemon first if the last one has died.
     """
 
-    def __init__(self, stub: Workspace, daemon: _Daemon) -> None:
-        self._stub = stub
-        self._daemon = daemon
+    def __init__(self, owner: LocalProcessWorkspace) -> None:
+        self._owner = owner
 
-    def __getattr__(self, name: str) -> Any:
-        method = getattr(self._stub, name)
-        if name == "aclose" or not callable(method):
-            return method
+    async def aclose(self) -> None:
+        # Closing never starts a daemon only to close it.
+        with contextlib.suppress(WireError):
+            await self._owner._current.stub.aclose()
 
+    def __getattr__(self, name: str) -> Callable[..., Awaitable[Any]]:
         async def call(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return await method(*args, **kwargs)
-            except Disconnected as error:
-                await self._daemon.settle(1.0)
-                raise ExecutorProcessGone(self._daemon.describe_exit()) from error
+            async with self._owner._translated() as live:
+                return await getattr(live.stub, name)(*args, **kwargs)
 
         return call
 
 
 class LocalProcessWorkspace(RemoteWorkspace):
     """A workspace in a `tau-exec` process of its own, with the executor over it.
+
+    When the daemon dies, the call it was serving fails with
+    `ExecutorProcessGone`, and the next call starts a new daemon over the
+    same root and makes it there; extension generations load again in it.
+    Restarts are limited: after `restart_limit` within `restart_window`
+    seconds, no more are made, and every call says why.
 
     Closing it stops what was started in it, closes the connection, and waits
     for the daemon to exit. Each step has a deadline (`CLOSE_SECONDS`, then
@@ -249,50 +393,167 @@ class LocalProcessWorkspace(RemoteWorkspace):
 
     def __init__(
         self,
-        stub: Workspace,
+        first: _Incarnation,
         *,
-        executor: LocalProcessExecutor,
-        host: ExecutorHostCalls,
-        connection: Connection,
-        daemon: _Daemon,
+        relaunch: Callable[[], Awaitable[_Incarnation]],
+        restart_limit: int = RESTART_LIMIT,
+        restart_window: float = RESTART_WINDOW_SECONDS,
     ) -> None:
-        super().__init__(cast(Workspace, _GoneStub(stub, daemon)))
-        self._raw_stub = stub
-        self.executor: Executor = executor
-        self._executor = executor
-        self._host = host
-        self._connection = connection
-        self._daemon = daemon
+        super().__init__(cast(Workspace, _LiveStub(self)))
+        self._current = first
+        self._relaunch = relaunch
+        self._restart_limit = restart_limit
+        self._restart_window = restart_window
+        self._restarted_at: deque[float] = deque()
+        self._restart_lock = asyncio.Lock()
+        self._given_up: str | None = None
+        self._generations: list[RemoteExtensions] = []
+        self._executor = LocalProcessExecutor(self, _executor_of, lambda: self._current.remote)
+        self.executor: Executor = self._executor
+        self.restarts = 0
+        """How many daemons have been started in place of one that died."""
+        self._restart_listeners: list[RestartListener] = []
         self._shut = False
 
     @property
     def stub(self) -> Workspace:
-        return self._raw_stub
+        """The current daemon's workspace capability, which tool calls name."""
+        return self._current.stub
 
     @property
     def pid(self) -> int:
-        """The daemon's process ID."""
-        return self._daemon.pid
+        """The current daemon's process ID."""
+        return self._current.daemon.pid
 
     @property
     def returncode(self) -> int | None:
-        """The daemon's exit status once it has exited and been reaped."""
-        return self._daemon.process.returncode
+        """The current daemon's exit status once it has exited and been reaped."""
+        return self._current.daemon.process.returncode
 
     def describe_exit(self) -> str:
-        return self._daemon.describe_exit()
+        return self._current.daemon.describe_exit()
+
+    def add_restart_listener(self, listener: RestartListener) -> Callable[[], None]:
+        """Call `listener` after each restart; return a function that stops it.
+
+        It is called in the task whose call found the daemon dead, with the
+        restart's lock held and that call still waiting, so it must return
+        at once: work it starts is scheduled, never awaited. What it raises
+        is logged.
+        """
+        self._restart_listeners.append(listener)
+
+        def remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._restart_listeners.remove(listener)
+
+        return remove
 
     async def open_extensions(self) -> RemoteExtensions:
         """Start a generation of extensions in the daemon, over this workspace."""
-        async with self._executor._translated():
-            generation = await self._host.extensions()
+        async with self._translated() as live:
+            generation = await live.host.extensions()
             remote = RemoteExecutor(await generation.executor())
-        return RemoteExtensions(generation, LocalProcessExecutor(remote, self._daemon))
+        extensions = RemoteExtensions(self, generation, remote, live)
+        self._generations.append(extensions)
+        return extensions
+
+    @contextlib.asynccontextmanager
+    async def _translated(self) -> AsyncIterator[_Incarnation]:
+        """Yield a live daemon, and turn its going mid-call into `ExecutorProcessGone`."""
+        live = await self._live()
+        try:
+            yield live
+        except Disconnected as error:
+            # The connection ends a moment before the process is reaped.
+            await live.daemon.settle(1.0)
+            after = (
+                "; the next call starts a new one"
+                if len(self._recent_restarts()) < self._restart_limit
+                else "; it has been restarted too often to be started again"
+            )
+            raise ExecutorProcessGone(live.daemon.describe_exit() + after) from error
+
+    def _recent_restarts(self) -> deque[float]:
+        """When the restarts within the window were made, forgetting older ones."""
+        now = time.monotonic()
+        while self._restarted_at and now - self._restarted_at[0] > self._restart_window:
+            self._restarted_at.popleft()
+        return self._restarted_at
+
+    async def _live(self) -> _Incarnation:
+        """The current daemon, or a new one in place of one that has died."""
+        current = self._current
+        if not current.gone:
+            return current
+        async with self._restart_lock:
+            if self._current is not current:
+                return self._current
+            if self._shut:
+                raise ExecutorProcessGone(current.daemon.describe_exit())
+            if self._given_up is not None:
+                raise ExecutorProcessGone(self._given_up)
+            await current.daemon.settle(1.0)
+            ended = current.daemon.describe_exit()
+            recent = self._recent_restarts()
+            if len(recent) >= self._restart_limit:
+                self._given_up = (
+                    f"{ended}; it has been restarted {len(recent)} times in"
+                    f" {self._restart_window:g} seconds, and is not restarted again"
+                )
+                raise ExecutorProcessGone(self._given_up)
+            await current.discard()
+            # Counted once tried to the end: a call cancelled while the new
+            # daemon starts does not spend the budget.
+            started = time.monotonic()
+            try:
+                fresh = await self._relaunch()
+            except LaunchError as error:
+                recent.append(started)
+                raise ExecutorProcessGone(
+                    f"{ended}; a new one could not be started: {error}"
+                ) from error
+            recent.append(started)
+            if self._shut:
+                # Closed while it started: what the close did not see is
+                # closed here, so that no daemon outlives the workspace.
+                await fresh.connection.aclose()
+                await fresh.daemon.stop(EXIT_SECONDS)
+                raise ExecutorProcessGone(f"{ended}; the workspace has been closed")
+            self._current = fresh
+            self.restarts += 1
+            _log.warning(
+                "%s; started the executor process %d in its place", ended, fresh.daemon.pid
+            )
+            problems: list[str] = []
+            try:
+                for generation in list(self._generations):
+                    await generation._reload_in(fresh, problems)
+            finally:
+                # The new daemon is current: the listeners hear of it even
+                # when the call that started it is cancelled while reloading.
+                self._tell_restart_listeners(
+                    WorkspaceRestart(
+                        ended=ended,
+                        pid=fresh.daemon.pid,
+                        restarts=self.restarts,
+                        reload_problems=tuple(problems),
+                    )
+                )
+            return fresh
+
+    def _tell_restart_listeners(self, restart: WorkspaceRestart) -> None:
+        for listener in list(self._restart_listeners):
+            try:
+                listener(restart)
+            except Exception:
+                _log.exception("a restart listener failed")
 
     async def aclose(self) -> None:
         if self._shut:
             return
         self._shut = True
+        current = self._current
         try:
             try:
                 async with asyncio.timeout(CLOSE_SECONDS):
@@ -300,16 +561,16 @@ class LocalProcessWorkspace(RemoteWorkspace):
                         await super().aclose()
                     await self._executor.aclose()
                     with contextlib.suppress(WireError):
-                        await self._host.aclose()
+                        await current.host.aclose()
             except TimeoutError:
                 _log.warning(
                     "the executor process %d did not close its workspace within %g seconds",
-                    self.pid,
+                    current.daemon.pid,
                     CLOSE_SECONDS,
                 )
         finally:
-            await self._connection.aclose()
-            await self._daemon.stop(EXIT_SECONDS)
+            await current.connection.aclose()
+            await current.daemon.stop(EXIT_SECONDS)
 
 
 async def launch_local_process(
@@ -319,6 +580,8 @@ async def launch_local_process(
     command: Sequence[str] = DAEMON_COMMAND,
     start_seconds: float = START_SECONDS,
     env: Mapping[str, str] | None = None,
+    restart_limit: int = RESTART_LIMIT,
+    restart_window: float = RESTART_WINDOW_SECONDS,
 ) -> LocalProcessWorkspace:
     """Start a daemon, open the workspace `options` describe in it, and return it.
 
@@ -326,8 +589,29 @@ async def launch_local_process(
     to, mode 0600, moved aside first once past `LOG_BYTES`; its directory is
     made), or nowhere when that is None. Raises
     `LaunchError` when the daemon does not start and answer within
-    `start_seconds`; nothing is left running then.
+    `start_seconds`; nothing is left running then. A daemon that dies later is
+    started again the same way, at most `restart_limit` times in
+    `restart_window` seconds.
     """
+
+    async def start() -> _Incarnation:
+        return await _start(options, log_file, command, start_seconds, env)
+
+    return LocalProcessWorkspace(
+        await start(),
+        relaunch=start,
+        restart_limit=restart_limit,
+        restart_window=restart_window,
+    )
+
+
+async def _start(
+    options: WorkspaceOptions,
+    log_file: Path | None,
+    command: Sequence[str],
+    start_seconds: float,
+    env: Mapping[str, str] | None,
+) -> _Incarnation:
     try:
         ours, theirs = socket.socketpair()
     except OSError as error:
@@ -378,7 +662,7 @@ async def launch_local_process(
 
 async def _open(
     sock: socket.socket, options: WorkspaceOptions, daemon: _Daemon, start_seconds: float
-) -> LocalProcessWorkspace:
+) -> _Incarnation:
     connection: Connection | None = None
     try:
         async with asyncio.timeout(start_seconds):
@@ -422,10 +706,7 @@ async def _open(
             f"the executor process ({daemon.pid}) could not be opened: {error!r}"
             + _log_note(daemon)
         ) from error
-    executor = LocalProcessExecutor(remote, daemon)
-    return LocalProcessWorkspace(
-        stub, executor=executor, host=host, connection=connection, daemon=daemon
-    )
+    return _Incarnation(daemon=daemon, connection=connection, host=host, remote=remote, stub=stub)
 
 
 async def _workspace_stub(remote: RemoteExecutor) -> Workspace:
@@ -465,11 +746,15 @@ __all__ = [
     "DAEMON_COMMAND",
     "EXIT_SECONDS",
     "LOG_BYTES",
+    "RESTART_LIMIT",
+    "RESTART_WINDOW_SECONDS",
     "START_SECONDS",
     "ExecutorProcessGone",
     "LaunchError",
     "LocalProcessExecutor",
     "LocalProcessWorkspace",
     "RemoteExtensions",
+    "RestartListener",
+    "WorkspaceRestart",
     "launch_local_process",
 ]

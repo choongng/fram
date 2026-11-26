@@ -96,6 +96,32 @@ class PromptCacheMissEvent(WireModel):
         )
 
 
+class WorkspaceRestartedEvent(WireModel):
+    """The session's executor daemon died and a new one was started in its place.
+
+    Only a workspace in a `tau-exec` process of the session's own is
+    restarted; one reached over RPC never is, and never sends this. The call
+    that found the daemon dead has failed or gone on in the new one. A job
+    persisted with the shared token key is reclaimed by the new daemon;
+    commands, watches, jobs not persisted and anything else the old daemon
+    held are gone.
+    """
+
+    type: Literal["workspace_restarted"] = "workspace_restarted"
+    ended: str
+    pid: int
+    restarts: int
+    reload_problems: tuple[str, ...] = ()
+
+    @property
+    def status_text(self) -> str:
+        """One-line notice frontends show for this restart."""
+        text = f"{self.ended[:1].upper()}{self.ended[1:]}; started process {self.pid} in its place"
+        if self.reload_problems:
+            text += "; extensions that did not load again: " + "; ".join(self.reload_problems)
+        return text
+
+
 type SessionOwnEvent = Annotated[
     SessionAgentEndEvent
     | AgentSettledEvent
@@ -107,7 +133,8 @@ type SessionOwnEvent = Annotated[
     | ThinkingLevelChangedEvent
     | AutoRetryStartEvent
     | AutoRetryEndEvent
-    | PromptCacheMissEvent,
+    | PromptCacheMissEvent
+    | WorkspaceRestartedEvent,
     Field(discriminator="type"),
 ]
 type CodingSessionEvent = AgentEvent | SessionOwnEvent
