@@ -10,6 +10,7 @@ from tau_agent.messages import AssistantMessage, ToolCall
 from tau_ai import AssistantDoneEvent, AssistantStartEvent
 from tau_exec import LocalWorkspace
 from test_extension import (
+    PROVIDER_HOOKS,
     EXTENSION_DIR,
     RecordingSession,
     _agent_tool,
@@ -93,12 +94,13 @@ def delegating(
 ) -> Delegators:
     """Make every session, at any depth, run a DelegatingProvider.
 
-    Each child session imports its own copy of the extension, so the fakes
-    are patched where every copy imports them from, before any copy loads.
+    The top session is a `RecordingSession`, which makes its children's
+    providers through `PROVIDER_HOOKS`; each child is a `CodingSession`, which
+    makes its own children's through `create_model_provider`. Both are faked.
     Returns the providers in the order sessions created them.
     """
-    import tau_coding
-    import tau_coding.provider_runtime
+    from tau_coding import CodingSession
+    from tau_coding.extensions import CreatedModelProvider
 
     extensions_dir = _isolate_home / ".tau" / "extensions"
     extensions_dir.mkdir(parents=True)
@@ -106,20 +108,21 @@ def delegating(
 
     created = Delegators()
 
-    def create(provider, model, thinking_level):  # noqa: ANN001, ANN202
+    def create(provider_name, model, thinking_level):  # noqa: ANN001, ANN202
         created.append(DelegatingProvider(created.spawn_arguments))
         return created[-1]
 
-    monkeypatch.setattr(tau_coding, "load_provider_settings", lambda: None)
-    monkeypatch.setattr(
-        tau_coding,
-        "resolve_provider_selection",
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=SimpleNamespace(name=provider_name or "fake"),
-            model=model or "fake",
-        ),
-    )
-    monkeypatch.setattr(tau_coding.provider_runtime, "create_model_provider", create)
+    async def create_for_child(  # noqa: ANN202
+        self, *, provider=None, model=None, thinking_level=None  # noqa: ANN001
+    ):
+        return CreatedModelProvider(
+            provider=create(provider, model, thinking_level),
+            provider_name=provider or self.provider_name,
+            model=model or self.model,
+        )
+
+    PROVIDER_HOOKS.create = create
+    monkeypatch.setattr(CodingSession, "create_model_provider", create_for_child)
     return created
 
 
@@ -353,3 +356,38 @@ async def test_a_child_that_can_spawn_is_told_the_projects_agent_types(
         assert system.count(title) == 1
     # The last cannot spawn, and is not told of types it cannot use.
     assert title not in str(delegating[2].calls[0]["system"])
+
+
+async def test_a_child_with_named_skills_preloads_them_for_its_own_agents(
+    tmp_path: Path, delegating: Delegators, _isolate_home: Path
+) -> None:
+    # Naming skills turns the child's own skill listing off; it still finds
+    # them, so an agent it spawns gets the skill and not a placeholder.
+    skill_dir = _isolate_home / ".tau" / "skills" / "ledger"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: ledger\ndescription: Read the ledger.\n---\nSum each column.\n"
+    )
+    _project_type(tmp_path, "auditor", "Audits the ledger.", skills="ledger")
+    _set_max_depth(tmp_path, 2)
+    delegating.spawn_arguments["subagent_type"] = "auditor"
+    runtime = _load_runtime(tmp_path)
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    from tau_coding.extensions import Skill
+
+    session.skills = (
+        Skill(name="ledger", path=skill_dir / "SKILL.md", content="Sum each column."),
+    )
+
+    await _agent_tool(runtime).execute(
+        "call-1",
+        {"prompt": "do the task", "description": "d", "subagent_type": "auditor"},
+    )
+
+    assert len(delegating) == 2
+    for child in delegating:
+        system = str(child.calls[0]["system"])
+        assert "# Preloaded Skill: ledger" in system
+        assert "Sum each column." in system
+        assert "not found" not in system

@@ -1,5 +1,7 @@
 """Shared fixtures for the tau-subagents test suite."""
 
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -73,3 +75,12 @@ def _isolate_job_root(
     root = tmp_path / "jobs"
     monkeypatch.setenv("TAU_JOBS_DIR", str(root))
     return root
+
+
+@pytest.fixture(autouse=True)
+def _reset_provider_hooks() -> Iterator[None]:
+    """Forget the child providers a test gave its `RecordingSession`s."""
+    yield
+    module = sys.modules.get("test_extension")
+    if module is not None:
+        module.PROVIDER_HOOKS.__init__()

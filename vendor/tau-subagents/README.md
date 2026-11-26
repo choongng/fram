@@ -299,13 +299,16 @@ cwd's `.tau/skills/`) and gets an `<available_skills>` index in its prompt
 plus on-demand skill expansion. The `skills:` frontmatter layers on top of
 that:
 
-- `skills: foo, bar` — preloads the named skills' full bodies into the
-  child's system prompt as `# Preloaded Skill: <name>` sections (a missing
-  name becomes a `(Skill "<name>" not found)` placeholder), so the child
-  doesn't have to read them on demand. Native discovery is turned off for
-  such agents (matching pi, which sets `noSkills` for named preloads so the
-  same skill isn't both preloaded and indexed) — the child gets exactly the
-  named skills.
+- `skills: foo, bar` — preloads the named skills' full bodies into the child's
+  system prompt as `# Preloaded Skill: <name>` sections (a missing name becomes
+  a `(Skill "<name>" not found)` placeholder), so the child doesn't have to read
+  them on demand. The skills are the ones the calling session finds
+  (`tau.context.skills`, under its project trust), the same ones `/skill:<name>`
+  finds there. Native discovery is turned off for such agents (matching pi,
+  which sets `noSkills` for named preloads so the same skill isn't both
+  preloaded and indexed) — the child gets exactly the named skills. A child with
+  discovery off still finds the skills, so an agent it spawns can preload them
+  too.
 - `skills: true` (or `*` / `all`) — pins the child's resource discovery
   (skills **and** project context files such as AGENTS.md) to the **parent**
   working directory. This only makes a difference under
@@ -343,6 +346,12 @@ configured models). No run starts. The parent's own provider skips the
 credential check, because the parent is using it. The same check runs when a
 `schedule` is created. The tool schema tells the model to omit `provider` and
 `model` unless the user named one, and never to guess.
+
+The check needs the calling session's provider settings. A host that embeds Tau
+and makes a session with a provider name but no settings (the CLI always has
+them) can spawn only on the session's own model: an agent type's `model:` on
+that provider fails with "Provider is not available", because there are no
+settings to check it against.
 
 A failure that the check cannot see (for example, an OAuth token that is
 rejected at request time) still ends the run as `error`. When the run fails

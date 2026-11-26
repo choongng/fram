@@ -10,7 +10,6 @@ from tau_coding.extensions.api import NullUiBridge
 from test_extension import (
     RecordingSession,
     _agent_tool,
-    _extension_module,
     _load_runtime,
     _patch_provider_factory,
     _stop_tool,
@@ -59,9 +58,8 @@ async def _spawn_hanging_agent(tmp_path: Path):  # noqa: ANN202
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_factory(
-        module, FakeProvider([_say_then_hang(), _text_stream("never")])
+        FakeProvider([_say_then_hang(), _text_stream("never")])
     )
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "logs", "run_in_background": True}

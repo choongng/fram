@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +25,13 @@ from tau_ai import (
     FakeProvider,
 )
 from tau_coding import TauResourcePaths
-from tau_coding.extensions import ExtensionRuntime
+from tau_coding.extensions import (
+    CreatedModelProvider,
+    ExtensionRuntime,
+    ModelChoice,
+    ProviderConfigError,
+    Skill,
+)
 from tau_exec import LocalExecutor, LocalWorkspace
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.testing import FakeWorkspace
@@ -84,6 +91,23 @@ def _is_summary_request(call: dict[str, object]) -> bool:
     return getattr(last, "role", None) == "user" and "summary" in text.lower()
 
 
+class ProviderHooks:
+    """How a RecordingSession resolves and makes its children's providers.
+
+    The `_patch_*` helpers below set these, and `conftest.py` resets them after
+    each test. `create` is given the resolved provider name and model and the
+    thinking level, and returns the provider; `resolve`, when set, stands for
+    the session's own `resolve_model_choice`.
+    """
+
+    def __init__(self) -> None:
+        self.create: Callable[[str, str, str], object] | None = None
+        self.resolve: Callable[[str | None, str | None], ModelChoice] | None = None
+
+
+PROVIDER_HOOKS = ProviderHooks()
+
+
 class RecordingSession:
     """Minimal BoundSession implementation for runtime tests."""
 
@@ -115,6 +139,41 @@ class RecordingSession:
         self.followed_up_custom: list[
             tuple[str | None, dict[str, object] | None]
         ] = []
+        # What `tau.context` gives a child session: no provider settings, no
+        # skills, and the session's own provider as the one that works.
+        self.provider_settings: object | None = None
+        self.skills: tuple[object, ...] = ()
+        self.available_providers: tuple[str, ...] = ("fake",)
+
+    def resolve_model_choice(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> ModelChoice:
+        """Tau's defaults: the session's model on its provider, else the named."""
+        if PROVIDER_HOOKS.resolve is not None:
+            return PROVIDER_HOOKS.resolve(provider, model)
+        name = provider or self.provider_name
+        if model is None:
+            model = self.model if name == self.provider_name else f"{name}-default"
+        return ModelChoice(provider_name=name, model=model)
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider:
+        choice = self.resolve_model_choice(provider=provider, model=model)
+        if PROVIDER_HOOKS.create is None:
+            raise ProviderConfigError("This test gave no provider")
+        made = PROVIDER_HOOKS.create(
+            choice.provider_name, choice.model, thinking_level or self.thinking_level
+        )
+        return CreatedModelProvider(
+            provider=made,  # type: ignore[arg-type]
+            provider_name=choice.provider_name,
+            model=choice.model,
+        )
 
     @property
     def can_queue_messages(self) -> bool:
@@ -171,23 +230,14 @@ def _extension_module() -> object:
     return candidates[-1]
 
 
-def _patch_fake_provider(module: object, *, response: str) -> None:
-    module.load_provider_settings = lambda: None  # type: ignore[attr-defined]
-    module.resolve_provider_selection = (  # type: ignore[attr-defined]
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=SimpleNamespace(name="fake"),
-            model="fake",
-        )
-    )
-    module.create_model_provider = (  # type: ignore[attr-defined]
-        lambda provider, model, thinking_level: FakeProvider(
+def _patch_fake_provider(*, response: str) -> None:
+    PROVIDER_HOOKS.create = lambda provider_name, model, thinking_level: FakeProvider(
+        [
             [
-                [
-                    AssistantStartEvent(partial=AssistantMessage(model="fake")),
-                    AssistantDoneEvent(reason="stop", message=AssistantMessage(content=response)),
-                ]
+                AssistantStartEvent(partial=AssistantMessage(model="fake")),
+                AssistantDoneEvent(reason="stop", message=AssistantMessage(content=response)),
             ]
-        )
+        ]
     )
 
 
@@ -266,53 +316,55 @@ class BlockingProvider:
         return iterator()
 
 
-def _patch_provider_settings(module: object) -> None:
-    module.load_provider_settings = lambda: None  # type: ignore[attr-defined]
-    module.resolve_provider_selection = (  # type: ignore[attr-defined]
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=SimpleNamespace(name="fake"), model="fake"
-        )
-    )
+def _patch_provider_factory(provider: object) -> None:
+    """Give every child the one provider."""
+    PROVIDER_HOOKS.create = lambda provider_name, model, thinking_level: provider
 
 
-def _patch_provider_factory(module: object, provider: object) -> None:
-    _patch_provider_settings(module)
-    module.create_model_provider = (  # type: ignore[attr-defined]
-        lambda provider_arg, model, thinking_level: provider
-    )
-
-
-def _patch_provider_sequence(module: object, providers: list[object]) -> None:
-    _patch_provider_settings(module)
+def _patch_provider_sequence(providers: list[object]) -> None:
+    """Give the children these providers, one each, in spawn order."""
     it = iter(providers)
-    module.create_model_provider = (  # type: ignore[attr-defined]
-        lambda provider_arg, model, thinking_level: next(it)
-    )
+    PROVIDER_HOOKS.create = lambda provider_name, model, thinking_level: next(it)
 
 
 def _patch_recording_provider(
-    module: object, provider_instances: list[object]
+    provider_instances: list[object],
 ) -> tuple[list[object], list[object], list[object]]:
-    """Patch provider factories, recording provider, model, and thinking per spawn."""
+    """Give children these providers, recording provider, model, and thinking per spawn."""
     provider_names: list[object] = []
     models: list[object] = []
     thinking_levels: list[object] = []
-    module.load_provider_settings = lambda: None  # type: ignore[attr-defined]
-
-    def fake_resolve(settings, provider_name=None, model=None):  # noqa: ANN001, ANN202
-        provider_names.append(provider_name)
-        models.append(model)
-        return SimpleNamespace(provider=SimpleNamespace(name="fake"), model="fake")
-
     provider_iter = iter(provider_instances)
 
-    def fake_create(provider, model, thinking_level):  # noqa: ANN001, ANN202
+    def fake_create(provider_name, model, thinking_level):  # noqa: ANN001, ANN202
+        provider_names.append(provider_name)
+        models.append(model)
         thinking_levels.append(thinking_level)
         return next(provider_iter)
 
-    module.resolve_provider_selection = fake_resolve  # type: ignore[attr-defined]
-    module.create_model_provider = fake_create  # type: ignore[attr-defined]
+    PROVIDER_HOOKS.create = fake_create
     return provider_names, models, thinking_levels
+
+
+def _fake_provider_settings(*, context_window: int | None = None) -> object:
+    """Provider settings that configure the recording session's provider."""
+    from tau_coding.extensions import ProviderSettings
+    from tau_coding.provider_config import OpenAICompatibleProviderConfig
+
+    return ProviderSettings(
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="fake",
+                api_key_env="FAKE_API_KEY",
+                credential_name=None,
+                models=("fake",),
+                default_model="fake",
+                context_windows=(
+                    {"fake": context_window} if context_window is not None else {}
+                ),
+            ),
+        )
+    )
 
 
 async def _wait_for(condition, *, tries: int = 500) -> None:  # noqa: ANN001
@@ -393,7 +445,6 @@ async def test_background_queue_limits_concurrency(tmp_path: Path) -> None:
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
-        module,
         [
             BlockingProvider(release, "First done"),
             FakeProvider([_text_stream("Second done")]),
@@ -422,8 +473,7 @@ async def test_background_queue_limits_concurrency(tmp_path: Path) -> None:
 async def test_steer_unknown_and_completed(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     steer_tool = _steer_tool(runtime)
     unknown = await steer_tool.execute("call-1", {"agent_id": "nope", "message": "hi"})
@@ -449,7 +499,7 @@ async def test_steer_queued_run_is_delivered_after_drain(tmp_path: Path) -> None
     release = asyncio.Event()
     queued_provider = FakeProvider([_text_stream("first"), _text_stream("second")])
     _patch_provider_sequence(
-        module, [BlockingProvider(release, "First done"), queued_provider]
+        [BlockingProvider(release, "First done"), queued_provider]
     )
 
     agent_tool = _agent_tool(runtime)
@@ -491,7 +541,6 @@ async def test_get_result_reports_queued_and_wait_follows_drain(tmp_path: Path) 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
-        module,
         [
             BlockingProvider(release, "First done"),
             FakeProvider([_text_stream("Second done")]),
@@ -537,7 +586,7 @@ async def test_max_turns_soft_limit_wraps_up(tmp_path: Path) -> None:
     runtime.bind(RecordingSession(tmp_path))
     module = _extension_module()
     provider = FakeProvider([_tool_call_stream("working", "t1"), _text_stream("Final answer")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -563,9 +612,7 @@ async def test_turn_limit_notification_names_status_and_turns(tmp_path: Path) ->
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_factory(
-        module,
         FakeProvider([_tool_call_stream("working", "t1"), _text_stream("Wrapped")]),
     )
 
@@ -602,7 +649,7 @@ async def test_max_turns_grace_abort(tmp_path: Path) -> None:
     provider = FakeProvider(
         [_tool_call_stream(f"t{i}", f"c{i}") for i in range(6)]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -622,9 +669,8 @@ async def test_max_turns_grace_abort(tmp_path: Path) -> None:
 async def test_resume_continues_session(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     provider = FakeProvider([_text_stream("First response"), _text_stream("Second response")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     first = await agent_tool.execute("call-1", {"prompt": "start", "description": "start"})
@@ -713,9 +759,7 @@ async def test_smart_mode_consolidates_two_background_agents(tmp_path: Path) -> 
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_sequence(
-        module,
         [
             FakeProvider([_text_stream("First done")]),
             FakeProvider([_text_stream("Second done")]),
@@ -753,7 +797,6 @@ async def test_async_mode_sends_individual_notifications(tmp_path: Path) -> None
 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     _patch_provider_sequence(
-        module,
         [
             FakeProvider([_text_stream("First done")]),
             FakeProvider([_text_stream("Second done")]),
@@ -788,7 +831,6 @@ async def test_smart_mode_partial_delivery_then_straggler(
     monkeypatch.setattr(module, "STRAGGLER_TIMEOUT_SECONDS", 0.05)
     release = asyncio.Event()
     _patch_provider_sequence(
-        module,
         [
             BlockingProvider(release, "Slow done"),
             FakeProvider([_text_stream("Fast done")]),
@@ -917,14 +959,14 @@ async def test_build_child_system_prompt_replace_mode(tmp_path: Path) -> None:
 async def test_resolve_skill_blocks(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     module = _extension_module()
-    cwd = tmp_path / "proj"
-    (cwd / ".tau" / "skills" / "foo").mkdir(parents=True)
-    (cwd / ".tau" / "skills" / "foo" / "SKILL.md").write_text(
-        "---\ndescription: Foo skill\n---\nAlways foo."
+    foo = Skill(
+        name="foo",
+        path=tmp_path / "proj" / ".tau" / "skills" / "foo" / "SKILL.md",
+        content="Always foo.",
+        description="Foo skill",
     )
-    home = tmp_path / "empty-home"
 
-    blocks = await module.resolve_skill_blocks(("foo", "missing"), LocalWorkspace(cwd), home)  # type: ignore[attr-defined]
+    blocks = module.resolve_skill_blocks(("foo", "missing"), (foo,))  # type: ignore[attr-defined]
 
     assert blocks[0][0] == "foo"
     assert '<skill name="foo"' in blocks[0][1]
@@ -934,10 +976,16 @@ async def test_resolve_skill_blocks(tmp_path: Path) -> None:
 
 async def test_spawn_injects_skills_and_append_prompt(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
-    runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
-    (tmp_path / ".tau" / "skills" / "myskill").mkdir(parents=True)
-    (tmp_path / ".tau" / "skills" / "myskill" / "SKILL.md").write_text("Skill body here.")
+    session = RecordingSession(tmp_path)
+    # The preload is one of the skills the parent session loaded.
+    session.skills = (
+        Skill(
+            name="myskill",
+            path=tmp_path / ".tau" / "skills" / "myskill" / "SKILL.md",
+            content="Skill body here.",
+        ),
+    )
+    runtime.bind(session)
     (tmp_path / ".tau" / "agents").mkdir(parents=True)
     (tmp_path / ".tau" / "agents" / "skilled.md").write_text(
         "---\n"
@@ -948,7 +996,7 @@ async def test_spawn_injects_skills_and_append_prompt(tmp_path: Path) -> None:
         "Use the skill."
     )
     provider = FakeProvider([_text_stream("done")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -966,8 +1014,7 @@ async def test_spawn_injects_skills_and_append_prompt(tmp_path: Path) -> None:
 async def test_worktree_spawn_fails_in_non_git_cwd(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("unused")]))
+    _patch_provider_factory(FakeProvider([_text_stream("unused")]))
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -983,7 +1030,6 @@ async def test_worktree_isolation_runs_child_in_worktree(tmp_path: Path) -> None
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     runtime.bind(RecordingSession(repo))
-    module = _extension_module()
     provider = FakeProvider(
         [
             [
@@ -1002,7 +1048,7 @@ async def test_worktree_isolation_runs_child_in_worktree(tmp_path: Path) -> None
             _text_stream("done"),
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -1048,7 +1094,7 @@ async def test_a_fork_that_could_not_be_saved_is_reported_with_its_place(
             _text_stream("done"),
         ]
     )
-    _patch_provider_factory(_extension_module(), provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1",
@@ -1100,7 +1146,6 @@ async def test_a_sub_agent_runs_in_a_workspace_that_is_no_directory_here(
     session.workspace = workspace  # type: ignore[assignment]
     session.executor = executor  # type: ignore[assignment]
     runtime.bind(session)
-    module = _extension_module()
     provider = FakeProvider(
         [
             _tool_use("reading", "c1", "read", {"path": "notes.txt"}),
@@ -1108,7 +1153,7 @@ async def test_a_sub_agent_runs_in_a_workspace_that_is_no_directory_here(
             _text_stream("done"),
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1", {"prompt": "read it", "description": "read"}
@@ -1138,14 +1183,13 @@ async def test_an_isolated_sub_agent_works_in_a_fork_of_that_workspace(
     session.workspace = workspace  # type: ignore[assignment]
     session.executor = executor  # type: ignore[assignment]
     runtime.bind(session)
-    module = _extension_module()
     provider = FakeProvider(
         [
             _tool_use("writing", "c1", "write", {"path": "notes.txt", "content": "changed"}),
             _text_stream("done"),
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1",
@@ -1164,8 +1208,7 @@ async def test_background_worktree_failure_delivers_error_notification(
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)  # not a git repo
     runtime.bind(session)
-    module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("unused")]))
+    _patch_provider_factory(FakeProvider([_text_stream("unused")]))
 
     agent_tool = _agent_tool(runtime)
     spawn_result = await agent_tool.execute(
@@ -1190,8 +1233,7 @@ async def test_resume_blocked_for_worktree_agents(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     runtime.bind(RecordingSession(repo))
-    module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     agent_tool = _agent_tool(runtime)
     first = await agent_tool.execute(
@@ -1211,7 +1253,6 @@ async def test_worktree_error_run_surfaces_branch_annotation(tmp_path: Path) -> 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     runtime.bind(RecordingSession(repo))
-    module = _extension_module()
     provider = FakeProvider(
         [
             [
@@ -1242,7 +1283,7 @@ async def test_worktree_error_run_surfaces_branch_annotation(tmp_path: Path) -> 
             ],
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -1315,21 +1356,19 @@ async def test_child_compacts_between_turns_by_its_model_window(tmp_path: Path) 
     # A long unattended task outgrows the child's window. Sized by Tau's 128k
     # default, a child on a ~98k local server only compacted after a refusal.
     runtime = _load_runtime(tmp_path)
-    runtime.bind(RecordingSession(tmp_path))
-    (tmp_path / "big.txt").write_text(
-        "".join(f"line {n} of a large file\n" for n in range(1900))
-    )
-    module = _extension_module()
-    module.load_provider_settings = lambda: None  # type: ignore[attr-defined]
-    module.resolve_provider_selection = (  # type: ignore[attr-defined]
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=SimpleNamespace(name="fake", context_windows={"fake": 18_384}),
-            model="fake",
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    for n in range(1, 5):
+        (tmp_path / f"big{n}.txt").write_text(
+            "".join(f"line {i} of a large file\n" for i in range(1900))
         )
-    )
+    # The parent's settings declare the child's model window. The child sizes
+    # its read output by that window too, so it takes four reads to pass it.
+    session.provider_settings = _fake_provider_settings(context_window=18_384)
 
     def read(call_id: str) -> list[object]:
-        call = ToolCall(id=call_id, name="read", arguments={"path": "big.txt"})
+        path = f"big{call_id[1:]}.txt"
+        call = ToolCall(id=call_id, name="read", arguments={"path": path})
         return [
             AssistantStartEvent(partial=AssistantMessage(model="fake")),
             AssistantDoneEvent(
@@ -1342,22 +1381,22 @@ async def test_child_compacts_between_turns_by_its_model_window(tmp_path: Path) 
         [
             read("r1"),
             read("r2"),
+            read("r3"),
+            read("r4"),
             _text_stream("Mid-run summary"),
             _text_stream("Task finished"),
         ]
     )
-    module.create_model_provider = (  # type: ignore[attr-defined]
-        lambda provider_arg, model, thinking_level: provider
-    )
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
-        "call-1", {"prompt": "Read big.txt twice.", "description": "long"}
+        "call-1", {"prompt": "Read the four files.", "description": "long"}
     )
 
     assert "Task finished" in result.text
-    assert len(provider.calls) == 4
-    assert _is_summary_request(provider.calls[2])
-    sent = provider.calls[3]["messages"]
+    assert len(provider.calls) == 6
+    assert _is_summary_request(provider.calls[4])
+    sent = provider.calls[5]["messages"]
     assert str(getattr(sent[0], "text", "")).endswith("Mid-run summary")
     assert [getattr(m, "role", None) for m in sent[1:]] == ["assistant", "toolResult"]
     # The transcript file goes on past the compaction, which shrank the
@@ -1368,31 +1407,18 @@ async def test_child_compacts_between_turns_by_its_model_window(tmp_path: Path) 
     ]
     assert [e["type"] for e in entries] == [
         "user", "assistant", "toolResult", "assistant", "toolResult",
+        "assistant", "toolResult", "assistant", "toolResult",
         "compaction", "assistant",
     ]
-    assert entries[5]["message"]["content"].endswith("Mid-run summary")
+    assert entries[9]["message"]["content"].endswith("Mid-run summary")
     assert entries[-1]["message"]["content"][0]["text"] == "Task finished"
-
-
-def test_child_compact_threshold_follows_the_configured_window() -> None:
-    from tau_subagents.extension import _child_compact_threshold
-
-    def selection(windows: object) -> object:
-        return SimpleNamespace(
-            provider=SimpleNamespace(name="p", context_windows=windows), model="m"
-        )
-
-    assert _child_compact_threshold(selection({"m": 98_304})) == 98_304 - 16_384
-    assert _child_compact_threshold(selection({"other": 98_304})) is None
-    assert _child_compact_threshold(SimpleNamespace(provider=SimpleNamespace(), model="m")) is None
 
 
 async def test_output_file_streams_transcript(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("Answer text")]))
+    _patch_provider_factory(FakeProvider([_text_stream("Answer text")]))
 
     agent_tool = _agent_tool(runtime)
     spawn_result = await agent_tool.execute(
@@ -1443,12 +1469,11 @@ async def test_retention_zero_uses_temp_directory(tmp_path: Path) -> None:
     # keeps the old per-uid location in the system temp directory.
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     (tmp_path / ".tau").mkdir(exist_ok=True)
     (tmp_path / ".tau" / "subagents.json").write_text(
         '{"transcriptRetentionDays": 0}'
     )
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     result = await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d"}
@@ -1547,7 +1572,6 @@ async def test_memory_block_builders(tmp_path: Path) -> None:
 async def test_memory_injection_rw_and_ro(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     (tmp_path / ".tau" / "agents").mkdir(parents=True)
     (tmp_path / ".tau" / "agents" / "memo.md").write_text(
         "---\ndescription: RW memory agent\nmemory: project\n---\nRemember things."
@@ -1557,7 +1581,7 @@ async def test_memory_injection_rw_and_ro(tmp_path: Path) -> None:
     )
     rw_provider = FakeProvider([_text_stream("done")])
     ro_provider = FakeProvider([_text_stream("done")])
-    _patch_provider_sequence(module, [rw_provider, ro_provider])
+    _patch_provider_sequence([rw_provider, ro_provider])
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -1622,9 +1646,7 @@ async def test_run_records_persisted(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_sequence(
-        module,
         [
             FakeProvider([_text_stream("fg done")]),
             FakeProvider([_text_stream("bg done")]),
@@ -1658,13 +1680,12 @@ async def test_run_records_persisted(tmp_path: Path) -> None:
 async def test_model_and_thinking_param_precedence(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     (tmp_path / ".tau" / "agents").mkdir(parents=True)
     (tmp_path / ".tau" / "agents" / "pinned.md").write_text(
         "---\ndescription: Pinned agent\nmodel: pinned-model\nthinking: low\n---\nBody."
     )
     provider_names, models, thinking_levels = _patch_recording_provider(
-        module, [FakeProvider([_text_stream("done")]) for _ in range(3)]
+        [FakeProvider([_text_stream("done")]) for _ in range(3)]
     )
 
     agent_tool = _agent_tool(runtime)
@@ -1728,7 +1749,6 @@ async def test_skills_true_pins_discovery_to_parent_cwd_under_worktree(
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     runtime.bind(RecordingSession(repo))
-    module = _extension_module()
     # Created AFTER the commit: the parent cwd has this skill, but a detached
     # worktree checkout of HEAD does not.
     (repo / ".tau" / "skills" / "parentskill").mkdir(parents=True)
@@ -1744,7 +1764,7 @@ async def test_skills_true_pins_discovery_to_parent_cwd_under_worktree(
     )
     pinned_provider = FakeProvider([_text_stream("done")])
     unpinned_provider = FakeProvider([_text_stream("done")])
-    _patch_provider_sequence(module, [pinned_provider, unpinned_provider])
+    _patch_provider_sequence([pinned_provider, unpinned_provider])
 
     agent_tool = _agent_tool(runtime)
     pinned = await agent_tool.execute(
@@ -1768,7 +1788,6 @@ async def test_skills_true_pins_discovery_to_parent_cwd_under_worktree(
 async def test_skills_none_disables_native_discovery(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     (tmp_path / ".tau" / "skills" / "idxskill").mkdir(parents=True)
     (tmp_path / ".tau" / "skills" / "idxskill" / "SKILL.md").write_text(
         "---\ndescription: Indexed skill\n---\nDo indexed things."
@@ -1779,7 +1798,7 @@ async def test_skills_none_disables_native_discovery(tmp_path: Path) -> None:
     )
     control_provider = FakeProvider([_text_stream("done")])
     noskills_provider = FakeProvider([_text_stream("done")])
-    _patch_provider_sequence(module, [control_provider, noskills_provider])
+    _patch_provider_sequence([control_provider, noskills_provider])
 
     agent_tool = _agent_tool(runtime)
     control = await agent_tool.execute("call-1", {"prompt": "x", "description": "x"})
@@ -1798,14 +1817,13 @@ async def test_a_child_inherits_the_parents_project_trust(tmp_path: Path) -> Non
     runtime = _load_runtime(tmp_path)
     parent = RecordingSession(tmp_path)
     runtime.bind(parent)
-    module = _extension_module()
     (tmp_path / ".tau" / "skills" / "idxskill").mkdir(parents=True)
     (tmp_path / ".tau" / "skills" / "idxskill" / "SKILL.md").write_text(
         "---\ndescription: Indexed skill\n---\nDo indexed things."
     )
     trusted_provider = FakeProvider([_text_stream("done")])
     untrusted_provider = FakeProvider([_text_stream("done")])
-    _patch_provider_sequence(module, [trusted_provider, untrusted_provider])
+    _patch_provider_sequence([trusted_provider, untrusted_provider])
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute("call-1", {"prompt": "x", "description": "x"})
@@ -1819,7 +1837,6 @@ async def test_a_child_inherits_the_parents_project_trust(tmp_path: Path) -> Non
 async def test_named_skills_preload_disables_native_index(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     (tmp_path / ".tau" / "skills" / "idxskill").mkdir(parents=True)
     (tmp_path / ".tau" / "skills" / "idxskill" / "SKILL.md").write_text(
         "---\ndescription: Indexed skill\n---\nDo indexed things."
@@ -1829,7 +1846,7 @@ async def test_named_skills_preload_disables_native_index(tmp_path: Path) -> Non
         "---\ndescription: Preloads\nskills: idxskill\n---\nBody."
     )
     provider = FakeProvider([_text_stream("done")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -1845,9 +1862,7 @@ async def test_usage_surfaced_in_results_and_notifications(tmp_path: Path) -> No
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_sequence(
-        module,
         [
             FakeProvider([_text_stream("fg done")]),
             FakeProvider([_text_stream("bg done")]),
@@ -1947,9 +1962,7 @@ async def test_real_usage_accumulates_and_surfaces(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     _patch_provider_sequence(
-        module,
         [
             FakeProvider(
                 [
@@ -1993,11 +2006,10 @@ async def test_foreground_run_emits_live_stats_ticker(tmp_path: Path) -> None:
     # so the running row morphs into the finished card.
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     provider = FakeProvider(
         [_tool_call_stream("working", "t1"), _text_stream("Final answer")]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     updates: list[str] = []
@@ -2023,9 +2035,8 @@ async def test_inherit_context_prepends_parent_conversation(tmp_path: Path) -> N
         AssistantMessage(content="parent answer"),
     ]
     runtime.bind(session)
-    module = _extension_module()
     provider = FakeProvider([_text_stream("done")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -2211,7 +2222,7 @@ async def test_hard_cancel_cascades_to_the_child(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
     release = asyncio.Event()
-    _patch_provider_factory(_extension_module(), BlockingProvider(release, "done"))
+    _patch_provider_factory(BlockingProvider(release, "done"))
 
     agent_tool = _agent_tool(runtime)
     updates: list[str] = []
@@ -2251,7 +2262,7 @@ async def test_foreground_cancel_returns_cancelled_card_details(tmp_path: Path) 
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
     release = asyncio.Event()
-    _patch_provider_factory(_extension_module(), BlockingProvider(release, "never"))
+    _patch_provider_factory(BlockingProvider(release, "never"))
 
     agent_tool = _agent_tool(runtime)
     signal = SimpleNamespace(is_cancelled=lambda: True)
@@ -2265,7 +2276,7 @@ async def test_notification_delivered_as_custom_message(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    _patch_provider_factory(_extension_module(), FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -2486,9 +2497,8 @@ def test_registered_tools_carry_render_call(tmp_path: Path) -> None:
 async def test_inherit_context_skips_empty_parent(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     provider = FakeProvider([_text_stream("done")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -2512,7 +2522,7 @@ async def test_consuming_within_nudge_window_suppresses_notification(
 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.3)
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -2547,7 +2557,7 @@ async def test_nudge_arrives_when_unconsumed(
 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.05)
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -2571,7 +2581,7 @@ async def test_shutdown_cancels_pending_nudges(
 
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     monkeypatch.setattr(module, "NUDGE_HOLD_SECONDS", 0.5)
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -2869,7 +2879,7 @@ async def test_a_later_session_reaches_the_jobs_an_earlier_one_started(
 async def test_foreground_run_returns_result(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    _patch_fake_provider(_extension_module(), response="Subagent report: all good.")
+    _patch_fake_provider(response="Subagent report: all good.")
 
     agent_tool = next(tool for tool in runtime.extension_tools if tool.name == "agent")
     result = await agent_tool.execute(
@@ -2891,7 +2901,7 @@ async def test_background_run_delivers_notification(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    _patch_fake_provider(_extension_module(), response="Done.")
+    _patch_fake_provider(response="Done.")
 
     agent_tool = next(tool for tool in runtime.extension_tools if tool.name == "agent")
     spawn_result = await agent_tool.execute(
@@ -2966,33 +2976,23 @@ def _fork_parent(tmp_path: Path) -> RecordingSession:
     return session
 
 
-def _patch_fork_resolution(module: object, provider: object) -> list[tuple]:
-    """Patch provider factories, recording (provider_name, model, thinking)."""
+def _patch_fork_resolution(provider: object) -> list[tuple]:
+    """Give children `provider`, recording (provider_name, model, thinking)."""
     resolutions: list[tuple] = []
-    module.load_provider_settings = lambda: None  # type: ignore[attr-defined]
 
-    def fake_resolve(settings, provider_name=None, model=None):  # noqa: ANN001, ANN202
-        resolutions.append([provider_name, model])
-        return SimpleNamespace(
-            provider=SimpleNamespace(name=provider_name or "fake"),
-            model=model or "fake",
-        )
-
-    def fake_create(provider_arg, model, thinking_level):  # noqa: ANN001, ANN202
-        resolutions[-1].append(thinking_level)
+    def fake_create(provider_name, model, thinking_level):  # noqa: ANN001, ANN202
+        resolutions.append([provider_name, model, thinking_level])
         return provider
 
-    module.resolve_provider_selection = fake_resolve  # type: ignore[attr-defined]
-    module.create_model_provider = fake_create  # type: ignore[attr-defined]
+    PROVIDER_HOOKS.create = fake_create
     return resolutions
 
 
 async def test_fork_inherits_history_prompt_and_model(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider([_text_stream("fork done")])
-    resolutions = _patch_fork_resolution(module, provider)
+    resolutions = _patch_fork_resolution(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -3035,7 +3035,7 @@ async def test_fork_passes_captured_thinking_level(tmp_path: Path) -> None:
     module = _extension_module()
     fork_mod = _submodule("fork")
     provider = CapturingProvider([_text_stream("fork done")])
-    resolutions = _patch_fork_resolution(module, provider)
+    resolutions = _patch_fork_resolution(provider)
 
     # capture_fork reads `thinking_level` off the context.
     context = SimpleNamespace(
@@ -3087,11 +3087,10 @@ async def test_fork_keeps_seed_in_provider_context_across_turns(
 ) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider(
         [_tool_call_stream("working", "c1"), _text_stream("done")]
     )
-    _patch_fork_resolution(module, provider)
+    _patch_fork_resolution(provider)
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -3108,9 +3107,8 @@ async def test_fork_keeps_seed_in_provider_context_across_turns(
 async def test_fork_output_file_skips_inherited_messages(tmp_path: Path) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider([_text_stream("fork done")])
-    _patch_fork_resolution(module, provider)
+    _patch_fork_resolution(provider)
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -3132,11 +3130,10 @@ async def test_fork_resumes_and_cannot_be_scheduled_and_name_is_reserved(
 ) -> None:
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider(
         [_text_stream("fork done"), _text_stream("resumed")]
     )
-    _patch_fork_resolution(module, provider)
+    _patch_fork_resolution(provider)
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute(
@@ -3187,9 +3184,8 @@ async def test_children_load_extensions_and_isolated_opts_out(
 
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     providers = [CapturingProvider([_text_stream("done")]) for _ in range(3)]
-    _patch_provider_sequence(module, list(providers))
+    _patch_provider_sequence(list(providers))
 
     agent_tool = _agent_tool(runtime)
     await agent_tool.execute("call-1", {"prompt": "t", "description": "d"})
@@ -3215,9 +3211,8 @@ async def test_fork_rejects_model_thinking_and_isolated(tmp_path: Path) -> None:
     spawned a cheaper model while the fork runs the parent's."""
     runtime = _load_runtime(tmp_path)
     runtime.bind(_fork_parent(tmp_path))
-    module = _extension_module()
     provider = CapturingProvider([_text_stream("unused")])
-    _patch_fork_resolution(module, provider)
+    _patch_fork_resolution(provider)
 
     agent_tool = _agent_tool(runtime)
     result = await agent_tool.execute(
@@ -3263,7 +3258,6 @@ async def test_stop_subagent_kills_a_wedged_tool_and_reports(tmp_path: Path) -> 
     runtime = _load_runtime(tmp_path)
     session = RecordingSession(tmp_path)
     runtime.bind(session)
-    module = _extension_module()
     marker = tmp_path / "finished"
     provider = FakeProvider(
         [
@@ -3272,7 +3266,7 @@ async def test_stop_subagent_kills_a_wedged_tool_and_reports(tmp_path: Path) -> 
             _text_stream("never reached"),
         ]
     )
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
     get_result = next(
         tool for tool in runtime.extension_tools if tool.name == "get_subagent_result"
     )
@@ -3353,27 +3347,28 @@ def _record_child_sessions(
     return sessions
 
 
-async def test_child_session_gets_runtime_provider_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_child_session_gets_the_parents_provider_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _isolate_home: Path
 ) -> None:
-    """Without the config tau could not build the child's thinking-off
-    twin, so its output-limit nudges went out with thinking on."""
+    """Without them tau could not size the child's context, nor find its
+    model's thinking budget and output cap. They are the parent's, merged
+    with the catalogs it found running, so a choice in the child saves none."""
     runtime = _load_runtime(tmp_path)
-    runtime.bind(RecordingSession(tmp_path))
+    session = RecordingSession(tmp_path)
+    session.provider_settings = _fake_provider_settings()
+    runtime.bind(session)
     module = _extension_module()
-    _patch_provider_factory(module, FakeProvider([_text_stream("done")]))
-    selected = SimpleNamespace(name="fake")
-    module.resolve_provider_selection = (  # type: ignore[attr-defined]
-        lambda settings, provider_name=None, model=None: SimpleNamespace(
-            provider=selected, model="fake"
-        )
-    )
+    _patch_provider_factory(FakeProvider([_text_stream("done")]))
     sessions = _record_child_sessions(module, monkeypatch)
 
     result = await _agent_tool(runtime).execute("call-1", {"prompt": "t", "description": "d"})
 
     assert len(sessions) == 1, result.text
-    assert sessions[0]._runtime_provider_config is selected
+    child = sessions[0]
+    assert child.provider_settings == session.provider_settings  # type: ignore[attr-defined]
+    assert child.provider_config("fake") is not None  # type: ignore[attr-defined]
+    child.set_model("fake")  # type: ignore[attr-defined]
+    assert not list(_isolate_home.rglob("providers.json"))
 
 
 async def test_agents_opens_the_menu_where_there_is_one(tmp_path: Path) -> None:

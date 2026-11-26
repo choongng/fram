@@ -283,6 +283,13 @@ class _FakeApi:
             model="fake",
             project_trusted=True,
         )
+        # The provider surface of `tau.context`, as RecordingSession fakes it.
+        session = RecordingSession(cwd)
+        self.context.resolve_model = session.resolve_model_choice
+        self.context.create_model_provider = session.create_model_provider
+        self.context.provider_settings = None
+        self.context.skills = ()
+        self.context.available_providers = session.available_providers
         self.followed_up: list[str] = []
         self.notifications: list[str] = []
         self.custom_entries: list[tuple[str, dict]] = []
@@ -309,7 +316,6 @@ async def test_job_fires_bypassing_full_queue(tmp_path) -> None:  # noqa: ANN001
     module.load_subagent_settings = _load_settings  # type: ignore[attr-defined]
     release = asyncio.Event()
     _patch_provider_sequence(
-        module,
         [
             BlockingProvider(release, "blocker running"),
             FakeProvider([_text_stream("scheduled work done")]),
@@ -467,8 +473,6 @@ async def test_schedule_via_tool_creates_and_persists_job(tmp_path) -> None:  # 
     session = RecordingSession(tmp_path)
     runtime.bind(session)
     await runtime.emit_session_start("startup")
-    # The test home has no credentials; pretend openai-codex has some.
-    _extension_module()._provider_is_usable = lambda provider: True  # type: ignore[attr-defined]
 
     result = await _agent_tool(runtime).execute(
         "call-1",
@@ -878,7 +882,6 @@ async def test_a_session_start_carries_the_sessions_old_schedules_over(
         new = store_module.resolve_store_path(session.session_id)
         assert [job.name for job in store_module.ScheduleStore(new).list()] == ["kept"]
         # A schedule made now goes to the Tau home, not to the project.
-        _extension_module()._provider_is_usable = lambda provider: True  # type: ignore[attr-defined]
         result = await _agent_tool(runtime).execute(
             "call-1",
             {

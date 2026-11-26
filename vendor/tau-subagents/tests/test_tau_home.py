@@ -18,7 +18,6 @@ from tau_subagents.paths import (
     tau_home,
     transcripts_root,
 )
-from tau_subagents.prompts import user_resource_paths
 from tau_subagents.schedule_store import legacy_store_path, resolve_store_path
 from tau_subagents.settings import load_subagent_settings
 
@@ -48,7 +47,6 @@ def test_user_folders_follow_tau_home(fram: Path) -> None:
     assert tau_home() == fram
     assert transcripts_root() == fram / "subagents"
     assert jobs_home() == fram / "jobs"
-    assert user_resource_paths().root == fram
     assert resolve_store_path("s") == fram / "subagent-schedules" / "s.json"
 
 

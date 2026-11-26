@@ -295,9 +295,8 @@ async def test_a_project_type_is_spawned_though_the_tool_does_not_list_it(
     )
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
-    module = _extension_module()
     provider = FakeProvider([_text_stream("audited")])
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
 
     result = await _agent_tool(runtime).execute(
         "call-1",

@@ -58,7 +58,7 @@ def _setup(tmp_path: Path, streams: list[list[object]]):  # noqa: ANN202
     runtime.bind(session)
     module = _extension_module()
     provider = CapturingProvider(streams)
-    _patch_provider_factory(module, provider)
+    _patch_provider_factory(provider)
     return runtime, session, module, provider
 
 
@@ -249,7 +249,7 @@ async def test_a_run_condensing_its_report_takes_no_steering(tmp_path: Path) -> 
     runtime = _load_runtime(tmp_path)
     runtime.bind(RecordingSession(tmp_path))
     provider = _HeldSecondAnswer([_text_stream(LONG), _text_stream(SHORT)])
-    _patch_provider_factory(_extension_module(), provider)
+    _patch_provider_factory(provider)
 
     await _agent_tool(runtime).execute(
         "call-1", {"prompt": "p", "description": "d", "run_in_background": True}
