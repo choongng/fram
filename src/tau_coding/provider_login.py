@@ -12,8 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from tau_coding.catalog_loader import save_user_catalog_entries
+from tau_coding.catalog_loader import CatalogError, effective_catalog, save_user_catalog_entries
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
+from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.paths import TauPaths
 from tau_coding.provider_catalog import (
     BUILTIN_PROVIDER_CATALOG,
@@ -124,8 +125,16 @@ class LogoutResult:
 
 
 def stored_credential_names(paths: TauPaths) -> tuple[str, ...]:
-    """Return the names of the credentials `paths` keeps, API keys and OAuth alike."""
-    return FileCredentialStore(credentials_path(paths)).names()
+    """Return the names of the credentials a logout of `paths` may forget.
+
+    These are API keys and OAuth credentials alike. A llama.cpp server's key
+    is left out: `/local` keeps it, and the server's state still names it.
+    """
+    return tuple(
+        name
+        for name in FileCredentialStore(credentials_path(paths)).names()
+        if not name.startswith(LLAMA_CPP_CREDENTIAL_PREFIX)
+    )
 
 
 def save_api_key_login(provider_name: str, api_key: str, *, paths: TauPaths) -> None:
@@ -149,17 +158,47 @@ def save_oauth_login(provider_name: str, credential: OAuthCredential, *, paths: 
 
 
 def forget_login(provider_name: str, *, paths: TauPaths) -> bool:
-    """Delete a built-in provider's stored credential. False when there was none.
+    """Delete a provider's stored credential. False when there was none.
 
-    Environment variables and `providers.json` are left as they are.
+    The provider is a built-in one, or else the name is first taken for the
+    name of a stored credential, which is what a logout picker shows: a
+    custom provider's key, a key whose provider was removed, or one kept
+    under a credential name that is not its provider's. Only when nothing is
+    stored under the name is it looked up as a custom provider `paths`
+    defines, to forget the key that provider names. Environment variables,
+    `providers.json` and the custom provider's catalog entry are left as they
+    are, so a custom provider stays defined and still reads its key's
+    environment variable.
+
+    Raises `ValueError` for a llama.cpp server's key, which `/local` keeps.
     """
-    entry = _login_entry(provider_name)
-    assert entry.credential_name is not None
+    if provider_name.startswith(LLAMA_CPP_CREDENTIAL_PREFIX):
+        raise ValueError(f"{provider_name} is a llama.cpp server's key; /local keeps it.")
     store = FileCredentialStore(credentials_path(paths))
-    if entry.credential_name not in store.names():
+    stored = store.names()
+    credential_name = _forget_credential_name(provider_name, stored, paths)
+    if credential_name not in stored:
         return False
-    store.delete(entry.credential_name)
+    store.delete(credential_name)
     return True
+
+
+def _forget_credential_name(provider_name: str, stored: tuple[str, ...], paths: TauPaths) -> str:
+    if builtin_provider_entry(provider_name) is not None:
+        entry = _login_entry(provider_name)
+        assert entry.credential_name is not None
+        return entry.credential_name
+    if provider_name in stored:
+        return provider_name
+    try:
+        catalog = effective_catalog(paths)
+    except CatalogError:
+        # A catalog that does not load names no key; the name is the key's.
+        return provider_name
+    for entry in catalog:
+        if entry.name == provider_name and entry.credential_name is not None:
+            return entry.credential_name
+    return provider_name
 
 
 def save_custom_provider(login: CustomProviderLogin, *, paths: TauPaths) -> None:

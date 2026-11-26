@@ -151,6 +151,16 @@ snapshot's `saves_provider_settings` says this ahead of time, so the TUI refuses
 `/login` before it opens a dialog, and a subscription login does not run its
 browser flow only for the session to refuse what it got.
 
+`forget_login` takes a custom provider's name too. It looks the provider up in
+the session's home catalog and deletes the key kept under its credential name;
+the definition stays, in `catalog.toml` and `providers.json`. An attached TUI
+cannot read that catalog, so its logout picker offers each stored credential no
+built-in provider keeps, by the name it is stored under, and `/logout <name>`
+leaves a name it does not know to the session. A name no provider has is taken
+for a credential's own name, so a key whose provider was removed, or one kept
+under a credential name that is not its provider's, can be forgotten as the
+picker shows it.
+
 A subscription login runs its browser flow, and the token exchange, in the
 attaching process. The browser is on that machine, and so is the `localhost`
 callback the flow listens on. A server may have neither. The credential the flow

@@ -934,16 +934,9 @@ def _login_command(context: CommandContext) -> CommandResult:
 def _logout_command(context: CommandContext) -> CommandResult:
     provider_name = context.args.strip()
     if provider_name:
-        entry = builtin_provider_entry(provider_name)
-        if entry is None:
-            providers = ", ".join(entry.name for entry in BUILTIN_PROVIDER_CATALOG)
-            return CommandResult(
-                handled=True,
-                message=(
-                    f"Unknown logout provider: {provider_name}\nAvailable providers: {providers}"
-                ),
-            )
-        return CommandResult(handled=True, logout_provider=entry.name)
+        # A name no built-in provider has may be a custom provider's, which
+        # the session's home defines; the session says if it is not.
+        return CommandResult(handled=True, logout_provider=provider_name)
 
     return CommandResult(handled=True, logout_picker_requested=True)
 

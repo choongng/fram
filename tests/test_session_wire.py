@@ -21,10 +21,12 @@ from pi_event_helpers import assistant_done, assistant_start
 from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
-from tau_coding.catalog_loader import user_catalog_path
+from tau_coding.catalog_loader import save_user_catalog_entries, user_catalog_path
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
+from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.paths import TauPaths
+from tau_coding.provider_catalog import ProviderCatalogEntry
 from tau_coding.provider_config import ProviderConfigError, load_provider_settings
 from tau_coding.provider_login import (
     CustomProviderLogin,
@@ -606,6 +608,170 @@ async def test_the_server_refuses_a_custom_provider_the_dialog_would_and_writes_
             await remote.save_custom_provider(bad)
     assert not user_catalog_path(served_paths).exists()
     assert not credentials_path(served_paths).exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_custom_providers_key_is_forgotten_and_its_definition_kept(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    store = FileCredentialStore(credentials_path(served_paths))
+
+    async def forget(client: SessionClient) -> None:
+        await client.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="nebius",
+                display_name="Nebius",
+                base_url="https://api.example.test/v1",
+                api_key_env="NEBIUS_API_KEY",
+                models=("m1",),
+                default_model="m1",
+                api_key="sk-nebius",
+            )
+        )
+        assert store.get("nebius") == "sk-nebius"
+        assert await client.forget_login("nebius") == LogoutResult(removed=True)
+        assert await client.forget_login("nebius") == LogoutResult(removed=False)
+        assert await client.forget_login("no-such-provider") == LogoutResult(removed=False)
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            await forget(remote)
+    else:
+        await forget(local)
+    assert store.get("nebius") is None
+    assert load_provider_settings(served_paths).get_provider("nebius").default_model == "m1"
+    assert 'name = "nebius"' in user_catalog_path(served_paths).read_text("utf-8")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_logout_forgets_a_key_by_the_name_the_picker_shows_it_under(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    # A provider whose key is kept under another name, and a key whose
+    # provider is gone: the picker lists both by the name they are stored under.
+    save_user_catalog_entries(
+        (
+            ProviderCatalogEntry(
+                name="acme",
+                display_name="Acme",
+                kind="openai-compatible",
+                base_url="https://api.example.test/v1",
+                api_key_env="ACME_API_KEY",
+                credential_name="acme-key",
+                models=("m1",),
+                default_model="m1",
+                docs_url="https://api.example.test/v1",
+            ),
+        ),
+        served_paths,
+    )
+    store = FileCredentialStore(credentials_path(served_paths))
+    store.set("acme-key", "sk-acme")
+    store.set("orphan", "sk-orphan")
+
+    async def forget(client: SessionClient) -> None:
+        assert await client.forget_login("acme-key") == LogoutResult(removed=True)
+        assert await client.forget_login("orphan") == LogoutResult(removed=True)
+        store.set("acme-key", "sk-acme")
+        assert await client.forget_login("acme") == LogoutResult(removed=True)
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            await forget(remote)
+    else:
+        await forget(local)
+    assert store.names() == ()
+    await session.aclose()
+
+
+def _catalog_entry(name: str, credential_name: str | None) -> ProviderCatalogEntry:
+    return ProviderCatalogEntry(
+        name=name,
+        display_name=name,
+        kind="openai-compatible",
+        base_url="https://api.example.test/v1",
+        api_key_env=f"{name.upper()}_API_KEY",
+        credential_name=credential_name,
+        models=("m1",),
+        default_model="m1",
+        docs_url="https://api.example.test/v1",
+    )
+
+
+@pytest.mark.anyio
+async def test_a_logout_forgets_the_key_stored_under_a_name_before_a_provider_of_that_name(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    # Acme keeps its key under "team", the name of a provider whose key is
+    # kept under "team-key": the picker shows both keys by their own names.
+    save_user_catalog_entries(
+        (_catalog_entry("acme", "team"), _catalog_entry("team", "team-key")), served_paths
+    )
+    store = FileCredentialStore(credentials_path(served_paths))
+    store.set("team", "sk-acme")
+    store.set("team-key", "sk-team")
+    async with served(LocalSessionClient(session)) as remote:
+        assert set(await remote.stored_credential_names()) == {"team", "team-key"}
+        assert await remote.forget_login("team") == LogoutResult(removed=True)
+        assert store.names() == ("team-key",)
+        # With nothing stored under it, the name is the provider's.
+        assert await remote.forget_login("team") == LogoutResult(removed=True)
+        assert store.names() == ()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_logout_forgets_a_key_the_catalog_cannot_name_by_the_name_given(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    store = FileCredentialStore(credentials_path(served_paths))
+    async with served(LocalSessionClient(session)) as remote:
+        # A provider that keeps no credential, with a key under its name.
+        save_user_catalog_entries((_catalog_entry("envonly", None),), served_paths)
+        store.set("envonly", "sk-env")
+        assert await remote.forget_login("envonly") == LogoutResult(removed=True)
+        assert await remote.forget_login("envonly") == LogoutResult(removed=False)
+        # A catalog that does not load.
+        user_catalog_path(served_paths).write_text("not = [toml", encoding="utf-8")
+        store.set("orphan", "sk-orphan")
+        assert await remote.forget_login("orphan") == LogoutResult(removed=True)
+        assert await remote.forget_login("orphan") == LogoutResult(removed=False)
+    assert store.names() == ()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_logout_neither_offers_nor_forgets_a_llama_cpp_servers_key(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    store = FileCredentialStore(credentials_path(TauPaths(home=served_home)))
+    store.set(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123", "local-key")
+    store.set("openai", "sk-openai")
+    async with served(LocalSessionClient(session)) as remote:
+        assert tuple(await remote.stored_credential_names()) == ("openai",)
+        with pytest.raises(ValueError, match="/local keeps it"):
+            await remote.forget_login(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123")
+    assert store.get(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123") == "local-key"
     await session.aclose()
 
 

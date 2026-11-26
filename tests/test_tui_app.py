@@ -67,7 +67,7 @@ from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent, Thinki
 from tau_coding import tui_launch
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.commands import CommandResult
-from tau_coding.credentials import FileCredentialStore, OAuthCredential
+from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.events import (
     AgentSettledEvent,
     CodingSessionEvent,
@@ -102,6 +102,7 @@ from tau_coding.provider_config import (
     load_provider_settings,
     save_provider_settings,
 )
+from tau_coding.provider_login import CustomProviderLogin, save_custom_provider
 from tau_coding.resources import ResourceDiagnostic
 from tau_coding.session import (
     ModelChoice,
@@ -11708,6 +11709,91 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
         provider_list = app.screen.query_one("#login-provider-list", ListView)
         labels = [str(item.query_one(Label).render()) for item in provider_list.children]
         assert labels == ["Anthropic — anthropic"]
+
+
+@pytest.mark.anyio
+async def test_tui_logout_offers_and_removes_a_custom_providers_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    paths = TauPaths(home=tmp_path / ".tau")
+    save_custom_provider(
+        CustomProviderLogin(
+            provider_name="nebius",
+            display_name="Nebius",
+            base_url="https://api.example.test/v1",
+            api_key_env="NEBIUS_API_KEY",
+            models=("m1",),
+            default_model="m1",
+            api_key="sk-nebius",
+        ),
+        paths=paths,
+    )
+    store = FileCredentialStore(credentials_path(paths))
+    store.set("anthropic", "stored-key")
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/logout"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert isinstance(app.screen, LoginProviderPickerScreen)
+        provider_list = app.screen.query_one("#login-provider-list", ListView)
+        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
+        assert labels == ["Anthropic — anthropic", "nebius"]
+        app.screen.dismiss("nebius")
+        await pilot.pause()
+
+    assert store.get("nebius") is None
+    assert store.get("anthropic") == "stored-key"
+    assert 'name = "nebius"' in user_catalog_path(paths).read_text("utf-8")
+    assert session.provider_reload_count == 1
+    assert notifications == [
+        "Removed stored API key for nebius. "
+        "Environment variables and providers.json config are unchanged."
+    ]
+
+
+@pytest.mark.anyio
+async def test_tui_logout_of_a_name_nothing_is_stored_under_says_it_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    store = FileCredentialStore(credentials_path(TauPaths(home=tmp_path / ".tau")))
+    store.set("anthropic", "stored-key")
+    store.set("nebius", "sk-nebius")
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[tuple[str, str | None]] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notifications.append((message, severity if isinstance(severity, str) else None))
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/logout nebuis"
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert notifications == [
+        ("Unknown logout provider: nebuis\nStored credentials: anthropic, nebius", "warning")
+    ]
+    assert store.names() == ("anthropic", "nebius")
 
 
 @pytest.mark.anyio

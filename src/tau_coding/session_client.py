@@ -513,7 +513,11 @@ class SessionClient(Protocol):
         ...
 
     async def forget_login(self, provider_name: str) -> LogoutResult:
-        """Delete a built-in provider's stored credential, and say what came of it."""
+        """Delete a provider's stored credential, and say what came of it.
+
+        The provider is a built-in one or a custom one the session's home
+        defines; a custom provider's definition is kept.
+        """
         ...
 
     async def refresh_model_catalogs(self) -> None: ...

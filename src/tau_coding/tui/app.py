@@ -7906,6 +7906,7 @@ class TauTuiApp(App[None]):
             self._notify(f"Could not list stored credentials: {exc}", severity="error")
             return
         providers = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG, names)
+        providers += _stored_custom_providers(BUILTIN_PROVIDER_CATALOG, names)
         if not providers:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
@@ -7925,10 +7926,9 @@ class TauTuiApp(App[None]):
             await self._logout(provider_name)
 
     async def _logout(self, provider_name: str) -> None:
-        entry = builtin_provider_entry(provider_name)
-        if entry is None:
-            self._notify(f"Unknown provider: {provider_name}", severity="error")
-            return
+        # A name that is no built-in provider's may be a custom provider the
+        # session's home defines, which only the session can tell.
+        entry = builtin_provider_entry(provider_name) or _custom_provider_entry(provider_name)
 
         if entry.credential_name is None:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
@@ -7940,7 +7940,10 @@ class TauTuiApp(App[None]):
             self._notify(f"Could not log out: {exc}", severity="error")
             return
         if not outcome.removed:
-            self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
+            if builtin_provider_entry(provider_name) is None:
+                await self._notify_unknown_logout(provider_name)
+            else:
+                self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
 
         if entry.kind == "openai-codex":
@@ -7958,6 +7961,20 @@ class TauTuiApp(App[None]):
                 severity="warning",
             )
         self._refresh()
+
+    async def _notify_unknown_logout(self, provider_name: str) -> None:
+        """Say that nothing is stored under `provider_name`, and what is."""
+        try:
+            names = await self.client.stored_credential_names()
+        except Exception:  # noqa: BLE001 - the listing only helps the message
+            names = ()
+        removable = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG, names)
+        removable += _stored_custom_providers(BUILTIN_PROVIDER_CATALOG, names)
+        listing = ", ".join(provider.name for provider in removable) or "none"
+        self._notify(
+            f"Unknown logout provider: {provider_name}\nStored credentials: {listing}",
+            severity="warning",
+        )
 
     def _available_model_choices(self) -> tuple[ModelChoice, ...]:
         return self.session_state.available_model_choices
@@ -8969,6 +8986,8 @@ def _named_session_title(title: str | None) -> str | None:
 
 
 def _login_provider_label(provider: ProviderCatalogEntry) -> str:
+    if provider.display_name == provider.name:  # a custom provider known by name alone
+        return provider.name
     return f"{provider.display_name} — {provider.name}"
 
 
@@ -8994,6 +9013,36 @@ def _stored_credential_providers(
         provider
         for provider in providers
         if provider.credential_name is not None and provider.credential_name in stored
+    )
+
+
+def _stored_custom_providers(
+    providers: Sequence[ProviderCatalogEntry],
+    stored_names: Sequence[str],
+) -> tuple[ProviderCatalogEntry, ...]:
+    """Entries for the stored credentials no built-in provider keeps.
+
+    A custom provider keeps its key under its own name. Its definition is in
+    the session's home, which an attached TUI cannot read, so the entry is
+    made from the name alone, for the picker and for `forget_login`.
+    """
+    builtin_names = frozenset(
+        provider.credential_name for provider in providers if provider.credential_name
+    )
+    return tuple(_custom_provider_entry(name) for name in stored_names if name not in builtin_names)
+
+
+def _custom_provider_entry(name: str) -> ProviderCatalogEntry:
+    return ProviderCatalogEntry(
+        name=name,
+        display_name=name,
+        kind="openai-compatible",
+        base_url="",
+        api_key_env="",
+        credential_name=name,
+        models=(),
+        default_model="",
+        docs_url="",
     )
 
 
