@@ -1148,6 +1148,9 @@ class SubagentManager:
                 # and reads its thinking budget and its served model's output
                 # cap from them. The provider made above stays the child's own.
                 provider_settings=self._api.context.provider_settings,
+                # The parent's home, so the child's credentials, extensions
+                # and user skills are the parent's, not `TAU_HOME`'s.
+                resource_paths=self._api.context.resource_paths,
                 # The settings above are the parent's merged with the model
                 # catalogs it found running; a child's choice saves none.
                 persist_provider_settings=False,

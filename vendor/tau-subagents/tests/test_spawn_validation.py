@@ -7,6 +7,7 @@ registered with it, wherever its home is.
 
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,14 +16,18 @@ from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig
 from tau_coding.extensions import CreatedModelProvider, ProviderSettings
 from tau_coding.extensions.providers import DynamicProvider, ProviderModel
+from tau_coding.credentials import FileCredentialStore, credentials_path
+from tau_coding.paths import TauPaths
 from tau_coding.provider_config import OpenAICompatibleProviderConfig, load_provider_settings
 from test_extension import (
     EXTENSION_DIR,
     PROVIDER_HOOKS,
     RecordingSession,
     _agent_tool,
+    _extension_module,
     _load_runtime,
     _paths,
+    _record_child_sessions,
     _text_stream,
     _wait_for,
 )
@@ -311,3 +316,48 @@ async def test_providers_come_from_the_sessions_settings_not_tau_home(
 
     assert "done" in result.text, result.text
     assert created == [("lab", "lab-model")]
+
+
+async def test_a_child_reads_credentials_from_the_parents_home(
+    only_deepseek_has_credentials: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child, and so its own children, find what the parent's home holds,
+    not what `TAU_HOME` does: here a key for anthropic."""
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "elsewhere"))
+    home = replace(
+        _paths(tmp_path),
+        paths=TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents"),
+    )
+    FileCredentialStore(credentials_path(home.paths)).set("anthropic", "sk-test")
+    parent = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            provider_name="fake",
+            provider_settings=load_provider_settings(home.paths),
+            session_id="parent",
+            system="You are Tau.",
+            cwd=tmp_path,
+            storage=JsonlSessionStorage(tmp_path / "parent.jsonl"),
+            resource_paths=home,
+            extension_paths=(EXTENSION_DIR,),
+        )
+    )
+    try:
+        assert "anthropic" in parent.available_providers
+        _fake_children(monkeypatch)
+        module = _extension_module()
+        sessions = _record_child_sessions(module, monkeypatch)
+
+        result = await _agent_tool(parent.extension_runtime).execute(
+            "call-1", {"prompt": "p", "description": "d"}
+        )
+
+        assert "done" in result.text
+        [child] = sessions
+        assert child.resource_paths.paths == home.paths  # type: ignore[attr-defined]
+        assert "anthropic" in child.available_providers  # type: ignore[attr-defined]
+    finally:
+        await parent.aclose()

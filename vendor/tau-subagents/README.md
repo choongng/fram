@@ -129,7 +129,10 @@ Three built-in types ship with the extension:
 
 (Every `~/.tau` path in this README follows `TAU_HOME`, and every project
 `.tau/` follows `TAU_PROJECT_DIRNAME`, as Tau's own do. Fram sets them to
-`~/.fram` and `.fram`.)
+`~/.fram` and `.fram`. Agent types, memory and settings are read there.
+Preloaded skills and a child's credentials, extensions and user skills follow
+the calling session's home instead, which differs only when a host gives the
+session one of its own.)
 
 Add your own as markdown files at `.tau/agents/<name>.md` (project) or
 `~/.tau/agents/<name>.md` (user). The filename is the type name, the body is

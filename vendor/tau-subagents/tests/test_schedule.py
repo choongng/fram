@@ -288,6 +288,7 @@ class _FakeApi:
         self.context.resolve_model = session.resolve_model_choice
         self.context.create_model_provider = session.create_model_provider
         self.context.provider_settings = None
+        self.context.resource_paths = None
         self.context.skills = ()
         self.context.available_providers = session.available_providers
         self.followed_up: list[str] = []
