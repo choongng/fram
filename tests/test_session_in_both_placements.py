@@ -638,3 +638,79 @@ async def test_a_long_session_leaves_no_process_or_descriptor_behind(tmp_path: P
 
     await eventually(lambda: _children() <= children)
     assert set(os.listdir("/proc/self/fd")) <= descriptors
+
+
+# -- one scripted session, replayed in each placement -------------------------
+
+#: A run's tool calls, from success through each kind of failure. The two
+#: placements must answer each the same and leave the same files.
+_REPLAY = (
+    ToolCall(
+        id="call-1", name="write", arguments={"path": "src/a.py", "content": "x = 1\ny = 2\n"}
+    ),
+    ToolCall(id="call-2", name="read", arguments={"path": "src/a.py"}),
+    ToolCall(
+        id="call-3",
+        name="edit",
+        arguments={"path": "src/a.py", "edits": [{"oldText": "y = 2", "newText": "y = 3"}]},
+    ),
+    ToolCall(
+        id="call-4",
+        name="edit",
+        arguments={"path": "src/a.py", "edits": [{"oldText": "absent", "newText": "z"}]},
+    ),
+    ToolCall(id="call-5", name="read", arguments={"path": "src/a.py", "offset": 2, "limit": 1}),
+    ToolCall(id="call-6", name="read", arguments={"path": "missing.txt"}),
+    ToolCall(id="call-7", name="read", arguments={"path": "src"}),
+    ToolCall(id="call-8", name="bash", arguments={"command": "printf 'out\\n'; echo err >&2"}),
+    ToolCall(id="call-9", name="bash", arguments={"command": "echo before; exit 3"}),
+    ToolCall(id="call-10", name="bash", arguments={"command": "echo made > b.txt && ls src"}),
+    ToolCall(id="call-11", name="history", arguments={"tool": "write"}),
+)
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """The files a run left in `root`, apart from the session's own and Tau's homes."""
+    files = (path for path in sorted(root.rglob("*")) if path.is_file())
+    return {
+        str(path.relative_to(root)): path.read_text()
+        for path in files
+        if not path.relative_to(root).parts[0].lstrip(".").startswith(("home-", "session"))
+    }
+
+
+async def test_a_scripted_session_replays_alike_in_both_placements(tmp_path: Path) -> None:
+    answers: dict[str, list[tuple[str, bool]]] = {}
+    trees: dict[str, dict[str, str]] = {}
+    for placement in PLACEMENTS:
+        cwd = tmp_path / placement
+        (cwd / "home-tau").mkdir(parents=True)
+        session = await _load(cwd, placement, provider=FakeProvider(_calls(*_REPLAY)))
+        await _prompt(session, "Go.")
+        await session.aclose()
+        answers[placement] = [
+            (text.replace(str(cwd), "<cwd>"), failed) for text, failed in _results(session)
+        ]
+        trees[placement] = _tree(cwd)
+
+    in_process, local_process = answers["in_process"], answers["local_process"]
+    assert len(in_process) == len(_REPLAY)
+    for call, mine, theirs in zip(_REPLAY, in_process, local_process, strict=True):
+        assert mine == theirs, call.id
+    assert [failed for _, failed in in_process] == [
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    # A command's own failure is its output, as in Pi, not a failed call.
+    assert in_process[8][0].endswith("Command exited with code 3")
+    assert trees["in_process"] == trees["local_process"]
+    assert trees["in_process"] == {"b.txt": "made\n", "src/a.py": "x = 1\ny = 3\n"}
