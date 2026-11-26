@@ -103,7 +103,7 @@ async def _assert_no_run(runtime) -> None:  # noqa: ANN001
     assert "Unknown agent_id: agent-1. Known agents: none" in fetched.text
 
 
-async def test_unknown_provider_fails_the_call_and_names_authenticated_ones(
+async def test_unknown_provider_fails_the_call_and_names_usable_ones(
     only_deepseek_has_credentials: None, parent: CodingSession
 ) -> None:
     runtime = parent.extension_runtime
@@ -119,7 +119,7 @@ async def test_unknown_provider_fails_the_call_and_names_authenticated_ones(
     )
 
     assert "Unknown provider: no-such-provider" in result.text
-    assert "Providers with credentials: deepseek." in result.text
+    assert "Providers this session can use: deepseek." in result.text
     assert "started" not in result.text
     await _assert_no_run(runtime)
 
@@ -160,7 +160,7 @@ async def test_provider_without_credentials_fails_the_call(
     )
 
     assert "Provider anthropic has no credentials" in result.text
-    assert "Providers with credentials: deepseek." in result.text
+    assert "Providers this session can use: deepseek." in result.text
     await _assert_no_run(runtime)
 
 

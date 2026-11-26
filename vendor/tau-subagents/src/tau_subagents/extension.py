@@ -624,7 +624,7 @@ class SubagentManager:
         """Resolve and check a run's provider before the spawn is reported.
 
         Returns (selection, None) when the run can start, or (None, error)
-        with an error text that names the providers that have credentials.
+        with an error text that names the providers this session can use.
         The parent's own provider always passes: the parent session is using
         it, so it works.
         """
@@ -645,9 +645,11 @@ class SubagentManager:
             names = self._api.context.available_providers
         except Exception:  # noqa: BLE001 - best-effort listing
             names = ()
+        # Configured providers with credentials, and the ones extensions
+        # registered, which take none Tau checks.
         if not names:
-            return "No provider has credentials configured."
-        return f"Providers with credentials: {', '.join(names)}."
+            return "No provider is available to this session."
+        return f"Providers this session can use: {', '.join(names)}."
 
     def _get_group_join(self) -> GroupJoinManager:
         if self._group_join is None:
@@ -2732,9 +2734,10 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
                         "description": "Omit this unless the user named a"
                         " provider; never guess one. Default: the calling"
                         " session's provider. When set, it must be an exact"
-                        " configured Tau provider ID that has credentials;"
-                        " an unknown or unauthenticated provider fails the"
-                        " call and the error names the ones that work.",
+                        " Tau provider ID this session can use: a configured"
+                        " one with credentials, or one an extension"
+                        " registered. Any other fails the call, and the"
+                        " error names the ones that work.",
                     },
                     "model": {
                         "type": "string",

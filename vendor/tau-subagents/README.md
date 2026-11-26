@@ -338,11 +338,14 @@ provider is configured and authenticated in Tau. A different provider without a
 }
 ```
 
-The `agent` tool checks the provider, the model, and the credentials before
-it reports the spawn. An unknown provider, a model that is not configured for
-the provider, or a provider without credentials fails the call itself; the
-error names the providers that have credentials (and, for a bad model, the
-configured models). No run starts. The parent's own provider skips the
+The `agent` tool checks the provider, the model, and the credentials before it
+reports the spawn, through the calling session (`tau.context.resolve_model`), so
+it sees that session's provider settings and the providers extensions
+registered. An unknown provider, a model that is not configured for the
+provider, or a provider without credentials fails the call itself; the error
+names the providers the session can use (configured ones with credentials, and
+ones extensions registered, which Tau checks no credentials for) and, for a bad
+model, the configured models. No run starts. The parent's own provider skips the
 credential check, because the parent is using it. The same check runs when a
 `schedule` is created. The tool schema tells the model to omit `provider` and
 `model` unless the user named one, and never to guess.
