@@ -25,9 +25,10 @@ from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.paths import TauPaths
-from tau_coding.provider_config import load_provider_settings
+from tau_coding.provider_config import ProviderConfigError, load_provider_settings
 from tau_coding.provider_login import (
     CustomProviderLogin,
+    LogoutResult,
     custom_provider_problem,
 )
 from tau_coding.resources import TauResourcePaths
@@ -556,8 +557,8 @@ async def test_a_login_is_kept_in_the_served_sessions_home_not_the_attaching_one
         assert settings.get_provider("nebius").base_url == "https://api.example.test/v1"
         assert 'name = "nebius"' in user_catalog_path(served_paths).read_text("utf-8")
 
-        assert await remote.forget_login("openrouter") is True
-        assert await remote.forget_login("openrouter") is False
+        assert await remote.forget_login("openrouter") == LogoutResult(removed=True)
+        assert await remote.forget_login("openrouter") == LogoutResult(removed=False)
         assert served_store.get("openrouter") is None
         with pytest.raises(ValueError, match="Unknown provider"):
             await remote.save_api_key_login("no-such-provider", "key")
@@ -606,6 +607,43 @@ async def test_the_server_refuses_a_custom_provider_the_dialog_would_and_writes_
     assert not user_catalog_path(served_paths).exists()
     assert not credentials_path(served_paths).exists()
     await session.aclose()
+
+
+@dataclass
+class _ReloadFails(_Session):
+    """A session whose provider settings no longer load."""
+
+    def reload_provider_settings(self) -> None:
+        raise ProviderConfigError("providers.json names no such provider")
+
+
+@pytest.mark.anyio
+async def test_a_logout_whose_reload_fails_says_the_login_is_gone_and_what_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("TAU_HOME", str(home))
+    store = FileCredentialStore(credentials_path(TauPaths(home=home)))
+    store.set("openai", "sk-openai")
+    client = LocalSessionClient(_ReloadFails(tmp_path))
+    changes: _Collector[SessionEvent] = _Collector()
+    await client.attach(changes)
+    published: list[bool] = []
+    real_publish = client.publish
+
+    async def publish(*, transcript: bool = False) -> None:
+        published.append(transcript)
+        await real_publish(transcript=transcript)
+
+    monkeypatch.setattr(client, "publish", publish)
+    async with served(client) as remote:
+        outcome = await remote.forget_login("openai")
+
+    assert outcome == LogoutResult(
+        removed=True, reload_error="providers.json names no such provider"
+    )
+    assert store.get("openai") is None
+    assert published == [False]
 
 
 @pytest.mark.anyio

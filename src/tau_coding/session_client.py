@@ -55,7 +55,7 @@ from tau_exec import Sink, Workspace
 if TYPE_CHECKING:
     from tau_coding.credentials import OAuthCredential
     from tau_coding.project_trust import ProjectTrustResolution
-    from tau_coding.provider_login import CustomProviderLogin
+    from tau_coding.provider_login import CustomProviderLogin, LogoutResult
     from tau_coding.reload import CodingReloadSummary
     from tau_coding.resources import ResourceDiagnostic, ThemeFile
 
@@ -508,8 +508,8 @@ class SessionClient(Protocol):
         """Define an OpenAI-compatible provider, with its key, in the session's home."""
         ...
 
-    async def forget_login(self, provider_name: str) -> bool:
-        """Delete a built-in provider's stored credential. False when there was none."""
+    async def forget_login(self, provider_name: str) -> LogoutResult:
+        """Delete a built-in provider's stored credential, and say what came of it."""
         ...
 
     async def refresh_model_catalogs(self) -> None: ...

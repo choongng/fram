@@ -95,6 +95,7 @@ from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_config import (
     OpenAICodexProviderConfig,
     OpenAICompatibleProviderConfig,
+    ProviderConfigError,
     ProviderSelection,
     ProviderSettings,
     ScopedModelConfig,
@@ -11552,6 +11553,43 @@ async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session
         help_text = str(screen.query_one("#custom-provider-help", Static).render())
         assert "openai is a built-in provider" in help_text
         assert screen.query_one("#custom-provider-name", Input).has_focus
+
+
+@pytest.mark.anyio
+async def test_tui_logout_whose_reload_fails_says_the_key_is_removed_and_what_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    credential_path = tmp_path / ".tau" / "credentials.json"
+    FileCredentialStore(credential_path).set("openai", "stored-openai-key")
+    session = FakeSession()
+
+    def failing_reload() -> None:
+        raise ProviderConfigError("no usable provider")
+
+    session.reload_provider_settings = failing_reload  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    notifications: list[tuple[str, str | None]] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notifications.append((message, severity if isinstance(severity, str) else None))
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+
+    async with app.run_test():
+        await app._logout("openai")
+
+    assert FileCredentialStore(credential_path).get("openai") is None
+    assert notifications == [
+        (
+            "Removed stored API key for OpenAI. "
+            "Environment variables and providers.json config are unchanged. "
+            "Provider settings could not be reloaded: no usable provider",
+            "warning",
+        )
+    ]
 
 
 @pytest.mark.anyio

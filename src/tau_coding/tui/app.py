@@ -7914,20 +7914,27 @@ class TauTuiApp(App[None]):
             return
 
         try:
-            forgotten = await self.client.forget_login(entry.name)
+            outcome = await self.client.forget_login(entry.name)
         except Exception as exc:  # noqa: BLE001 - surface logout failures in the TUI
             self._notify(f"Could not log out: {exc}", severity="error")
             return
-        if not forgotten:
+        if not outcome.removed:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
 
         if entry.kind == "openai-codex":
-            self._notify(f"Logged out of {entry.display_name}.")
+            message = f"Logged out of {entry.display_name}."
         else:
-            self._notify(
+            message = (
                 f"Removed stored API key for {entry.display_name}. "
                 "Environment variables and providers.json config are unchanged."
+            )
+        if outcome.reload_error is None:
+            self._notify(message)
+        else:
+            self._notify(
+                f"{message} Provider settings could not be reloaded: {outcome.reload_error}",
+                severity="warning",
             )
         self._refresh()
 

@@ -34,7 +34,7 @@ from tau_coding.provider_config import (
     OpenAICompatibleProviderConfig,
     provider_thinking_levels,
 )
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_login import CustomProviderLogin, LogoutResult
 from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resource_files import HostReader, ResourceDir
@@ -735,11 +735,18 @@ class LocalSessionClient:
         provider_login.save_custom_provider(login, paths=self._home())
         await self.reload_provider_settings()
 
-    async def forget_login(self, provider_name: str) -> bool:
+    async def forget_login(self, provider_name: str) -> LogoutResult:
         if not provider_login.forget_login(provider_name, paths=self._home()):
-            return False
-        await self.reload_provider_settings()
-        return True
+            return LogoutResult(removed=False)
+        # The credential is gone whatever the reload does: say so, and what
+        # failed, rather than report a logout that did not happen.
+        reload_error: str | None = None
+        try:
+            self._session.reload_provider_settings()
+        except Exception as exc:  # noqa: BLE001 - reported with the logout
+            reload_error = str(exc) or type(exc).__name__
+        await self.publish()
+        return LogoutResult(removed=True, reload_error=reload_error)
 
     async def refresh_model_catalogs(self) -> None:
         refresh = getattr(self._session, "refresh_model_catalogs", None)

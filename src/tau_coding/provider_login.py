@@ -110,6 +110,19 @@ def _is_builtin_name(name: str) -> bool:
     return any(entry.name.casefold() == folded for entry in BUILTIN_PROVIDER_CATALOG)
 
 
+@dataclass(frozen=True, slots=True)
+class LogoutResult:
+    """What a logout did: whether a credential was deleted, and what then failed.
+
+    The credential is gone once `removed` is true, even when the reload of
+    the session's provider settings that follows it fails; `reload_error`
+    says how.
+    """
+
+    removed: bool
+    reload_error: str | None = None
+
+
 def stored_credential_names(paths: TauPaths) -> tuple[str, ...]:
     """Return the names of the credentials `paths` keeps, API keys and OAuth alike."""
     return FileCredentialStore(credentials_path(paths)).names()
@@ -201,6 +214,7 @@ __all__ = [
     "CustomProviderField",
     "CustomProviderLogin",
     "CustomProviderProblem",
+    "LogoutResult",
     "custom_provider_problem",
     "forget_login",
     "save_api_key_login",
