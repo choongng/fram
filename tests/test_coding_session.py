@@ -8611,12 +8611,13 @@ async def test_a_cancelled_run_does_not_compact_between_turns(tmp_path: Path) ->
         )
     )
     turn = TurnEndEvent(
-        message=AssistantMessage(content=[ToolCall(id="c", name="bash", arguments={})])
+        message=AssistantMessage(content=[ToolCall(id="c", name="bash", arguments={})]),
+        continuation="continue",
     )
-    assert session._run_continues_after(turn)
+    assert session.run_continues_after(turn)
 
     signal = SimpleCancellationToken()
     signal.cancel()
     session._harness._current_signal = signal
 
-    assert not session._run_continues_after(turn)
+    assert not session.run_continues_after(turn)

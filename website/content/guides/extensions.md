@@ -947,7 +947,7 @@ Observation events mirror the canonical agent/session stream. Handlers receive
 | `agent_end` | `messages`, `will_retry` on the session form |
 | `agent_settled` | —; the started run has finished teardown and has no automatic retry, compaction, or continuation remaining; dispatched to extensions after interruption even if the cancelling frontend can no longer consume the streamed event |
 | `turn_start` | `turn_index`, Unix-millisecond `timestamp` |
-| `turn_end` | matching `turn_index`, `message`, `tool_results` |
+| `turn_end` | matching `turn_index`, `message`, `tool_results`, `run_continues`, `run_ends` |
 | `message_start` / `message_end` | `message`; assistant usage is at `message.usage` |
 | `message_update` | `message`, nested `assistant_message_event` |
 | `tool_execution_start` | `tool_call_id`, `tool_name`, `args` |
@@ -998,6 +998,35 @@ def setup_loop(tau):
     @tau.on("turn_end")
     def on_turn_end(event: TurnEndEvent, context):
         assert event.turn_index >= 0
+```
+
+`turn_end` also carries two fields Pi's does not. `run_continues` says whether
+the run sends another request after this turn. It is true when the loop goes on,
+with tools to answer, or a message is queued, and that includes the follow-up
+Tau itself queues after a reply cut off at the output limit. `run_ends` says the
+run sends no more requests whatever is queued: at an error, a cancel, the turn
+cap, the final report or a `finish_turn` end. A message queued then waits for
+the next run. When both are false, the model stopped with nothing queued. Both
+are taken before any extension handler runs, so a message a handler queues is
+not in them, and queues behind Tau's own. A handler that asks the model to go on
+when it stops returns early when either is true, and bounds how often it asks:
+
+```python
+def setup_loop(tau):
+    asked = 0
+
+    @tau.on("agent_start")
+    def on_agent_start(event, context):
+        nonlocal asked
+        asked = 0
+
+    @tau.on("turn_end")
+    def on_turn_end(event: TurnEndEvent, context):
+        nonlocal asked
+        if event.run_continues or event.run_ends or asked >= 2:
+            return
+        asked += 1
+        tau.send_user_message("Check the tests pass before you stop.")
 ```
 
 These enriched payloads are defined in `tau_coding.extensions`. The portable

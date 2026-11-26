@@ -26,6 +26,7 @@ from tau_coding import (
     CodingSessionConfig,
 )
 from tau_coding.guards import LOOP_CUT_NUDGE, OUTPUT_LIMIT_NUDGE
+from test_extensions import _register_inline_extension
 
 # Reasoning that opens like this, then goes round the same block until the
 # output limit with no tool call.
@@ -317,3 +318,63 @@ async def test_in_a_row_bound_still_stops_a_model_that_never_acts(tmp_path: Path
 
     assert len(_nudges(session)) == 2
     assert len(provider.calls) == 3
+
+
+@pytest.mark.anyio
+async def test_a_nudge_is_withdrawn_when_the_consumer_leaves_the_run(tmp_path: Path) -> None:
+    # The consumer stops at the cut-off's turn end, after the session queued its
+    # nudge and before the run's end could withdraw it.
+    provider = FakeProvider([_truncated(), _answers("ok"), _answers("extra")])
+    session = await _session(tmp_path, provider)
+    events = session.prompt("Design it.")
+    async for event in events:
+        if getattr(event, "type", None) == "turn_end":
+            break
+    await events.aclose()  # type: ignore[attr-defined]
+    # Idle, it would read as a message the user queued.
+    assert session.queued_follow_up_messages == ()
+
+    await _run(session, "Something else.")
+
+    assert _nudges(session) == []
+    assert session.messages[-1].text == "ok"
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.anyio
+async def test_extensions_see_whether_the_run_continues_past_a_turn(tmp_path: Path) -> None:
+    # The session queues its nudge before extensions see `turn_end`, so a
+    # handler that asks again at a stop can leave the turns the session nudges.
+    provider = FakeProvider([_acts(), *[_truncated() for _ in range(3)]])
+    session = await _session(tmp_path, provider)
+    api = _register_inline_extension(session.extension_runtime, "observer")
+    seen: list[tuple[bool, bool]] = []
+    api.on("turn_end", lambda event, context: seen.append((event.run_continues, event.run_ends)))  # type: ignore[attr-defined]
+
+    await _run(session)
+
+    # Acted, nudged, nudged, then past the bound of two in a row: the stop,
+    # where a message queued now would still be sent.
+    assert seen == [(True, False), (True, False), (True, False), (False, False)]
+
+
+@pytest.mark.anyio
+async def test_a_reply_cut_off_on_the_turn_a_run_ends_gets_no_follow_up(tmp_path: Path) -> None:
+    # Past the turn cap the final report is the run's last request: a nudge
+    # queued after it would wait for the next run.
+    provider = FakeProvider([_acts(), _truncated()])
+    session = await _session(tmp_path, provider, max_turns=1)
+    api = _register_inline_extension(session.extension_runtime, "observer")
+    seen: list[tuple[bool, bool, int]] = []
+    api.on(  # type: ignore[attr-defined]
+        "turn_end",
+        lambda event, context: seen.append(
+            (event.run_continues, event.run_ends, len(session.queued_follow_up_messages))
+        ),
+    )
+
+    await _run(session)
+
+    assert len(provider.calls) == 2
+    assert seen[-1] == (False, True, 0)
+    assert _nudges(session) == []

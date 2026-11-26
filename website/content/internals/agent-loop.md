@@ -128,9 +128,10 @@ frontends and SDK users with `agent_settled`, queue updates, compaction,
 session-entry/session-info changes, thinking-level changes, and automatic-retry
 events. Extensions observe those same event names, but the session-to-extension
 adapter enriches `turn_start` with a zero-based `turn_index` and millisecond
-`timestamp`, and `turn_end` with the matching index. See
-[Extensions](/guides/extensions/#events) for their complete
-payload table.
+`timestamp`, and `turn_end` with the matching index, `run_continues` and
+`run_ends`, from the portable event's `continuation`: `"end"`, `"continue"`, or
+`"if_queued"` (the run continues only if a steering or follow-up message waits).
+See [Extensions](/guides/extensions/#events) for their complete payload table.
 
 The final `AssistantMessage` is authoritative: it persists text, thinking, and tool
 calls as ordered content blocks. Nested update events provide responsive rendering,

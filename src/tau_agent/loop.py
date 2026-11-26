@@ -40,6 +40,7 @@ from tau_agent.messages import (
 )
 from tau_agent.provider import CancellationToken, ModelProvider
 from tau_agent.provider_events import (
+    STREAM_ENDED_WITHOUT_TERMINAL,
     AssistantDoneEvent,
     AssistantErrorEvent,
     AssistantMessageEvent,
@@ -122,7 +123,7 @@ async def run_agent_loop(
         yield MessageStartEvent(message=error)
         yield MessageEndEvent(message=error)
         await _finish_turn(finish_turn, error, (), messages, new_messages, signal)
-        yield TurnEndEvent(message=error)
+        yield TurnEndEvent(message=error, continuation="end")
         yield AgentEndEvent(messages=new_messages)
         return
 
@@ -157,7 +158,7 @@ async def run_agent_loop(
                 yield MessageStartEvent(message=error)
                 yield MessageEndEvent(message=error)
                 await _finish_turn(finish_turn, error, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=error)
+                yield TurnEndEvent(message=error, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -169,7 +170,7 @@ async def run_agent_loop(
                 yield MessageStartEvent(message=aborted)
                 yield MessageEndEvent(message=aborted)
                 await _finish_turn(finish_turn, aborted, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=aborted)
+                yield TurnEndEvent(message=aborted, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -212,7 +213,7 @@ async def run_agent_loop(
             new_messages.append(assistant)
             if assistant.stop_reason in {"error", "aborted"}:
                 await _finish_turn(finish_turn, assistant, (), messages, new_messages, signal)
-                yield TurnEndEvent(message=assistant)
+                yield TurnEndEvent(message=assistant, continuation="end")
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -262,8 +263,23 @@ async def run_agent_loop(
             decision = await _finish_turn(
                 finish_turn, assistant, tool_results, messages, new_messages, signal
             )
-            yield TurnEndEvent(message=assistant, tool_results=tool_results)
-            if final_report or (decision is not None and decision.action == "end"):
+            ends = final_report or (decision is not None and decision.action == "end")
+            # The next pass would only add an aborted or turn-cap error turn.
+            no_request_follows = (signal is not None and signal.is_cancelled()) or (
+                max_turns is not None and turn >= max_turns and not report_at_max_turns
+            )
+            yield TurnEndEvent(
+                message=assistant,
+                tool_results=tool_results,
+                continuation=(
+                    "end"
+                    if ends or no_request_follows
+                    else "continue"
+                    if has_more_tools or (decision is not None and decision.action == "continue")
+                    else "if_queued"
+                ),
+            )
+            if ends:
                 yield AgentEndEvent(messages=new_messages)
                 return
 
@@ -469,6 +485,14 @@ async def _assistant_events(
                 yield MessageStartEvent(message=event.message)
             yield MessageEndEvent(message=event.message)
         elif isinstance(event, AssistantErrorEvent):
+            if event.reason == "error" and signal is not None and signal.is_cancelled():
+                # A stream cut by a cancel stops with no terminal event, which
+                # the provider bridge reports as its own error. The caller
+                # stopped it: record the turn as aborted, not as a provider
+                # fault, keeping a real provider error's own text.
+                event.error.stop_reason = "aborted"
+                if event.error.error_message in (None, STREAM_ENDED_WITHOUT_TERMINAL):
+                    event.error.error_message = "Operation aborted"
             event.error.timing = _response_timing(
                 first_output_elapsed_ns,
                 provider_elapsed_ns,

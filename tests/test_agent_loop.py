@@ -33,6 +33,12 @@ from tau_agent.loop import run_agent_loop
 from tau_agent.provider_events import ThinkingDeltaEvent
 from tau_agent.types import JSONValue
 from tau_ai import CancellationToken, FakeProvider
+from tau_ai._provider_events import (
+    ProviderEvent,
+    ProviderResponseStartEvent,
+    ProviderThinkingDeltaEvent,
+)
+from tau_ai.stream import canonicalize_provider_stream
 
 
 async def _collect(stream: AsyncIterator[AgentEvent]) -> list[AgentEvent]:
@@ -282,6 +288,94 @@ async def test_hook_that_stops_the_run_issues_no_further_request() -> None:
     assert final.stop_reason == "aborted"
     assert final.error_message == "Stopped by hook."
     assert events[-1].type == "agent_end"
+
+
+@pytest.mark.anyio
+async def test_cancel_mid_stream_ends_as_aborted_not_a_provider_error() -> None:
+    # A parent ending its sub-agent mid-reply used to leave the child's last
+    # turn as "Provider stream ended without a terminal event".
+    signal = SimpleCancellationToken()
+
+    class CutProvider:
+        # As the HTTP providers do: on a cancel the raw stream just returns,
+        # and the bridge reports the missing terminal event.
+        def stream_response(self, **kwargs: object) -> AsyncIterator[object]:
+            async def raw() -> AsyncIterator[ProviderEvent]:
+                yield ProviderResponseStartEvent(model="fake")
+                yield ProviderThinkingDeltaEvent(delta="Let me write the file")
+                signal.cancel()
+
+            return canonicalize_provider_stream(raw(), api="fake", provider="fake", model="fake")
+
+    messages: list[AgentMessage] = [UserMessage(content="Write it")]
+    await _collect(
+        run_agent_loop(
+            provider=CutProvider(),  # type: ignore[arg-type]
+            model="fake",
+            system="You are Tau.",
+            messages=messages,
+            tools=[],
+            signal=signal,
+        )
+    )
+
+    final = messages[-1]
+    assert isinstance(final, AssistantMessage)
+    assert final.stop_reason == "aborted"
+    assert final.error_message == "Operation aborted"
+
+
+@pytest.mark.anyio
+async def test_a_provider_error_racing_a_cancel_keeps_its_text() -> None:
+    signal = SimpleCancellationToken()
+
+    class FailingProvider:
+        def stream_response(self, **kwargs: object) -> AsyncIterator[object]:
+            async def events() -> AsyncIterator[object]:
+                yield assistant_start()
+                signal.cancel()
+                yield assistant_error("401 Unauthorized")
+
+            return events()
+
+    messages: list[AgentMessage] = [UserMessage(content="Write it")]
+    await _collect(
+        run_agent_loop(
+            provider=FailingProvider(),  # type: ignore[arg-type]
+            model="fake",
+            system="You are Tau.",
+            messages=messages,
+            tools=[],
+            signal=signal,
+        )
+    )
+
+    final = messages[-1]
+    assert isinstance(final, AssistantMessage)
+    assert final.stop_reason == "aborted"
+    assert final.error_message == "401 Unauthorized"
+
+
+@pytest.mark.anyio
+async def test_a_provider_error_without_a_cancel_stays_an_error() -> None:
+    provider = FakeProvider(
+        [[assistant_start(), assistant_error("Provider stream ended without a terminal event")]]
+    )
+    messages: list[AgentMessage] = [UserMessage(content="Write it")]
+    await _collect(
+        run_agent_loop(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            messages=messages,
+            tools=[],
+            signal=SimpleCancellationToken(),
+        )
+    )
+
+    final = messages[-1]
+    assert isinstance(final, AssistantMessage)
+    assert final.stop_reason == "error"
 
 
 @pytest.mark.anyio

@@ -417,11 +417,24 @@ class TurnStartEvent:
 
 @dataclass(frozen=True, slots=True)
 class TurnEndEvent:
-    """Pi-shaped extension event fired after one assistant/tool turn."""
+    """Pi-shaped extension event fired after one assistant/tool turn.
+
+    `run_continues` and `run_ends` are Tau's additions, as they stood before
+    any extension handler ran. `run_continues` is true when the run sends
+    another request after this turn: the loop goes on (tools to answer) or a
+    message is queued, the session's own follow-up to a reply cut off at the
+    output limit among them. `run_ends` is true when the run sends no more
+    requests whatever is queued: at an error, a cancel, the turn cap, the final
+    report or a `finish_turn` end. When both are false the model stopped with
+    nothing queued, and a message queued now is sent in this run. A handler
+    that asks again when the model stops returns early when either is true.
+    """
 
     turn_index: int
     message: AgentMessage
     tool_results: list[ToolResultMessage]
+    run_continues: bool = False
+    run_ends: bool = False
     type: Literal["turn_end"] = field(default="turn_end", init=False)
 
 
