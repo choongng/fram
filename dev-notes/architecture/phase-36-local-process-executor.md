@@ -49,9 +49,12 @@ tau_coding/workspace_placement.py  --workspace, WorkspaceDescriptor, the key
   daemon's log, `~/.tau/logs/tau-exec.log`, is made 0600 and moved aside to
   `tau-exec.log.1` at a launch once past 5 MB.
 - **Placement.** `CodingSessionConfig.workspace_placement`, the `--workspace`
-  option and the `workspacePlacement` setting choose `in_process` (the default)
-  or `local_process`. A session that cannot start the daemon runs the workspace
-  in process and adds a `workspace` warning saying why.
+  option and the `workspacePlacement` setting choose `in_process` or
+  `local_process`. The setting defaults to `local_process`;
+  `CodingSessionConfig` keeps `in_process`, so a library caller or a test that
+  builds a session directly gets the simple path. A session that cannot start
+  the daemon runs the workspace in process and adds a `workspace` warning saying
+  why.
 - **Extensions.** An extension's `setup_executor` runs in the daemon, in a
   generation that a reload or the session's end lets go of. A built-in or
   installed extension is imported there by module; one from the user's folder or
@@ -122,9 +125,9 @@ What it shows:
   a thread-pool read in process. It does not stall the loop.
 
 The design's expectation holds: fewer long stalls during large edits and reads,
-a small fixed cost on every small call. The default stays `in_process` until the
-exit criterion, a week of daily use with `local_process` as the default, is met;
-that is still to do.
+a small fixed cost on every small call. Starting the daemon costs about 80 ms.
+The `workspacePlacement` setting now defaults to `local_process`, which starts
+the exit criterion below.
 
 ## How it maps to Pi
 
@@ -137,8 +140,9 @@ neither `tau_agent` nor `tau_coding`.
 ## How to test or use it
 
 ```bash
-tau --workspace local-process              # one session
-# or, in ~/.tau/settings.json: {"workspacePlacement": "local-process"}
+tau                                        # the daemon, by default
+tau --workspace in-process                 # one session without it
+# or, in ~/.tau/settings.json: {"workspacePlacement": "in-process"}
 
 uv run pytest tests/test_exec_daemon.py tests/test_exec_launcher.py
 uv run pytest tests/test_session_placement.py tests/test_session_in_both_placements.py
@@ -157,7 +161,8 @@ that no child process or descriptor is left behind. The daemon's log is
 
 ## What is left
 
-- The exit criterion: a week of daily use with `local_process` as the default.
+- The exit criterion: a week of daily use with `local_process` as the default,
+  which began when the setting's default changed.
 - Resuming a session uses the current placement, not the one it recorded.
 - `CodingSessionConfig.cwd`, `SessionInfoEntry`, the TUI and the vendored
   subagents' child sessions still treat the label as a host path (10.1 row 31).

@@ -489,13 +489,13 @@ Then start a new session and try `! gst`. Notes:
 
 The built-in tools (`read`, `write`, `edit`, `bash`) and the tools extensions
 publish with `setup_executor` act on the session's workspace. By default the
-workspace runs in Tau's own process. With `--workspace local-process`, or this
-setting in `~/.tau/settings.json`, it runs in a `tau-exec` process of its own
-instead, started for the session and ended with it:
+workspace runs in a `tau-exec` process of its own, started for the session and
+ended with it. With `--workspace in-process`, or this setting in
+`~/.tau/settings.json`, it runs in Tau's own process instead:
 
 ```json
 {
-  "workspacePlacement": "local-process"
+  "workspacePlacement": "in-process"
 }
 ```
 
@@ -522,7 +522,7 @@ The tools do the same in either placement, on the same files. What changes:
   others can read it, or it is damaged, it is not used, and the session shows a
   warning that says why; such a run's jobs are not reclaimed by the next.
 
-The default is `in-process`. The session list records which placement each
+The default is `local-process`. The session list records which placement each
 session was started with; resuming a session uses the current setting.
 
 ## TUI settings

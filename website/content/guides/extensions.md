@@ -1207,13 +1207,13 @@ side gets nothing. `None` removes the variable again, but cannot unset one the
 executor already had. Call it from `setup_loop`, or later from a handler through
 the `tau` it closed over, for a value known only then, such as the session's id
 at `session_start`. Setting `os.environ` instead reaches only this process: the
-executor may run in a process of its own, started before most handlers run, and
-keeps the environment it started with. A variable is dropped when the extension
-that set it last is reloaded or fails to load, and a child session does not
-inherit it. The value replaces the executor's own, so a variable such as `PATH`
-is best left alone: the loop's `os.environ` is not the executor's, which may run
-elsewhere. The set is one per session, and any extension may change or remove a
-variable another set.
+executor runs in a process of its own by default, started before most handlers
+run, and keeps the environment it started with. A variable is dropped when the
+extension that set it last is reloaded or fails to load, and a child session
+does not inherit it. The value replaces the executor's own, so a variable such
+as `PATH` is best left alone: the loop's `os.environ` is not the executor's,
+which may run elsewhere. The set is one per session, and any extension may
+change or remove a variable another set.
 
 ### Custom message rendering
 
