@@ -333,6 +333,11 @@ with nothing saved under it, Tau says so and lists what is saved. A custom
 provider whose key is removed stays defined in `catalog.toml` and can still read
 its key from the environment variable you gave it.
 
+Logging out of the provider the session is using does not take the key from the
+running session. Tau rebuilds the provider from what is left, such as the
+provider's environment variable; when nothing is, it says so, and the session
+keeps using the key it has until you switch provider or restart Tau.
+
 A session that does not save provider settings, such as a child session, refuses
 `/login` and saves nothing; log in from your main session instead.
 

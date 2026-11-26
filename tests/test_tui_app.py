@@ -11587,7 +11587,9 @@ async def test_tui_logout_whose_reload_fails_says_the_key_is_removed_and_what_fa
         (
             "Removed stored API key for OpenAI. "
             "Environment variables and providers.json config are unchanged. "
-            "Provider settings could not be reloaded: no usable provider",
+            "Provider settings could not be reloaded: no usable provider. "
+            "This session keeps using its provider's key until you switch provider "
+            "or restart.",
             "warning",
         )
     ]

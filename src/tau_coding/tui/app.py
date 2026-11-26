@@ -7956,8 +7956,13 @@ class TauTuiApp(App[None]):
         if outcome.reload_error is None:
             self._notify(message)
         else:
+            # The session kept its provider as it was built, with the key it
+            # held, which may be the one just removed.
+            failure = outcome.reload_error.rstrip(".")
             self._notify(
-                f"{message} Provider settings could not be reloaded: {outcome.reload_error}",
+                f"{message} Provider settings could not be reloaded: {failure}. "
+                "This session keeps using its provider's key until you switch provider "
+                "or restart.",
                 severity="warning",
             )
         self._refresh()

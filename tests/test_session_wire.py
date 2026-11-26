@@ -32,6 +32,7 @@ from tau_coding.provider_login import (
     CustomProviderLogin,
     LogoutResult,
     custom_provider_problem,
+    save_custom_provider,
 )
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
@@ -864,6 +865,63 @@ async def test_a_logout_whose_reload_fails_says_the_login_is_gone_and_what_faile
     )
     assert store.get("openai") is None
     assert published == [False]
+
+
+async def _session_using_nebius(tmp_path: Path, home: Path) -> CodingSession:
+    """A session that saves provider settings, its provider a custom one."""
+    paths = TauPaths(home=home)
+    save_custom_provider(
+        CustomProviderLogin(
+            provider_name="nebius",
+            display_name="Nebius",
+            base_url="https://api.example.test/v1",
+            api_key_env="NEBIUS_API_KEY",
+            models=("m1",),
+            default_model="m1",
+            api_key="sk-nebius",
+        ),
+        paths=paths,
+    )
+    settings = load_provider_settings(paths)
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="m1",
+            provider_name="nebius",
+            provider_settings=settings,
+            runtime_provider_config=settings.get_provider("nebius"),
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=paths),
+        )
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key_in_environment", [False, True])
+async def test_a_logout_of_the_provider_in_use_says_whether_it_could_be_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key_in_environment: bool
+) -> None:
+    if key_in_environment:
+        monkeypatch.setenv("NEBIUS_API_KEY", "sk-from-env")
+    else:
+        monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    home = tmp_path / "home"
+    session = await _session_using_nebius(tmp_path, home)
+    async with served(LocalSessionClient(session)) as remote:
+        outcome = await remote.forget_login("nebius")
+    assert outcome.removed is True
+    if key_in_environment:
+        assert outcome.reload_error is None
+    else:
+        # Nothing is left to build the provider with, so the session keeps
+        # the one it has, and the logout says why.
+        assert outcome.reload_error is not None
+        assert "NEBIUS_API_KEY" in outcome.reload_error
+    assert session.provider_name == "nebius"
+    assert FileCredentialStore(credentials_path(TauPaths(home=home))).names() == ()
+    await session.aclose()
 
 
 @pytest.mark.anyio
