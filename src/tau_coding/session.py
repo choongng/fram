@@ -768,9 +768,13 @@ class CodingSession:
         )
         self._owned_providers: list[ClosableModelProvider] = []
         self._close_task: asyncio.Task[None] | None = None
-        self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(self._resource_paths.paths)
+        self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(
+            self._resource_paths.home_paths
+        )
+        # The session's home, as its extension runtime reads it: a root alone
+        # names it as well as full paths do. Settings and catalogs use it too.
         self._credential_store = FileCredentialStore(
-            credentials_path(self._resource_paths.paths) if self._resource_paths.paths else None
+            credentials_path(self._resource_paths.home_paths)
         )
         self._last_diagnostic_log_path: Path | None = None
         self._runtime_model_limits: RuntimeModelLimits | None = None
@@ -848,10 +852,7 @@ class CodingSession:
         # Always stage a fresh eligible-only runtime for a destination snapshot;
         # never reuse source-project code across replacement trust boundaries.
         previous_runtime = config.extension_runtime
-        runtime_paths = unfiltered_resource_paths.paths or TauPaths(
-            home=unfiltered_resource_paths.root,
-            agents_home=unfiltered_resource_paths.agents_root or Path.home() / ".agents",
-        )
+        runtime_paths = unfiltered_resource_paths.home_paths
         credential_store = FileCredentialStore(credentials_path(runtime_paths))
         injected_credentials = (
             previous_runtime.provider_credentials if previous_runtime is not None else None
@@ -885,9 +886,7 @@ class CodingSession:
         )
 
         coordinator = config.project_trust_coordinator or ProjectTrustCoordinator(
-            ProjectTrustStore(
-                unfiltered_resource_paths.paths or TauPaths(home=unfiltered_resource_paths.root)
-            )
+            ProjectTrustStore(unfiltered_resource_paths.home_paths)
         )
         # The directory is still a host path here, and the workspace made for
         # it is rooted at its canonical spelling.
@@ -2506,7 +2505,7 @@ class CodingSession:
         model = self._harness.config.model
         provider = self._active_provider_config()
         endpoint = provider_model_endpoint(provider, model) if provider is not None else ""
-        paths = self._resource_paths.paths or TauPaths(home=self._resource_paths.root)
+        paths = self._resource_paths.home_paths
         return ProfileKey(provider=self._provider_name, endpoint=endpoint, model=model), paths
 
     def _guard_requests(self) -> None:
@@ -2929,7 +2928,7 @@ class CodingSession:
         updated_settings = toggle(
             provider_name=choice.provider_name,
             model=choice.model,
-            paths=self._resource_paths.paths,
+            paths=self._resource_paths.home_paths,
             fallback_settings=durable_settings,
         )
         if hasattr(self, "_durable_provider_settings"):
@@ -3266,7 +3265,7 @@ class CodingSession:
         self._durable_provider_settings = save_default_provider_model(
             provider_name=self.provider_name,
             model=self.model,
-            paths=self._resource_paths.paths,
+            paths=self._resource_paths.home_paths,
             fallback_settings=self._durable_provider_settings,
             runtime_provider=self._active_provider_config(),
         )
@@ -3287,7 +3286,7 @@ class CodingSession:
                 provider_name=self.provider_name,
                 model=self.model,
                 thinking_level=self._thinking_level,
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
                 fallback_settings=self._durable_provider_settings,
             )
             self._apply_runtime_model_catalogs()
@@ -3562,13 +3561,7 @@ class CodingSession:
             environment=self._extension_runtime.provider_environment,
             built_in_credentials=self._extension_runtime.built_in_credentials,
             built_in_http_client=self._extension_runtime.built_in_http_client,
-            paths=(
-                self._resource_paths.paths
-                or TauPaths(
-                    home=self._resource_paths.root,
-                    agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
-                )
-            ),
+            paths=self._resource_paths.home_paths,
             defer_executor_setup=isinstance(self._workspace, LocalProcessWorkspace),
         )
         staged_runtime.load(
@@ -3795,7 +3788,7 @@ class CodingSession:
         result: ModelsDevRefreshResult | None = None
         try:
             result = await refresh_models_dev_catalog(
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
                 force=force,
             )
             self.reload_provider_settings()
@@ -3866,7 +3859,7 @@ class CodingSession:
             save_codex_model_catalog(
                 catalog,
                 account_id=account_id,
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
             )
 
     def _publish_runtime_model_catalog(
@@ -3902,7 +3895,7 @@ class CodingSession:
         previous_settings = self._provider_settings
         previous_durable_settings = self._durable_provider_settings
         previous_thinking_level = self._thinking_level
-        self._durable_provider_settings = load_provider_settings(self._resource_paths.paths)
+        self._durable_provider_settings = load_provider_settings(self._resource_paths.home_paths)
         self._apply_runtime_model_catalogs()
         active_config = self._active_provider_config()
         if active_config is None or self._harness.config.model not in active_config.models:

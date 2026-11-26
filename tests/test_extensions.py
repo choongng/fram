@@ -36,6 +36,7 @@ from tau_coding import (
     load_skills,
 )
 from tau_coding.commands import resolve_command_message
+from tau_coding.credentials import FileCredentialStore
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
@@ -58,6 +59,7 @@ from tau_coding.extensions import (
     load_extensions,
 )
 from tau_coding.project_trust import ProjectTrustRequest, ProjectTrustResolution, TrustChoice
+from tau_coding.provider_config import load_provider_settings
 from tau_coding.system_prompt import PromptSection
 
 pytestmark = pytest.mark.anyio
@@ -3157,6 +3159,29 @@ async def test_context_resource_paths_are_the_sessions_home(tmp_path: Path) -> N
 
     assert api.context.resource_paths == session.resource_paths
     assert session.resource_paths.root == config.resource_paths.root
+    await session.aclose()
+
+
+async def test_a_session_given_only_a_root_keeps_its_home_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The root alone names the home: credentials and settings, as extensions.
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    config = _session_config(tmp_path, FakeProvider([]))
+    assert config.resource_paths is not None and config.resource_paths.paths is None
+    FileCredentialStore(config.resource_paths.root / "credentials.json").set("anthropic", "sk-test")
+    home = TauPaths(home=config.resource_paths.root, agents_home=tmp_path / "home-agents")
+    session = await CodingSession.load(
+        replace(config, provider_name="fake", provider_settings=load_provider_settings(home))
+    )
+
+    assert "anthropic" in session.available_providers
+    # Its settings are saved there too, and `TAU_HOME` is left alone.
+    choice = next(c for c in session.available_model_choices if c.provider_name == "anthropic")
+    session.toggle_scoped_model(choice)
+    assert load_provider_settings(home).scoped_models[0].provider == "anthropic"
+    assert not (tmp_path / "elsewhere" / "providers.json").exists()
     await session.aclose()
 
 

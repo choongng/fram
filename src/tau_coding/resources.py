@@ -280,6 +280,16 @@ class TauResourcePaths:
         """
         return self._paths().project_dirname
 
+    @property
+    def home_paths(self) -> TauPaths:
+        """The home these paths name: `paths` when given, else one at `root`.
+
+        Everything a session keeps in its home (credentials, provider settings,
+        catalogs, logs) is read and written here. With the defaults that is
+        `TauPaths()`, the home `TAU_HOME` names.
+        """
+        return self._paths()
+
     def _paths(self) -> TauPaths:
         agents_home = self.agents_root or Path.home() / ".agents"
         return self.paths or TauPaths(home=self.root, agents_home=agents_home)

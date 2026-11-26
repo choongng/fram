@@ -1285,7 +1285,11 @@ credentials, settings, extensions and user skills. Pass them as
 `CodingSessionConfig(resource_paths=...)` to the same child, so that it reads
 the session's home rather than `TAU_HOME`, and checks the providers it may start
 its own children on against the session's credentials. The child gives them its
-own `cwd` and decides its own project trust.
+own `cwd` and decides its own project trust. Given a `root` and no `paths`, the
+home is that root, for credentials and provider settings as for extensions and
+skills. `resource_paths` is None, with no error, when the session the extension
+is bound to does not say where its home is, as a stand-in session in a test may
+not; a child given None reads `TAU_HOME`.
 
 Pass `CodingSessionConfig(persist_provider_settings=False)` to that child as
 well. The settings it is given hold models only the running session knows, and a
