@@ -486,6 +486,9 @@ class SessionResources:
     append_system_prompts: tuple[str, ...]
     append_system_prompt_paths: tuple[Path, ...]
     diagnostics: tuple[ResourceDiagnostic, ...]
+    # The skills the folders hold, read even when the session has skills off
+    # and so `skills` is empty.
+    discovered_skills: tuple[Skill, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -675,6 +678,7 @@ class CodingSession:
         harness: AgentHarness,
         last_parent_id: str | None,
         skills: tuple[Skill, ...] = (),
+        discovered_skills: tuple[Skill, ...] | None = None,
         prompt_templates: tuple[PromptTemplate, ...] = (),
         context_files: tuple[ProjectContextFile, ...] = (),
         custom_system_prompt: str | None = None,
@@ -717,6 +721,7 @@ class CodingSession:
         self._pending_initial_entries = pending_initial_entries
         self._prepared_entries: list[SessionEntry] = list(pending_initial_entries)
         self._skills = skills
+        self._discovered_skills = skills if discovered_skills is None else discovered_skills
         self._prompt_templates = prompt_templates
         self._context_files = context_files
         self._custom_system_prompt = custom_system_prompt
@@ -1116,6 +1121,7 @@ class CodingSession:
             harness=harness,
             last_parent_id=_last_parent_id_from_state(state),
             skills=resources.skills,
+            discovered_skills=resources.discovered_skills,
             prompt_templates=resources.prompt_templates,
             context_files=resources.context_files,
             custom_system_prompt=resources.custom_system_prompt,
@@ -1242,14 +1248,8 @@ class CodingSession:
         """
         level = self._thinking_level if thinking_level is None else thinking_level
         level = normalize_thinking_level(level)
-        provider_name = provider or self._provider_name
-        if model is None:
-            model = (
-                self._harness.config.model
-                if provider_name == self._provider_name
-                else self._default_model(provider_name)
-            )
-        choice = ModelChoice(provider_name=provider_name, model=model)
+        choice = self._model_choice_with_defaults(provider, model)
+        provider_name, model = choice.provider_name, choice.model
         try:
             built = await self._build_model_provider(
                 choice,
@@ -1263,6 +1263,68 @@ class CodingSession:
         return CreatedModelProvider(
             provider=built.provider, provider_name=provider_name, model=model
         )
+
+    def resolve_model_choice(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> ModelChoice:
+        """Return the provider and model `create_model_provider` would use, checked.
+
+        The defaults are the same. It makes no provider and does not wait, so a
+        caller can refuse a choice before it reports anything. The session's own
+        provider and model always pass, since the session is using them.
+
+        Raises ProviderConfigError for an unknown provider or model, and for a
+        provider other than the session's that has no credentials, that is, one
+        not in `available_providers`.
+        """
+        choice = self._model_choice_with_defaults(provider, model)
+        if choice.provider_name == self._provider_name:
+            if choice.model != self._harness.config.model:
+                self._check_model_offered(choice)
+            return choice
+        self._check_model_offered(choice)
+        if choice.provider_name not in self.available_providers:
+            raise ProviderConfigError(f"Provider {choice.provider_name} has no credentials")
+        return choice
+
+    def _model_choice_with_defaults(self, provider: str | None, model: str | None) -> ModelChoice:
+        """The choice `provider` and `model` name, None taking the session's defaults."""
+        provider_name = provider or self._provider_name
+        if model is None:
+            model = (
+                self._harness.config.model
+                if provider_name == self._provider_name
+                else self._default_model(provider_name)
+            )
+        return ModelChoice(provider_name=provider_name, model=model)
+
+    def _check_model_offered(self, choice: ModelChoice) -> None:
+        """Raise ProviderConfigError unless `choice`'s provider offers its model."""
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            if not any(item.id == choice.model for item in effective.definition.models):
+                raise ProviderConfigError(
+                    f"Model is not available for provider {choice.provider_name}: {choice.model}"
+                )
+            return
+        if self._provider_settings is None:
+            raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
+        validate_provider_model(
+            self._provider_settings.get_provider(choice.provider_name), choice.model
+        )
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None:
+        """Return the provider settings this session runs with.
+
+        They are its home's, with any model catalog a provider reported while
+        the session ran: the view `resolve_model_choice` checks a choice
+        against. Pass them as `CodingSessionConfig.provider_settings` to a child
+        session built for this one, so that the child sizes its context and
+        remakes its provider as this session would. None for a session made
+        without them.
+        """
+        return self._provider_settings
 
     def _default_model(self, provider_name: str) -> str:
         effective = self._provider_registry.effective(provider_name)
@@ -1687,6 +1749,16 @@ class CodingSession:
     def skills(self) -> tuple[Skill, ...]:
         """Return loaded skills."""
         return self._skills
+
+    @property
+    def discovered_skills(self) -> tuple[Skill, ...]:
+        """Return the skills the session's skill folders hold, under its trust.
+
+        The same as `skills`, except for a session made with skills off: it
+        neither lists them to the model nor expands `/skill:<name>`, but an
+        extension can still put one in a prompt of its own.
+        """
+        return self._discovered_skills
 
     @property
     def prompt_templates(self) -> tuple[PromptTemplate, ...]:
@@ -3603,6 +3675,7 @@ class CodingSession:
         )
         self._project_trust_resolution = staged_resolution
         self._skills = resources.skills
+        self._discovered_skills = resources.discovered_skills
         self._prompt_templates = resources.prompt_templates
         self._context_files = resources.context_files
         self._custom_system_prompt = resources.custom_system_prompt
@@ -4160,6 +4233,7 @@ class CodingSession:
         self._invalidate_context_usage_cache()
         self._last_parent_id = replacement._last_parent_id
         self._skills = replacement._skills
+        self._discovered_skills = replacement._discovered_skills
         self._prompt_templates = replacement._prompt_templates
         self._context_files = replacement._context_files
         self._custom_system_prompt = replacement._custom_system_prompt
@@ -7045,13 +7119,21 @@ async def _load_session_resources(
         if resource_paths.project_resources_enabled
         else None
     )
-    loaded_skills: list[Skill]
-    skill_diagnostics: list[ResourceDiagnostic]
+    # Read with skills off too, for `discovered_skills`. Such a session uses
+    # none of them itself, so it reports none of their problems, and a folder
+    # it cannot read leaves it with none rather than failing its load.
     if skills_enabled:
-        loaded_skills, skill_diagnostics = await read_skills(
+        discovered_skills, skill_diagnostics = await read_skills(
             resource_paths, project, extra_skill_dirs=extra_skill_dirs, path_map=path_map
         )
+        loaded_skills = discovered_skills
     else:
+        try:
+            discovered_skills, _ = await read_skills(
+                resource_paths, project, extra_skill_dirs=extra_skill_dirs, path_map=path_map
+            )
+        except OSError:
+            discovered_skills = []
         loaded_skills, skill_diagnostics = [], []
     loaded_prompt_templates, prompt_diagnostics = await read_prompt_templates(
         resource_paths, project
@@ -7080,6 +7162,7 @@ async def _load_session_resources(
                 *system_prompts.diagnostics,
             ]
         ),
+        discovered_skills=tuple(discovered_skills),
     )
 
 

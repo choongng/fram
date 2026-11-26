@@ -279,6 +279,9 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
     await tau.context.create_model_provider()  # a provider of its own; see below
+    tau.context.resolve_model(provider="local")  # ModelChoice it would use; checked
+    tau.context.provider_settings     # ProviderSettings, for a child session; or None
+    tau.context.skills                # the Skills the session finds
     tau.context.model_speed("qwen3")  # measured tokens/s; see below
 
     # interactive UI dialogs (async; see "UI dialogs" below)
@@ -1246,6 +1249,23 @@ async def ask(tau, system: str, prompt: str) -> str:
     return ""
 ```
 
+`tau.context.resolve_model(provider=None, model=None)` returns the `ModelChoice`
+(`provider_name`, `model`) that `create_model_provider` would use, and makes no
+provider. It takes the same defaults and does not wait, so a tool can refuse a
+choice before it reports anything. It raises `ProviderConfigError` for an
+unknown provider or model, and for a provider other than the session's that has
+no credentials, that is, one not in `tau.context.available_providers`. Name
+those providers in the error the model sees, so that it can choose again. The
+session's own provider and model always pass, since the session is using them.
+
+`tau.context.provider_settings` is the `ProviderSettings` the session runs with,
+or `None` for a session made without them. They are read from the session's own
+home, with any model catalog a provider reported while the session ran, so they
+hold every model `resolve_model` accepts. Pass them as
+`CodingSessionConfig(provider_settings=...)` to a child session the extension
+builds, with a provider from `create_model_provider`, so the child sizes its
+context and remakes its provider as the session would.
+
 ### How fast a model runs
 
 `tau.context.model_speed(model, provider=None, context_tokens=0)` reads what Tau
@@ -1267,6 +1287,17 @@ instead of the whole text, pass
 with the front matter off, and `args` follows the skill as the user's
 instructions. The model is told the path the session's executor reads the file
 under, which can differ when the executor does not see the host's files.
+
+`tau.context.skills` holds the skills the session finds in its skill folders
+under its project trust, each a `Skill` with its `name`, `path`, `content` and
+`description`. They are the ones `/skill:<name>` finds, and a session made with
+skills off, which lists none to the model and expands no `/skill:<name>`, still
+has them here. `format_skill_invocation(skill)` gives the text `/skill:<name>`
+would send for one, naming it by the path the session's executor reads it under;
+a second argument follows the skill as the user's instructions. Use it to put a
+skill in a prompt of the extension's own, such as a child session's system
+prompt. `Skill` and `format_skill_invocation` import from
+`tau_coding.extensions`.
 
 `parse_markdown_resource(text)` reads the front matter of a skill, prompt or
 agent file the way Tau does, and returns it and the body after it. Front matter

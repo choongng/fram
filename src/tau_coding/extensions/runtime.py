@@ -92,8 +92,9 @@ from tau_coding.project_trust import (
     ProjectTrustEvent,
     ProjectTrustResolution,
 )
-from tau_coding.provider_config import ProviderConfig
+from tau_coding.provider_config import ProviderConfig, ProviderSettings
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.skills import Skill
 from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
@@ -215,6 +216,16 @@ class BoundSession(Protocol):
         model: str | None = None,
         thinking_level: str | None = None,
     ) -> CreatedModelProvider: ...
+
+    def resolve_model_choice(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> BoundModelChoice: ...
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None: ...
+
+    @property
+    def skills(self) -> Sequence[Skill]: ...
 
     async def set_label(self, target_id: str, label: str | None) -> object: ...
 

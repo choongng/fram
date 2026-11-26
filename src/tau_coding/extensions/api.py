@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from tau_coding.local_backends import LocalBackend
     from tau_coding.paths import TauPaths
     from tau_coding.project_trust import ProjectTrustResolution
+    from tau_coding.provider_config import ProviderSettings
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
     from tau_exec.executor import Executor, ToolExecute, ToolPrepare, ToolSpec
@@ -1156,6 +1157,63 @@ class ExtensionContext:
         )
         return created
 
+    def resolve_model(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> ModelChoice:
+        """Return the provider and model `create_model_provider` would use, checked.
+
+        It takes the same defaults and makes no provider, and it does not wait,
+        so a tool can refuse a choice before it reports anything. The session's
+        own provider and model always pass.
+
+        Raises ProviderConfigError for an unknown provider or model, and for a
+        provider other than the session's that has no credentials, that is, one
+        not in `available_providers`. Raises ExtensionError for a session that
+        cannot make providers.
+        """
+        self._generation.assert_active()
+        # Read as `create_model_provider` is: a stand-in for a session may have none.
+        resolve = getattr(self._runtime.session_view, "resolve_model_choice", None)
+        if resolve is None:
+            raise ExtensionError("This session cannot create model providers")
+        choice: ModelChoice = resolve(provider=provider, model=model)
+        return choice
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None:
+        """Return the provider settings the session runs with.
+
+        They are its home's, with any model catalog a provider reported while
+        the session ran, so they hold every model `resolve_model` accepts. For
+        a child session the extension builds with `CodingSession.load`:
+        pass them as `CodingSessionConfig.provider_settings`, so the child sizes
+        its context and remakes its provider as this session would. None for a
+        session made without them.
+        """
+        self._generation.assert_active()
+        settings: ProviderSettings | None = getattr(
+            self._runtime.session_view, "provider_settings", None
+        )
+        return settings
+
+    @property
+    def skills(self) -> tuple[Skill, ...]:
+        """Return the skills the session finds, as its `/skill:<name>` would.
+
+        They are read from its skill folders under its project trust, and are
+        there for a session made with skills off too, which lists none to the
+        model. Each is named, to the model, by the path the session's executor
+        reads it under. Pass one to `format_skill_invocation` for the text
+        `/skill:<name>` would send.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may load none.
+        view = self._runtime.session_view
+        skills: Sequence[Skill] | None = getattr(view, "discovered_skills", None)
+        if skills is None:
+            skills = getattr(view, "skills", ())
+        return tuple(skills)
+
     def model_speed(
         self, model: str, *, provider: str | None = None, context_tokens: int = 0
     ) -> ModelSpeed:
@@ -1211,7 +1269,12 @@ class ExtensionContext:
 
     @property
     def available_providers(self) -> tuple[str, ...]:
-        """Return provider IDs that the active session can call."""
+        """Return provider IDs that the active session can call.
+
+        The configured providers that have credentials, the extension-registered
+        ones that offer a model, and the session's own provider when there is
+        no other.
+        """
         self._generation.assert_active()
         return tuple(self._runtime.session_view.available_providers)
 

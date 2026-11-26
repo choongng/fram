@@ -1754,6 +1754,62 @@ def test_a_stand_in_session_cannot_create_a_model_provider(tmp_path: Path) -> No
         asyncio.run(api.context.create_model_provider())  # type: ignore[attr-defined]
 
 
+def test_context_resolves_a_model_choice_through_the_session(tmp_path: Path) -> None:
+    from tau_coding.extensions import ModelChoice
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    session = RecordingSession(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    def resolve_model_choice(**kwargs: object) -> ModelChoice:
+        calls.append(kwargs)
+        return ModelChoice("other", "qwen")
+
+    session.resolve_model_choice = resolve_model_choice  # type: ignore[attr-defined]
+    runtime.bind(session)
+
+    got = api.context.resolve_model(provider="other")  # type: ignore[attr-defined]
+
+    assert got == ModelChoice("other", "qwen")
+    assert calls == [{"provider": "other", "model": None}]
+
+
+def test_a_stand_in_session_cannot_resolve_a_model_choice(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    runtime.bind(RecordingSession(tmp_path))
+
+    with pytest.raises(ExtensionError, match="cannot create model providers"):
+        api.context.resolve_model()  # type: ignore[attr-defined]
+
+
+def test_context_reads_the_sessions_provider_settings_and_skills(tmp_path: Path) -> None:
+    from tau_coding.extensions import ProviderSettings, Skill
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "reader")
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+
+    # A stand-in for a session may have neither.
+    assert api.context.provider_settings is None  # type: ignore[attr-defined]
+    assert api.context.skills == ()  # type: ignore[attr-defined]
+
+    settings = ProviderSettings()
+    skill = Skill(name="drive", path=tmp_path / "drive" / "SKILL.md", content="Do it.")
+    session.provider_settings = settings  # type: ignore[attr-defined]
+    session.skills = [skill]  # type: ignore[attr-defined]
+
+    assert api.context.provider_settings is settings  # type: ignore[attr-defined]
+    assert api.context.skills == (skill,)  # type: ignore[attr-defined]
+
+    # A session with skills off lists none to the model but still finds them.
+    session.skills = []  # type: ignore[attr-defined]
+    session.discovered_skills = [skill]  # type: ignore[attr-defined]
+    assert api.context.skills == (skill,)  # type: ignore[attr-defined]
+
+
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "reader")

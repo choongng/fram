@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 from collections.abc import AsyncIterator
 from io import BytesIO
@@ -3522,6 +3523,64 @@ async def test_session_reload_preserves_disabled_skills(tmp_path: Path) -> None:
 
     assert session.skills == ()
     assert "<available_skills>" not in session.system_prompt
+
+
+@pytest.mark.anyio
+async def test_a_session_with_skills_off_still_discovers_them(tmp_path: Path) -> None:
+    # An extension in such a session can put one in a prompt of its own, as
+    # a subagent preloading named skills for an agent of its own does.
+    resource_root = tmp_path / "resources"
+    skill_dir = resource_root / "skills" / "testing"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\ndescription: Test code\n---\n# Testing",
+        encoding="utf-8",
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            skills_enabled=False,
+            resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
+        )
+    )
+
+    assert session.skills == ()
+    assert [skill.name for skill in session.discovered_skills] == ["testing"]
+    await session.reload()
+    assert session.skills == ()
+    assert [skill.name for skill in session.discovered_skills] == ["testing"]
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs an unreadable folder")
+async def test_a_session_with_skills_off_loads_past_a_skills_folder_it_cannot_read(
+    tmp_path: Path,
+) -> None:
+    # It uses no skills itself, so a folder it cannot list must not stop it.
+    resource_root = tmp_path / "resources"
+    skills_dir = resource_root / "skills"
+    skills_dir.mkdir(parents=True)
+    skills_dir.chmod(0)
+    try:
+        session = await CodingSession.load(
+            CodingSessionConfig(
+                provider=FakeProvider([]),
+                model="fake",
+                storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+                cwd=tmp_path,
+                skills_enabled=False,
+                resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
+            )
+        )
+        assert session.skills == ()
+        assert session.discovered_skills == ()
+        await session.aclose()
+    finally:
+        skills_dir.chmod(0o755)
 
 
 @pytest.mark.anyio
@@ -8844,3 +8903,146 @@ async def test_create_model_provider_defaults_on_a_session_running_a_registered_
 
     assert (created.provider, created.provider_name, created.model) == (made, "local", "reasoner")
     await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_resolve_model_choice_takes_the_defaults_create_model_provider_takes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A tool checks a choice before it reports a start: the same defaults as
+    # `create_model_provider`, and no provider made.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+
+    def refuse(*args: object, **kwargs: object) -> FakeProvider:
+        raise AssertionError("resolve_model_choice made a provider")
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", refuse)
+
+    assert session.resolve_model_choice() == ModelChoice("main", "small")
+    assert session.resolve_model_choice(model="big") == ModelChoice("main", "big")
+    assert session.resolve_model_choice(provider="other") == ModelChoice("other", "qwen")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_resolve_model_choice_refuses_what_create_model_provider_would(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+
+    with pytest.raises(ProviderConfigError):
+        session.resolve_model_choice(provider="nowhere")
+    with pytest.raises(ProviderConfigError):
+        session.resolve_model_choice(model="unlisted")
+    with pytest.raises(ProviderConfigError):
+        session.resolve_model_choice(provider="other", model="unlisted")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_resolve_model_choice_refuses_another_provider_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The session's own provider passes: the session is using it.
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    session = await _session_with_two_providers(tmp_path)
+
+    assert session.resolve_model_choice() == ModelChoice("main", "small")
+    with pytest.raises(ProviderConfigError, match="no credentials"):
+        session.resolve_model_choice(provider="other")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_resolve_model_choice_sees_an_extension_registered_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+    session.extension_runtime.provider_registry.register(
+        "test",
+        DynamicProvider(
+            id="local",
+            display_name="Local",
+            models=(ProviderModel("reasoner"), ProviderModel("tiny")),
+            default_model="tiny",
+            transport=OpenAICompatibleTransport("http://localhost:8080/v1"),
+        ),
+    )
+
+    assert session.resolve_model_choice(provider="local") == ModelChoice("local", "tiny")
+    assert session.resolve_model_choice(provider="local", model="reasoner") == ModelChoice(
+        "local", "reasoner"
+    )
+    with pytest.raises(ProviderConfigError):
+        session.resolve_model_choice(provider="local", model="absent")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_provider_settings_are_the_ones_the_session_was_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+
+    settings = session.provider_settings
+
+    assert settings is not None
+    assert [provider.name for provider in settings.providers] == ["main", "other"]
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_provider_settings_carry_the_catalog_resolve_model_choice_checks(
+    tmp_path: Path,
+) -> None:
+    # A model only the provider's own catalog lists passes the check, so the
+    # settings a child is given must hold it too, with its window; otherwise
+    # the child would size its context by Tau's default.
+    tau_paths = TauPaths(home=tmp_path / ".tau")
+    FileCredentialStore(tau_paths.home / "credentials.json").set_oauth(
+        "openai-codex",
+        OAuthCredential(
+            access="access-token",
+            refresh="refresh-token",
+            expires=4_000_000_000,
+            account_id="account-1",
+        ),
+    )
+    live = RuntimeModelCatalog(
+        (RuntimeModel(id="live-model", limits=RuntimeModelLimits(context_window=500_000)),)
+    )
+    save_codex_model_catalog(live, account_id="account-1", paths=tau_paths)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=ModelCatalogFakeProvider([], catalog=RuntimeModelCatalog(())),
+            model="static-model",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="openai-codex",
+            provider_settings=ProviderSettings(
+                default_provider="openai-codex",
+                providers=(
+                    OpenAICodexProviderConfig(
+                        models=("static-model",), default_model="static-model"
+                    ),
+                ),
+            ),
+            resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
+        )
+    )
+
+    try:
+        assert session.resolve_model_choice(model="live-model") == ModelChoice(
+            "openai-codex", "live-model"
+        )
+        settings = session.provider_settings
+        assert settings is not None
+        codex = settings.get_provider("openai-codex")
+        assert codex.context_windows == {"live-model": 500_000}
+    finally:
+        await session.aclose()
