@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,7 +26,10 @@ from tau_coding.credentials import FileCredentialStore, OAuthCredential, credent
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.paths import TauPaths
 from tau_coding.provider_config import load_provider_settings
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_login import (
+    CustomProviderLogin,
+    custom_provider_problem,
+)
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_client import (
@@ -558,6 +562,80 @@ async def test_a_login_is_kept_in_the_served_sessions_home_not_the_attaching_one
         with pytest.raises(ValueError, match="Unknown provider"):
             await remote.save_api_key_login("no-such-provider", "key")
     assert not attaching_home.exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ({"api_key": "  "}, "API key is required"),
+        ({"default_model": "m2"}, "Default model must be included"),
+        ({"provider_name": "openai"}, "openai is a built-in provider"),
+        ({"provider_name": "OpenAI"}, "OpenAI is a built-in provider"),
+        ({"provider_name": " openai "}, "openai is a built-in provider"),
+        ({"provider_name": ""}, "Provider name is required"),
+        ({"provider_name": " \t"}, "Provider name is required"),
+        ({"models": ()}, "At least one model id is required"),
+        ({"models": ("m1", "  ")}, "At least one model id is required"),
+        ({"models": ("m1", " m1")}, "Each model id may be listed only once"),
+    ],
+)
+async def test_the_server_refuses_a_custom_provider_the_dialog_would_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], refusal: str
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    login = CustomProviderLogin(
+        provider_name="nebius",
+        display_name="Nebius",
+        base_url="https://api.example.test/v1",
+        api_key_env="NEBIUS_API_KEY",
+        models=("m1",),
+        default_model="m1",
+        api_key="sk-nebius",
+    )
+    bad = dataclasses.replace(login, **change)
+    assert custom_provider_problem(login) is None
+    problem = custom_provider_problem(bad)
+    assert problem is not None and refusal in problem.message
+    async with served(LocalSessionClient(session)) as remote:
+        with pytest.raises(ValueError, match=refusal):
+            await remote.save_custom_provider(bad)
+    assert not user_catalog_path(served_paths).exists()
+    assert not credentials_path(served_paths).exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_custom_provider_is_saved_as_it_was_checked_its_values_stripped(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    padded = CustomProviderLogin(
+        provider_name=" nebius ",
+        display_name=" ",
+        base_url=" https://api.example.test/v1/ ",
+        api_key_env=" NEBIUS_API_KEY ",
+        models=(" m1 ", "m2"),
+        default_model="m1 ",
+        api_key=" sk-nebius\n",
+    )
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_custom_provider(padded)
+    store = FileCredentialStore(credentials_path(served_paths))
+    assert store.names() == ("nebius",)
+    assert store.get("nebius") == "sk-nebius"
+    provider = load_provider_settings(served_paths).get_provider("nebius")
+    assert provider.base_url == "https://api.example.test/v1"
+    assert provider.api_key_env == "NEBIUS_API_KEY"
+    assert provider.models == ("m1", "m2")
+    assert provider.default_model == "m1"
+    catalog = user_catalog_path(served_paths).read_text("utf-8")
+    assert 'name = "nebius"' in catalog and 'display_name = "nebius"' in catalog
     await session.aclose()
 
 

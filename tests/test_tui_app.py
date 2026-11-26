@@ -11529,6 +11529,32 @@ async def test_tui_login_on_a_server_without_login_calls_says_so_and_writes_noth
 
 
 @pytest.mark.anyio
+async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session_does() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        app._open_custom_provider_login()
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, CustomProviderLoginScreen)
+        for input_id, value in (
+            ("custom-provider-name", "openai"),
+            ("custom-provider-base-url", "https://api.example.test/v1"),
+            ("custom-provider-api-key-env", "OPENAI_API_KEY"),
+            ("custom-provider-models", "m1"),
+            ("custom-provider-default-model", "m1"),
+            ("custom-provider-api-key", "sk-key"),
+        ):
+            screen.query_one(f"#{input_id}", Input).value = value
+
+        assert screen._collect_result() is None
+        await pilot.pause()
+        help_text = str(screen.query_one("#custom-provider-help", Static).render())
+        assert "openai is a built-in provider" in help_text
+        assert screen.query_one("#custom-provider-name", Input).has_focus
+
+
+@pytest.mark.anyio
 async def test_tui_logout_without_stored_credentials_shows_message(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

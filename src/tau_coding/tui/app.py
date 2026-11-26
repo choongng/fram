@@ -121,7 +121,11 @@ from tau_coding.provider_catalog import (
     ProviderCatalogEntry,
     builtin_provider_entry,
 )
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_login import (
+    CustomProviderField,
+    CustomProviderLogin,
+    custom_provider_problem,
+)
 from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
@@ -3465,6 +3469,17 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         self.query_one("#model-picker-help", Static).update(help_text)
 
 
+#: The dialog's input for each field a custom provider's check can fault.
+_CUSTOM_PROVIDER_INPUTS: dict[CustomProviderField, str] = {
+    "provider_name": "custom-provider-name",
+    "base_url": "custom-provider-base-url",
+    "api_key_env": "custom-provider-api-key-env",
+    "models": "custom-provider-models",
+    "default_model": "custom-provider-default-model",
+    "api_key": "custom-provider-api-key",
+}
+
+
 class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFlowAction | None]):
     """Prompt for adding an OpenAI-compatible custom provider."""
 
@@ -3548,57 +3563,40 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
         self.query_one(f"#{self._INPUT_ORDER[index + 1]}", Input).focus()
 
     def _collect_result(self) -> CustomProviderLoginResult | None:
-        provider_name = self._field("custom-provider-name", "Provider name")
-        if provider_name is None:
-            return None
-        base_url = self._field("custom-provider-base-url", "Base URL")
-        if base_url is None:
-            return None
-        api_key_env = self._field("custom-provider-api-key-env", "API key environment variable")
-        if api_key_env is None:
-            return None
-        models_text = self._field("custom-provider-models", "Model ids")
-        if models_text is None:
-            return None
-        models = tuple(
-            dict.fromkeys(item.strip() for item in models_text.split(",") if item.strip())
-        )
-        if not models:
-            self.query_one("#custom-provider-help", Static).update(
-                "At least one model id is required."
-            )
-            self.query_one("#custom-provider-models", Input).focus()
-            return None
-        default_model = self._field("custom-provider-default-model", "Default model")
-        if default_model is None:
-            return None
-        if default_model not in models:
-            self.query_one("#custom-provider-help", Static).update(
-                "Default model must be included in the model list."
-            )
-            self.query_one("#custom-provider-default-model", Input).focus()
-            return None
-        api_key = self._field("custom-provider-api-key", "API key")
-        if api_key is None:
-            return None
-        display_name = self.query_one("#custom-provider-display-name", Input).value.strip()
-        return CustomProviderLoginResult(
-            provider_name=provider_name,
-            display_name=display_name or provider_name,
-            base_url=base_url,
-            api_key_env=api_key_env,
-            models=models,
-            default_model=default_model,
-            api_key=api_key,
-        )
+        def value(input_id: str) -> str:
+            return self.query_one(f"#{input_id}", Input).value.strip()
 
-    def _field(self, input_id: str, label: str) -> str | None:
-        value = self.query_one(f"#{input_id}", Input).value.strip()
-        if value:
-            return value
-        self.query_one("#custom-provider-help", Static).update(f"{label} is required.")
-        self.query_one(f"#{input_id}", Input).focus()
-        return None
+        provider_name = value("custom-provider-name")
+        login = CustomProviderLogin(
+            provider_name=provider_name,
+            display_name=value("custom-provider-display-name") or provider_name,
+            base_url=value("custom-provider-base-url"),
+            api_key_env=value("custom-provider-api-key-env"),
+            models=tuple(
+                dict.fromkeys(
+                    item.strip()
+                    for item in value("custom-provider-models").split(",")
+                    if item.strip()
+                )
+            ),
+            default_model=value("custom-provider-default-model"),
+            api_key=value("custom-provider-api-key"),
+        )
+        # The session refuses the same, so the dialog and it cannot disagree.
+        problem = custom_provider_problem(login)
+        if problem is not None:
+            self.query_one("#custom-provider-help", Static).update(problem.message)
+            self.query_one(f"#{_CUSTOM_PROVIDER_INPUTS[problem.field]}", Input).focus()
+            return None
+        return CustomProviderLoginResult(
+            provider_name=login.provider_name,
+            display_name=login.display_name,
+            base_url=login.base_url,
+            api_key_env=login.api_key_env,
+            models=login.models,
+            default_model=login.default_model,
+            api_key=login.api_key,
+        )
 
     def action_back(self) -> None:
         """Return to the login method picker."""

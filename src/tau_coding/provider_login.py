@@ -10,11 +10,16 @@ own home is written, which for `tau attach` is not the frontend's.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from tau_coding.catalog_loader import save_user_catalog_entries
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.paths import TauPaths
-from tau_coding.provider_catalog import ProviderCatalogEntry, builtin_provider_entry
+from tau_coding.provider_catalog import (
+    BUILTIN_PROVIDER_CATALOG,
+    ProviderCatalogEntry,
+    builtin_provider_entry,
+)
 from tau_coding.provider_config import (
     OpenAICompatibleProviderConfig,
     load_provider_settings,
@@ -36,6 +41,73 @@ class CustomProviderLogin:
     models: tuple[str, ...]
     default_model: str
     api_key: str
+
+
+type CustomProviderField = Literal[
+    "provider_name", "base_url", "api_key_env", "models", "default_model", "api_key"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class CustomProviderProblem:
+    """Why a `CustomProviderLogin` cannot be saved, and the field at fault."""
+
+    field: CustomProviderField
+    message: str
+
+
+def custom_provider_problem(login: CustomProviderLogin) -> CustomProviderProblem | None:
+    """Return the first reason `login` cannot be saved, in the dialog's order, or None.
+
+    The TUI's dialog asks this, and `save_custom_provider` refuses what it
+    says, so a caller of the wire is held to the dialog's rules. The login is
+    judged as `save_custom_provider` would save it, its values stripped.
+    """
+    login = _normalised(login)
+    required: tuple[tuple[CustomProviderField, str, str], ...] = (
+        ("provider_name", login.provider_name, "Provider name"),
+        ("base_url", login.base_url, "Base URL"),
+        ("api_key_env", login.api_key_env, "API key environment variable"),
+    )
+    for field, value, label in required:
+        if not value:
+            return CustomProviderProblem(field, f"{label} is required.")
+        if field == "provider_name" and _is_builtin_name(value):
+            return CustomProviderProblem(
+                field, f"{value} is a built-in provider; choose another name."
+            )
+    if not login.models or any(not model for model in login.models):
+        return CustomProviderProblem("models", "At least one model id is required.")
+    if len(set(login.models)) != len(login.models):
+        return CustomProviderProblem("models", "Each model id may be listed only once.")
+    if not login.default_model:
+        return CustomProviderProblem("default_model", "Default model is required.")
+    if login.default_model not in login.models:
+        return CustomProviderProblem(
+            "default_model", "Default model must be included in the model list."
+        )
+    if not login.api_key:
+        return CustomProviderProblem("api_key", "API key is required.")
+    return None
+
+
+def _normalised(login: CustomProviderLogin) -> CustomProviderLogin:
+    """Return `login` with each value stripped, as it is checked and saved."""
+    return CustomProviderLogin(
+        provider_name=login.provider_name.strip(),
+        display_name=login.display_name.strip(),
+        base_url=login.base_url.strip(),
+        api_key_env=login.api_key_env.strip(),
+        models=tuple(model.strip() for model in login.models),
+        default_model=login.default_model.strip(),
+        api_key=login.api_key.strip(),
+    )
+
+
+def _is_builtin_name(name: str) -> bool:
+    """Whether `name` is a built-in provider's, in any case."""
+    folded = name.casefold()
+    return any(entry.name.casefold() == folded for entry in BUILTIN_PROVIDER_CATALOG)
 
 
 def stored_credential_names(paths: TauPaths) -> tuple[str, ...]:
@@ -78,7 +150,15 @@ def forget_login(provider_name: str, *, paths: TauPaths) -> bool:
 
 
 def save_custom_provider(login: CustomProviderLogin, *, paths: TauPaths) -> None:
-    """Define an OpenAI-compatible provider, keep its key, and save its settings."""
+    """Define an OpenAI-compatible provider, keep its key, and save its settings.
+
+    The login's values are saved stripped. Raises `ValueError`, having
+    written nothing, for what `custom_provider_problem` finds.
+    """
+    problem = custom_provider_problem(login)
+    if problem is not None:
+        raise ValueError(problem.message)
+    login = _normalised(login)
     provider = OpenAICompatibleProviderConfig(
         name=login.provider_name,
         base_url=login.base_url.rstrip("/"),
@@ -89,7 +169,7 @@ def save_custom_provider(login: CustomProviderLogin, *, paths: TauPaths) -> None
     )
     entry = ProviderCatalogEntry(
         name=provider.name,
-        display_name=login.display_name,
+        display_name=login.display_name or login.provider_name,
         kind="openai-compatible",
         base_url=provider.base_url,
         api_key_env=provider.api_key_env,
@@ -118,7 +198,10 @@ def _login_entry(provider_name: str) -> ProviderCatalogEntry:
 
 
 __all__ = [
+    "CustomProviderField",
     "CustomProviderLogin",
+    "CustomProviderProblem",
+    "custom_provider_problem",
     "forget_login",
     "save_api_key_login",
     "save_custom_provider",
