@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import string
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from os import environ
@@ -54,7 +54,13 @@ from tau_agent.session.entries import MessageDelivery, MessageSource, SessionEnt
 from tau_agent.session.jsonl import entry_to_json_line
 from tau_agent.session.tree import SessionTreeError, path_to_entry
 from tau_agent.tool_history import ToolHistoryRepair, repair_tool_history
-from tau_agent.tools import AgentTool, AgentToolResult, ToolOutputWindow
+from tau_agent.tools import (
+    AgentTool,
+    AgentToolResult,
+    ToolCancellationToken,
+    ToolOutputWindow,
+    ToolUpdateCallback,
+)
 from tau_agent.types import JSONValue
 from tau_ai.loop_cuts import cutting_looping_tool_arguments
 from tau_ai.model_catalog import ModelCatalogProvider, RuntimeModel, RuntimeModelCatalog
@@ -62,7 +68,7 @@ from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
 from tau_ai.model_profile import ModelProfile, ProfileKey
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
-from tau_coding.child_sessions import ChildHandle, ChildSessions, ChildSpec
+from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSessions, ChildSpec
 from tau_coding.codex_model_store import (
     cached_codex_model_catalog,
     save_codex_model_catalog,
@@ -106,6 +112,7 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
     WorkspaceRestartedEvent,
 )
+from tau_coding.extensions.api import SessionLifecycleReason
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
@@ -294,6 +301,7 @@ from tau_coding.workspace_placement import (
     executor_token_key,
 )
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace, WsPath
+from tau_exec.bash_tool import restate_default_timeout
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import (
@@ -576,6 +584,12 @@ class CodingSessionConfig:
     auto_compact_enabled: bool = True
     #: None reads the setting from the environment.
     reasoning_guard: ReasoningGuardSetting | None = None
+    #: Seconds a model's `bash` call gets when it names no timeout. None leaves
+    #: it to the executor (`TAU_BASH_TIMEOUT_SECONDS`, else 600).
+    bash_timeout: float | None = None
+    #: Set for a session started by `LoopAPI.start_child`: what its extensions
+    #: are told of the launch. See `tau_coding.child_sessions`.
+    child_launch: ChildLaunch | None = None
     long_lived: bool = False
     """An interactive session that waits on its user and on background work.
 
@@ -830,6 +844,7 @@ class CodingSession:
             previous_runtime.provider_credentials if previous_runtime is not None else None
         )
         extension_runtime = ExtensionRuntime(
+            launch=config.child_launch,
             paths=runtime_paths,
             credentials=injected_credentials or credential_store,
             environment=(
@@ -1045,6 +1060,7 @@ class CodingSession:
                 workspace=workspace,
                 source=tool_call_source,
                 recall_source=recall_source,
+                bash_timeout=config.bash_timeout,
             )
         )
         assert base_tools is not None
@@ -2097,17 +2113,18 @@ class CodingSession:
                 return dict(tier.cost)
         return dict(metadata.cost) if metadata.cost else None
 
-    async def emit_pending_session_start(self) -> None:
+    async def emit_pending_session_start(self, reason: SessionLifecycleReason = "startup") -> None:
         """Emit the `session_start` deferred by `load`, once per session.
 
         Hosts call this after installing their UI bridge so `session_start`
         handlers can use notifications and dialogs (Pi's ordering: the UI
         starts before extensions initialize). Idempotent; a no-op for
-        sessions that adopted an already-started extension runtime.
+        sessions that adopted an already-started extension runtime. A child
+        session's host passes ``"child"``.
         """
         if not self._session_start_pending:
             return
-        await self._extension_runtime.emit_session_start("startup")
+        await self._extension_runtime.emit_session_start(reason)
         self._commit_project_trust_resolution()
         self._session_start_pending = False
 
@@ -3410,6 +3427,7 @@ class CodingSession:
         unfiltered_paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
         previous_ui = self._extension_runtime.ui
         staged_runtime = ExtensionRuntime(
+            launch=self._config.child_launch,
             durable_providers=(
                 self._provider_settings.providers if self._provider_settings else ()
             ),
@@ -3505,6 +3523,7 @@ class CodingSession:
                 workspace=self._workspace,
                 source=self._tool_call_source,
                 recall_source=self._recall_source,
+                bash_timeout=self._config.bash_timeout,
             )
         staged_tools = _filter_tools(
             staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
@@ -3866,6 +3885,7 @@ class CodingSession:
                 command_registry=self._config.command_registry,
                 max_turns=self._config.max_turns,
                 long_lived=self._config.long_lived,
+                bash_timeout=self._config.bash_timeout,
                 provider_name=provider_name,
                 inference_provider=None if dynamic_resume else record.inference_provider,
                 inference_provider_mode=record.inference_provider_mode,
@@ -4047,6 +4067,7 @@ class CodingSession:
                 thinking_level=thinking_level,
                 index_on_first_persist=True,
                 extension_runtime=self._extension_runtime,
+                child_launch=None,
             )
         )
         await self._adopt_replacement(replacement, reason="new")
@@ -5940,23 +5961,52 @@ async def _default_tools(
     workspace: Workspace,
     source: LateSession,
     recall_source: RecallSource,
+    bash_timeout: float | None = None,
 ) -> list[AgentTool]:
     """The workspace tools plus `history`, which reads this session's own file.
 
     The workspace tools are whatever `executor` publishes. Each call acts on
     this session's workspace, whichever one the executor was made over, and is
-    told about the model active when it runs.
+    told about the model active when it runs. `bash_timeout` is the timeout of
+    a `bash` call that names none, in place of the executor's.
     """
 
     async def session_workspace() -> Workspace:
         return workspace
 
-    return [
-        *await executor_tool_proxies(
-            executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
-        ),
-        create_history_tool(recall_source),
-    ]
+    proxies = await executor_tool_proxies(
+        executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
+    )
+    if bash_timeout is not None:
+        proxies = [
+            _with_default_timeout(tool, bash_timeout) if tool.name == "bash" else tool
+            for tool in proxies
+        ]
+    return [*proxies, create_history_tool(recall_source)]
+
+
+def _with_default_timeout(tool: AgentTool, timeout: float) -> AgentTool:
+    """`tool`, with `timeout` added to a call that names none.
+
+    The executor's tool is shared by every session over it, so its own default
+    is left alone, and this session's copy is reworded to name `timeout`.
+    """
+    execute = tool.execute_fn
+
+    def execute_with_timeout(
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal: ToolCancellationToken | None = None,
+        on_update: ToolUpdateCallback | None = None,
+    ) -> Awaitable[AgentToolResult]:
+        if arguments.get("timeout") is None:
+            arguments = {**arguments, "timeout": timeout}
+        return execute(tool_call_id, arguments, signal, on_update)
+
+    description, parameters = restate_default_timeout(tool.description, tool.parameters, timeout)
+    return replace(
+        tool, execute_fn=execute_with_timeout, description=description, parameters=parameters
+    )
 
 
 def _keep_recent_tokens(threshold: int | None) -> int:

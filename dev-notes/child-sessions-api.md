@@ -12,7 +12,7 @@
 Both return a `ChildHandle`. The code is in `tau_coding/child_sessions.py`.
 `LoopAPI` hands the call to `ExtensionRuntime`, then to `CodingSession`, then to
 `ChildSessions`. `session.py` has only the wiring: the registry, two delegating
-methods, and the shutdown hook.
+methods, the shutdown hook, and the per-session settings described below.
 
 ### `ChildSpec`
 
@@ -27,10 +27,16 @@ A frozen dataclass of plain data:
 | `allowed_tool_names` | filters the child's final tool list |
 | `cwd` | a workspace of the child's own over that directory |
 | `fork` | `"worktree"`: a git worktree of the parent's workspace |
+| `data` | a JSON object, read as `tau.launch_data` |
+| `tool_env` | tool env added over what the child inherits |
+| `bash_timeout` | default seconds for a `bash` call naming none |
+| `reasoning_guard` | `"on"`, `"off"` or a budget in characters |
+| `session_start` | send `session_start("child")` to the child's extensions |
 
 Without `cwd` or `fork`, the child acts on the parent's workspace through the
-parent's executor. The two exclude each other. `__post_init__` refuses an
-unknown `fork` kind, a `cwd` given with a `fork`, and a `max_turns` below 1.
+parent's executor. The two exclude each other. `__post_init__` refuses anything
+that is not plain data: `data` that does not survive `json.dumps`, a `tool_env`
+that is not strings to strings, a guard setting that does not parse.
 
 ### `ChildHandle`
 
@@ -56,6 +62,32 @@ unknown `fork` kind, a `cwd` given with a `fork`, and a `max_turns` below 1.
   `dropped_events` count. Cancelling the caller of `wait` does not cancel the
   child, and closing the parent never makes `wait` raise `CancelledError`.
 
+### What a child's extensions can know
+
+The child loads the extensions its parent loads. They are told what they need
+through `ChildLaunch`, which `CodingSessionConfig.child_launch` carries to the
+child's `ExtensionRuntime`. It is there when `setup_loop` runs, before the
+session is bound:
+
+- `tau.launch_data` is a fresh copy of `ChildSpec.data`, or None in a session
+  that is not a child. It is one free-form object for all the child's
+  extensions. By convention an extension keeps its part under its own name.
+- `tau.context.parent_session_id` is the parent's session id.
+- Tool env is layered. The child inherits the parent's `set_tool_env` values as
+  they were when it loaded. What the child's own extensions set goes over them,
+  and `ChildSpec.tool_env` goes over both.
+- `bash_timeout` and `reasoning_guard` used to come only from the process env
+  (`TAU_BASH_TIMEOUT_SECONDS`, `TAU_REASONING_GUARD`). They are now settings
+  each session has: `CodingSessionConfig.bash_timeout` (new) and
+  `reasoning_guard` (existing). A child that names neither takes its parent's.
+  The executor is shared, so the timeout is not set there. The session's `bash`
+  proxy adds it to a call that names none. The proxy's description and its
+  `timeout` parameter are reworded to name it
+  (`tau_exec.bash_tool.restate_default_timeout`).
+- With `session_start=True`, the child's extensions get `session_start` with the
+  new reason `"child"` before the run begins, each time the child is started or
+  resumed. Without it they get none, as a child built by hand gets none today.
+
 ### Storage
 
 The child's session is a JSONL file, written through `jsonl_session_storage`, as
@@ -63,10 +95,11 @@ a top-level session file is. The path is
 `<project session dir>/children/<id>.jsonl`, where the id is a `uuid4` hex, as a
 top-level session id is. The parent records each child as a `tau:child` custom
 entry. The entry holds the id, the path and everything resume needs: provider,
-model and settings. `resume_child` finds the latest entry for the id, loads the
-child from its file (the history replays), and runs the new prompt. It raises
-`FileNotFoundError` when that file is gone, rather than starting an empty
-conversation under the old id.
+model, settings, `data`, and `tool_env`. The parent's inherited tool env is not
+recorded; resume takes it from the parent again. `resume_child` finds the latest
+entry for the id, loads the child from its file (the history replays), and runs
+the new prompt. It raises `FileNotFoundError` when that file is gone, rather
+than starting an empty conversation under the old id.
 
 One id runs once at a time. `start_child` and `resume_child` reserve the id
 before their first `await`, and keep it reserved while the child loads and while
@@ -132,7 +165,9 @@ methods.
 tau-subagents builds its children by hand on the seam in
 `child-session-seam.md`. This API reuses that seam (`CodingSession.load`,
 `allowed_tool_names`, `max_turns`, `trust_override`, `jsonl_session_storage`)
-instead of adding a second way to make a session. tau-subagents is unchanged.
+instead of adding a second way to make a session. tau-subagents is unchanged: a
+session built without `child_launch` inherits no tool env and has no launch
+data.
 
 ## How it maps to Pi
 
@@ -156,6 +191,7 @@ async def review(tau, path: str) -> str:
             prompt=f"Review {path} and report problems.",
             allowed_tool_names=frozenset({"read", "bash"}),
             max_turns=8,
+            data={"review": {"path": path}},
         )
     )
     async for event in handle.events:
@@ -179,7 +215,11 @@ through the event bus.
 - `resume_child` reads only the `tau:child` entries on the parent's current
   branch. A child started on a branch the parent has since left is not found
   there, and resuming it raises `ValueError`. Its file is still on disk.
+- `ChildSpec.data` and `tool_env` are recorded in the parent's session file. Do
+  not put secrets in them.
 - A child that does not close within both waits is left running when the parent
   goes on. That happens only if its close hangs, or a hook swallows the cancel.
+- An explicit `thinking` the model does not offer makes the child fail to load.
+  An inherited level is moved to one the model offers.
 - Children are in-process: a child that crashes the interpreter takes the parent
   with it.

@@ -11,6 +11,9 @@ its callers changing:
 - the parent controls it only by `cancel`, `steer`, and resuming it by id;
 - its session is a JSONL file, which `resume_child` continues.
 
+What a child's extensions can know of their launch is a `ChildLaunch`: the
+spec's `data`, the parent's session id, and the tool env the child was given.
+
 Children do not outlive their parent: closing, reloading or replacing the
 parent session cancels and closes the children still running, and those still
 loading, first, and refuses new ones until it is done.
@@ -19,10 +22,12 @@ loading, first, and refuses new ones until it is done.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -32,6 +37,7 @@ from tau_agent.messages import AssistantMessage, Usage, sum_usage
 from tau_agent.types import JSONValue
 from tau_coding.events import CodingSessionEvent
 from tau_coding.project_trust import workspace_project_path
+from tau_coding.reasoning_guard import parse_reasoning_guard
 from tau_coding.thinking import normalize_thinking_level
 from tau_exec import ForkedWorkspace, Workspace
 
@@ -71,6 +77,20 @@ class ChildSpec:
     ``"worktree"`` gives it a git worktree of the parent's workspace instead,
     whose changes are saved on a branch when the child ends. `cwd` and `fork`
     exclude each other.
+
+    `data` is a JSON object the child's extensions read as `tau.launch_data`.
+    It is free-form, one object for all of them; by convention an extension
+    keeps its own part under its name. `tool_env` is added to the tool env
+    the child inherits from the parent, and wins over it and over what the
+    child's own extensions set. `bash_timeout` is the seconds a model's
+    `bash` call gets when it names none, and `reasoning_guard` is the guard's
+    setting as ``--reasoning-guard`` spells it (``"on"``, ``"off"``, or a
+    budget in characters); both default to the parent's. With
+    `session_start`, the child's extensions get `session_start` with reason
+    ``"child"`` before its run begins, each time it is started or resumed.
+
+    `data` and `tool_env` are recorded in the parent's session file, for
+    `resume_child`; do not put secrets in them.
     """
 
     prompt: str
@@ -82,6 +102,11 @@ class ChildSpec:
     allowed_tool_names: frozenset[str] | None = None
     cwd: str | None = None
     fork: Literal["worktree"] | None = None
+    data: Mapping[str, JSONValue] | None = None
+    tool_env: Mapping[str, str] = field(default_factory=dict)
+    bash_timeout: float | None = None
+    reasoning_guard: str | None = None
+    session_start: bool = False
 
     def __post_init__(self) -> None:
         if self.fork not in (None, "worktree"):
@@ -90,6 +115,45 @@ class ChildSpec:
             raise ValueError("a child is given either a cwd or a fork, not both")
         if self.max_turns is not None and self.max_turns < 1:
             raise ValueError("max_turns must be at least 1")
+        if self.data is not None:
+            if not isinstance(self.data, Mapping):
+                raise ValueError("data must be a JSON object")
+            try:
+                json.dumps(self.data, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"data must be JSON-serialisable: {exc}") from exc
+        for name, value in self.tool_env.items():
+            if not isinstance(name, str) or not name or not isinstance(value, str):
+                raise ValueError("tool_env maps variable names to string values")
+        if self.bash_timeout is not None and not (
+            math.isfinite(self.bash_timeout) and self.bash_timeout > 0
+        ):
+            raise ValueError("bash_timeout must be a positive number of seconds")
+        if self.reasoning_guard is not None:
+            parse_reasoning_guard(self.reasoning_guard)
+
+
+@dataclass(frozen=True, slots=True)
+class ChildLaunch:
+    """What a session started as a child is told of its launch. Plain data.
+
+    `inherited_tool_env` is the parent's tool env when the child was loaded,
+    and `tool_env` the spec's additions, which win over it and over what the
+    child's own extensions set.
+    """
+
+    parent_session_id: str | None
+    data: Mapping[str, JSONValue] | None = None
+    inherited_tool_env: Mapping[str, str] = field(default_factory=dict)
+    tool_env: Mapping[str, str] = field(default_factory=dict)
+    session_start: bool = False
+
+    def launch_data(self) -> dict[str, JSONValue] | None:
+        """A copy of `data`, so that a reader cannot change what another reads."""
+        if self.data is None:
+            return None
+        copied: dict[str, JSONValue] = json.loads(json.dumps(self.data))
+        return copied
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,8 +227,11 @@ class ChildHandle:
         session: CodingSession,
         session_path: Path,
         fork: ForkedWorkspace | None,
+        *,
+        session_start: bool = False,
     ) -> None:
         self._id = child_id
+        self._session_start = session_start
         self._session = session
         self._session_path = session_path
         self._fork = fork
@@ -306,6 +373,8 @@ class ChildHandle:
         last: AssistantMessage | None = None
         usages: list[Usage] = []
         try:
+            if self._session_start and not self._cancel_requested:
+                await self._session.emit_pending_session_start(reason="child")
             if not self._cancel_requested:
                 async for event in self._session.prompt(prompt, source="extension"):
                     if isinstance(event, AgentStartEvent) and self._cancel_requested:
@@ -475,7 +544,8 @@ class ChildSessions:
             "path": str(self._session_path(child_id)),
             "provider": created.provider_name,
             "model": created.model,
-            "thinking": normalize_thinking_level(spec.thinking or parent.thinking_level),
+            # None follows the parent's level, moved to one the model offers.
+            "thinking": None if spec.thinking is None else normalize_thinking_level(spec.thinking),
             "append_system_prompt": spec.append_system_prompt,
             "max_turns": spec.max_turns,
             "allowed_tool_names": (
@@ -483,6 +553,11 @@ class ChildSessions:
             ),
             "cwd": spec.cwd,
             "fork": spec.fork,
+            "data": None if spec.data is None else json.loads(json.dumps(spec.data)),
+            "tool_env": dict(spec.tool_env),
+            "bash_timeout": spec.bash_timeout,
+            "reasoning_guard": spec.reasoning_guard,
+            "session_start": spec.session_start,
         }
         try:
             handle = await self._load(record, created)
@@ -550,6 +625,24 @@ class ChildSessions:
         trust = parent.project_trust_resolution
         names = record.get("allowed_tool_names")
         max_turns = record.get("max_turns")
+        bash_timeout = record.get("bash_timeout")
+        guard = _text(record, "reasoning_guard")
+        named = _text(record, "thinking")
+        thinking = None if named is None else normalize_thinking_level(named)
+        data = record.get("data")
+        tool_env = record.get("tool_env")
+        launch = ChildLaunch(
+            parent_session_id=parent.session_id,
+            data=data if isinstance(data, dict) else None,
+            # A snapshot: what the parent sets later does not reach the child.
+            inherited_tool_env=dict(parent.tool_env),
+            tool_env=(
+                {str(name): str(value) for name, value in tool_env.items()}
+                if isinstance(tool_env, dict)
+                else {}
+            ),
+            session_start=record.get("session_start") is True,
+        )
         # What the child shares of its parent's configuration. `_config` is
         # read here, once per load, so that it is the parent's current one.
         shared = parent._config
@@ -560,7 +653,8 @@ class ChildSessions:
                     owns_initial_provider=True,
                     model=created.model,
                     provider_name=created.provider_name,
-                    thinking_level_override=normalize_thinking_level(_text(record, "thinking")),
+                    thinking_level_override=thinking,
+                    thinking_level=normalize_thinking_level(thinking or parent.thinking_level),
                     storage=jsonl_session_storage(path),
                     session_id=child_id,
                     cwd=cwd,
@@ -591,13 +685,22 @@ class ChildSessions:
                     extensions_enabled=shared.extensions_enabled,
                     project_extensions_enabled=shared.project_extensions_enabled,
                     workspace_placement=shared.workspace_placement,
+                    child_launch=launch,
+                    bash_timeout=(
+                        float(bash_timeout)
+                        if isinstance(bash_timeout, int | float)
+                        else shared.bash_timeout
+                    ),
+                    reasoning_guard=(
+                        parent.reasoning_guard if guard is None else parse_reasoning_guard(guard)
+                    ),
                 )
             )
         except BaseException:
             if fork is not None:
                 await fork.discard()
             raise
-        return ChildHandle(child_id, session, path, fork)
+        return ChildHandle(child_id, session, path, fork, session_start=launch.session_start)
 
 
 def _text(record: dict[str, JSONValue], key: str) -> str | None:

@@ -70,7 +70,7 @@ LIFECYCLE_EVENT_TYPES: frozenset[str] = frozenset(
     }
 )
 
-SessionLifecycleReason = Literal["startup", "reload", "new", "resume", "branch", "quit"]
+SessionLifecycleReason = Literal["startup", "reload", "new", "resume", "branch", "quit", "child"]
 DeliverAs = Literal["steer", "follow_up"]
 NotifyLevel = Literal["info", "warning", "error"]
 
@@ -1240,6 +1240,17 @@ class ExtensionContext:
         return self._runtime.session_view.session_id
 
     @property
+    def parent_session_id(self) -> str | None:
+        """Return the id of the session that started this one as a child.
+
+        None in a session that is not a child, or whose parent has no id.
+        Readable in `setup_loop`, before the session is bound.
+        """
+        self._generation.assert_active()
+        launch = self._runtime.launch
+        return None if launch is None else launch.parent_session_id
+
+    @property
     def session_name(self) -> str | None:
         """Return the session's human-friendly name, if it has one."""
         self._generation.assert_active()
@@ -1383,6 +1394,7 @@ _FRONTEND_NAMES = dict.fromkeys(
 _LOOP_NAMES = dict.fromkeys(
     (
         "context",
+        "launch_data",
         "on",
         "register_command",
         "register_provider",
@@ -1459,6 +1471,19 @@ class LoopAPI:
         """Return the event bus shared by every loaded extension."""
         self._generation.assert_active()
         return self._events
+
+    @property
+    def launch_data(self) -> dict[str, JSONValue] | None:
+        """Return the `ChildSpec.data` this session was started with as a child.
+
+        None in a session that is not a child, or whose spec gave no data.
+        It is one free-form JSON object for all the child's extensions, read
+        here in `setup_loop` or later; each read is a fresh copy. The parent's
+        id is `context.parent_session_id`.
+        """
+        self._generation.assert_active()
+        launch = self._runtime.launch
+        return None if launch is None else launch.launch_data()
 
     def set_inference_provider(self, route: str | None) -> str:
         """Select or reset the active Hugging Face session route."""
@@ -1573,8 +1598,10 @@ class LoopAPI:
         runs in this process or in its own, and survives that process
         restarting. This process's own environment is not changed. The
         variable belongs to the extension that set it last, and is dropped on
-        its failed setup, on reload, and on runtime retirement. A child
-        session does not inherit it.
+        its failed setup, on reload, and on runtime retirement. A child that
+        `start_child` starts inherits what is set when it loads, under what
+        its `ChildSpec.tool_env` adds; a session another extension builds
+        with `CodingSession.load` does not.
         """
         self._generation.assert_active()
         self._runtime.set_tool_env(self._source_id, name, value)
@@ -1689,7 +1716,8 @@ class LoopAPI:
         The child's history is read back from its file, so this works on a
         dropped handle, after `/reload`, and after the process restarted, as
         long as this session recorded the child on its current branch. It runs
-        with the model, tools and turn budget it was started with. Raises
+        with the model, tools, turn budget, launch data and `tool_env` it was
+        started with; what it inherits from this session is read again. Raises
         ValueError for a child this session did not record, or one that ran in
         a worktree (which was removed when it ended), FileNotFoundError when
         its session file is gone, and RuntimeError while the child is still

@@ -23,9 +23,10 @@ from tau_agent.messages import (
     UserMessage,
 )
 from tau_agent.session import JsonlSessionStorage
+from tau_agent.tools import AgentTool, AgentToolResult
 from tau_ai import FakeProvider
 from tau_ai.events import AssistantMessageEvent
-from tau_coding.child_sessions import CHILD_EVENT_BUFFER, ChildHandle
+from tau_coding.child_sessions import CHILD_EVENT_BUFFER, ChildHandle, ChildLaunch
 from tau_coding.events import AgentSettledEvent, SessionAgentEndEvent
 from tau_coding.extensions import ChildSpec, DynamicProvider, LoopAPI, ProviderModel
 from tau_coding.paths import TauPaths
@@ -34,11 +35,14 @@ from tau_coding.provider_config import (
     ProviderSettings,
     save_provider_settings,
 )
+from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager
 from tau_coding.thinking import THINKING_LEVELS
+from tau_exec.bash_tool import bash_tool_spec, restate_default_timeout
 from tau_exec.testing import FakeExecResult, FakeWorkspace
+from tau_exec.workspace import ExecSpec
 
 pytestmark = pytest.mark.anyio
 
@@ -526,10 +530,277 @@ def test_a_spec_is_plain_checked_data() -> None:
         ChildSpec(prompt="x", fork="clone")  # type: ignore[arg-type]
 
 
+# -- what a child's extensions can know ------------------------------------
+
+LAUNCH_PROBE = """
+import json
+
+
+def setup_loop(tau):
+    if tau.launch_data is not None:
+        # Changing one copy changes nothing another reader sees.
+        tau.launch_data["probe"]["role"] = "changed"
+    seen = {"data": tau.launch_data, "parent": tau.context.parent_session_id}
+    tau.add_prompt_section("Launch", json.dumps(seen, sort_keys=True))
+
+    def started(event, ctx):
+        tau.set_prompt_section("Started", "session_start: " + event.reason)
+
+    tau.on("session_start", started)
+"""
+
+OWN_TOOL_ENV = """
+def setup_loop(tau):
+    tau.set_tool_env("C", "own")
+    tau.set_tool_env("D", "own")
+"""
+
+
 def _extension(tmp_path: Path, name: str, source: str) -> None:
     extensions = tmp_path / "home-tau" / "extensions"
     extensions.mkdir(parents=True, exist_ok=True)
     (extensions / f"{name}.py").write_text(source)
+
+
+def _probe(workspace: FakeWorkspace, command: str) -> list[ExecSpec]:
+    """Script `command`, and return the list each run of it is recorded in."""
+    seen: list[ExecSpec] = []
+
+    def handler(spec: ExecSpec) -> FakeExecResult:
+        seen.append(spec)
+        return FakeExecResult(output=b"ok\n")
+
+    workspace.script(command, handler)
+    return seen
+
+
+async def test_launch_data_is_read_in_the_childs_setup_loop_and_none_at_top_level(
+    tmp_path: Path,
+) -> None:
+    _extension(tmp_path, "probe", LAUNCH_PROBE)
+    child = ScriptedProvider([_reply("one"), _reply("two")])
+    # The parent builds its system prompt, so that it carries the probe's section.
+    parent, api = await _parent(tmp_path, {"m1": child}, session_id="parent-id", system=None)
+    data = {"probe": {"role": "reviewer", "scope": ["src/"]}}
+
+    handle = await api.start_child(_spec("look", data=data))
+    await handle.wait()
+    resumed = await (await api.resume_child(handle.id, "again")).wait()
+
+    expected = json.dumps({"data": data, "parent": "parent-id"}, sort_keys=True)
+    assert expected in child.calls[0][1]
+    # A resumed child is told what it was launched with.
+    assert resumed.final_text == "two"
+    assert expected in child.calls[1][1]
+    assert api.launch_data is None
+    assert api.context.parent_session_id is None
+    top_level = json.dumps({"data": None, "parent": None}, sort_keys=True)
+    assert top_level in api.context.system_prompt
+    with pytest.raises(ValueError, match="JSON"):
+        _spec("x", data={"not": object()})
+    await parent.aclose()
+
+
+async def test_a_child_inherits_the_parents_tool_env_and_its_spec_wins(tmp_path: Path) -> None:
+    _extension(tmp_path, "own_env", OWN_TOOL_ENV)
+    workspace = FakeWorkspace(forkable=True)
+    seen = _probe(workspace, "env-probe")
+    child = ScriptedProvider([_call("bash", {"command": "env-probe"}), _reply("done")])
+    parent, api = await _parent(tmp_path, {"m1": child}, workspace)
+    api.set_tool_env("A", "parent")
+    api.set_tool_env("B", "parent")
+    api.set_tool_env("D", "parent")
+
+    handle = await api.start_child(_spec("env", tool_env={"B": "spec", "C": "spec"}))
+    await handle.wait()
+
+    [spec] = seen
+    assert spec.env is not None
+    assert {name: spec.env[name] for name in "ABCD"} == {
+        "A": "parent",
+        "B": "spec",
+        "C": "spec",
+        "D": "own",
+    }
+    await parent.aclose()
+
+
+async def test_a_session_built_without_start_child_does_not_inherit_tool_env(
+    tmp_path: Path,
+) -> None:
+    # How tau-subagents builds a child: `CodingSession.load` on the parent's
+    # executor. It is unchanged, and sees none of the parent's tool env.
+    workspace = FakeWorkspace(forkable=True)
+    seen = _probe(workspace, "env-probe")
+    parent, api = await _parent(tmp_path, {}, workspace)
+    api.set_tool_env("A", "parent")
+    child = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            storage=JsonlSessionStorage(tmp_path / "subagent.jsonl"),
+            cwd=tmp_path,
+            executor=parent.executor,
+            workspace=parent.workspace,
+            extensions_enabled=False,
+            resource_paths=TauResourcePaths(
+                root=tmp_path / "home-tau", cwd=tmp_path, agents_root=tmp_path / "home-agents"
+            ),
+        )
+    )
+
+    bash = next(tool for tool in child.tools if tool.name == "bash")
+    await bash.execute("call-1", {"command": "env-probe"})
+
+    [spec] = seen
+    assert "A" not in (spec.env or {})
+    assert child.extension_runtime.launch is None
+    await child.aclose()
+    await parent.aclose()
+
+
+async def test_bash_timeout_and_reasoning_guard_are_set_per_child(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(forkable=True)
+    first_runs = _probe(workspace, "probe-one")
+    second_runs = _probe(workspace, "probe-two")
+    parent, api = await _parent(
+        tmp_path,
+        {
+            "m1": ScriptedProvider([_call("bash", {"command": "probe-one"}), _reply("one")]),
+            "m2": ScriptedProvider(
+                [
+                    _call("bash", {"command": "probe-two"}),
+                    _call("bash", {"command": "probe-two", "timeout": 3}, "call-2"),
+                    _reply("two"),
+                ]
+            ),
+        },
+        workspace,
+    )
+
+    first = await api.start_child(_spec("one", "m1", bash_timeout=7, reasoning_guard="off"))
+    second = await api.start_child(_spec("two", "m2", bash_timeout=42, reasoning_guard="1234"))
+    await asyncio.gather(first.wait(), second.wait())
+
+    assert [spec.timeout for spec in first_runs] == [7.0]
+    # A call that names its timeout keeps it.
+    assert [spec.timeout for spec in second_runs] == [42.0, 3.0]
+    assert first._session.reasoning_guard == ReasoningGuardSetting(enabled=False)
+    assert second._session.reasoning_guard == ReasoningGuardSetting(chars=1234)
+    with pytest.raises(ValueError):
+        _spec("x", reasoning_guard="sometimes")
+    with pytest.raises(ValueError):
+        _spec("x", bash_timeout=0)
+    await parent.aclose()
+
+
+async def test_a_child_inherits_the_parents_bash_timeout_and_reasoning_guard(
+    tmp_path: Path,
+) -> None:
+    workspace = FakeWorkspace(forkable=True)
+    runs = _probe(workspace, "probe")
+    parent, api = await _parent(
+        tmp_path,
+        {"m1": ScriptedProvider([_call("bash", {"command": "probe"}), _reply("done")])},
+        workspace,
+        bash_timeout=11.0,
+        reasoning_guard=ReasoningGuardSetting(chars=99),
+    )
+
+    handle = await api.start_child(_spec("probe"))
+    await handle.wait()
+
+    assert [spec.timeout for spec in runs] == [11.0]
+    assert handle._session.reasoning_guard == ReasoningGuardSetting(chars=99)
+    await parent.aclose()
+
+
+async def test_the_parents_bash_timeout_survives_its_resume(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(forkable=True)
+    runs = _probe(workspace, "probe")
+    manager = SessionManager(TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake", title="Parent")
+    other = manager.create_session(cwd=tmp_path, model="fake", title="Other")
+    Path(other.path).parent.mkdir(parents=True, exist_ok=True)
+    parent, _ = await _parent(
+        tmp_path,
+        {},
+        workspace,
+        bash_timeout=11.0,
+        storage=JsonlSessionStorage(record.path),
+        session_id=record.id,
+        session_manager=manager,
+    )
+
+    await parent.resume(other.id)
+    api = _api(
+        parent, {"m1": ScriptedProvider([_call("bash", {"command": "probe"}), _reply("ok")])}
+    )
+    bash = next(tool for tool in parent.tools if tool.name == "bash")
+    await (await api.start_child(_spec("probe"))).wait()
+
+    assert "11 seconds" in bash.description
+    assert [spec.timeout for spec in runs] == [11.0]
+    await parent.aclose()
+
+
+async def test_session_start_is_sent_with_child_only_when_asked_for(tmp_path: Path) -> None:
+    _extension(tmp_path, "probe", LAUNCH_PROBE)
+    plain = ScriptedProvider([_reply("plain")])
+    started = ScriptedProvider([_reply("started")])
+    parent, api = await _parent(tmp_path, {"plain": plain, "started": started})
+
+    await (await api.start_child(_spec("a", "plain"))).wait()
+    await (await api.start_child(_spec("b", "started", session_start=True))).wait()
+
+    assert "session_start:" not in plain.calls[0][1]
+    assert "session_start: child" in started.calls[0][1]
+    await parent.aclose()
+
+
+async def test_a_child_naming_no_model_runs_on_the_parents_configured_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The parent's provider comes from its provider settings, as a configured one does;
+    # only the HTTP client at the end of that path is replaced.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    made: list[tuple[str, str, object]] = []
+    child = ScriptedProvider([_reply("from main")])
+
+    def create(provider: object, **kwargs: object) -> ScriptedProvider:
+        made.append((getattr(provider, "name", ""), str(kwargs["model"]), kwargs["thinking_level"]))
+        return child
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create)
+    settings = ProviderSettings(
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="main",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("big", "small"),
+                default_model="big",
+            ),
+        )
+    )
+    parent, api = await _parent(
+        tmp_path,
+        {},
+        model="small",
+        provider_name="main",
+        provider_settings=settings,
+    )
+
+    handle = await api.start_child(ChildSpec(prompt="hello"))
+    result = await handle.wait()
+
+    assert result.final_text == "from main"
+    assert made[-1] == ("main", "small", parent.thinking_level)
+    assert child.calls[0][0] == "small"
+    [record] = parent.read_custom_entries("tau:child")
+    assert (record["provider"], record["model"]) == ("main", "small")
+    assert record["thinking"] is None
+    await parent.aclose()
 
 
 def _configured(*names: str) -> ProviderSettings:
@@ -1100,3 +1371,77 @@ async def test_the_parent_stops_waiting_for_a_child_that_will_not_close(
     assert result.stop_reason == "aborted"
     [fork] = workspace.forks
     assert fork.concluded is not None
+
+
+# -- the settings a child keeps ----------------------------------------------
+
+
+async def test_a_childs_launch_and_bash_timeout_survive_its_reload(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(forkable=True)
+    runs = _probe(workspace, "probe")
+    launch = ChildLaunch(parent_session_id="parent-id", data={"probe": {"role": "r"}})
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+            cwd=tmp_path,
+            workspace=workspace,
+            child_launch=launch,
+            bash_timeout=13.0,
+            resource_paths=TauResourcePaths(
+                root=tmp_path / "home-tau", cwd=tmp_path, agents_root=tmp_path / "home-agents"
+            ),
+        )
+    )
+
+    await session.reload()
+    bash = next(tool for tool in session.tools if tool.name == "bash")
+    await bash.execute("call-1", {"command": "probe"})
+
+    assert session.extension_runtime.launch is launch
+    assert [spec.timeout for spec in runs] == [13.0]
+    assert "13 seconds" in bash.description
+    await session.aclose()
+
+
+async def test_the_default_timeout_passes_the_cancel_signal_and_updates_through() -> None:
+    seen: list[tuple[object, ...]] = []
+
+    async def execute(
+        call_id: str, arguments: object, signal: object = None, on_update: object = None
+    ) -> AgentToolResult:
+        seen.append((call_id, arguments, signal, on_update))
+        return AgentToolResult(content=[])
+
+    tool = AgentTool(
+        name="bash",
+        label="bash",
+        description="Runs. Optionally provide a timeout in seconds.",
+        parameters={"type": "object", "properties": {"timeout": {"type": "number"}}},
+        execute_fn=execute,  # type: ignore[arg-type]
+    )
+    signal, on_update = object(), object()
+
+    timed = coding_session_module._with_default_timeout(tool, 5.0)
+    await timed.execute("call-1", {"command": "x"}, signal, on_update)  # type: ignore[arg-type]
+
+    assert seen == [("call-1", {"command": "x", "timeout": 5.0}, signal, on_update)]
+    assert timed.description.endswith("killed after 5 seconds.")
+    assert timed.parameters["properties"]["timeout"]["description"] == (  # type: ignore[index]
+        "Timeout in seconds (optional, default 5)"
+    )
+
+
+@pytest.mark.parametrize("runs_bash", [True, False])
+@pytest.mark.parametrize("executor_default", [600.0, 2.5, None])
+def test_restating_the_bash_default_reads_as_a_spec_with_that_default(
+    runs_bash: bool, executor_default: float | None
+) -> None:
+    given = bash_tool_spec(runs_bash=runs_bash, default_timeout=executor_default)
+    wanted = bash_tool_spec(runs_bash=runs_bash, default_timeout=42)
+
+    assert restate_default_timeout(given.description, given.parameters, 42) == (
+        wanted.description,
+        wanted.parameters,
+    )

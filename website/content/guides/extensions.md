@@ -399,6 +399,7 @@ handle = await tau.start_child(
         append_system_prompt="You are a code reader. Change nothing.",
         allowed_tool_names=frozenset({"read", "bash"}),
         max_turns=6,
+        data={"reader": {"focus": "config"}},
     )
 )
 result = await handle.wait()
@@ -412,6 +413,18 @@ print(result.final_text, result.stop_reason, result.usage.output)
   its own, or `fork="worktree"` a git worktree of the parent's workspace. A
   worktree's changes are saved on a branch when the child ends, named by
   `result.fork_ref`.
+- `data` is a JSON object the child's extensions read in `setup_loop` as
+  `tau.launch_data`. It is one free-form object for all of them, so keep yours
+  under your extension's name. It is `None` in a session that is not a child.
+  `tau.context.parent_session_id` names the parent.
+- The child inherits the parent's `tau.set_tool_env` values as they are when it
+  starts. What its own extensions set goes over them, and `tool_env` goes over
+  both.
+- `bash_timeout` is the timeout of a `bash` call that names none.
+  `reasoning_guard` is `"on"`, `"off"` or a budget in characters, as
+  `--reasoning-guard` takes it. Both default to the parent's.
+- With `session_start=True`, the child's extensions get `session_start` with
+  reason `"child"` before its run, each time it starts or resumes.
 
 The handle:
 
@@ -443,7 +456,8 @@ from a `session_shutdown` handler too. A child that a `session_start` handler
 starts on `/new` or `/resume` belongs to the session moved to. A `/new` or
 `/resume` that fails after `session_shutdown` leaves the parent where it was,
 with its children closed; they can be resumed by id. Several children can run at
-once, in Tau's process.
+once, in Tau's process. `data` and `tool_env` are written to the parent's
+session file, so do not put secrets in them.
 
 ### Local-backend registrations
 
@@ -1123,7 +1137,9 @@ Lifecycle and intercepting hooks:
 
 - `session_start` fires once the host frontend is attached (Pi's ordering:
   the UI starts before extensions initialize), so handlers can call
-  `tau.notify(...)` or open dialogs and they will actually be seen.
+  `tau.notify(...)` or open dialogs and they will actually be seen. `reason` is
+  `startup`, `reload`, `new`, `resume` or `branch`, or `child` in a child
+  session that asked for it (`ChildSpec.session_start`).
 - `input` runs on the raw prompt text before skill/template expansion.
   `action="transform"` rewrites it (transforms chain), `action="handled"`
   consumes it without an agent run and shows `message` as a notification.
@@ -1270,11 +1286,13 @@ the `tau` it closed over, for a value known only then, such as the session's id
 at `session_start`. Setting `os.environ` instead reaches only this process: the
 executor runs in a process of its own by default, started before most handlers
 run, and keeps the environment it started with. A variable is dropped when the
-extension that set it last is reloaded or fails to load, and a child session
-does not inherit it. The value replaces the executor's own, so a variable such
-as `PATH` is best left alone: the loop's `os.environ` is not the executor's,
-which may run elsewhere. The set is one per session, and any extension may
-change or remove a variable another set.
+extension that set it last is reloaded or fails to load. A child that
+`tau.start_child` starts inherits it (see [Child sessions](#child-sessions)); a
+session an extension builds itself with `CodingSession.load` does not. The value
+replaces the executor's own, so a variable such as `PATH` is best left alone:
+the loop's `os.environ` is not the executor's, which may run elsewhere. The set
+is one per session, and any extension may change or remove a variable another
+set.
 
 ### Custom message rendering
 
