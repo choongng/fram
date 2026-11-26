@@ -480,18 +480,32 @@ registered from `setup_executor`. `register_tool(spec, execute)` takes a
 returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
 
 - `ctx.workspace` is the calling session's workspace. Read files and run
-  commands through it (`read_file`, `write_file`, `edit_file`, `list_dir`,
-  `glob`, `exec`) and not through `open` or `subprocess`, so the tool keeps
-  working when the workspace is not on the machine the loop runs on.
-  `fork(kind="worktree", label=...)` gives a private copy of the workspace, a
-  git worktree, for work that should not touch the original. End the copy with
-  `conclude(description=...)`, which saves what changed on a `tau-agent-<label>`
-  branch, or with `discard()`. `fork` raises `tau_exec.ForkUnavailableError`
-  where the workspace is not a git repository with a commit, and `ValueError`
-  for a label that is not letters, digits, `.`, `_` and `-`. `conclude` raises
-  `tau_exec.ForkNotSavedError` when the changes could not be saved; the copy is
-  then kept, at the error's `kept_at`. It raises `tau_exec.ForkDiscardedError`
-  for a fork that went when the workspace it was made from was closed or ended.
+  commands through it (`read_file`, `write_file`, `edit_file`, `remove_file`,
+  `list_dir`, `glob`, `exec`) and not through `open` or `subprocess`, so the
+  tool keeps working when the workspace is not on the machine the loop runs on.
+  `remove_file(path, missing_ok=False)` removes a file or a link, never a
+  directory, and raises `FileNotFoundError` when nothing is there unless
+  `missing_ok` is set. `exec(ExecSpec(...), output, stderr=None)` starts a
+  command and streams its output, standard error merged in, to the `output`
+  sink; give `stderr` a sink to have standard error apart.
+  `run(workspace, spec)` returns `(output, status)` and
+  `run_split(workspace, spec)` returns `(stdout, stderr, status)`. An `ExecSpec`
+  has a `command` for the shell or an `argv`, and may set `cwd`, `env`
+  (variables added), `unset` (names removed first; one in both is set), `stdin`,
+  a `timeout`, `contained=True` (kill what the command left in its process group
+  when it exits) and `scratch=True` (a fresh `TMPDIR`, removed when the command
+  ends). These names, with `ListSink`, `Process`, `Sink` and `ExecStatus`,
+  import from `tau_coding.extensions`, as does `Workspace`, the type of
+  `tau.context.workspace`. `fork(kind="worktree", label=...)` gives a private
+  copy of the workspace, a git worktree, for work that should not touch the
+  original. End the copy with `conclude(description=...)`, which saves what
+  changed on a `tau-agent-<label>` branch, or with `discard()`. `fork` raises
+  `tau_exec.ForkUnavailableError` where the workspace is not a git repository
+  with a commit, and `ValueError` for a label that is not letters, digits, `.`,
+  `_` and `-`. `conclude` raises `tau_exec.ForkNotSavedError` when the changes
+  could not be saved; the copy is then kept, at the error's `kept_at`. It raises
+  `tau_exec.ForkDiscardedError` for a fork that went when the workspace it was
+  made from was closed or ended.
   `start_job(tau_exec.JobSpec(label=..., argv=[...]))` starts a command that is
   not tied to the call that started it, and returns a `Job`. Ask the job for its
   `info()`, read its log with `tail(start=..., max_bytes=...)`, `wait` for it
@@ -965,6 +979,7 @@ Observation events mirror the canonical agent/session stream. Handlers receive
 | `auto_retry_end` | `success`, `attempt`, `final_error` |
 | `provider_retry` | `attempt`, `max_attempts`, `delay_seconds`, `message`; a provider's own transport retry, transient and not persisted |
 | `prompt_cache_miss` | `provider`, `model`, `prompt_tokens`; a large prompt was fully reprocessed by a provider and model that reported a cache hit earlier in the session |
+| `workspace_restarted` | `ended`, `pid`, `restarts`, `reload_problems`; the workspace's `tau-exec` process died and a new one was started in its place. Never sent for an in-process or remote workspace |
 
 `message_update.assistant_message_event` is the provider-neutral incremental
 stream. Its nested `type` is one of `text_start`, `text_delta`, `text_end`,

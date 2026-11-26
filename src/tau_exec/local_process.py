@@ -17,7 +17,7 @@ import contextlib
 import os
 import shutil
 import signal
-from collections.abc import Callable, Coroutine, Generator, Mapping
+from collections.abc import Callable, Coroutine, Generator
 from pathlib import Path
 from time import monotonic
 from types import TracebackType
@@ -34,6 +34,8 @@ BUFFERED_CHUNKS = 16
 #: process tree closes its end of the pipe at once; only a process that left the
 #: tree, and so survived the kill, can hold it open longer.
 KILL_GRACE_SECONDS = 0.5
+#: How often a contained command is looked at to see whether it has exited.
+EXIT_POLL_SECONDS = 0.02
 
 
 def resolve_posix_shell() -> tuple[str | None, bool]:
@@ -66,16 +68,20 @@ async def start_process(
     *,
     cwd: Path,
     shell: str | None,
+    split: bool = False,
+    scratch: Path | None = None,
 ) -> asyncio.subprocess.Process:
-    """Start `spec` with its output merged into one pipe.
+    """Start `spec` with its output merged into one pipe, or in two when `split`.
 
     Standard input is disconnected unless the spec supplies some, which keeps an
     interactive program from competing with the frontend for terminal input. On
     POSIX the command is started in a new session, so that it and everything it
-    starts form one process group that can be killed together.
+    starts form one process group that can be killed together. `scratch` is the
+    command's ``TMPDIR``, when `spec.scratch` asked for one.
     """
     stdin = asyncio.subprocess.DEVNULL if spec.stdin is None else asyncio.subprocess.PIPE
-    env: Mapping[str, str] | None = None if spec.env is None else {**os.environ, **spec.env}
+    stderr = asyncio.subprocess.PIPE if split else asyncio.subprocess.STDOUT
+    env = command_env(spec, scratch)
     if spec.argv is not None:
         if os.name == "posix":
             return await asyncio.create_subprocess_exec(
@@ -84,7 +90,7 @@ async def start_process(
                 env=env,
                 stdin=stdin,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+                stderr=stderr,
                 start_new_session=True,
             )
         return await asyncio.create_subprocess_exec(
@@ -93,7 +99,7 @@ async def start_process(
             env=env,
             stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=stderr,
         )
     assert spec.command is not None
     if os.name == "posix":
@@ -103,7 +109,7 @@ async def start_process(
             env=env,
             stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=stderr,
             start_new_session=True,
             executable=shell,
         )
@@ -113,8 +119,25 @@ async def start_process(
         env=env,
         stdin=stdin,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+        stderr=stderr,
     )
+
+
+def command_env(spec: ExecSpec, scratch: Path | None = None) -> dict[str, str] | None:
+    """The environment `spec` runs in, or None for this process's own.
+
+    This process's environment, with `scratch` as ``TMPDIR``, without the
+    names in `spec.unset`, and with `spec.env` over it all.
+    """
+    if spec.env is None and not spec.unset and scratch is None:
+        return None
+    base = dict(os.environ)
+    if scratch is not None:
+        base["TMPDIR"] = str(scratch)
+    for name in spec.unset:
+        base.pop(name, None)
+    base.update(spec.env or {})
+    return base
 
 
 class LocalProcess:
@@ -140,7 +163,14 @@ class LocalProcess:
     The sink is ended exactly once, however the command ends: with an error if
     the sink itself failed or the follower was stopped by anything else, and
     without one otherwise, a timeout or a kill included (the status reports
-    those).
+    those). Given a `stderr` sink, the process was started with standard error
+    in a pipe of its own, which is read and delivered there in the same way;
+    both sinks are ended, with the same error.
+
+    A `contained` spec has its process group killed as soon as the command
+    exits, and its output is then given `KILL_GRACE_SECONDS` as after a kill.
+    The status does not count that as a kill: the command ended by itself.
+    `scratch` is a directory removed when the command is over.
     """
 
     def __init__(
@@ -149,6 +179,8 @@ class LocalProcess:
         spec: ExecSpec,
         output: Sink[bytes],
         *,
+        stderr: Sink[bytes] | None = None,
+        scratch: Path | None = None,
         on_done: Callable[[LocalProcess], object],
     ) -> None:
         self._process = process
@@ -157,11 +189,14 @@ class LocalProcess:
         self._killed = False
         self._kill_asked = asyncio.Event()
         self._kill_asked_at: float | None = None
+        # When a contained command's group was killed at its exit.
+        self._swept_at: float | None = None
+        self._scratch = scratch
         # True once nothing of the command is left to signal: it has been
         # reaped and its output has ended or been cut off.
         self._output_over = False
         self._on_done = on_done
-        self._finished = asyncio.create_task(self._follow(spec, output))
+        self._finished = asyncio.create_task(self._follow(spec, output, stderr))
         # A failure is the business of whoever calls `wait`. Where nobody does,
         # looking at it here keeps asyncio from logging it as never retrieved.
         self._finished.add_done_callback(_retrieve_exception)
@@ -191,20 +226,43 @@ class LocalProcess:
         self._signal("kill")
         await asyncio.gather(self._finished, return_exceptions=True)
 
-    async def _follow(self, spec: ExecSpec, output: Sink[bytes]) -> ExecStatus:
-        chunks: asyncio.Queue[bytes] = asyncio.Queue(maxsize=BUFFERED_CHUNKS)
-        reading = asyncio.create_task(self._read_output(chunks))
-        pumping = asyncio.create_task(_pump(chunks, reading, output))
+    async def _follow(
+        self, spec: ExecSpec, output: Sink[bytes], stderr: Sink[bytes] | None
+    ) -> ExecStatus:
+        streams = [(self._process.stdout, output)]
+        if stderr is not None:
+            streams.append((self._process.stderr, stderr))
+        queues: list[asyncio.Queue[bytes]] = [
+            asyncio.Queue(maxsize=BUFFERED_CHUNKS) for _ in streams
+        ]
+        readers = [_read(pipe, chunks) for (pipe, _), chunks in zip(streams, queues, strict=True)]
+        reading = asyncio.create_task(_together(*readers))
+        pumps = [
+            _pump(chunks, reading, sink) for (_, sink), chunks in zip(streams, queues, strict=True)
+        ]
+        pumping = asyncio.create_task(_together(*pumps))
         feeding = asyncio.create_task(self._feed(spec.stdin))
         exiting = asyncio.create_task(self._process.wait())
         kill_asked = asyncio.create_task(self._kill_asked.wait())
-        tasks = (reading, pumping, feeding, exiting, kill_asked)
+        # Only a contained command needs to know of its exit before its output
+        # has ended: `exiting` waits for both.
+        exited = asyncio.create_task(self._exited() if spec.contained else _forever())
+        tasks = (reading, pumping, feeding, exiting, kill_asked, exited)
         failure: BaseException | None = None
         try:
-            await self._until_over(spec.timeout, reading, exiting, pumping, feeding, kill_asked)
+            await self._until_over(
+                spec.timeout, reading, exiting, pumping, feeding, kill_asked, exited
+            )
+            if spec.contained and self._swept_at is None and self._kill_asked_at is None:
+                # Exited, its output ended with it, before the exit was seen:
+                # what it left in the background with its output elsewhere is
+                # still to go. Swept or killed already, the group is not
+                # signalled again: by now it may have no member left.
+                self._sweep()
             if not reading.done():
-                # Killed, and still something holds the pipe: a process that
-                # left the command's group. Its output is not waited for.
+                # Killed or contained, and still something holds the pipe: a
+                # process that left the command's group. Its output is not
+                # waited for.
                 reading.cancel()
                 await asyncio.gather(reading, return_exceptions=True)
                 self._close_transport()
@@ -226,9 +284,13 @@ class LocalProcess:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             try:
-                await _end(output, failure)
+                if self._scratch is not None:
+                    await asyncio.to_thread(shutil.rmtree, self._scratch, True)
             finally:
-                self._on_done(self)
+                try:
+                    await _end_all([sink for _, sink in streams], failure)
+                finally:
+                    self._on_done(self)
         return ExecStatus(
             exit_code=self._process.returncode,
             timed_out=self._timed_out,
@@ -270,23 +332,36 @@ class LocalProcess:
         pumping: asyncio.Task[None],
         feeding: asyncio.Task[None],
         kill_asked: asyncio.Task[bool],
+        exited: asyncio.Task[None],
     ) -> None:
         """Return when the command has exited and its output has ended.
 
         A command is not over while something it started still holds the pipe,
         so the timeout covers the output as well as the process. Once a kill
         has been asked for, by the timeout or by a caller, the output gets
-        `KILL_GRACE_SECONDS` more and is then given up on. A failure of the
-        sink, or of anything else here, is raised at once.
+        `KILL_GRACE_SECONDS` more and is then given up on. A contained command
+        that exits by itself has its group swept, and from then the grace alone
+        bounds its output: it ended in time, so the timeout no longer applies.
+        A failure of the sink, or of anything else here, is raised at once.
         """
         while not (reading.done() and exiting.done()):
+            if exited.done() and self._swept_at is None and self._kill_asked_at is None:
+                self._sweep()
+                self._swept_at = monotonic()
+            # Which deadline is waited for is decided here, so that a wait that
+            # wakes a little early cannot turn the one into the other.
+            gives_up = True
+            deadline: float | None
             if self._kill_asked_at is not None:
-                remaining: float | None = self._kill_asked_at + KILL_GRACE_SECONDS - monotonic()
+                deadline = self._kill_asked_at + KILL_GRACE_SECONDS
+            elif self._swept_at is not None:
+                deadline = self._swept_at + KILL_GRACE_SECONDS
             elif timeout is not None:
-                remaining = self._started + timeout - monotonic()
+                deadline, gives_up = self._started + timeout, False
             else:
-                remaining = None
-            watched = {reading, exiting, pumping, feeding, kill_asked}
+                deadline = None
+            remaining = None if deadline is None else deadline - monotonic()
+            watched = {reading, exiting, pumping, feeding, kill_asked, exited}
             waiting = {task for task in watched if not task.done()}
             done: set[asyncio.Task[Any]] = set()
             if remaining is None or remaining > 0:
@@ -297,16 +372,41 @@ class LocalProcess:
                 task.result()
             if done:
                 continue
-            if self._kill_asked_at is not None:
+            if gives_up:
                 return
+            if self._kill_asked_at is not None:
+                # A caller's kill landed as the timeout ran out: it is a kill,
+                # and its grace is waited for on the next pass.
+                continue
             self._timed_out = True
             self._signal("kill")
 
-    async def _read_output(self, chunks: asyncio.Queue[bytes]) -> None:
-        stream = self._process.stdout
-        assert stream is not None
-        while chunk := await stream.read(READ_CHUNK_BYTES):
-            await chunks.put(chunk)
+    async def _exited(self) -> None:
+        """Return once the command itself has exited, whatever holds its output.
+
+        `asyncio.subprocess.Process.wait` returns only when the pipes have
+        closed too, and asyncio offers no other notice, so this looks.
+        """
+        while self._process.returncode is None:
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+
+    def _sweep(self) -> None:
+        """Kill what is left of a contained command's process group.
+
+        Not a kill of the command, which has exited: the status does not say
+        it was killed. The command has been reaped by now, so its number is
+        free. The group keeps it for as long as the group has a member, which
+        is the case this is for. A group with no member left is the window
+        `_signal` names: the number may have been given out again between the
+        reaping and this signal, and that cannot be told apart from here. It is
+        signalled once, at the first sight of the exit, to keep that window
+        short.
+        """
+        if os.name != "posix":
+            return
+        killpg = getattr(os, "killpg")  # noqa: B009
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            killpg(self._process.pid, getattr(signal, "SIGKILL"))  # noqa: B009
 
     async def _feed(self, data: bytes | None) -> None:
         stream = self._process.stdin
@@ -375,6 +475,31 @@ class LocalProcess:
         self._killed = True
 
 
+async def _read(stream: asyncio.StreamReader | None, chunks: asyncio.Queue[bytes]) -> None:
+    assert stream is not None
+    while chunk := await stream.read(READ_CHUNK_BYTES):
+        await chunks.put(chunk)
+
+
+async def _together(*steps: Coroutine[Any, Any, None]) -> None:
+    """Run `steps` at once until all are done; the first to fail stops the rest."""
+    tasks = [asyncio.create_task(step) for step in steps]
+    try:
+        pending: set[asyncio.Task[None]] = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _forever() -> None:
+    await asyncio.Event().wait()
+
+
 async def _pump(
     chunks: asyncio.Queue[bytes], reading: asyncio.Task[None], output: Sink[bytes]
 ) -> None:
@@ -406,6 +531,19 @@ async def _end(output: Sink[bytes], failure: BaseException | None) -> None:
     except Exception:
         # The failure being reported is the one the caller should see.
         return
+
+
+async def _end_all(sinks: list[Sink[bytes]], failure: BaseException | None) -> None:
+    """End every sink, even when ending one fails or is cancelled; the first such
+    failure is raised after."""
+    raised: BaseException | None = None
+    for sink in sinks:
+        try:
+            await _end(sink, failure)
+        except BaseException as error:
+            raised = raised or error
+    if raised is not None:
+        raise raised
 
 
 def _retrieve_exception(task: asyncio.Task[ExecStatus]) -> None:
@@ -466,9 +604,11 @@ class _Waiting(Coroutine[Any, Any, ExecStatus]):
 
 __all__ = [
     "BUFFERED_CHUNKS",
+    "EXIT_POLL_SECONDS",
     "KILL_GRACE_SECONDS",
     "READ_CHUNK_BYTES",
     "LocalProcess",
+    "command_env",
     "resolve_posix_shell",
     "resolve_shell",
     "start_process",

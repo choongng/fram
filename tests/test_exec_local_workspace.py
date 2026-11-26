@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ import pytest
 import tau_exec.local as local_module
 import tau_exec.local_process
 import tau_exec.local_worktree as worktree_module
+from fifo_helpers import writerless_fifo
 from tau_coding.tools import create_edit_tool
 from tau_exec import (
     EditResult,
@@ -934,6 +937,93 @@ async def test_a_write_or_an_edit_of_a_pipe_is_refused_before_it_is_opened(
     await workspace.aclose()
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_a_read_of_a_pipe_is_refused_without_waiting_for_a_writer(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "link").symlink_to(tmp_path / "fifo")
+    (tmp_path / "plain.txt").write_bytes(b"ok")
+    workspace = LocalWorkspace(tmp_path)
+    async with writerless_fifo(tmp_path / "fifo"):
+        with pytest.raises(OSError) as read_error:
+            await asyncio.wait_for(workspace.read_file("fifo"), 5)
+        with pytest.raises(OSError) as link_error:
+            await asyncio.wait_for(workspace.read_file("link", limit=4), 5)
+        chunks = await asyncio.wait_for(
+            workspace.read_files(["fifo", "link", "plain.txt"], max_bytes_each=10), 5
+        )
+
+    # A timeout is an `OSError` too, but with no errno.
+    assert read_error.value.errno == link_error.value.errno == errno.EINVAL
+    assert str(read_error.value) == f"[Errno 22] Not a regular file: '{tmp_path}/fifo'"
+    assert chunks[0] is None
+    assert chunks[1] is None
+    assert chunks[2] is not None
+    assert chunks[2].data == b"ok"
+    await workspace.aclose()
+
+
+@needs_posix
+async def test_a_read_of_a_socket_or_a_device_is_refused(tmp_path: Path) -> None:
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(tmp_path / "sock"))
+        workspace = LocalWorkspace(tmp_path)
+        for path in (str(tmp_path / "sock"), os.devnull):
+            with pytest.raises(OSError) as error:
+                await asyncio.wait_for(workspace.read_file(path), 5)
+            assert error.value.errno == errno.EINVAL
+        chunks = await workspace.read_files(["sock", os.devnull], max_bytes_each=10)
+        assert list(chunks) == [None, None]
+        await workspace.aclose()
+    finally:
+        listener.close()
+
+
+@needs_symlinks
+async def test_remove_file_removes_a_link_and_not_what_it_leads_to(tmp_path: Path) -> None:
+    (tmp_path / "target.txt").write_bytes(b"kept")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "to-file").symlink_to(tmp_path / "target.txt")
+    (tmp_path / "to-dir").symlink_to(tmp_path / "dir")
+    (tmp_path / "nowhere").symlink_to(tmp_path / "missing")
+    (tmp_path / "first").symlink_to(tmp_path / "second")
+    (tmp_path / "second").symlink_to(tmp_path / "first")
+    workspace = LocalWorkspace(tmp_path)
+
+    for name in ("to-file", "to-dir", "nowhere", "first"):
+        await workspace.remove_file(name)
+
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["dir", "second", "target.txt"]
+    assert (tmp_path / "target.txt").read_bytes() == b"kept"
+    await workspace.aclose()
+
+
+@needs_symlinks
+async def test_remove_file_follows_a_link_earlier_in_the_path(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.txt").write_bytes(b"a")
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    workspace = LocalWorkspace(tmp_path)
+
+    await workspace.remove_file("alias/a.txt")
+
+    assert list((tmp_path / "real").iterdir()) == []
+    assert (tmp_path / "alias").is_symlink()
+    await workspace.aclose()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+async def test_remove_file_removes_a_pipe_without_opening_it(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "fifo")
+    workspace = LocalWorkspace(tmp_path)
+
+    await asyncio.wait_for(workspace.remove_file("fifo"), 5)
+
+    assert not (tmp_path / "fifo").exists()
+    await workspace.aclose()
+
+
 async def test_a_cancelled_write_has_landed_by_the_time_it_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1339,3 +1429,54 @@ async def test_replace_file_that_cannot_move_its_copy_leaves_the_file(
 
     assert target.read_bytes() == b"Original.\n"
     assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
+async def test_a_scratch_dir_made_as_the_exec_is_cancelled_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = LocalWorkspace(tmp_path / "root", state_dir=tmp_path / "state")
+    (tmp_path / "root").mkdir()
+    made = threading.Event()
+    real = LocalWorkspace._make_scratch
+
+    def slow(self: LocalWorkspace, path: Path) -> None:
+        real(self, path)
+        made.set()
+        sleep(0.3)
+
+    monkeypatch.setattr(LocalWorkspace, "_make_scratch", slow)
+    starting = asyncio.create_task(
+        workspace.exec(ExecSpec(command="true", scratch=True), ListSink())
+    )
+    while not made.is_set():
+        await asyncio.sleep(0.01)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    await workspace.aclose()
+
+    assert list((tmp_path / "state" / "scratch").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="pids are asked about on POSIX only")
+async def test_the_first_scratch_dir_clears_those_of_processes_that_are_gone(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "state" / "scratch"
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    left = scratch / f"exec-{gone.pid}-0a1b"
+    live = scratch / f"exec-{os.getppid()}-0a1b"
+    other = scratch / "not-a-scratch-dir"
+    for directory in (left, live, other):
+        directory.mkdir(parents=True)
+    workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
+
+    try:
+        output, _ = await run(workspace, ExecSpec(command='printf "%s" "$TMPDIR"', scratch=True))
+    finally:
+        await workspace.aclose()
+
+    assert sorted(path.name for path in scratch.iterdir()) == sorted([live.name, other.name])
+    assert not Path(output.decode()).exists()

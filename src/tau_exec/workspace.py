@@ -24,6 +24,10 @@ Errors a caller may rely on, raised alike by every implementation:
   ``~name`` for an unknown user). The second carries `NO_HOME_DIRECTORY` as
   its message;
 - `IsADirectoryError` when a file operation is given a directory;
+- `OSError` with ``errno.EINVAL`` when `read_file` or `write_file` is given
+  something that is neither a file nor a directory (a pipe, a socket, a
+  device), which a read or a write could wait on for ever. It is refused
+  before any is begun;
 - `NotADirectoryError` when a directory operation is given a file, or when a
   path runs through a file (``plain.txt/a/b``);
 - `ValueError` for arguments that cannot be honoured (a negative offset, a glob
@@ -157,10 +161,37 @@ class ExecSpec:
     """
     stdin: bytes | None = None
     """``None`` gives the command an empty standard input."""
+    unset: tuple[str, ...] = ()
+    """Names taken out of the executor's environment before `env` is added.
+
+    A name both here and in `env` is set, to its value in `env`.
+    """
+    contained: bool = False
+    """Kill what the command left running when it exits.
+
+    A command and everything it starts form one process group, which a timeout
+    or a kill ends whole. With this set the group is killed at a normal exit
+    too, so nothing the command started outlives the call: a process it left
+    in the background holding its output open is killed with the rest, and the
+    output gets the same short grace as after a kill. A process that left the
+    group is not reached. Where there are no process groups (Windows) it does
+    nothing.
+    """
+    scratch: bool = False
+    """Give the command a fresh directory of its own as ``TMPDIR``.
+
+    The directory is made under the executor's state directory before the
+    command starts and removed when it ends, however it ends. It is set in the
+    environment before `unset` and `env` are applied.
+    """
 
     def __post_init__(self) -> None:
         if (self.command is None) == (self.argv is None):
             raise ValueError("ExecSpec needs exactly one of command and argv")
+        if isinstance(self.unset, str):
+            raise ValueError("ExecSpec.unset is a sequence of names, not one string")
+        # Any sequence is taken; it is kept as a tuple, as it travels.
+        object.__setattr__(self, "unset", tuple(self.unset))
         if self.argv is not None and not self.argv:
             raise ValueError("ExecSpec.argv must name a program")
         if self.timeout is not None and self.timeout <= 0:
@@ -338,7 +369,11 @@ class Workspace(Protocol):
         ...
 
     async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
-        """Return up to `limit` bytes of a file from `offset`."""
+        """Return up to `limit` bytes of a file from `offset`.
+
+        Only a regular file is read. A pipe, a socket or a device is refused,
+        as the module's notes say, and a link is followed to what it leads to.
+        """
         ...
 
     async def read_files(
@@ -348,7 +383,7 @@ class Workspace(Protocol):
 
         The result has one entry per path, in order. A path that cannot be read
         gives ``None`` instead of failing the others: it is missing, is not a
-        file, or the executor is refused it.
+        regular file, or the executor is refused it.
         """
         ...
 
@@ -371,6 +406,18 @@ class Workspace(Protocol):
         not be written, which includes a file with no write bit set even where
         this process could write it anyway. Nothing is written in any of
         these cases.
+        """
+        ...
+
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        """Remove a file, or a link: never a directory.
+
+        A link at the end of the path is not followed. It is the link that
+        goes, whatever it leads to, as ``rm`` removes one; links earlier in
+        the path are followed as they are for any call.
+
+        Raises `FileNotFoundError` when nothing is there, unless `missing_ok`,
+        and `IsADirectoryError` for a directory, which is left as it was.
         """
         ...
 
@@ -421,13 +468,18 @@ class Workspace(Protocol):
         """
         ...
 
-    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], *, stderr: Sink[bytes] | None = None
+    ) -> Process:
         """Start a command.
 
         Its standard output and standard error arrive on `output` as one merged
         stream of raw bytes, which is ended once when the command has finished.
-        A chunk can end in the middle of a character, so a caller that wants
-        text decodes the stream incrementally.
+        Given `stderr`, standard error arrives there instead, as a stream of its
+        own, and `output` has standard output alone. Each sink is ended once,
+        and what is said below of `output` holds of both. A chunk can end in the
+        middle of a character, so a caller that wants text decodes the stream
+        incrementally.
 
         The executor reads ahead of the sink by a bounded amount (about a
         megabyte in `LocalWorkspace`). Within that bound a slow sink delays
@@ -695,6 +747,23 @@ async def run(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, ExecStatus]:
     return b"".join(sink.items), status
 
 
+async def run_split(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, bytes, ExecStatus]:
+    """Run a command to its end and return its standard output, its standard
+    error and its status, the two streams kept apart.
+
+    Raises `OutputStreamError` as `run` does, when either stream ended with an
+    error.
+    """
+    stdout: ListSink[bytes] = ListSink()
+    stderr: ListSink[bytes] = ListSink()
+    process = await workspace.exec(spec, stdout, stderr=stderr)
+    status = await process.wait()
+    for sink in (stdout, stderr):
+        if sink.error is not None:
+            raise OutputStreamError(sink.error)
+    return b"".join(stdout.items), b"".join(stderr.items), status
+
+
 def split_glob_pattern(pattern: str) -> tuple[list[str], bool]:
     """Check a `Workspace.glob` pattern and split it into its segments.
 
@@ -746,5 +815,6 @@ __all__ = [
     "check_fork_label",
     "check_sweep_age",
     "run",
+    "run_split",
     "split_glob_pattern",
 ]

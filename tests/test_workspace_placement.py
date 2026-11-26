@@ -54,12 +54,13 @@ def test_a_descriptor_this_tau_does_not_know_is_none(data: object) -> None:
     assert WorkspaceDescriptor.from_json(data) is None
 
 
-def test_the_setting_defaults_to_in_process_and_is_written_only_when_changed() -> None:
-    assert shell_settings_from_json({}).workspace_placement == "in_process"
-    chosen = shell_settings_from_json({"workspacePlacement": "local-process"})
+def test_the_setting_defaults_to_local_process_and_is_written_only_when_changed() -> None:
+    assert shell_settings_from_json({}).workspace_placement == "local_process"
+    chosen = shell_settings_from_json({"workspacePlacement": "in-process"})
 
-    assert chosen.workspace_placement == "local_process"
-    assert chosen.to_json()["workspacePlacement"] == "local-process"
+    assert chosen.workspace_placement == "in_process"
+    assert chosen.to_json()["workspacePlacement"] == "in-process"
+    assert shell_settings_from_json(chosen.to_json()) == chosen
     assert "workspacePlacement" not in ShellSettings().to_json()
 
 

@@ -82,6 +82,9 @@ class FakeExecResult:
     exit_code: int = 0
     hangs: bool = False
     """Print `output`, then run until killed, timed out or cancelled."""
+    stderr: bytes = b""
+    """Printed on standard error: after `output` on the one stream, or on a
+    sink of its own when the caller gave `exec` one."""
 
 
 type FakeExecHandler = Callable[[ExecSpec], FakeExecResult]
@@ -270,6 +273,25 @@ class FakeWorkspace:
         self._store(key, bytes(data))
         return self._stat(key, absolute)
 
+    async def remove_file(self, path: str, *, missing_ok: bool = False) -> None:
+        absolute = self._absolute(path)
+        try:
+            key = self._locate(absolute)
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        # As an edit does, so that one cannot write back a file removed under it.
+        async with self._edit_locks.setdefault(key, asyncio.Lock()):
+            if key in self._dirs:
+                raise IsADirectoryError(absolute)
+            if key not in self._files:
+                if missing_ok:
+                    return
+                raise FileNotFoundError(absolute)
+            del self._files[key]
+            del self._mtimes[key]
+
     async def edit_file(self, path: str, edits: Sequence[TextEdit]) -> EditResult:
         absolute = self._absolute(path)
         try:
@@ -339,7 +361,9 @@ class FakeWorkspace:
     async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
         return {name: self._which(name) for name in names}
 
-    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], *, stderr: Sink[bytes] | None = None
+    ) -> Process:
         if self.closed:
             raise WorkspaceClosedError("the fake workspace is closed")
         self.exec_calls.append(spec)
@@ -356,7 +380,9 @@ class FakeWorkspace:
         if scripted is None:
             raise UnscriptedCommandError(f"FakeWorkspace has no scripted result for {key!r}")
         result = scripted(spec) if callable(scripted) else scripted
-        process = _FakeProcess(result, spec.timeout, output, on_done=self._processes.discard)
+        process = _FakeProcess(
+            result, spec.timeout, output, stderr=stderr, on_done=self._processes.discard
+        )
         self._processes.add(process)
         return process
 
@@ -759,11 +785,13 @@ class _FakeProcess:
         timeout: float | None,
         output: Sink[bytes],
         *,
+        stderr: Sink[bytes] | None = None,
         on_done: Callable[[_FakeProcess], object],
     ) -> None:
         self._result = result
         self._timeout = timeout
         self._output = output
+        self._stderr = stderr
         self._on_done = on_done
         self._killed = asyncio.Event()
         self._started = monotonic()
@@ -787,22 +815,30 @@ class _FakeProcess:
 
     async def _play(self) -> ExecStatus:
         timed_out = False
+        sinks = [self._output] if self._stderr is None else [self._output, self._stderr]
         try:
             if self._result.output:
                 await self._output.put(self._result.output)
+            if self._result.stderr:
+                await sinks[-1].put(self._result.stderr)
             if self._result.hangs:
                 try:
                     await asyncio.wait_for(self._killed.wait(), self._timeout)
                 except TimeoutError:
                     timed_out = True
         except BaseException as failure:
-            # The stream is ended exactly once whatever went wrong, a `put`
+            # Each stream is ended exactly once whatever went wrong, a `put`
             # that raised included.
-            with contextlib.suppress(Exception):
-                await self._output.end(error=str(failure) or type(failure).__name__)
+            for sink in sinks:
+                with contextlib.suppress(Exception):
+                    await sink.end(error=str(failure) or type(failure).__name__)
             raise
         else:
-            await self._output.end()
+            try:
+                await self._output.end()
+            finally:
+                if self._stderr is not None:
+                    await self._stderr.end()
         finally:
             self._on_done(self)
         stopped = timed_out or (self._result.hangs and self._killed.is_set())

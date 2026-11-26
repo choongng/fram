@@ -53,6 +53,7 @@ AGENT_EVENT_TYPES: frozenset[str] = frozenset(
         "auto_retry_start",
         "auto_retry_end",
         "prompt_cache_miss",
+        "workspace_restarted",
     }
 )
 AGENT_EVENT_WILDCARD = "agent_event"

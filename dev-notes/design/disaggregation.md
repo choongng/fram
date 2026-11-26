@@ -2678,9 +2678,11 @@ and gives the measurements. The exit criterion, a week of daily use with
   only. A key file that is a symbolic link, that others can read, or that is the
   wrong length is not used: the run signs with a key of its own, and the session
   says why.
-- A dead daemon is not restarted. Every call after it has gone raises
-  `ExecutorProcessGone`, which the loop reports as a tool error, until a new
-  session starts. A daemon that cannot start leaves the workspace in process,
+- A dead daemon is restarted. The call in flight when it went raises
+  `ExecutorProcessGone`, which the loop reports as a tool error; the next call
+  starts a new daemon, where extension generations load again, and the session
+  is told. After three restarts in ten minutes it is let go, and every call
+  raises. A daemon that cannot start at all leaves the workspace in process,
   with a warning.
 - A shipped extension's module-level code runs in both processes: the loop
   imports it for `setup_loop` and `setup_frontend`, the daemon for

@@ -49,9 +49,12 @@ tau_coding/workspace_placement.py  --workspace, WorkspaceDescriptor, the key
   daemon's log, `~/.tau/logs/tau-exec.log`, is made 0600 and moved aside to
   `tau-exec.log.1` at a launch once past 5 MB.
 - **Placement.** `CodingSessionConfig.workspace_placement`, the `--workspace`
-  option and the `workspacePlacement` setting choose `in_process` (the default)
-  or `local_process`. A session that cannot start the daemon runs the workspace
-  in process and adds a `workspace` warning saying why.
+  option and the `workspacePlacement` setting choose `in_process` or
+  `local_process`. The setting defaults to `local_process`;
+  `CodingSessionConfig` keeps `in_process`, so a library caller or a test that
+  builds a session directly gets the simple path. A session that cannot start
+  the daemon runs the workspace in process and adds a `workspace` warning saying
+  why.
 - **Extensions.** An extension's `setup_executor` runs in the daemon, in a
   generation that a reload or the session's end lets go of. A built-in or
   installed extension is imported there by module; one from the user's folder or
@@ -71,11 +74,26 @@ tau_coding/workspace_placement.py  --workspace, WorkspaceDescriptor, the key
 ## When the daemon dies
 
 The daemon never outlives the loop: it exits when its connection ends. The other
-way round, every call made after the daemon has gone raises
-`ExecutorProcessGone`, whose message says how it ended (its exit status or
-signal) and where its log is. The agent loop turns that into a tool error, so
-the turn ends normally and the session goes on; its tools keep failing the same
-way until a new session starts. Nothing restarts the daemon.
+way round, the call in flight when the daemon goes raises `ExecutorProcessGone`,
+whose message says how it ended (its exit status or signal) and where its log
+is. The agent loop turns that into a tool error, so the turn ends normally and
+the session goes on. That call is not made again, since it may have taken
+effect.
+
+The next call starts a new daemon. `LocalProcessWorkspace` holds one incarnation
+(the daemon, its connection, the workspace and executor opened in it) and,
+finding it dead, swaps in a fresh one under a lock. The workspace object the
+session holds stays the same: its `stub`, which a tool call names, is read from
+the current incarnation at each call. Each open extension generation replays the
+`setup_executor` loads and project directories it had loaded, so extension tools
+come back too. Persisted jobs outlive the daemon, and the new one reclaims them
+with the shared token key.
+
+The reason is a sandbox with a memory limit: there, and under the kernel's OOM
+killer in ordinary development, losing the daemon is an expected event, and it
+should cost one tool call, not the session. A daemon that keeps dying is let go:
+after `RESTART_LIMIT` (3) restarts within `RESTART_WINDOW_SECONDS` (ten
+minutes), every call says it is gone and why.
 
 ## Measurements
 
@@ -107,9 +125,9 @@ What it shows:
   a thread-pool read in process. It does not stall the loop.
 
 The design's expectation holds: fewer long stalls during large edits and reads,
-a small fixed cost on every small call. The default stays `in_process` until the
-exit criterion, a week of daily use with `local_process` as the default, is met;
-that is still to do.
+a small fixed cost on every small call. Starting the daemon costs about 80 ms.
+The `workspacePlacement` setting now defaults to `local_process`, which starts
+the exit criterion below.
 
 ## How it maps to Pi
 
@@ -122,8 +140,9 @@ neither `tau_agent` nor `tau_coding`.
 ## How to test or use it
 
 ```bash
-tau --workspace local-process              # one session
-# or, in ~/.tau/settings.json: {"workspacePlacement": "local-process"}
+tau                                        # the daemon, by default
+tau --workspace in-process                 # one session without it
+# or, in ~/.tau/settings.json: {"workspacePlacement": "in-process"}
 
 uv run pytest tests/test_exec_daemon.py tests/test_exec_launcher.py
 uv run pytest tests/test_session_placement.py tests/test_session_in_both_placements.py
@@ -135,12 +154,15 @@ uv run python scripts/bench_workspace_placement.py
 The workspace conformance suite runs against a real daemon (the `process`
 subject), and `test_session_in_both_placements.py` runs a session's tools,
 turns, resources and extensions in both placements. It also kills the daemon
-under a turn, and soaks three long sessions, checking that no child process or
-descriptor is left behind. The daemon's log is `~/.tau/logs/tau-exec.log`.
+under a turn, checks that the next turn runs in its replacement, and that
+extension tools are loaded there again, and soaks three long sessions, checking
+that no child process or descriptor is left behind. The daemon's log is
+`~/.tau/logs/tau-exec.log`.
 
 ## What is left
 
-- The exit criterion: a week of daily use with `local_process` as the default.
+- The exit criterion: a week of daily use with `local_process` as the default,
+  which began when the setting's default changed.
 - Resuming a session uses the current placement, not the one it recorded.
 - `CodingSessionConfig.cwd`, `SessionInfoEntry`, the TUI and the vendored
   subagents' child sessions still treat the label as a host path (10.1 row 31).

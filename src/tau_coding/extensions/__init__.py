@@ -136,6 +136,19 @@ from tau_coding.model_profiles import ModelSpeed
 from tau_coding.provider_config import ProviderConfigError
 from tau_coding.resources import parse_markdown_resource
 
+# What an extension needs to run a command through `context.workspace`.
+from tau_exec.workspace import (
+    ExecSpec,
+    ExecStatus,
+    ListSink,
+    OutputStreamError,
+    Process,
+    Sink,
+    Workspace,
+    run,
+    run_split,
+)
+
 
 def __getattr__(name: str) -> object:
     # Reached only for a name this module lacks. One that went with `setup()`
@@ -268,4 +281,13 @@ __all__ = [
     "extension_dirs",
     "load_extensions",
     "resolve_provider_auth",
+    "ExecSpec",
+    "ExecStatus",
+    "ListSink",
+    "OutputStreamError",
+    "Process",
+    "Sink",
+    "Workspace",
+    "run",
+    "run_split",
 ]

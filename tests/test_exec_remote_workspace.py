@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from fifo_helpers import writerless_fifo
 from tau_exec import (
     ExecSpec,
     ExecStatus,
@@ -519,6 +520,25 @@ async def test_a_missing_file_is_the_same_error_from_across_a_connection(tmp_pat
     assert across.value.filename == near.value.filename
     assert str(across.value) == str(near.value)
     assert directory.value.errno == errno.EISDIR
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+@pytest.mark.parametrize("piece_bytes", [4, 1 << 22])
+async def test_a_pipe_is_refused_from_across_a_connection(tmp_path: Path, piece_bytes: int) -> None:
+    (tmp_path / "plain.txt").write_bytes(b"ok")
+    local = LocalWorkspace(tmp_path)
+    async with writerless_fifo(tmp_path / "fifo"), remote(local, piece_bytes=piece_bytes) as far:
+        with pytest.raises(OSError) as error:
+            await asyncio.wait_for(far.workspace.read_file("fifo"), 5)
+        chunks = await asyncio.wait_for(
+            far.workspace.read_files(["fifo", "plain.txt"], max_bytes_each=10), 5
+        )
+
+    assert error.value.errno == errno.EINVAL
+    assert str(error.value) == f"[Errno 22] Not a regular file: '{tmp_path}/fifo'"
+    assert chunks[0] is None
+    assert chunks[1] is not None
+    assert chunks[1].data == b"ok"
 
 
 async def test_a_workspace_that_was_revoked_refuses_every_call() -> None:
@@ -1148,7 +1168,7 @@ class NeverEndingWorkspace:
     def __init__(self) -> None:
         self.kept: list[object] = []
 
-    async def exec(self, spec: ExecSpec, output: Any) -> Any:
+    async def exec(self, spec: ExecSpec, output: Any, *, stderr: Any = None) -> Any:
         # Held, so that letting go does not end it either.
         self.kept.append(output)
         await output.put(b"some of it")

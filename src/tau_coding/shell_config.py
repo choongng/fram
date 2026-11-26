@@ -24,13 +24,18 @@ class ShellSettings:
     default_project_trust: TrustDefault = "ask"
     tool_result_inline_tokens: int | None = None
     """Tokens of a tool result kept inline before it is buffered to a file."""
-    workspace_placement: WorkspacePlacement = "in_process"
-    """Where a session's workspace runs when ``--workspace`` does not say."""
+    workspace_placement: WorkspacePlacement = "local_process"
+    """Where a session's workspace runs when ``--workspace`` does not say.
+
+    A `tau-exec` process of its own by default, so that a large read or edit
+    does not stall the loop and the TUI, and a crash in a tool, or an
+    out-of-memory kill, takes one call and not the session.
+    """
 
     def to_json(self) -> dict[str, str | int]:
         """Serialize these settings to JSON-compatible data."""
         result: dict[str, str | int] = {}
-        if self.workspace_placement != "in_process":
+        if self.workspace_placement != "local_process":
             result["workspacePlacement"] = self.workspace_placement.replace("_", "-")
         if self.tool_result_inline_tokens is not None:
             result["toolResultInlineTokens"] = self.tool_result_inline_tokens
@@ -77,7 +82,7 @@ def shell_settings_from_json(data: dict[str, Any]) -> ShellSettings:
     ):
         raise ShellConfigError("toolResultInlineTokens must be a positive integer")
 
-    raw_placement = data.get("workspacePlacement", "in-process")
+    raw_placement = data.get("workspacePlacement", "local-process")
     if not isinstance(raw_placement, str):
         raise ShellConfigError("workspacePlacement must be in-process or local-process")
     try:

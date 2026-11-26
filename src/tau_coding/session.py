@@ -10,7 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from os import environ
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from tau_agent.cache_hints import long_lived_conversation
 from tau_agent.events import (
@@ -103,6 +103,7 @@ from tau_coding.events import (
     SessionAgentEndEvent,
     SessionInfoChangedEvent,
     ThinkingLevelChangedEvent,
+    WorkspaceRestartedEvent,
 )
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
@@ -294,9 +295,19 @@ from tau_coding.workspace_placement import (
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace, WsPath
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.daemon import WorkspaceOptions
-from tau_exec.launcher import LaunchError, LocalProcessWorkspace, launch_local_process
+from tau_exec.launcher import (
+    LaunchError,
+    LocalProcessWorkspace,
+    WorkspaceRestart,
+    launch_local_process,
+)
+from tau_wire import CallTimes
 
 _logger = logging.getLogger(__name__)
+
+#: The custom entry that keeps how long the executor process took to answer
+#: the session's calls, by method (`CodingSession._record_executor_calls`).
+EXECUTOR_CALLS_NAMESPACE = "executor_calls"
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -349,9 +360,24 @@ async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
         task.result()
 
 
-async def _finish_adopted_workspace_close(workspace: Workspace) -> None:
-    """Close the workspace a replaced session made, without failing adoption."""
-    task = asyncio.create_task(workspace.aclose(), name="tau-adopted-workspace-close")
+async def _finish_adopted_workspace_close(
+    workspace: Workspace, storage: SessionStorage, calls: CustomEntry | None
+) -> None:
+    """Close the workspace a replaced session made, without failing adoption.
+
+    `calls`, the replaced session's `executor_calls` entry when it has one,
+    is appended to that session's `storage` first.
+    """
+
+    async def close() -> None:
+        if calls is not None:
+            try:
+                await storage.append(calls)
+            except Exception:
+                _logger.warning("could not record the executor's call times", exc_info=True)
+        await workspace.aclose()
+
+    task = asyncio.create_task(close(), name="tau-adopted-workspace-close")
     await _await_cleanup_completion(task)
     with suppress(BaseException):
         task.result()
@@ -748,6 +774,8 @@ class CodingSession:
         self._message_origins: dict[int, tuple[AgentMessage, MessageDelivery, MessageSource]] = {}
         self._attach_harness_listener()
         self._stop_observing_queued_requests = observe_queued_requests(self._report_queued_request)
+        self._restart_emits: set[asyncio.Task[None]] = set()
+        self._stop_observing_restarts = self._observe_restarts(self._workspace)
 
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
@@ -3519,6 +3547,7 @@ class CodingSession:
         # staged runtime may inspect the still-live session during session_start;
         # cancellation leaves that prior snapshot/runtime/cache untouched.
         old_runtime = self._extension_runtime
+        await self._drain_restart_emits()
         await old_runtime.emit_session_shutdown("reload")
         old_runtime.clear_ui_components()
         staged_runtime.set_ui_bridge(previous_ui)
@@ -4036,6 +4065,7 @@ class CodingSession:
 
             # The replacement remains the explicit owner of its providers
             # through every cancellable/erroring pre-publication seam.
+            await self._drain_restart_emits()
             await old_runtime.emit_session_shutdown(reason)
             old_runtime.clear_ui_components()
             await replacement._extension_runtime.emit_session_start(reason)
@@ -4047,6 +4077,14 @@ class CodingSession:
 
         # Every cancellable boundary has completed. Adopt synchronously so a
         # reported cancellation cannot expose only part of the destination.
+        # What the outgoing workspace's calls took goes in the outgoing
+        # session, read before its state is replaced.
+        outgoing_storage = self._config.storage
+        outgoing_calls = None
+        if self._owns_workspace and (data := self._executor_calls_data()) is not None:
+            outgoing_calls = CustomEntry(
+                parent_id=self._last_parent_id, namespace=EXECUTOR_CALLS_NAMESPACE, data=data
+            )
         old_runtime.retire()
         self._config = replacement._config
         self._state = replacement._state
@@ -4111,6 +4149,9 @@ class CodingSession:
         self._workspace_descriptor = replacement._workspace_descriptor
         self._workspace_diagnostics = replacement._workspace_diagnostics
         replacement._owns_workspace = False
+        self._stop_observing_restarts()
+        replacement._stop_observing_restarts()
+        self._stop_observing_restarts = self._observe_restarts(self._workspace)
         # The executor goes with the workspace it was made over. The old one
         # holds nothing to close: its workspace is the handle closed below.
         self._executor = replacement._executor
@@ -4132,7 +4173,9 @@ class CodingSession:
         # the requested destination failed to replace the source session.
         await _finish_adopted_runtime_close(old_runtime)
         if outgoing_workspace is not None:
-            await _finish_adopted_workspace_close(outgoing_workspace)
+            await _finish_adopted_workspace_close(
+                outgoing_workspace, outgoing_storage, outgoing_calls
+            )
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
@@ -4178,6 +4221,50 @@ class CodingSession:
             f"(max_concurrent_requests={notice.limit})"
         )
 
+    def _observe_restarts(self, workspace: Workspace) -> Callable[[], None]:
+        """Report the restarts of `workspace`'s daemon, if it has one; return a stop."""
+        if isinstance(workspace, LocalProcessWorkspace):
+            return workspace.add_restart_listener(self._report_workspace_restart)
+        return lambda: None
+
+    def _report_workspace_restart(self, restart: WorkspaceRestart) -> None:
+        """Tell the user, and then the extensions, that the executor daemon was restarted.
+
+        The workspace calls this with its restart lock held, in the task whose
+        call found the daemon dead: a tool call, or a call bridged from an
+        extension's thread. Extension handlers may call the workspace, so they
+        run in a task of their own, which this schedules on the running loop
+        and does not await. They start once that call first waits, and run
+        alongside it from then on: a handler may not assume it has returned.
+        """
+        event = WorkspaceRestartedEvent(
+            ended=restart.ended,
+            pid=restart.pid,
+            restarts=restart.restarts,
+            reload_problems=restart.reload_problems,
+        )
+        self._extension_runtime.ui.notify(event.status_text, "warning")
+        task = asyncio.get_running_loop().create_task(
+            self._extension_runtime.emit_event(event), name="tau-workspace-restarted"
+        )
+        self._restart_emits.add(task)
+        task.add_done_callback(self._restart_emit_done)
+
+    def _restart_emit_done(self, task: asyncio.Task[None]) -> None:
+        self._restart_emits.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _drain_restart_emits(self) -> None:
+        """Wait until the restarts already reported have reached the extensions.
+
+        Called before a runtime's `session_shutdown`, so a restart reported
+        just before it reaches the extensions first. Like those handlers, it
+        has no time limit. A cancelled caller leaves the handlers running.
+        """
+        while pending := {task for task in self._restart_emits if not task.done()}:
+            await asyncio.wait(pending)
+
     async def aclose(self) -> None:
         """Close every owned extension/provider resource exactly once.
 
@@ -4207,7 +4294,12 @@ class CodingSession:
     async def _close_owned_resources(self) -> None:
         """Run the sole close pass, continuing after individual failures."""
         self._stop_observing_queued_requests()
+        self._stop_observing_restarts()
         error: BaseException | None = None
+        try:
+            await self._drain_restart_emits()
+        except BaseException as exc:
+            error = exc
         try:
             if self._extension_runtime.active:
                 await self._extension_runtime.emit_session_shutdown("quit")
@@ -4234,6 +4326,7 @@ class CodingSession:
         # command still running there. One it was handed is left alone.
         if self._owns_workspace:
             self._owns_workspace = False
+            await self._record_executor_calls()
             try:
                 await self._workspace.aclose()
             except BaseException as exc:
@@ -4253,6 +4346,35 @@ class CodingSession:
 
         if error is not None:
             raise error
+
+    async def _record_executor_calls(self) -> None:
+        """Keep, as one `executor_calls` custom entry, how long the calls to the
+        executor process took to be answered, by method (`_executor_calls_data`).
+        A failure is logged, not raised: it must not stop the close."""
+        data = self._executor_calls_data()
+        if data is None:
+            return
+        try:
+            await self.append_custom_entry(EXECUTOR_CALLS_NAMESPACE, data)
+        except Exception:
+            _logger.warning("could not record the executor's call times", exc_info=True)
+
+    def _executor_calls_data(self) -> dict[str, JSONValue] | None:
+        """The `executor_calls` entry's data for this session's workspace.
+
+        None for a workspace in this process, one that made no call, and a
+        session that has written nothing yet: one left idle leaves no file, in
+        either placement, and the daemon's handshake is no reason to make one.
+        """
+        times = getattr(self._workspace, "call_times", None)
+        if not isinstance(times, CallTimes) or not times.methods:
+            return None
+        if self._pending_initial_entries:
+            return None
+        return {
+            "methods": cast(JSONValue, times.summary()),
+            "restarts": int(getattr(self._workspace, "restarts", 0) or 0),
+        }
 
     def handle_command(self, text: str) -> CommandResult:
         """Handle coding-session slash commands.

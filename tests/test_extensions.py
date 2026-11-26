@@ -4349,6 +4349,31 @@ async def test_events_bus_cancels_async_handlers_on_reload() -> None:
 
 
 @pytest.mark.anyio
+async def test_extension_subscribes_to_workspace_restarted_by_name() -> None:
+    from tau_coding.events import WorkspaceRestartedEvent
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "observer")
+    seen: list[object] = []
+    api.on("workspace_restarted", lambda event, context: seen.append(event))
+    event = WorkspaceRestartedEvent(
+        ended="the executor process (10) was killed by SIGKILL",
+        pid=11,
+        restarts=1,
+        reload_problems=("flaky did not load: boom",),
+    )
+
+    await runtime.emit_event(event)
+
+    assert seen == [event]
+    assert runtime.diagnostics == ()
+    assert event.status_text == (
+        "The executor process (10) was killed by SIGKILL; started process 11 in its place;"
+        " extensions that did not load again: flaky did not load: boom"
+    )
+
+
+@pytest.mark.anyio
 async def test_extension_subscribes_to_prompt_cache_miss_by_name() -> None:
     from tau_coding.events import PromptCacheMissEvent
 

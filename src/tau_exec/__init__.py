@@ -58,6 +58,7 @@ from tau_exec.workspace import (
     WorkspaceInfo,
     WsPath,
     run,
+    run_split,
 )
 
 __all__ = [
@@ -105,4 +106,5 @@ __all__ = [
     "WorkspaceInfo",
     "WsPath",
     "run",
+    "run_split",
 ]
