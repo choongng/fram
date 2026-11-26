@@ -347,6 +347,11 @@ class ToolCallGuards:
         self._repeat_quoted: set[str] = set()
         #: The latest result digest of each `bash` command, kept across clears.
         self._bash_digests: dict[str, int] = {}
+        #: Counts the changes changing tools made this run, and holds each
+        #: changing call's count as of its latest run: a change is only made
+        #: already when no other change came after it.
+        self._changes = 0
+        self._changes_at: dict[str, int] = {}
         self._refused_in_a_row = 0
         #: The calls this guard let through, so the only ones that can have run.
         self._cleared_call_ids: set[str] = set()
@@ -368,6 +373,8 @@ class ToolCallGuards:
         self._recent_heads.clear()
         self._repeat_quoted.clear()
         self._bash_digests.clear()
+        self._changes = 0
+        self._changes_at.clear()
         self._refused_in_a_row = 0
         self._cleared_call_ids.clear()
         self._template_cut_notes.clear()
@@ -471,6 +478,13 @@ class ToolCallGuards:
         bash_changed = call.name == "bash" and self._bash_digests.get(key) != digest
         if call.name == "bash":
             self._bash_digests[key] = digest
+        # Only a changing tool counts here: a shell command's result moves with
+        # every test run or timing, and counting it would let a write repeated
+        # between test runs through.
+        if call.name in changing and not is_error:
+            self._changes += 1
+        if call.name in changing:
+            self._changes_at[key] = self._changes
         if call.name in changing or bash_changed:
             # A change can alter what any read gives, so earlier results no
             # longer count. The changing calls themselves are kept, so one
@@ -491,6 +505,8 @@ class ToolCallGuards:
         for stale in [seen for seen in self._recent_heads if seen not in live]:
             del self._recent_heads[stale]
         self._repeat_quoted &= live
+        for stale in [seen for seen in self._changes_at if seen not in live]:
+            del self._changes_at[stale]
 
     def _quote(self, text: str, shown: AgentToolResult, result: AgentToolResult) -> str:
         """The part of a result worth repeating in its refusal."""
@@ -585,6 +601,10 @@ class ToolCallGuards:
         results = [digest for seen, digest in self._recent_calls if seen == key]
         latest = results[-REPEATED_CALL_LIMIT:]
         if len(latest) < REPEATED_CALL_LIMIT or len(set(latest)) > 1:
+            return None
+        if key in self._changes_at and self._changes_at[key] != self._changes:
+            # Another change came after this one's last run, so the workspace
+            # is not as it left it, and running it again does change it.
             return None
         head, step = self._recent_heads.get(key, ("", REPEATED_CALL_STEP))
         if step != REPEATED_CALL_STEP:

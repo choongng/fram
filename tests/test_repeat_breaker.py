@@ -223,6 +223,50 @@ async def test_a_repeated_change_is_still_caught_and_told_to_check_it(tmp_path: 
 
 
 @pytest.mark.anyio
+async def test_a_change_made_again_after_another_change_runs(tmp_path: Path) -> None:
+    # Writing a.py back to an earlier content after a different write is a real
+    # change, so it is not refused as one already made.
+    ran: list[str] = []
+    first: Args = {"path": "a.py", "content": "one"}
+    second: Args = {"path": "a.py", "content": "two"}
+
+    session, _ = await _run(
+        tmp_path,
+        [_tool("change", ran, changes_workspace=True)],
+        [("change", first), ("change", first), ("change", second), ("change", first)],
+    )
+
+    assert ran == ["change"] * 4
+    assert not any(text.startswith("Not run:") for text in _results(session))
+
+
+@pytest.mark.anyio
+async def test_a_change_repeated_between_test_runs_is_still_caught(tmp_path: Path) -> None:
+    # A test run's output moves with its timing, but it changes nothing, so the
+    # same write made between runs is still a change already made.
+    ran: list[str] = []
+    write: Args = {"path": "a.py", "content": "one"}
+    test: Args = {"command": "pytest -q"}
+    counter = iter(range(100))
+    bash = _tool("bash", ran)
+
+    async def execute(
+        tool_call_id: object, arguments: object, signal: object = None, on_update: object = None
+    ) -> AgentToolResult:
+        ran.append("bash")
+        return AgentToolResult(content=[TextContent(text=f"1 failed in 0.{next(counter)}s")])
+
+    session, _ = await _run(
+        tmp_path,
+        [_tool("change", ran, changes_workspace=True), replace(bash, execute_fn=execute)],
+        [("change", write), ("bash", test)] * 3,
+    )
+
+    assert ran.count("change") == 2
+    assert _results(session)[4].startswith("Not run:")
+
+
+@pytest.mark.anyio
 async def test_a_repeated_failed_change_quotes_the_failure(tmp_path: Path) -> None:
     ran: list[str] = []
     change: Args = {"path": "a.py"}
