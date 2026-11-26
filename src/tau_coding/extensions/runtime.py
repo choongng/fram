@@ -31,6 +31,7 @@ from tau_agent.tools import (
 )
 from tau_agent.types import JSONValue
 from tau_coding.built_in_extensions import BuiltInExtension, BuiltInExtensionContext
+from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSpec
 from tau_coding.commands import (
     CommandContext,
     CommandRegistry,
@@ -91,8 +92,9 @@ from tau_coding.project_trust import (
     ProjectTrustEvent,
     ProjectTrustResolution,
 )
-from tau_coding.provider_config import ProviderConfig
+from tau_coding.provider_config import ProviderConfig, ProviderSettings
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.skills import Skill
 from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
@@ -215,11 +217,25 @@ class BoundSession(Protocol):
         thinking_level: str | None = None,
     ) -> CreatedModelProvider: ...
 
+    def resolve_model_choice(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> BoundModelChoice: ...
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None: ...
+
+    @property
+    def skills(self) -> Sequence[Skill]: ...
+
     async def set_label(self, target_id: str, label: str | None) -> object: ...
 
     def set_inference_provider(self, route: str | None) -> str: ...
 
     def refresh_system_prompt(self) -> None: ...
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle: ...
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,8 +412,11 @@ class ExtensionRuntime:
         built_in_credentials: CredentialStore | None = None,
         built_in_http_client: httpx.AsyncClient | None = None,
         defer_executor_setup: bool = False,
+        launch: ChildLaunch | None = None,
     ) -> None:
         self._generation = ExtensionGeneration()
+        # Set for a child session's runtime: see `tau_coding.child_sessions`.
+        self._launch = launch
         # With the workspace in an executor process, `setup_executor` runs
         # there, once that process is known: see `attach_executor_host`.
         self._defer_executor_setup = defer_executor_setup
@@ -1602,8 +1621,20 @@ class ExtensionRuntime:
 
     @property
     def tool_env(self) -> dict[str, str]:
-        """Return what extensions add to the environment of the session's tool calls."""
-        return {name: value for name, (_owner, value) in self._tool_env.items()}
+        """Return what extensions add to the environment of the session's tool calls.
+
+        In a child session, what its extensions set goes over the tool env it
+        inherited from its parent, and its spec's `tool_env` over both.
+        """
+        own = {name: value for name, (_owner, value) in self._tool_env.items()}
+        if self._launch is None:
+            return own
+        return {**self._launch.inherited_tool_env, **own, **self._launch.tool_env}
+
+    @property
+    def launch(self) -> ChildLaunch | None:
+        """What a child session was told of its launch; None for any other session."""
+        return self._launch
 
     def register_skill_dir(self, source_id: str, extension_name: str, path: str | Path) -> None:
         """Register a skills directory contributed by an extension.
@@ -1887,6 +1918,14 @@ class ExtensionRuntime:
     async def set_label(self, target_id: str, label: str | None) -> None:
         """Set or clear a per-entry session bookmark through the bound session."""
         await self.session_view.set_label(target_id, label)
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session through the bound session."""
+        return await self.session_view.start_child(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Resume a child session through the bound session."""
+        return await self.session_view.resume_child(child_id, prompt)
 
     # -- tools ----------------------------------------------------------------
 

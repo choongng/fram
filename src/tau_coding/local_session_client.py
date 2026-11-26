@@ -24,13 +24,17 @@ from tau_agent.messages import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
+from tau_coding import provider_login
 from tau_coding.commands import CommandResult, resolve_command_message
+from tau_coding.credentials import OAuthCredential
 from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement
+from tau_coding.paths import TauPaths
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
     provider_thinking_levels,
 )
+from tau_coding.provider_login import CustomProviderLogin
 from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resource_files import HostReader, ResourceDir
@@ -708,6 +712,34 @@ class LocalSessionClient:
     async def reload_provider_settings(self) -> None:
         self._session.reload_provider_settings()
         await self.publish()
+
+    def _home(self) -> TauPaths:
+        """The home the session keeps its logins in: `TAU_HOME`'s if it names none."""
+        resource_paths = getattr(self._session, "resource_paths", None)
+        if isinstance(resource_paths, TauResourcePaths):
+            return resource_paths.home_paths
+        return TauPaths()
+
+    async def stored_credential_names(self) -> tuple[str, ...]:
+        return provider_login.stored_credential_names(self._home())
+
+    async def save_api_key_login(self, provider_name: str, api_key: str) -> None:
+        provider_login.save_api_key_login(provider_name, api_key, paths=self._home())
+        await self.reload_provider_settings()
+
+    async def save_oauth_login(self, provider_name: str, credential: OAuthCredential) -> None:
+        provider_login.save_oauth_login(provider_name, credential, paths=self._home())
+        await self.reload_provider_settings()
+
+    async def save_custom_provider(self, login: CustomProviderLogin) -> None:
+        provider_login.save_custom_provider(login, paths=self._home())
+        await self.reload_provider_settings()
+
+    async def forget_login(self, provider_name: str) -> bool:
+        if not provider_login.forget_login(provider_name, paths=self._home()):
+            return False
+        await self.reload_provider_settings()
+        return True
 
     async def refresh_model_catalogs(self) -> None:
         refresh = getattr(self._session, "refresh_model_catalogs", None)

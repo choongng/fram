@@ -36,7 +36,9 @@ starts, and leaves the loop's own environment untouched.
 
 ## Limits
 
-- A child session builds its own runtime and does not inherit the parent's set.
+- A child session built with `CodingSession.load` builds its own runtime and
+  does not inherit the parent's set. One `LoopAPI.start_child` starts does: see
+  `child-sessions-api.md`.
 - A variable belongs to the extension that set it last. If that extension then
   fails setup, the variable is dropped, not restored to an earlier value.
 - `None` removes an addition; it cannot unset a variable the executor inherited.

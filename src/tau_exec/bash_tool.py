@@ -27,6 +27,7 @@ from time import monotonic
 from tau_exec.errors import ToolInputError
 from tau_exec.executor import (
     CancelSignal,
+    JSONValue,
     TextPart,
     ToolCallContext,
     ToolExecute,
@@ -55,6 +56,53 @@ def described_as_bash(info: WorkspaceInfo) -> bool:
     return info.shell_is_bash or info.platform == "win32"
 
 
+def _timeout_sentence(default_timeout: float | None) -> str:
+    if default_timeout is None:
+        return "Optionally provide a timeout in seconds."
+    return (
+        "Optionally provide a timeout in seconds; without one the command is killed"
+        f" after {default_timeout:g} seconds."
+    )
+
+
+def _timeout_text(default_timeout: float | None) -> str:
+    if default_timeout is None:
+        return "Timeout in seconds (optional, no default timeout)"
+    return f"Timeout in seconds (optional, default {default_timeout:g})"
+
+
+def restate_default_timeout(
+    description: str, parameters: Mapping[str, JSONValue], default_timeout: float
+) -> tuple[str, Mapping[str, JSONValue]]:
+    """Reword a `bash_tool_spec` description and parameters for another default.
+
+    For a tool whose calls are given `default_timeout` before they reach the
+    executor's: the text then names the default the model actually gets. Text
+    that is not this module's is returned as it is.
+    """
+    for old in (None, *_named_defaults(description)):
+        sentence = _timeout_sentence(old)
+        if description.endswith(sentence):
+            description = description[: -len(sentence)] + _timeout_sentence(default_timeout)
+            break
+    properties = parameters.get("properties")
+    timeout = properties.get("timeout") if isinstance(properties, Mapping) else None
+    if isinstance(properties, Mapping) and isinstance(timeout, Mapping):
+        restated: dict[str, JSONValue] = {**timeout, "description": _timeout_text(default_timeout)}
+        parameters = {**parameters, "properties": {**properties, "timeout": restated}}
+    return description, parameters
+
+
+def _named_defaults(description: str) -> tuple[float, ...]:
+    """The default a description's last sentence names, if it names one."""
+    _, found, rest = description.rpartition(" after ")
+    number, found_unit, _ = rest.partition(" seconds.")
+    try:
+        return (float(number),) if found and found_unit else ()
+    except ValueError:
+        return ()
+
+
 def bash_tool_spec(
     *, runs_bash: bool = True, default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS
 ) -> ToolSpec:
@@ -71,12 +119,7 @@ def bash_tool_spec(
             )
             + "Returns stdout and stderr. "
             "In a session, long output is shortened to its end and the full output is saved "
-            "to a file named in the result. Optionally provide a timeout in seconds"
-            + (
-                f"; without one the command is killed after {default_timeout:g} seconds."
-                if default_timeout is not None
-                else "."
-            )
+            "to a file named in the result. " + _timeout_sentence(default_timeout)
         ),
         prompt_snippet=(
             "Execute bash commands (ls, grep, find, etc.)"
@@ -103,14 +146,7 @@ def bash_tool_spec(
                         "'Running tests' or 'Validating and committing changes'"
                     ),
                 },
-                "timeout": {
-                    "type": "number",
-                    "description": (
-                        f"Timeout in seconds (optional, default {default_timeout:g})"
-                        if default_timeout is not None
-                        else "Timeout in seconds (optional, no default timeout)"
-                    ),
-                },
+                "timeout": {"type": "number", "description": _timeout_text(default_timeout)},
             },
             # `description` only labels the call, so a call without it still runs.
             "required": ["command"],

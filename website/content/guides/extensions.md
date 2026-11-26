@@ -279,6 +279,10 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
     await tau.context.create_model_provider()  # a provider of its own; see below
+    tau.context.resolve_model(provider="local")  # ModelChoice it would use; checked
+    tau.context.provider_settings     # ProviderSettings, for a child session; or None
+    tau.context.resource_paths        # TauResourcePaths, for a child session; or None
+    tau.context.skills                # the Skills the session finds
     tau.context.model_speed("qwen3")  # measured tokens/s; see below
 
     # interactive UI dialogs (async; see "UI dialogs" below)
@@ -383,6 +387,94 @@ fields are the seam for that:
   does not need to be re-applied by the host. `None` (the default) keeps every
   tool; unknown names are ignored. Pair it with `skills_enabled=False` for a
   child that should also get no skills.
+
+- **Removing tools.** For a child that keeps all its tools but some, call
+  `child.remove_tools(names)` once it has loaded and before it runs; during a
+  run it raises `RuntimeError`. It returns the names it had and took, ignores
+  the rest, rebuilds the system prompt, which lists the tools, and keeps them
+  removed across `/reload` and a resume of the same session. The removal belongs
+  to the session object, not its file: a different session, or a fresh
+  `CodingSession.load` of the same file, has every tool again.
+
+### Child sessions
+
+`await tau.start_child(spec)` starts a worker session of the extension's own,
+and returns a `ChildHandle` on its run. Everything that crosses this API is
+plain data. The spec is a `ChildSpec`:
+
+```python
+from tau_coding.extensions import ChildSpec
+
+handle = await tau.start_child(
+    ChildSpec(
+        prompt="Find where the config file is parsed, and report.",
+        append_system_prompt="You are a code reader. Change nothing.",
+        allowed_tool_names=frozenset({"read", "bash"}),
+        max_turns=6,
+        data={"reader": {"focus": "config"}},
+    )
+)
+result = await handle.wait()
+print(result.final_text, result.stop_reason, result.usage.output)
+```
+
+- `provider`, `model` and `thinking` default to the parent's. `max_turns` is a
+  budget the child is told about, and its last turn is a report.
+  `allowed_tool_names` filters its tools.
+- The child acts on the parent's workspace, unless `cwd` gives it a directory of
+  its own, or `fork="worktree"` a git worktree of the parent's workspace. A
+  worktree's changes are saved on a branch when the child ends, named by
+  `result.fork_ref`.
+- `data` is a JSON object the child's extensions read in `setup_loop` as
+  `tau.launch_data`. It is one free-form object for all of them, so keep yours
+  under your extension's name. It is `None` in a session that is not a child.
+  `tau.context.parent_session_id` names the parent.
+- The child inherits the parent's `tau.set_tool_env` values as they are when it
+  starts. What its own extensions set goes over them, and `tool_env` goes over
+  both.
+- `bash_timeout` is the timeout of a `bash` call that names none.
+  `reasoning_guard` is `"on"`, `"off"` or a budget in characters, as
+  `--reasoning-guard` takes it. Both default to the parent's.
+- With `session_start=True`, the child's extensions get `session_start` with
+  reason `"child"` before its run, each time it starts or resumes.
+- `current_child_load()`, from `tau_coding.extensions`, tells a child's
+  `setup_loop` that it runs in the task loading that child: it returns
+  `ChildLoad(parent_session_id, child_id)` there and `None` anywhere else, the
+  tasks that task starts included. The task ends with the load, so a context
+  variable set in it reaches what the load starts and nothing after.
+
+The handle:
+
+- `handle.events` iterates over the child's events in order, ending with the
+  run. They are kept until read, up to 1000. After that the oldest are dropped
+  and counted in `handle.dropped_events`, so a reader that is slow, or absent,
+  never holds the child up.
+- `handle.steer(text)` queues a message for the child's next turn.
+- `handle.cancel()` asks it to stop, and `wait()` then reports `"aborted"`. A
+  running `bash` command is killed. `write` and `edit` are left to finish.
+- `handle.wait()` returns a `ChildResult`: `final_text`, `stop_reason`, `usage`,
+  `session_path`, `error`, `fork_ref` and `dropped_events`. A child that fails
+  ends with `stop_reason="error"`, and the parent carries on.
+
+A child's session is a JSONL file under the project's session directory, in
+`children/<id>.jsonl`, and the parent records it as a `tau:child` entry.
+`await tau.resume_child(handle.id, "Now check the tests too.")` loads it again
+from that file, with its history, and returns a new handle. That works after the
+handle was dropped, after `/reload`, and after a restart, as long as the parent
+is still on the branch where it started the child. A child runs once at a time:
+resuming one that is still loading or running raises `RuntimeError`. A worktree
+child cannot be resumed, because its worktree is gone. Children do not show in
+`/resume`.
+
+Children do not outlive their parent. Quitting, `/reload`, `/new` and `/resume`
+cancel the children still loading or running, and wait for them to close, before
+`session_shutdown`. Until that is done, `start_child` raises `RuntimeError`,
+from a `session_shutdown` handler too. A child that a `session_start` handler
+starts on `/new` or `/resume` belongs to the session moved to. A `/new` or
+`/resume` that fails after `session_shutdown` leaves the parent where it was,
+with its children closed; they can be resumed by id. Several children can run at
+once, in Tau's process. `data` and `tool_env` are written to the parent's
+session file, so do not put secrets in them.
 
 ### Local-backend registrations
 
@@ -1062,7 +1154,9 @@ Lifecycle and intercepting hooks:
 
 - `session_start` fires once the host frontend is attached (Pi's ordering:
   the UI starts before extensions initialize), so handlers can call
-  `tau.notify(...)` or open dialogs and they will actually be seen.
+  `tau.notify(...)` or open dialogs and they will actually be seen. `reason` is
+  `startup`, `reload`, `new`, `resume` or `branch`, or `child` in a child
+  session that asked for it (`ChildSpec.session_start`).
 - `input` runs on the raw prompt text before skill/template expansion.
   `action="transform"` rewrites it (transforms chain), `action="handled"`
   consumes it without an agent run and shows `message` as a notification.
@@ -1169,6 +1263,41 @@ async def ask(tau, system: str, prompt: str) -> str:
     return ""
 ```
 
+`tau.context.resolve_model(provider=None, model=None)` returns the `ModelChoice`
+(`provider_name`, `model`) that `create_model_provider` would use, and makes no
+provider. It takes the same defaults and does not wait, so a tool can refuse a
+choice before it reports anything. It raises `ProviderConfigError` for an
+unknown provider or model, and for a provider other than the session's that has
+no credentials, that is, one not in `tau.context.available_providers`. Name
+those providers in the error the model sees, so that it can choose again. The
+session's own provider and model always pass, since the session is using them.
+
+`tau.context.provider_settings` is the `ProviderSettings` the session runs with,
+or `None` for a session made without them. They are read from the session's own
+home, with any model catalog a provider reported while the session ran, so they
+hold every model `resolve_model` accepts. Pass them as
+`CodingSessionConfig(provider_settings=...)` to a child session the extension
+builds, with a provider from `create_model_provider`, so the child sizes its
+context and remakes its provider as the session would.
+
+`tau.context.resource_paths` is where the session finds its home: its
+credentials, settings, extensions and user skills. Pass them as
+`CodingSessionConfig(resource_paths=...)` to the same child, so that it reads
+the session's home rather than `TAU_HOME`, and checks the providers it may start
+its own children on against the session's credentials. The child gives them its
+own `cwd` and decides its own project trust. Given a `root` and no `paths`, the
+home is that root, for credentials and provider settings as for extensions and
+skills. `resource_paths` is None, with no error, when the session the extension
+is bound to does not say where its home is, as a stand-in session in a test may
+not; a child given None reads `TAU_HOME`.
+
+Pass `CodingSessionConfig(persist_provider_settings=False)` to that child as
+well. The settings it is given hold models only the running session knows, and a
+model or thinking choice the child makes would otherwise save them to the home's
+`providers.json`. With the flag off the child's choices last for its own run,
+and it refuses to change the scoped model list. Children that `start_child`
+loads have it off already.
+
 ### How fast a model runs
 
 `tau.context.model_speed(model, provider=None, context_tokens=0)` reads what Tau
@@ -1191,6 +1320,17 @@ with the front matter off, and `args` follows the skill as the user's
 instructions. The model is told the path the session's executor reads the file
 under, which can differ when the executor does not see the host's files.
 
+`tau.context.skills` holds the skills the session finds in its skill folders
+under its project trust, each a `Skill` with its `name`, `path`, `content` and
+`description`. They are the ones `/skill:<name>` finds, and a session made with
+skills off, which lists none to the model and expands no `/skill:<name>`, still
+has them here. `format_skill_invocation(skill)` gives the text `/skill:<name>`
+would send for one, naming it by the path the session's executor reads it under;
+a second argument follows the skill as the user's instructions. Use it to put a
+skill in a prompt of the extension's own, such as a child session's system
+prompt. `Skill` and `format_skill_invocation` import from
+`tau_coding.extensions`.
+
 `parse_markdown_resource(text)` reads the front matter of a skill, prompt or
 agent file the way Tau does, and returns it and the body after it. Front matter
 is `key: value` lines; each value is a string with its quotes stripped, and
@@ -1209,11 +1349,13 @@ the `tau` it closed over, for a value known only then, such as the session's id
 at `session_start`. Setting `os.environ` instead reaches only this process: the
 executor runs in a process of its own by default, started before most handlers
 run, and keeps the environment it started with. A variable is dropped when the
-extension that set it last is reloaded or fails to load, and a child session
-does not inherit it. The value replaces the executor's own, so a variable such
-as `PATH` is best left alone: the loop's `os.environ` is not the executor's,
-which may run elsewhere. The set is one per session, and any extension may
-change or remove a variable another set.
+extension that set it last is reloaded or fails to load. A child that
+`tau.start_child` starts inherits it (see [Child sessions](#child-sessions)); a
+session an extension builds itself with `CodingSession.load` does not. The value
+replaces the executor's own, so a variable such as `PATH` is best left alone:
+the loop's `os.environ` is not the executor's, which may run elsewhere. The set
+is one per session, and any extension may change or remove a variable another
+set.
 
 ### Custom message rendering
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import string
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from os import environ
@@ -54,7 +54,13 @@ from tau_agent.session.entries import MessageDelivery, MessageSource, SessionEnt
 from tau_agent.session.jsonl import entry_to_json_line
 from tau_agent.session.tree import SessionTreeError, path_to_entry
 from tau_agent.tool_history import ToolHistoryRepair, repair_tool_history
-from tau_agent.tools import AgentTool, AgentToolResult, ToolOutputWindow
+from tau_agent.tools import (
+    AgentTool,
+    AgentToolResult,
+    ToolCancellationToken,
+    ToolOutputWindow,
+    ToolUpdateCallback,
+)
 from tau_agent.types import JSONValue
 from tau_ai.loop_cuts import cutting_looping_tool_arguments
 from tau_ai.model_catalog import ModelCatalogProvider, RuntimeModel, RuntimeModelCatalog
@@ -62,6 +68,7 @@ from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
 from tau_ai.model_profile import ModelProfile, ProfileKey
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
+from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSessions, ChildSpec
 from tau_coding.codex_model_store import (
     cached_codex_model_catalog,
     save_codex_model_catalog,
@@ -105,6 +112,7 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
     WorkspaceRestartedEvent,
 )
+from tau_coding.extensions.api import SessionLifecycleReason
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
@@ -293,6 +301,7 @@ from tau_coding.workspace_placement import (
     executor_token_key,
 )
 from tau_exec import Executor, LocalExecutor, LocalWorkspace, ModelHints, Workspace, WsPath
+from tau_exec.bash_tool import restate_default_timeout
 from tau_exec.builtin_tools import register_builtin_tools
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import (
@@ -477,6 +486,9 @@ class SessionResources:
     append_system_prompts: tuple[str, ...]
     append_system_prompt_paths: tuple[Path, ...]
     diagnostics: tuple[ResourceDiagnostic, ...]
+    # The skills the folders hold, read even when the session has skills off
+    # and so `skills` is empty.
+    discovered_skills: tuple[Skill, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -575,6 +587,18 @@ class CodingSessionConfig:
     auto_compact_enabled: bool = True
     #: None reads the setting from the environment.
     reasoning_guard: ReasoningGuardSetting | None = None
+    #: Seconds a model's `bash` call gets when it names no timeout. None leaves
+    #: it to the executor (`TAU_BASH_TIMEOUT_SECONDS`, else 600).
+    bash_timeout: float | None = None
+    #: Set for a session started by `LoopAPI.start_child`: what its extensions
+    #: are told of the launch. See `tau_coding.child_sessions`.
+    child_launch: ChildLaunch | None = None
+    #: Whether model, thinking and scoped-model choices are saved to the home's
+    #: provider settings. A child session sets it False: it runs with settings
+    #: it is given, which may be its parent's merged with model catalogs only
+    #: the running parent knows, and with no settings file those would be what
+    #: is written. Its choices then last for its own run.
+    persist_provider_settings: bool = True
     long_lived: bool = False
     """An interactive session that waits on its user and on background work.
 
@@ -660,6 +684,7 @@ class CodingSession:
         harness: AgentHarness,
         last_parent_id: str | None,
         skills: tuple[Skill, ...] = (),
+        discovered_skills: tuple[Skill, ...] | None = None,
         prompt_templates: tuple[PromptTemplate, ...] = (),
         context_files: tuple[ProjectContextFile, ...] = (),
         custom_system_prompt: str | None = None,
@@ -702,6 +727,7 @@ class CodingSession:
         self._pending_initial_entries = pending_initial_entries
         self._prepared_entries: list[SessionEntry] = list(pending_initial_entries)
         self._skills = skills
+        self._discovered_skills = skills if discovered_skills is None else discovered_skills
         self._prompt_templates = prompt_templates
         self._context_files = context_files
         self._custom_system_prompt = custom_system_prompt
@@ -742,9 +768,13 @@ class CodingSession:
         )
         self._owned_providers: list[ClosableModelProvider] = []
         self._close_task: asyncio.Task[None] | None = None
-        self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(self._resource_paths.paths)
+        self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(
+            self._resource_paths.home_paths
+        )
+        # The session's home, as its extension runtime reads it: a root alone
+        # names it as well as full paths do. Settings and catalogs use it too.
         self._credential_store = FileCredentialStore(
-            credentials_path(self._resource_paths.paths) if self._resource_paths.paths else None
+            credentials_path(self._resource_paths.home_paths)
         )
         self._last_diagnostic_log_path: Path | None = None
         self._runtime_model_limits: RuntimeModelLimits | None = None
@@ -755,6 +785,8 @@ class CodingSession:
         self._project_trust_path = project_trust_path or CanonicalProjectPath(config.cwd)
         self._project_trust_commit_pending = False
         self._harness_unsubscribe: Callable[[], None] | None = None
+        # What `remove_tools` took, kept from what a reload composes.
+        self._removed_tool_names: frozenset[str] = frozenset()
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
@@ -776,6 +808,7 @@ class CodingSession:
         self._stop_observing_queued_requests = observe_queued_requests(self._report_queued_request)
         self._restart_emits: set[asyncio.Task[None]] = set()
         self._stop_observing_restarts = self._observe_restarts(self._workspace)
+        self._children = ChildSessions(self)
 
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
@@ -819,15 +852,13 @@ class CodingSession:
         # Always stage a fresh eligible-only runtime for a destination snapshot;
         # never reuse source-project code across replacement trust boundaries.
         previous_runtime = config.extension_runtime
-        runtime_paths = unfiltered_resource_paths.paths or TauPaths(
-            home=unfiltered_resource_paths.root,
-            agents_home=unfiltered_resource_paths.agents_root or Path.home() / ".agents",
-        )
+        runtime_paths = unfiltered_resource_paths.home_paths
         credential_store = FileCredentialStore(credentials_path(runtime_paths))
         injected_credentials = (
             previous_runtime.provider_credentials if previous_runtime is not None else None
         )
         extension_runtime = ExtensionRuntime(
+            launch=config.child_launch,
             paths=runtime_paths,
             credentials=injected_credentials or credential_store,
             environment=(
@@ -855,9 +886,7 @@ class CodingSession:
         )
 
         coordinator = config.project_trust_coordinator or ProjectTrustCoordinator(
-            ProjectTrustStore(
-                unfiltered_resource_paths.paths or TauPaths(home=unfiltered_resource_paths.root)
-            )
+            ProjectTrustStore(unfiltered_resource_paths.home_paths)
         )
         # The directory is still a host path here, and the workspace made for
         # it is rooted at its canonical spelling.
@@ -1043,6 +1072,7 @@ class CodingSession:
                 workspace=workspace,
                 source=tool_call_source,
                 recall_source=recall_source,
+                bash_timeout=config.bash_timeout,
             )
         )
         assert base_tools is not None
@@ -1098,6 +1128,7 @@ class CodingSession:
             harness=harness,
             last_parent_id=_last_parent_id_from_state(state),
             skills=resources.skills,
+            discovered_skills=resources.discovered_skills,
             prompt_templates=resources.prompt_templates,
             context_files=resources.context_files,
             custom_system_prompt=resources.custom_system_prompt,
@@ -1224,14 +1255,8 @@ class CodingSession:
         """
         level = self._thinking_level if thinking_level is None else thinking_level
         level = normalize_thinking_level(level)
-        provider_name = provider or self._provider_name
-        if model is None:
-            model = (
-                self._harness.config.model
-                if provider_name == self._provider_name
-                else self._default_model(provider_name)
-            )
-        choice = ModelChoice(provider_name=provider_name, model=model)
+        choice = self._model_choice_with_defaults(provider, model)
+        provider_name, model = choice.provider_name, choice.model
         try:
             built = await self._build_model_provider(
                 choice,
@@ -1245,6 +1270,79 @@ class CodingSession:
         return CreatedModelProvider(
             provider=built.provider, provider_name=provider_name, model=model
         )
+
+    def resolve_model_choice(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> ModelChoice:
+        """Return the provider and model `create_model_provider` would use, checked.
+
+        The defaults are the same. It makes no provider and does not wait, so a
+        caller can refuse a choice before it reports anything. The session's own
+        provider and model always pass, since the session is using them.
+
+        Raises ProviderConfigError for an unknown provider or model, and for a
+        provider other than the session's that has no credentials, that is, one
+        not in `available_providers`.
+        """
+        choice = self._model_choice_with_defaults(provider, model)
+        if choice.provider_name == self._provider_name:
+            if choice.model != self._harness.config.model:
+                self._check_model_offered(choice)
+            return choice
+        self._check_model_offered(choice)
+        if choice.provider_name not in self.available_providers:
+            raise ProviderConfigError(f"Provider {choice.provider_name} has no credentials")
+        return choice
+
+    def _model_choice_with_defaults(self, provider: str | None, model: str | None) -> ModelChoice:
+        """The choice `provider` and `model` name, None taking the session's defaults."""
+        provider_name = provider or self._provider_name
+        if model is None:
+            model = (
+                self._harness.config.model
+                if provider_name == self._provider_name
+                else self._default_model(provider_name)
+            )
+        return ModelChoice(provider_name=provider_name, model=model)
+
+    def _check_model_offered(self, choice: ModelChoice) -> None:
+        """Raise ProviderConfigError unless `choice`'s provider offers its model."""
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            if not any(item.id == choice.model for item in effective.definition.models):
+                raise ProviderConfigError(
+                    f"Model is not available for provider {choice.provider_name}: {choice.model}"
+                )
+            return
+        if self._provider_settings is None:
+            raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
+        validate_provider_model(
+            self._provider_settings.get_provider(choice.provider_name), choice.model
+        )
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None:
+        """Return the provider settings this session runs with.
+
+        They are its home's, with any model catalog a provider reported while
+        the session ran: the view `resolve_model_choice` checks a choice
+        against. Pass them as `CodingSessionConfig.provider_settings` to a child
+        session built for this one, so that the child sizes its context and
+        remakes its provider as this session would. None for a session made
+        without them.
+        """
+        return self._provider_settings
+
+    @property
+    def resource_paths(self) -> TauResourcePaths:
+        """Return where this session finds its home and its project's resources.
+
+        Its credentials, settings, extensions and user skills are under them.
+        Pass them as `CodingSessionConfig.resource_paths` to a child session
+        built for this one, so that the child reads the same home rather than
+        `TAU_HOME`; the child sets its own cwd and project trust on them.
+        """
+        return self._resource_paths
 
     def _default_model(self, provider_name: str) -> str:
         effective = self._provider_registry.effective(provider_name)
@@ -1444,6 +1542,35 @@ class CodingSession:
     def tools(self) -> tuple[AgentTool, ...]:
         """Return the tools available to the agent."""
         return tuple(self._harness.config.tools)
+
+    def remove_tools(self, names: Iterable[str]) -> tuple[str, ...]:
+        """Take the named tools from this session, and return the names it had.
+
+        The removal that goes with registering a tool, for whoever built the
+        session: a child session that keeps all its tools but some, which
+        `CodingSessionConfig.allowed_tool_names` cannot say. A name the session
+        has no tool by is ignored, and is not kept: a tool registered by that
+        name later stays. The system prompt lists the tools, so it is rebuilt
+        (`refresh_system_prompt`).
+
+        Raises `RuntimeError` while a run is going on, since the run keeps the
+        tools it started with. The removed tools stay removed across a reload
+        and a resume of the same session. They belong to this object, not to
+        the session file: resuming or starting a different session gives its
+        tools back, and so does a fresh `CodingSession.load` of the same file,
+        so whoever loads it again removes them again.
+        """
+        if self.is_running:
+            raise RuntimeError("Tools cannot be removed while the session is running")
+        wanted = frozenset(names)
+        removed = tuple(tool.name for tool in self._harness.config.tools if tool.name in wanted)
+        if removed:
+            self._removed_tool_names |= frozenset(removed)
+            self._harness.config.tools = _without_tools(
+                self._harness.config.tools, self._removed_tool_names
+            )
+            self.refresh_system_prompt()
+        return removed
 
     @property
     def extension_tool_sources(self) -> dict[str, str]:
@@ -1669,6 +1796,16 @@ class CodingSession:
     def skills(self) -> tuple[Skill, ...]:
         """Return loaded skills."""
         return self._skills
+
+    @property
+    def discovered_skills(self) -> tuple[Skill, ...]:
+        """Return the skills the session's skill folders hold, under its trust.
+
+        The same as `skills`, except for a session made with skills off: it
+        neither lists them to the model nor expands `/skill:<name>`, but an
+        extension can still put one in a prompt of its own.
+        """
+        return self._discovered_skills
 
     @property
     def prompt_templates(self) -> tuple[PromptTemplate, ...]:
@@ -2095,17 +2232,18 @@ class CodingSession:
                 return dict(tier.cost)
         return dict(metadata.cost) if metadata.cost else None
 
-    async def emit_pending_session_start(self) -> None:
+    async def emit_pending_session_start(self, reason: SessionLifecycleReason = "startup") -> None:
         """Emit the `session_start` deferred by `load`, once per session.
 
         Hosts call this after installing their UI bridge so `session_start`
         handlers can use notifications and dialogs (Pi's ordering: the UI
         starts before extensions initialize). Idempotent; a no-op for
-        sessions that adopted an already-started extension runtime.
+        sessions that adopted an already-started extension runtime. A child
+        session's host passes ``"child"``.
         """
         if not self._session_start_pending:
             return
-        await self._extension_runtime.emit_session_start("startup")
+        await self._extension_runtime.emit_session_start(reason)
         self._commit_project_trust_resolution()
         self._session_start_pending = False
 
@@ -2258,6 +2396,14 @@ class CodingSession:
         """Cancel the currently running agent turn, if any."""
         self._harness.cancel()
 
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session on `spec` (extension runtime seam)."""
+        return await self._children.start(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Continue child `child_id` from its session file (extension runtime seam)."""
+        return await self._children.resume(child_id, prompt)
+
     def queue_update_event(self) -> QueueUpdateEvent:
         """Return the current queue state as a coding-session event."""
         return QueueUpdateEvent(
@@ -2359,7 +2505,7 @@ class CodingSession:
         model = self._harness.config.model
         provider = self._active_provider_config()
         endpoint = provider_model_endpoint(provider, model) if provider is not None else ""
-        paths = self._resource_paths.paths or TauPaths(home=self._resource_paths.root)
+        paths = self._resource_paths.home_paths
         return ProfileKey(provider=self._provider_name, endpoint=endpoint, model=model), paths
 
     def _guard_requests(self) -> None:
@@ -2744,6 +2890,8 @@ class CodingSession:
         """Add or remove a model from the persisted scoped model list."""
         if self._provider_settings is None:
             raise ProviderConfigError("Provider settings are not available for this session")
+        if not self._saves_provider_settings():
+            raise ProviderConfigError("This session does not save provider settings")
         available = set(self.available_model_choices)
         existing = choice in self.scoped_model_choices
         durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
@@ -2780,7 +2928,7 @@ class CodingSession:
         updated_settings = toggle(
             provider_name=choice.provider_name,
             model=choice.model,
-            paths=self._resource_paths.paths,
+            paths=self._resource_paths.home_paths,
             fallback_settings=durable_settings,
         )
         if hasattr(self, "_durable_provider_settings"):
@@ -3101,8 +3249,13 @@ class CodingSession:
             else None
         )
 
+    def _saves_provider_settings(self) -> bool:
+        """Whether choices are saved: `CodingSessionConfig.persist_provider_settings`."""
+        config: CodingSessionConfig | None = getattr(self, "_config", None)  # doubles have none
+        return config is None or config.persist_provider_settings
+
     def _persist_default_model_choice(self) -> None:
-        if self._durable_provider_settings is None:
+        if self._durable_provider_settings is None or not self._saves_provider_settings():
             return
         durable_provider = self._durable_provider_settings.get_provider(self.provider_name)
         if self.model not in durable_provider.models and not isinstance(
@@ -3112,7 +3265,7 @@ class CodingSession:
         self._durable_provider_settings = save_default_provider_model(
             provider_name=self.provider_name,
             model=self.model,
-            paths=self._resource_paths.paths,
+            paths=self._resource_paths.home_paths,
             fallback_settings=self._durable_provider_settings,
             runtime_provider=self._active_provider_config(),
         )
@@ -3120,7 +3273,7 @@ class CodingSession:
         self._sync_thinking_level_to_active_model()
 
     def _persist_thinking_level_choice(self) -> None:
-        if self._provider_settings is None:
+        if self._provider_settings is None or not self._saves_provider_settings():
             return
         provider = self._active_provider_config()
         if provider is None or self._thinking_level not in provider_thinking_levels(
@@ -3133,7 +3286,7 @@ class CodingSession:
                 provider_name=self.provider_name,
                 model=self.model,
                 thinking_level=self._thinking_level,
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
                 fallback_settings=self._durable_provider_settings,
             )
             self._apply_runtime_model_catalogs()
@@ -3400,6 +3553,7 @@ class CodingSession:
         unfiltered_paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
         previous_ui = self._extension_runtime.ui
         staged_runtime = ExtensionRuntime(
+            launch=self._config.child_launch,
             durable_providers=(
                 self._provider_settings.providers if self._provider_settings else ()
             ),
@@ -3407,13 +3561,7 @@ class CodingSession:
             environment=self._extension_runtime.provider_environment,
             built_in_credentials=self._extension_runtime.built_in_credentials,
             built_in_http_client=self._extension_runtime.built_in_http_client,
-            paths=(
-                self._resource_paths.paths
-                or TauPaths(
-                    home=self._resource_paths.root,
-                    agents_home=self._resource_paths.agents_root or Path.home() / ".agents",
-                )
-            ),
+            paths=self._resource_paths.home_paths,
             defer_executor_setup=isinstance(self._workspace, LocalProcessWorkspace),
         )
         staged_runtime.load(
@@ -3495,9 +3643,13 @@ class CodingSession:
                 workspace=self._workspace,
                 source=self._tool_call_source,
                 recall_source=self._recall_source,
+                bash_timeout=self._config.bash_timeout,
             )
-        staged_tools = _filter_tools(
-            staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+        staged_tools = _without_tools(
+            _filter_tools(
+                staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+            ),
+            self._removed_tool_names,
         )
         staged_commands = self._config.command_registry or staged_runtime.build_command_registry()
         after_system_prompt_inputs = _system_prompt_resource_signatures(
@@ -3548,7 +3700,12 @@ class CodingSession:
         # cancellation leaves that prior snapshot/runtime/cache untouched.
         old_runtime = self._extension_runtime
         await self._drain_restart_emits()
-        await old_runtime.emit_session_shutdown("reload")
+        try:
+            await self._children.aclose(final=False)
+            await old_runtime.emit_session_shutdown("reload")
+        finally:
+            # The session goes on, and the reloaded extensions may start more.
+            self._children.reopen()
         old_runtime.clear_ui_components()
         staged_runtime.set_ui_bridge(previous_ui)
         staged_runtime.bind(self)
@@ -3569,6 +3726,7 @@ class CodingSession:
         )
         self._project_trust_resolution = staged_resolution
         self._skills = resources.skills
+        self._discovered_skills = resources.discovered_skills
         self._prompt_templates = resources.prompt_templates
         self._context_files = resources.context_files
         self._custom_system_prompt = resources.custom_system_prompt
@@ -3580,19 +3738,23 @@ class CodingSession:
         self._command_registry = staged_commands
         self._extension_runtime = staged_runtime
         self._provider_registry = staged_runtime.provider_registry
-        self._harness.config.tools = staged_tools
+        # A handler above may have removed tools from the live session, which
+        # the staged tools predate, so its removal is applied to them too.
+        self._harness.config.tools = _without_tools(staged_tools, self._removed_tool_names)
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
         if (
             staged_runtime.sourced_prompt_sections != after_sections
             or staged_runtime.prompt_guidelines != after_guidelines
+            or len(self._harness.config.tools) != len(staged_tools)
         ):
             # A `session_start` handler of the new runtime set a prompt
             # section. The prompt staged above was built before the handler
             # ran, and the rebuild its change asked for was of the outgoing
             # runtime's prompt, which the staged one has just replaced. So
             # the prompt is built again, now that the new runtime is live.
+            # So it is if a handler removed tools, which the prompt lists.
             self.refresh_system_prompt()
             system_prompt_rebuilt = (
                 self._config.system is None and self._harness.config.system != before_system
@@ -3626,7 +3788,7 @@ class CodingSession:
         result: ModelsDevRefreshResult | None = None
         try:
             result = await refresh_models_dev_catalog(
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
                 force=force,
             )
             self.reload_provider_settings()
@@ -3697,7 +3859,7 @@ class CodingSession:
             save_codex_model_catalog(
                 catalog,
                 account_id=account_id,
-                paths=self._resource_paths.paths,
+                paths=self._resource_paths.home_paths,
             )
 
     def _publish_runtime_model_catalog(
@@ -3733,7 +3895,7 @@ class CodingSession:
         previous_settings = self._provider_settings
         previous_durable_settings = self._durable_provider_settings
         previous_thinking_level = self._thinking_level
-        self._durable_provider_settings = load_provider_settings(self._resource_paths.paths)
+        self._durable_provider_settings = load_provider_settings(self._resource_paths.home_paths)
         self._apply_runtime_model_catalogs()
         active_config = self._active_provider_config()
         if active_config is None or self._harness.config.model not in active_config.models:
@@ -3851,6 +4013,7 @@ class CodingSession:
                 command_registry=self._config.command_registry,
                 max_turns=self._config.max_turns,
                 long_lived=self._config.long_lived,
+                bash_timeout=self._config.bash_timeout,
                 provider_name=provider_name,
                 inference_provider=None if dynamic_resume else record.inference_provider,
                 inference_provider_mode=record.inference_provider_mode,
@@ -3868,6 +4031,7 @@ class CodingSession:
                 tool_result_inline_tokens=self._config.tool_result_inline_tokens,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
+                persist_provider_settings=self._config.persist_provider_settings,
                 extension_paths=self._config.extension_paths,
                 extensions_enabled=self._config.extensions_enabled,
                 project_extensions_enabled=self._config.project_extensions_enabled,
@@ -4032,6 +4196,7 @@ class CodingSession:
                 thinking_level=thinking_level,
                 index_on_first_persist=True,
                 extension_runtime=self._extension_runtime,
+                child_launch=None,
             )
         )
         await self._adopt_replacement(replacement, reason="new")
@@ -4051,6 +4216,9 @@ class CodingSession:
         replacement instance.
         """
         old_runtime = self._extension_runtime
+        # What `remove_tools` took belongs to this session, not another one.
+        # Two sessions with no id are not known to be one.
+        same_session = self.session_id is not None and replacement.session_id == self.session_id
         try:
             if (
                 replacement.project_trust_resolution is not None
@@ -4066,9 +4234,28 @@ class CodingSession:
             # The replacement remains the explicit owner of its providers
             # through every cancellable/erroring pre-publication seam.
             await self._drain_restart_emits()
-            await old_runtime.emit_session_shutdown(reason)
+            try:
+                await self._children.aclose(final=False)
+                await old_runtime.emit_session_shutdown(reason)
+            finally:
+                self._children.reopen()
             old_runtime.clear_ui_components()
-            await replacement._extension_runtime.emit_session_start(reason)
+            # A child a `session_start` handler starts is this session's, which
+            # outlives the replacement, so the handlers start it here. Should
+            # they fail, the children they started are closed with them.
+            replacement_children = replacement._children
+            replacement._children = self._children
+            self._children.rebind(replacement)
+            try:
+                await replacement._extension_runtime.emit_session_start(reason)
+            except BaseException:
+                self._children.rebind(self)
+                await self._children.aclose(final=False)
+                self._children.reopen()
+                raise
+            finally:
+                replacement._children = replacement_children
+                self._children.rebind(self)
             replacement._commit_project_trust_resolution()
             replacement._session_start_pending = False
         except BaseException:
@@ -4105,6 +4292,7 @@ class CodingSession:
         self._invalidate_context_usage_cache()
         self._last_parent_id = replacement._last_parent_id
         self._skills = replacement._skills
+        self._discovered_skills = replacement._discovered_skills
         self._prompt_templates = replacement._prompt_templates
         self._context_files = replacement._context_files
         self._custom_system_prompt = replacement._custom_system_prompt
@@ -4168,6 +4356,15 @@ class CodingSession:
         self._session_start_pending = False
         self._extension_runtime.bind(self)
         self._extension_runtime.attach_harness_listener(self._harness.subscribe)
+        if not same_session:
+            self._removed_tool_names = frozenset()
+        elif self._removed_tool_names:
+            # The destination composed its tools afresh; what `remove_tools`
+            # took stays taken.
+            self._harness.config.tools = _without_tools(
+                self._harness.config.tools, self._removed_tool_names
+            )
+            self.refresh_system_prompt()
         # Adoption is already committed. Finish outgoing cleanup under a
         # shielded owner and contain cancellation rather than reporting that
         # the requested destination failed to replace the source session.
@@ -4300,6 +4497,11 @@ class CodingSession:
             await self._drain_restart_emits()
         except BaseException as exc:
             error = exc
+        try:
+            await self._children.aclose()
+        except BaseException as exc:
+            if error is None:
+                error = exc
         try:
             if self._extension_runtime.active:
                 await self._extension_runtime.emit_session_shutdown("quit")
@@ -5901,23 +6103,52 @@ async def _default_tools(
     workspace: Workspace,
     source: LateSession,
     recall_source: RecallSource,
+    bash_timeout: float | None = None,
 ) -> list[AgentTool]:
     """The workspace tools plus `history`, which reads this session's own file.
 
     The workspace tools are whatever `executor` publishes. Each call acts on
     this session's workspace, whichever one the executor was made over, and is
-    told about the model active when it runs.
+    told about the model active when it runs. `bash_timeout` is the timeout of
+    a `bash` call that names none, in place of the executor's.
     """
 
     async def session_workspace() -> Workspace:
         return workspace
 
-    return [
-        *await executor_tool_proxies(
-            executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
-        ),
-        create_history_tool(recall_source),
-    ]
+    proxies = await executor_tool_proxies(
+        executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
+    )
+    if bash_timeout is not None:
+        proxies = [
+            _with_default_timeout(tool, bash_timeout) if tool.name == "bash" else tool
+            for tool in proxies
+        ]
+    return [*proxies, create_history_tool(recall_source)]
+
+
+def _with_default_timeout(tool: AgentTool, timeout: float) -> AgentTool:
+    """`tool`, with `timeout` added to a call that names none.
+
+    The executor's tool is shared by every session over it, so its own default
+    is left alone, and this session's copy is reworded to name `timeout`.
+    """
+    execute = tool.execute_fn
+
+    def execute_with_timeout(
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal: ToolCancellationToken | None = None,
+        on_update: ToolUpdateCallback | None = None,
+    ) -> Awaitable[AgentToolResult]:
+        if arguments.get("timeout") is None:
+            arguments = {**arguments, "timeout": timeout}
+        return execute(tool_call_id, arguments, signal, on_update)
+
+    description, parameters = restate_default_timeout(tool.description, tool.parameters, timeout)
+    return replace(
+        tool, execute_fn=execute_with_timeout, description=description, parameters=parameters
+    )
 
 
 def _keep_recent_tokens(threshold: int | None) -> int:
@@ -6508,6 +6739,11 @@ def _filter_tools(
     return [tool for tool in tools if tool.name in allowed_tool_names]
 
 
+def _without_tools(tools: Sequence[AgentTool], names: frozenset[str]) -> list[AgentTool]:
+    """Drop the tools `CodingSession.remove_tools` took from a tool list."""
+    return [tool for tool in tools if tool.name not in names]
+
+
 def _configured_model_supports_images(config: CodingSessionConfig, model: str) -> bool | None:
     if config.dynamic_provider is not None:
         selected = next((item for item in config.dynamic_provider.models if item.id == model), None)
@@ -6956,13 +7192,21 @@ async def _load_session_resources(
         if resource_paths.project_resources_enabled
         else None
     )
-    loaded_skills: list[Skill]
-    skill_diagnostics: list[ResourceDiagnostic]
+    # Read with skills off too, for `discovered_skills`. Such a session uses
+    # none of them itself, so it reports none of their problems, and a folder
+    # it cannot read leaves it with none rather than failing its load.
     if skills_enabled:
-        loaded_skills, skill_diagnostics = await read_skills(
+        discovered_skills, skill_diagnostics = await read_skills(
             resource_paths, project, extra_skill_dirs=extra_skill_dirs, path_map=path_map
         )
+        loaded_skills = discovered_skills
     else:
+        try:
+            discovered_skills, _ = await read_skills(
+                resource_paths, project, extra_skill_dirs=extra_skill_dirs, path_map=path_map
+            )
+        except OSError:
+            discovered_skills = []
         loaded_skills, skill_diagnostics = [], []
     loaded_prompt_templates, prompt_diagnostics = await read_prompt_templates(
         resource_paths, project
@@ -6991,6 +7235,7 @@ async def _load_session_resources(
                 *system_prompts.diagnostics,
             ]
         ),
+        discovered_skills=tuple(discovered_skills),
     )
 
 

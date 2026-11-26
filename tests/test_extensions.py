@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import time
+import types
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -35,6 +36,7 @@ from tau_coding import (
     load_skills,
 )
 from tau_coding.commands import resolve_command_message
+from tau_coding.credentials import FileCredentialStore
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
@@ -57,6 +59,7 @@ from tau_coding.extensions import (
     load_extensions,
 )
 from tau_coding.project_trust import ProjectTrustRequest, ProjectTrustResolution, TrustChoice
+from tau_coding.provider_config import load_provider_settings
 from tau_coding.system_prompt import PromptSection
 
 pytestmark = pytest.mark.anyio
@@ -1754,6 +1757,62 @@ def test_a_stand_in_session_cannot_create_a_model_provider(tmp_path: Path) -> No
         asyncio.run(api.context.create_model_provider())  # type: ignore[attr-defined]
 
 
+def test_context_resolves_a_model_choice_through_the_session(tmp_path: Path) -> None:
+    from tau_coding.extensions import ModelChoice
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    session = RecordingSession(tmp_path)
+    calls: list[dict[str, object]] = []
+
+    def resolve_model_choice(**kwargs: object) -> ModelChoice:
+        calls.append(kwargs)
+        return ModelChoice("other", "qwen")
+
+    session.resolve_model_choice = resolve_model_choice  # type: ignore[attr-defined]
+    runtime.bind(session)
+
+    got = api.context.resolve_model(provider="other")  # type: ignore[attr-defined]
+
+    assert got == ModelChoice("other", "qwen")
+    assert calls == [{"provider": "other", "model": None}]
+
+
+def test_a_stand_in_session_cannot_resolve_a_model_choice(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    runtime.bind(RecordingSession(tmp_path))
+
+    with pytest.raises(ExtensionError, match="cannot create model providers"):
+        api.context.resolve_model()  # type: ignore[attr-defined]
+
+
+def test_context_reads_the_sessions_provider_settings_and_skills(tmp_path: Path) -> None:
+    from tau_coding.extensions import ProviderSettings, Skill
+
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "reader")
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+
+    # A stand-in for a session may have neither.
+    assert api.context.provider_settings is None  # type: ignore[attr-defined]
+    assert api.context.skills == ()  # type: ignore[attr-defined]
+
+    settings = ProviderSettings()
+    skill = Skill(name="drive", path=tmp_path / "drive" / "SKILL.md", content="Do it.")
+    session.provider_settings = settings  # type: ignore[attr-defined]
+    session.skills = [skill]  # type: ignore[attr-defined]
+
+    assert api.context.provider_settings is settings  # type: ignore[attr-defined]
+    assert api.context.skills == (skill,)  # type: ignore[attr-defined]
+
+    # A session with skills off lists none to the model but still finds them.
+    session.skills = []  # type: ignore[attr-defined]
+    session.discovered_skills = [skill]  # type: ignore[attr-defined]
+    assert api.context.skills == (skill,)  # type: ignore[attr-defined]
+
+
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "reader")
@@ -3092,6 +3151,40 @@ async def test_context_project_trusted_follows_session_trust_override(
     await session.aclose()
 
 
+async def test_context_resource_paths_are_the_sessions_home(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]))
+    assert config.resource_paths is not None
+    session = await CodingSession.load(config)
+    api = cast(LoopAPI, _register_inline_extension(session.extension_runtime, "observer"))
+
+    assert api.context.resource_paths == session.resource_paths
+    assert session.resource_paths.root == config.resource_paths.root
+    await session.aclose()
+
+
+async def test_a_session_given_only_a_root_keeps_its_home_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The root alone names the home: credentials and settings, as extensions.
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    config = _session_config(tmp_path, FakeProvider([]))
+    assert config.resource_paths is not None and config.resource_paths.paths is None
+    FileCredentialStore(config.resource_paths.root / "credentials.json").set("anthropic", "sk-test")
+    home = TauPaths(home=config.resource_paths.root, agents_home=tmp_path / "home-agents")
+    session = await CodingSession.load(
+        replace(config, provider_name="fake", provider_settings=load_provider_settings(home))
+    )
+
+    assert "anthropic" in session.available_providers
+    # Its settings are saved there too, and `TAU_HOME` is left alone.
+    choice = next(c for c in session.available_model_choices if c.provider_name == "anthropic")
+    session.toggle_scoped_model(choice)
+    assert load_provider_settings(home).scoped_models[0].provider == "anthropic"
+    assert not (tmp_path / "elsewhere" / "providers.json").exists()
+    await session.aclose()
+
+
 async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
     tmp_path: Path,
 ) -> None:
@@ -3129,6 +3222,107 @@ async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
 
     assert session.session_id == destination.id
     assert [tool.name for tool in session.tools] == ["read"]
+    await session.aclose()
+
+
+async def test_remove_tools_takes_tools_from_a_loaded_session_and_survives_reload(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(
+        TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents")
+    )
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    initial = manager.create_session(cwd=config.cwd, model="fake")
+    destination = manager.create_session(cwd=config.cwd, model="fake")
+    session = await CodingSession.load(
+        replace(config, session_manager=manager, session_id=initial.id)
+    )
+    assert "hello" in session.system_prompt
+
+    removed = session.remove_tools(["hello", "bash", "not-a-tool"])
+
+    assert removed == ("bash", "hello")
+    names = [tool.name for tool in session.tools]
+    assert "hello" not in names and "bash" not in names and "read" in names
+    assert "hello" not in session.system_prompt
+    assert session.remove_tools(["hello"]) == ()
+
+    paths = _paths(tmp_path)
+    _write_extension(_user_extensions_dir(paths), "late_arrival", HELLO_TOOL_EXTENSION)
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    await session.resume(initial.id)
+    names = [tool.name for tool in session.tools]
+    assert "hello" not in names and "bash" not in names and "read" in names
+    assert "hello" not in session.system_prompt
+
+    # The removal belongs to this session; another one has every tool.
+    await session.resume(destination.id)
+    names = [tool.name for tool in session.tools]
+    assert "hello" in names and "bash" in names
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+async def test_remove_tools_is_not_kept_into_another_session_when_neither_has_an_id(
+    tmp_path: Path,
+) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    other = await CodingSession.load(
+        replace(config, storage=JsonlSessionStorage(tmp_path / "other.jsonl"))
+    )
+    assert session.session_id is None and other.session_id is None
+    assert session.remove_tools(["hello"]) == ("hello",)
+
+    await session._adopt_replacement(other, reason="new")
+
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+REMOVE_ON_RELOAD = """
+import remove_gate
+
+def setup_loop(tau):
+    async def started(event, ctx):
+        if event.reason == "reload":
+            remove_gate.removed.append(remove_gate.session.remove_tools(["bash"]))
+    tau.on("session_start", started)
+"""
+
+
+async def test_remove_tools_from_a_reloads_session_start_is_kept_by_the_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = types.ModuleType("remove_gate")
+    gate.removed = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "remove_gate", gate)
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=REMOVE_ON_RELOAD)
+    )
+    gate.session = session  # type: ignore[attr-defined]
+    assert "bash" in [tool.name for tool in session.tools]
+
+    await session.reload()
+
+    assert gate.removed == [("bash",)]  # type: ignore[attr-defined]
+    assert "bash" not in [tool.name for tool in session.tools]
+    assert "bash" not in session.system_prompt
+    await session.aclose()
+
+
+async def test_remove_tools_keeps_no_name_it_had_no_tool_by(tmp_path: Path) -> None:
+    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+
+    assert session.remove_tools(["hello"]) == ()
+    _write_extension(_user_extensions_dir(_paths(tmp_path)), "late_arrival", HELLO_TOOL_EXTENSION)
+    await session.reload()
+
+    assert "hello" in [tool.name for tool in session.tools]
     await session.aclose()
 
 

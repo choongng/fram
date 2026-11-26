@@ -1,5 +1,12 @@
 """Tau extension system: discovery, loading, and the extension API."""
 
+from tau_coding.child_sessions import (
+    ChildHandle,
+    ChildLoad,
+    ChildResult,
+    ChildSpec,
+    current_child_load,
+)
 from tau_coding.extensions.api import (
     AGENT_EVENT_TYPES,
     AGENT_EVENT_WILDCARD,
@@ -133,8 +140,11 @@ from tau_coding.local_backends import (
     SearchModels,
 )
 from tau_coding.model_profiles import ModelSpeed
-from tau_coding.provider_config import ProviderConfigError
+from tau_coding.provider_config import ProviderConfigError, ProviderSettings
 from tau_coding.resources import parse_markdown_resource
+from tau_coding.session_types import ModelChoice
+from tau_coding.skills import Skill, format_skill_invocation
+from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
 
 # What an extension needs to run a command through `context.workspace`.
 from tau_exec.workspace import (
@@ -165,6 +175,10 @@ __all__ = [
     "LIFECYCLE_EVENT_TYPES",
     "LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS",
     "BoundSession",
+    "ChildHandle",
+    "ChildLoad",
+    "ChildResult",
+    "ChildSpec",
     "ComponentBridge",
     "ConfigureLocalBackend",
     "CustomMessageMarkup",
@@ -275,8 +289,15 @@ __all__ = [
     "CreatedModelProvider",
     "ModelSpeed",
     "ProviderConfigError",
+    "ProviderSettings",
+    "ModelChoice",
     "parse_markdown_resource",
+    "Skill",
+    "format_skill_invocation",
+    "DEFAULT_THINKING_LEVEL",
+    "THINKING_LEVELS",
     "CredentialReader",
+    "current_child_load",
     "discover_extensions",
     "extension_dirs",
     "load_extensions",

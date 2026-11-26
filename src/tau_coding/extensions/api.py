@@ -20,11 +20,14 @@ if TYPE_CHECKING:
     from textual import events
     from textual.widget import Widget
 
+    from tau_coding.child_sessions import ChildHandle, ChildSpec
     from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider
     from tau_coding.extensions.runtime import ExtensionRuntime
     from tau_coding.local_backends import LocalBackend
     from tau_coding.paths import TauPaths
     from tau_coding.project_trust import ProjectTrustResolution
+    from tau_coding.provider_config import ProviderSettings
+    from tau_coding.resources import TauResourcePaths
     from tau_coding.session import ModelChoice
     from tau_coding.tui.config import TuiTheme
     from tau_exec.executor import Executor, ToolExecute, ToolPrepare, ToolSpec
@@ -69,7 +72,7 @@ LIFECYCLE_EVENT_TYPES: frozenset[str] = frozenset(
     }
 )
 
-SessionLifecycleReason = Literal["startup", "reload", "new", "resume", "branch", "quit"]
+SessionLifecycleReason = Literal["startup", "reload", "new", "resume", "branch", "quit", "child"]
 DeliverAs = Literal["steer", "follow_up"]
 NotifyLevel = Literal["info", "warning", "error"]
 
@@ -1155,6 +1158,77 @@ class ExtensionContext:
         )
         return created
 
+    def resolve_model(
+        self, *, provider: str | None = None, model: str | None = None
+    ) -> ModelChoice:
+        """Return the provider and model `create_model_provider` would use, checked.
+
+        It takes the same defaults and makes no provider, and it does not wait,
+        so a tool can refuse a choice before it reports anything. The session's
+        own provider and model always pass.
+
+        Raises ProviderConfigError for an unknown provider or model, and for a
+        provider other than the session's that has no credentials, that is, one
+        not in `available_providers`. Raises ExtensionError for a session that
+        cannot make providers.
+        """
+        self._generation.assert_active()
+        # Read as `create_model_provider` is: a stand-in for a session may have none.
+        resolve = getattr(self._runtime.session_view, "resolve_model_choice", None)
+        if resolve is None:
+            raise ExtensionError("This session cannot create model providers")
+        choice: ModelChoice = resolve(provider=provider, model=model)
+        return choice
+
+    @property
+    def provider_settings(self) -> ProviderSettings | None:
+        """Return the provider settings the session runs with.
+
+        They are its home's, with any model catalog a provider reported while
+        the session ran, so they hold every model `resolve_model` accepts. For
+        a child session the extension builds with `CodingSession.load`:
+        pass them as `CodingSessionConfig.provider_settings`, so the child sizes
+        its context and remakes its provider as this session would. None for a
+        session made without them.
+        """
+        self._generation.assert_active()
+        settings: ProviderSettings | None = getattr(
+            self._runtime.session_view, "provider_settings", None
+        )
+        return settings
+
+    @property
+    def resource_paths(self) -> TauResourcePaths | None:
+        """Return where the session finds its home: credentials, settings, resources.
+
+        For a child session the extension builds with `CodingSession.load`:
+        pass them as `CodingSessionConfig.resource_paths`, so the child reads
+        its credentials, extensions and user skills from this session's home
+        and not from `TAU_HOME`. The child gives them its own cwd and decides
+        its own project trust. None for a session that does not say.
+        """
+        self._generation.assert_active()
+        paths: TauResourcePaths | None = getattr(self._runtime.session_view, "resource_paths", None)
+        return paths
+
+    @property
+    def skills(self) -> tuple[Skill, ...]:
+        """Return the skills the session finds, as its `/skill:<name>` would.
+
+        They are read from its skill folders under its project trust, and are
+        there for a session made with skills off too, which lists none to the
+        model. Each is named, to the model, by the path the session's executor
+        reads it under. Pass one to `format_skill_invocation` for the text
+        `/skill:<name>` would send.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may load none.
+        view = self._runtime.session_view
+        skills: Sequence[Skill] | None = getattr(view, "discovered_skills", None)
+        if skills is None:
+            skills = getattr(view, "skills", ())
+        return tuple(skills)
+
     def model_speed(
         self, model: str, *, provider: str | None = None, context_tokens: int = 0
     ) -> ModelSpeed:
@@ -1210,7 +1284,12 @@ class ExtensionContext:
 
     @property
     def available_providers(self) -> tuple[str, ...]:
-        """Return provider IDs that the active session can call."""
+        """Return provider IDs that the active session can call.
+
+        The configured providers that have credentials, the extension-registered
+        ones that offer a model, and the session's own provider when there is
+        no other.
+        """
         self._generation.assert_active()
         return tuple(self._runtime.session_view.available_providers)
 
@@ -1237,6 +1316,17 @@ class ExtensionContext:
         """Return the current session id, if the session is indexed."""
         self._generation.assert_active()
         return self._runtime.session_view.session_id
+
+    @property
+    def parent_session_id(self) -> str | None:
+        """Return the id of the session that started this one as a child.
+
+        None in a session that is not a child, or whose parent has no id.
+        Readable in `setup_loop`, before the session is bound.
+        """
+        self._generation.assert_active()
+        launch = self._runtime.launch
+        return None if launch is None else launch.parent_session_id
 
     @property
     def session_name(self) -> str | None:
@@ -1382,6 +1472,7 @@ _FRONTEND_NAMES = dict.fromkeys(
 _LOOP_NAMES = dict.fromkeys(
     (
         "context",
+        "launch_data",
         "on",
         "register_command",
         "register_provider",
@@ -1397,6 +1488,8 @@ _LOOP_NAMES = dict.fromkeys(
         "append_entry",
         "set_label",
         "set_inference_provider",
+        "start_child",
+        "resume_child",
     ),
     "setup_loop",
 )
@@ -1456,6 +1549,19 @@ class LoopAPI:
         """Return the event bus shared by every loaded extension."""
         self._generation.assert_active()
         return self._events
+
+    @property
+    def launch_data(self) -> dict[str, JSONValue] | None:
+        """Return the `ChildSpec.data` this session was started with as a child.
+
+        None in a session that is not a child, or whose spec gave no data.
+        It is one free-form JSON object for all the child's extensions, read
+        here in `setup_loop` or later; each read is a fresh copy. The parent's
+        id is `context.parent_session_id`.
+        """
+        self._generation.assert_active()
+        launch = self._runtime.launch
+        return None if launch is None else launch.launch_data()
 
     def set_inference_provider(self, route: str | None) -> str:
         """Select or reset the active Hugging Face session route."""
@@ -1570,8 +1676,10 @@ class LoopAPI:
         runs in this process or in its own, and survives that process
         restarting. This process's own environment is not changed. The
         variable belongs to the extension that set it last, and is dropped on
-        its failed setup, on reload, and on runtime retirement. A child
-        session does not inherit it.
+        its failed setup, on reload, and on runtime retirement. A child that
+        `start_child` starts inherits what is set when it loads, under what
+        its `ChildSpec.tool_env` adds; a session another extension builds
+        with `CodingSession.load` does not.
         """
         self._generation.assert_active()
         self._runtime.set_tool_env(self._source_id, name, value)
@@ -1658,6 +1766,43 @@ class LoopAPI:
         """Show a notification in the UI, if one is attached."""
         self._generation.assert_active()
         self._runtime.ui.notify(message, level)
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session, and return a hold on its run.
+
+        The child is a session of its own, loaded in this process with the
+        extensions this one loads. Unless `spec` gives it a `cwd` or a `fork`,
+        it acts on this session's workspace through its executor. Its session
+        is a JSONL file under the project's session directory, in
+        ``children/<id>.jsonl``, and this session records it as a
+        ``tau:child`` custom entry, which is how `resume_child` finds it.
+
+        Children do not outlive this session: closing it, `/reload`, and
+        moving to another session (`/new`, `/resume`) cancel and close the
+        children still loading or running, before `session_shutdown`, and
+        refuse new ones meanwhile with RuntimeError. A child whose run raises
+        ends with an ``"error"`` result; this session goes on. Raises what
+        loading the child raised, e.g. ProviderConfigError for an unknown
+        provider or model.
+        """
+        self._generation.assert_active()
+        return await self._runtime.start_child(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Continue child `child_id` from its session file, on `prompt`.
+
+        The child's history is read back from its file, so this works on a
+        dropped handle, after `/reload`, and after the process restarted, as
+        long as this session recorded the child on its current branch. It runs
+        with the model, tools, turn budget, launch data and `tool_env` it was
+        started with; what it inherits from this session is read again. Raises
+        ValueError for a child this session did not record, or one that ran in
+        a worktree (which was removed when it ended), FileNotFoundError when
+        its session file is gone, and RuntimeError while the child is still
+        loading or running, or this session is closing.
+        """
+        self._generation.assert_active()
+        return await self._runtime.resume_child(child_id, prompt)
 
 
 class ExecutorAPI:

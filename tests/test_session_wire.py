@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import pytest
 
@@ -20,7 +20,13 @@ from pi_event_helpers import assistant_done, assistant_start
 from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
+from tau_coding.catalog_loader import user_catalog_path
+from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.local_session_client import LocalSessionClient
+from tau_coding.paths import TauPaths
+from tau_coding.provider_config import load_provider_settings
+from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_client import (
     SessionClient,
@@ -31,6 +37,7 @@ from tau_coding.session_client import (
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import ModelChoice
 from tau_coding.session_wire import (
+    LoginsNotSupportedError,
     RemoteSessionClient,
     RemoteSessionError,
     connect_session,
@@ -39,7 +46,7 @@ from tau_coding.session_wire import (
     snapshot_to_json,
 )
 from tau_coding.shared_session import SharedSession
-from tau_wire import RemoteError, WireError
+from tau_wire import Acceptor, RemoteError, Served, WireError, interface
 from test_session_client import _Collector, _RecordingFrontend, _Session
 from wire_support import LINKS, eventually, make_links, no_stray_tasks
 
@@ -491,6 +498,115 @@ async def test_a_token_is_asked_for_where_the_server_has_one(tmp_path: Path) -> 
             await asyncio.wait({accepting})
         await acceptor.aclose()
     await no_stray_tasks()
+
+
+async def _session_with_home(tmp_path: Path, home: Path) -> CodingSession:
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=TauPaths(home=home)),
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_a_login_is_kept_in_the_served_sessions_home_not_the_attaching_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attaching_home = tmp_path / "attaching-home"
+    monkeypatch.setenv("TAU_HOME", str(attaching_home))
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    served_store = FileCredentialStore(credentials_path(served_paths))
+    oauth = OAuthCredential(
+        access="access-token", refresh="refresh-token", expires=123, account_id="acct"
+    )
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_api_key_login("openrouter", "sk-router")
+        await remote.save_oauth_login("openai-codex", oauth)
+        await remote.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="nebius",
+                display_name="Nebius",
+                base_url="https://api.example.test/v1/",
+                api_key_env="NEBIUS_API_KEY",
+                models=("m1",),
+                default_model="m1",
+                api_key="sk-nebius",
+            )
+        )
+        assert set(await remote.stored_credential_names()) == {
+            "nebius",
+            "openai-codex",
+            "openrouter",
+        }
+        assert served_store.get("openrouter") == "sk-router"
+        assert served_store.get_oauth("openai-codex") == oauth
+        settings = load_provider_settings(served_paths)
+        assert settings.get_provider("openrouter").credential_name == "openrouter"
+        assert settings.get_provider("nebius").base_url == "https://api.example.test/v1"
+        assert 'name = "nebius"' in user_catalog_path(served_paths).read_text("utf-8")
+
+        assert await remote.forget_login("openrouter") is True
+        assert await remote.forget_login("openrouter") is False
+        assert served_store.get("openrouter") is None
+        with pytest.raises(ValueError, match="Unknown provider"):
+            await remote.save_api_key_login("no-such-provider", "key")
+    assert not attaching_home.exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_server_without_the_login_calls_says_so_and_nothing_is_written_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attaching_home = tmp_path / "attaching-home"
+    monkeypatch.setenv("TAU_HOME", str(attaching_home))
+    logins = {
+        "stored_credential_names",
+        "save_api_key_login",
+        "save_oauth_login",
+        "save_custom_provider",
+        "forget_login",
+    }
+
+    class OlderSessionCalls(session_wire.SessionCalls, Protocol):
+        """The session's calls as a build before the login calls had them."""
+
+    older = interface(
+        OlderSessionCalls,
+        methods=tuple(name for name in session_wire._SESSION_METHODS if name not in logins),
+        name=session_wire.SESSION.name,
+    )
+
+    def root(connection: Any) -> Served[Any]:
+        server = session_wire.SessionServer(
+            LocalSessionClient(_Session(tmp_path)), connection=connection
+        )
+        return Served(server, older)
+
+    near, far = await make_links("memory")
+    acceptor = Acceptor(roots={older.name: root}, version=session_wire.session_wire_version())
+    accepting = asyncio.create_task(acceptor.accept(far))
+    remote = await connect_session(near)
+    await accepting
+    try:
+        with pytest.raises(LoginsNotSupportedError, match="not supported by this server"):
+            await remote.save_api_key_login("openrouter", "sk-router")
+        with pytest.raises(LoginsNotSupportedError):
+            await remote.forget_login("openrouter")
+        with pytest.raises(LoginsNotSupportedError):
+            await remote.stored_credential_names()
+    finally:
+        await remote.aclose()
+        await acceptor.aclose()
+        await no_stray_tasks()
+    assert not attaching_home.exists()
 
 
 def test_a_value_is_refused_once_its_chunks_pass_the_bound(
