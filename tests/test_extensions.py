@@ -45,6 +45,7 @@ from tau_coding.extensions import (
     InputHookResult,
     LoopAPI,
     MessageRenderOptions,
+    ModelSpeed,
     NoAuth,
     OpenAICompatibleTransport,
     ProviderModelSnapshot,
@@ -2290,6 +2291,25 @@ def test_context_paths_exposes_constructor_paths_during_extension_use(tmp_path: 
     runtime.bind(RecordingSession(tmp_path))
 
     assert api.context.paths is resolved
+
+
+def test_context_model_speed_reads_the_profiles_under_the_sessions_home(tmp_path: Path) -> None:
+    from tau_ai.model_profile import AveragedValue, ModelProfile, ProfileKey
+    from tau_coding.model_profiles import MIN_TRUSTED_RATIO_WEIGHT, ModelProfileStore
+
+    paths = TauPaths(home=tmp_path / "home")
+    rate = AveragedValue(value=900.0, samples=5, updated_at_ms=1, weight=MIN_TRUSTED_RATIO_WEIGHT)
+    key = ProfileKey(provider="local", endpoint="http://localhost:8080/v1", model="m")
+    ModelProfileStore.at(paths).save([ModelProfile(key=key, prefill_tokens_per_second=rate)])
+    runtime = ExtensionRuntime(paths=paths)
+    runtime.load(TauResourcePaths(root=tmp_path, paths=paths))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "reader"))
+    runtime.bind(RecordingSession(tmp_path))
+
+    speed = api.context.model_speed("m")
+    assert speed == ModelSpeed(prefill_tokens_per_second=900.0)
+    assert api.context.model_speed("m", provider="") == speed
+    assert api.context.model_speed("m", provider="lan") == ModelSpeed()
 
 
 def test_context_paths_falls_back_to_resource_root_and_agents_root(tmp_path: Path) -> None:

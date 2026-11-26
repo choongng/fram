@@ -132,6 +132,7 @@ from tau_coding.local_backends import (
     ResetLocalBackend,
     SearchModels,
 )
+from tau_coding.model_profiles import ModelSpeed
 from tau_coding.provider_config import ProviderConfigError
 
 
@@ -258,6 +259,7 @@ __all__ = [
     "WrongEntryPointError",
     "ClosableModelProvider",
     "CreatedModelProvider",
+    "ModelSpeed",
     "ProviderConfigError",
     "CredentialReader",
     "discover_extensions",

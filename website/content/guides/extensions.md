@@ -279,6 +279,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
     await tau.context.create_model_provider()  # a provider of its own; see below
+    tau.context.model_speed("qwen3")  # measured tokens/s; see below
 
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
@@ -1152,6 +1153,18 @@ async def ask(tau, system: str, prompt: str) -> str:
         await created.aclose()
     return ""
 ```
+
+### How fast a model runs
+
+`tau.context.model_speed(model, provider=None, context_tokens=0)` reads what Tau
+measured of a model across sessions, the profile `tau profile show` prints, as a
+`ModelSpeed`: `decode_tokens_per_second` at a prompt of `context_tokens` tokens,
+else at the nearest size measured, and `prefill_tokens_per_second`, the rate an
+uncached prompt is read at. Each is `None` until it rests on enough tokens to
+trust. `provider=None` (or `""`) takes the model on any provider, and the
+measurement with the most evidence answers. Use it to size a timeout before your
+own requests have measured anything; it reads a file, so call it off the event
+loop when that matters.
 
 ### Custom message rendering
 

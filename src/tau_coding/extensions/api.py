@@ -13,6 +13,7 @@ from uuid import uuid4
 from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
+from tau_coding.model_profiles import ModelSpeed, measured_speed
 
 if TYPE_CHECKING:
     from textual import events
@@ -1151,6 +1152,26 @@ class ExtensionContext:
             provider=provider, model=model, thinking_level=thinking_level
         )
         return created
+
+    def model_speed(
+        self, model: str, *, provider: str | None = None, context_tokens: int = 0
+    ) -> ModelSpeed:
+        """Return how fast `model` was measured to run, across sessions.
+
+        Tau measures every response into a profile kept under its home (`tau
+        profile show`). This reads it: the decode rate at `context_tokens`
+        prompt tokens, else the nearest measured, and the uncached prefill
+        rate, each None until it rests on enough tokens to trust. `provider`
+        None or empty takes the model on any provider. It reads a file; call it off the
+        event loop when that matters.
+        """
+        self._generation.assert_active()
+        return measured_speed(
+            model,
+            provider=provider or None,
+            context_tokens=context_tokens,
+            paths=self._runtime.paths,
+        )
 
     @property
     def paths(self) -> TauPaths:
