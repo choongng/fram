@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import string
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from os import environ
@@ -781,6 +781,8 @@ class CodingSession:
         self._project_trust_path = project_trust_path or CanonicalProjectPath(config.cwd)
         self._project_trust_commit_pending = False
         self._harness_unsubscribe: Callable[[], None] | None = None
+        # What `remove_tools` took, kept from what a reload composes.
+        self._removed_tool_names: frozenset[str] = frozenset()
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
@@ -1530,6 +1532,35 @@ class CodingSession:
     def tools(self) -> tuple[AgentTool, ...]:
         """Return the tools available to the agent."""
         return tuple(self._harness.config.tools)
+
+    def remove_tools(self, names: Iterable[str]) -> tuple[str, ...]:
+        """Take the named tools from this session, and return the names it had.
+
+        The removal that goes with registering a tool, for whoever built the
+        session: a child session that keeps all its tools but some, which
+        `CodingSessionConfig.allowed_tool_names` cannot say. A name the session
+        has no tool by is ignored, and is not kept: a tool registered by that
+        name later stays. The system prompt lists the tools, so it is rebuilt
+        (`refresh_system_prompt`).
+
+        Raises `RuntimeError` while a run is going on, since the run keeps the
+        tools it started with. The removed tools stay removed across a reload
+        and a resume of the same session. They belong to this object, not to
+        the session file: resuming or starting a different session gives its
+        tools back, and so does a fresh `CodingSession.load` of the same file,
+        so whoever loads it again removes them again.
+        """
+        if self.is_running:
+            raise RuntimeError("Tools cannot be removed while the session is running")
+        wanted = frozenset(names)
+        removed = tuple(tool.name for tool in self._harness.config.tools if tool.name in wanted)
+        if removed:
+            self._removed_tool_names |= frozenset(removed)
+            self._harness.config.tools = _without_tools(
+                self._harness.config.tools, self._removed_tool_names
+            )
+            self.refresh_system_prompt()
+        return removed
 
     @property
     def extension_tool_sources(self) -> dict[str, str]:
@@ -3610,8 +3641,11 @@ class CodingSession:
                 recall_source=self._recall_source,
                 bash_timeout=self._config.bash_timeout,
             )
-        staged_tools = _filter_tools(
-            staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+        staged_tools = _without_tools(
+            _filter_tools(
+                staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+            ),
+            self._removed_tool_names,
         )
         staged_commands = self._config.command_registry or staged_runtime.build_command_registry()
         after_system_prompt_inputs = _system_prompt_resource_signatures(
@@ -3700,19 +3734,23 @@ class CodingSession:
         self._command_registry = staged_commands
         self._extension_runtime = staged_runtime
         self._provider_registry = staged_runtime.provider_registry
-        self._harness.config.tools = staged_tools
+        # A handler above may have removed tools from the live session, which
+        # the staged tools predate, so its removal is applied to them too.
+        self._harness.config.tools = _without_tools(staged_tools, self._removed_tool_names)
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
         if (
             staged_runtime.sourced_prompt_sections != after_sections
             or staged_runtime.prompt_guidelines != after_guidelines
+            or len(self._harness.config.tools) != len(staged_tools)
         ):
             # A `session_start` handler of the new runtime set a prompt
             # section. The prompt staged above was built before the handler
             # ran, and the rebuild its change asked for was of the outgoing
             # runtime's prompt, which the staged one has just replaced. So
             # the prompt is built again, now that the new runtime is live.
+            # So it is if a handler removed tools, which the prompt lists.
             self.refresh_system_prompt()
             system_prompt_rebuilt = (
                 self._config.system is None and self._harness.config.system != before_system
@@ -4174,6 +4212,9 @@ class CodingSession:
         replacement instance.
         """
         old_runtime = self._extension_runtime
+        # What `remove_tools` took belongs to this session, not another one.
+        # Two sessions with no id are not known to be one.
+        same_session = self.session_id is not None and replacement.session_id == self.session_id
         try:
             if (
                 replacement.project_trust_resolution is not None
@@ -4311,6 +4352,15 @@ class CodingSession:
         self._session_start_pending = False
         self._extension_runtime.bind(self)
         self._extension_runtime.attach_harness_listener(self._harness.subscribe)
+        if not same_session:
+            self._removed_tool_names = frozenset()
+        elif self._removed_tool_names:
+            # The destination composed its tools afresh; what `remove_tools`
+            # took stays taken.
+            self._harness.config.tools = _without_tools(
+                self._harness.config.tools, self._removed_tool_names
+            )
+            self.refresh_system_prompt()
         # Adoption is already committed. Finish outgoing cleanup under a
         # shielded owner and contain cancellation rather than reporting that
         # the requested destination failed to replace the source session.
@@ -6683,6 +6733,11 @@ def _filter_tools(
     if allowed_tool_names is None:
         return list(tools)
     return [tool for tool in tools if tool.name in allowed_tool_names]
+
+
+def _without_tools(tools: Sequence[AgentTool], names: frozenset[str]) -> list[AgentTool]:
+    """Drop the tools `CodingSession.remove_tools` took from a tool list."""
+    return [tool for tool in tools if tool.name not in names]
 
 
 def _configured_model_supports_images(config: CodingSessionConfig, model: str) -> bool | None:

@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import time
+import types
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -3185,6 +3186,107 @@ async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
 
     assert session.session_id == destination.id
     assert [tool.name for tool in session.tools] == ["read"]
+    await session.aclose()
+
+
+async def test_remove_tools_takes_tools_from_a_loaded_session_and_survives_reload(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(
+        TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents")
+    )
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    initial = manager.create_session(cwd=config.cwd, model="fake")
+    destination = manager.create_session(cwd=config.cwd, model="fake")
+    session = await CodingSession.load(
+        replace(config, session_manager=manager, session_id=initial.id)
+    )
+    assert "hello" in session.system_prompt
+
+    removed = session.remove_tools(["hello", "bash", "not-a-tool"])
+
+    assert removed == ("bash", "hello")
+    names = [tool.name for tool in session.tools]
+    assert "hello" not in names and "bash" not in names and "read" in names
+    assert "hello" not in session.system_prompt
+    assert session.remove_tools(["hello"]) == ()
+
+    paths = _paths(tmp_path)
+    _write_extension(_user_extensions_dir(paths), "late_arrival", HELLO_TOOL_EXTENSION)
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    await session.resume(initial.id)
+    names = [tool.name for tool in session.tools]
+    assert "hello" not in names and "bash" not in names and "read" in names
+    assert "hello" not in session.system_prompt
+
+    # The removal belongs to this session; another one has every tool.
+    await session.resume(destination.id)
+    names = [tool.name for tool in session.tools]
+    assert "hello" in names and "bash" in names
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+async def test_remove_tools_is_not_kept_into_another_session_when_neither_has_an_id(
+    tmp_path: Path,
+) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    other = await CodingSession.load(
+        replace(config, storage=JsonlSessionStorage(tmp_path / "other.jsonl"))
+    )
+    assert session.session_id is None and other.session_id is None
+    assert session.remove_tools(["hello"]) == ("hello",)
+
+    await session._adopt_replacement(other, reason="new")
+
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+REMOVE_ON_RELOAD = """
+import remove_gate
+
+def setup_loop(tau):
+    async def started(event, ctx):
+        if event.reason == "reload":
+            remove_gate.removed.append(remove_gate.session.remove_tools(["bash"]))
+    tau.on("session_start", started)
+"""
+
+
+async def test_remove_tools_from_a_reloads_session_start_is_kept_by_the_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = types.ModuleType("remove_gate")
+    gate.removed = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "remove_gate", gate)
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=REMOVE_ON_RELOAD)
+    )
+    gate.session = session  # type: ignore[attr-defined]
+    assert "bash" in [tool.name for tool in session.tools]
+
+    await session.reload()
+
+    assert gate.removed == [("bash",)]  # type: ignore[attr-defined]
+    assert "bash" not in [tool.name for tool in session.tools]
+    assert "bash" not in session.system_prompt
+    await session.aclose()
+
+
+async def test_remove_tools_keeps_no_name_it_had_no_tool_by(tmp_path: Path) -> None:
+    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+
+    assert session.remove_tools(["hello"]) == ()
+    _write_extension(_user_extensions_dir(_paths(tmp_path)), "late_arrival", HELLO_TOOL_EXTENSION)
+    await session.reload()
+
+    assert "hello" in [tool.name for tool in session.tools]
     await session.aclose()
 
 

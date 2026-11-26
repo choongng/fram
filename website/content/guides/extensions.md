@@ -387,6 +387,14 @@ fields are the seam for that:
   tool; unknown names are ignored. Pair it with `skills_enabled=False` for a
   child that should also get no skills.
 
+- **Removing tools.** For a child that keeps all its tools but some, call
+  `child.remove_tools(names)` once it has loaded and before it runs; during a
+  run it raises `RuntimeError`. It returns the names it had and took, ignores
+  the rest, rebuilds the system prompt, which lists the tools, and keeps them
+  removed across `/reload` and a resume of the same session. The removal belongs
+  to the session object, not its file: a different session, or a fresh
+  `CodingSession.load` of the same file, has every tool again.
+
 ### Child sessions
 
 `await tau.start_child(spec)` starts a worker session of the extension's own,

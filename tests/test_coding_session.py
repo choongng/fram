@@ -1498,6 +1498,25 @@ def test_parse_terminal_command_prefixes() -> None:
 
 
 @pytest.mark.anyio
+async def test_remove_tools_refuses_while_a_run_is_going_on(tmp_path: Path) -> None:
+    # The run keeps the tools it started with, so a removal would not hold.
+    provider = WaitingProvider()
+    session = await CodingSession.load(
+        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl"))
+    )
+    task = asyncio.create_task(_collect_session_events(session.prompt("Hello")))
+    await provider.started.wait()
+
+    with pytest.raises(RuntimeError, match="while the session is running"):
+        session.remove_tools(["bash"])
+    assert "bash" in [tool.name for tool in session.tools]
+
+    provider.release.set()
+    await task
+    assert session.remove_tools(["bash"]) == ("bash",)
+
+
+@pytest.mark.anyio
 async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = WaitingProvider()
