@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from textual import events
     from textual.widget import Widget
 
-    from tau_coding.extensions.providers import DynamicProvider
+    from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider
     from tau_coding.extensions.runtime import ExtensionRuntime
     from tau_coding.local_backends import LocalBackend
     from tau_coding.paths import TauPaths
@@ -1118,6 +1118,39 @@ class ExtensionContext:
         # Read as the executor is: a stand-in for a session may keep no entries.
         read = getattr(self._runtime.session_view, "read_custom_entries", None)
         return () if read is None else tuple(copy.deepcopy(data) for data in read(namespace))
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider:
+        """Return a model provider of the extension's own, made as a model switch makes one.
+
+        For a request outside the conversation, such as a side question or a
+        child session: it uses the session's providers, extension-registered
+        ones included, and credentials, and leaves the session's context and
+        prompt cache as they were. `provider` defaults to the session's;
+        `model` to the session's model on the session's provider, else the
+        provider's default; `thinking_level` to the session's, moved to one the
+        model offers. The result names the model the defaults resolved to,
+        which is the one to pass to `stream_response`. Close it with `aclose`
+        when done.
+
+        Raises ProviderConfigError for an unknown provider or model,
+        ValueError for an unknown thinking level, and ExtensionError for a
+        session that cannot make one.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may have none.
+        create = getattr(self._runtime.session_view, "create_model_provider", None)
+        if create is None:
+            raise ExtensionError("This session cannot create model providers")
+        created: CreatedModelProvider = await create(
+            provider=provider, model=model, thinking_level=thinking_level
+        )
+        return created
 
     @property
     def paths(self) -> TauPaths:

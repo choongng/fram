@@ -304,6 +304,24 @@ class ClosableModelProvider(ModelProvider, Protocol):
     async def aclose(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class CreatedModelProvider:
+    """A model provider made for an extension, and the model it was made for.
+
+    Pass `model` to the provider's `stream_response`. `provider_name` and
+    `model` are what the defaults resolved to, so an extension that named
+    neither learns which model it is talking to. Close it with `aclose`.
+    """
+
+    provider: ClosableModelProvider
+    provider_name: str
+    model: str
+
+    async def aclose(self) -> None:
+        """Close the provider."""
+        await self.provider.aclose()
+
+
 RuntimeFactory = Callable[
     [ProviderRuntimeContext, ProviderModel],
     Awaitable[ClosableModelProvider] | ClosableModelProvider,

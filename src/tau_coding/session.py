@@ -105,7 +105,7 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
 )
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
-from tau_coding.extensions.providers import DynamicProvider, ProviderModel
+from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
 from tau_coding.guards import TEXT_TOOL_CALL_NUDGE, OutputLimitNudges, ToolCallGuards
 from tau_coding.history_index import (
@@ -1171,6 +1171,66 @@ class CodingSession:
         were passed in.
         """
         return self._executor
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider:
+        """Return a model provider of the caller's own, made as a model switch makes one.
+
+        It uses the session's providers and credentials, but not its
+        conversation, so a request made with it leaves the session's context
+        and prompt cache as they were. `provider` defaults to the session's.
+        `model` defaults to the session's model on the session's provider, and
+        to the provider's default model on another. `thinking_level` defaults
+        to the session's, and a level the model does not offer is moved to one
+        it does; a provider an extension registers takes no level. The result
+        names the provider and model the defaults resolved to; the caller
+        closes it (`aclose`) when done.
+
+        Raises ProviderConfigError for an unknown provider or model, and
+        ValueError for an unknown thinking level.
+        """
+        level = self._thinking_level if thinking_level is None else thinking_level
+        level = normalize_thinking_level(level)
+        provider_name = provider or self._provider_name
+        if model is None:
+            model = (
+                self._harness.config.model
+                if provider_name == self._provider_name
+                else self._default_model(provider_name)
+            )
+        choice = ModelChoice(provider_name=provider_name, model=model)
+        try:
+            built = await self._build_model_provider(
+                choice,
+                thinking_level=level,
+                observe_headers=False,
+                as_session_has_it=(provider_name, model)
+                == (self._provider_name, self._harness.config.model),
+            )
+        except RuntimeError as exc:  # a provider that could not be made, e.g. no credentials
+            raise ProviderConfigError(str(exc)) from exc
+        return CreatedModelProvider(
+            provider=built.provider, provider_name=provider_name, model=model
+        )
+
+    def _default_model(self, provider_name: str) -> str:
+        effective = self._provider_registry.effective(provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            dynamic = effective.definition
+            only = dynamic.models[0].id if len(dynamic.models) == 1 else None
+            default = dynamic.default_model or only
+        elif self._provider_settings is not None:
+            default = self._provider_settings.get_provider(provider_name).default_model
+        else:
+            raise ProviderConfigError(f"Provider is not available: {provider_name}")
+        if not default:
+            raise ProviderConfigError(f"Provider {provider_name} has no default model; name one")
+        return default
 
     @property
     def path_map(self) -> PathMap:
@@ -2533,8 +2593,13 @@ class CodingSession:
         *,
         thinking_level: ThinkingLevel,
         observe_headers: bool,
+        as_session_has_it: bool = False,
     ) -> _BuiltProvider:
         """Make a provider for `choice`, from the registry or the settings.
+
+        `as_session_has_it`, for the session's committed model only, makes it
+        with the session's provider config (which may hold a live-only Codex
+        model) and its pinned route, rather than the configured ones.
 
         `thinking_level` is moved to one the model offers. `observe_headers`
         feeds Hugging Face's response headers to the session's route tracking.
@@ -2567,9 +2632,17 @@ class CodingSession:
             )
         if self._provider_settings is None:
             raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
-        config = self._provider_settings.get_provider(choice.provider_name)
+        own = as_session_has_it
+        config = (
+            self._active_provider_config() if own else None
+        ) or self._provider_settings.get_provider(choice.provider_name)
         validate_provider_model(config, choice.model)
-        inference_provider = _configured_inference_provider(config, choice.model)
+        if own:
+            inference_provider = self._inference_provider
+            inference_provider_mode = self._inference_provider_mode
+        else:
+            inference_provider = _configured_inference_provider(config, choice.model)
+            inference_provider_mode = _configured_inference_provider_mode(config, choice.model)
         thinking_level = _coerced_thinking_level(config, model=choice.model, current=thinking_level)
         provider = _create_runtime_provider(
             config,
@@ -2588,7 +2661,7 @@ class CodingSession:
             thinking_level=thinking_level,
             config=config,
             inference_provider=inference_provider,
-            inference_provider_mode=_configured_inference_provider_mode(config, choice.model),
+            inference_provider_mode=inference_provider_mode,
             image_support=provider_model_supports_images(config, choice.model),
         )
 

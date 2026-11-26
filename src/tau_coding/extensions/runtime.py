@@ -83,7 +83,7 @@ from tau_coding.extensions.provider_registry import (
     DynamicProviderRegistry,
     ProviderRegistryCloseResult,
 )
-from tau_coding.extensions.providers import CredentialReader, DynamicProvider
+from tau_coding.extensions.providers import CreatedModelProvider, CredentialReader, DynamicProvider
 from tau_coding.local_backends import LocalBackend, LocalBackendRegistry
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import (
@@ -206,6 +206,14 @@ class BoundSession(Protocol):
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None: ...
 
     def read_custom_entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]: ...
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider: ...
 
     async def set_label(self, target_id: str, label: str | None) -> object: ...
 

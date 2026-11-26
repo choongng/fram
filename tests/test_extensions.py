@@ -1724,6 +1724,35 @@ def test_a_stand_in_session_without_an_executor_has_none(tmp_path: Path) -> None
     assert api.context.executor is None  # type: ignore[attr-defined]
 
 
+def test_context_creates_a_model_provider_through_the_session(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    session = RecordingSession(tmp_path)
+    calls: list[dict[str, object]] = []
+    made = object()
+
+    async def create_model_provider(**kwargs: object) -> object:
+        calls.append(kwargs)
+        return made
+
+    session.create_model_provider = create_model_provider  # type: ignore[attr-defined]
+    runtime.bind(session)
+
+    got = asyncio.run(api.context.create_model_provider(thinking_level="off"))  # type: ignore[attr-defined]
+
+    assert got is made
+    assert calls == [{"provider": None, "model": None, "thinking_level": "off"}]
+
+
+def test_a_stand_in_session_cannot_create_a_model_provider(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    runtime.bind(RecordingSession(tmp_path))
+
+    with pytest.raises(ExtensionError, match="cannot create model providers"):
+        asyncio.run(api.context.create_model_provider())  # type: ignore[attr-defined]
+
+
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "reader")

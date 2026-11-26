@@ -70,6 +70,7 @@ from tau_coding.extensions.provider_registry import (
 )
 from tau_coding.extensions.providers import (
     ClosableModelProvider,
+    CreatedModelProvider,
     CredentialReader,
     DynamicProvider,
     DynamicProviderError,
@@ -131,6 +132,7 @@ from tau_coding.local_backends import (
     ResetLocalBackend,
     SearchModels,
 )
+from tau_coding.provider_config import ProviderConfigError
 
 
 def __getattr__(name: str) -> object:
@@ -255,6 +257,8 @@ __all__ = [
     "UiBridge",
     "WrongEntryPointError",
     "ClosableModelProvider",
+    "CreatedModelProvider",
+    "ProviderConfigError",
     "CredentialReader",
     "discover_extensions",
     "extension_dirs",

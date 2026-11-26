@@ -278,6 +278,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
+    await tau.context.create_model_provider()  # a provider of its own; see below
 
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
@@ -1106,6 +1107,51 @@ What is returned are copies, and changing one does not change the session.
 `set_label(entry_id, label)` creates, changes, or clears (`None`/empty) a
 bookmark on an existing session entry using the same validation and append-only
 storage as the `/tree` label editor. It raises for an unknown entry ID.
+
+### Asking the model outside the conversation
+
+`await tau.context.create_model_provider(provider=None, model=None, thinking_level=None)`
+gives an extension a model provider of its own, made as a model switch makes
+one: from the session's providers, those an extension registers included, and
+its credentials. A request on it is not part of the conversation: the session's
+context and prompt cache are left as they were. Use it for a side question, such
+as classifying a short text, or to start a child session on a model of the
+extension's choosing.
+
+`provider` defaults to the session's provider. `model` defaults to the session's
+model on that provider, and to the provider's default model on another.
+`thinking_level` defaults to the session's, and a level the model does not offer
+is moved to one it does, as a model switch moves it. A provider an extension
+registers is made without a level and thinks as its factory set it up. The
+result, a `CreatedModelProvider`, names the provider and model the defaults
+resolved to; pass its `model` to `stream_response`, and close it when done. An
+unknown provider or model raises `ProviderConfigError`, and an unknown thinking
+level `ValueError`. A model the provider lists only once it has been reached,
+such as a live-only `openai-codex` model, can be named only for the session's
+own provider and model.
+
+```python
+from tau_agent import UserMessage
+from tau_ai import AssistantDoneEvent, AssistantErrorEvent
+
+
+async def ask(tau, system: str, prompt: str) -> str:
+    created = await tau.context.create_model_provider(thinking_level="off")
+    try:
+        async for event in created.provider.stream_response(
+            model=created.model,
+            system=system,
+            messages=[UserMessage(content=prompt)],
+            tools=[],
+        ):
+            if isinstance(event, AssistantDoneEvent):
+                return event.message.text
+            if isinstance(event, AssistantErrorEvent):
+                raise RuntimeError(event.error.error_message or event.reason)
+    finally:
+        await created.aclose()
+    return ""
+```
 
 ### Custom message rendering
 
