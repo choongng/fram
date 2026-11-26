@@ -68,7 +68,15 @@ from tau_exec.workspace import (
     Sink,
     Workspace,
 )
-from tau_wire import Connection, Disconnected, RemoteError, WireError, connect, socket_link
+from tau_wire import (
+    CallTimes,
+    Connection,
+    Disconnected,
+    RemoteError,
+    WireError,
+    connect,
+    socket_link,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -406,6 +414,7 @@ class LocalProcessWorkspace(RemoteWorkspace):
         relaunch: Callable[[], Awaitable[_Incarnation]],
         restart_limit: int = RESTART_LIMIT,
         restart_window: float = RESTART_WINDOW_SECONDS,
+        call_times: CallTimes | None = None,
     ) -> None:
         super().__init__(cast(Workspace, _LiveStub(self)))
         self._current = first
@@ -420,6 +429,8 @@ class LocalProcessWorkspace(RemoteWorkspace):
         self.executor: Executor = self._executor
         self.restarts = 0
         """How many daemons have been started in place of one that died."""
+        self.call_times = call_times
+        """How long the calls to its daemons took to be answered, by method."""
         self._restart_listeners: list[RestartListener] = []
         self._shut = False
 
@@ -639,14 +650,18 @@ async def launch_local_process(
     `restart_window` seconds.
     """
 
+    # One for every daemon this workspace starts, so a restart keeps the count.
+    call_times = CallTimes()
+
     async def start() -> _Incarnation:
-        return await _start(options, log_file, command, start_seconds, env)
+        return await _start(options, log_file, command, start_seconds, env, call_times)
 
     return LocalProcessWorkspace(
         await start(),
         relaunch=start,
         restart_limit=restart_limit,
         restart_window=restart_window,
+        call_times=call_times,
     )
 
 
@@ -656,6 +671,7 @@ async def _start(
     command: Sequence[str],
     start_seconds: float,
     env: Mapping[str, str] | None,
+    call_times: CallTimes,
 ) -> _Incarnation:
     try:
         ours, theirs = socket.socketpair()
@@ -698,7 +714,7 @@ async def _start(
             log.close()
     daemon = _Daemon(process, log_file)
     try:
-        return await _open(ours, options, daemon, start_seconds)
+        return await _open(ours, options, daemon, start_seconds, call_times)
     except BaseException:
         ours.close()
         await daemon.stop(0)
@@ -706,7 +722,11 @@ async def _start(
 
 
 async def _open(
-    sock: socket.socket, options: WorkspaceOptions, daemon: _Daemon, start_seconds: float
+    sock: socket.socket,
+    options: WorkspaceOptions,
+    daemon: _Daemon,
+    start_seconds: float,
+    call_times: CallTimes,
 ) -> _Incarnation:
     connection: Connection | None = None
     try:
@@ -716,6 +736,7 @@ async def _open(
                 version=wire_version(),
                 want=DAEMON,
                 handshake_seconds=start_seconds,
+                call_times=call_times,
             )
             host = await root.open(options)
             remote = RemoteExecutor(await host.executor())

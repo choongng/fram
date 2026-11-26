@@ -55,11 +55,13 @@ import asyncio
 import contextlib
 import contextvars
 import logging
+import time
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Protocol, cast
 
+from tau_wire.call_times import CallTimes
 from tau_wire.errors import (
     CANCELLED,
     ERROR_CODES,
@@ -401,6 +403,7 @@ class Connection:
         resume_seconds: float = RESUME_SECONDS,
         reconnect_delay: float = RECONNECT_DELAY_SECONDS,
         redact_errors: bool = True,
+        call_times: CallTimes | None = None,
     ) -> None:
         if isinstance(link, FramedLink):
             self._link: _Attached | None = _Attached(link, opened=True)
@@ -412,6 +415,8 @@ class Connection:
         self._max_inbound_calls = max_inbound_calls
         self._max_outbound_calls = max_outbound_calls
         self._redact_errors = redact_errors
+        self.call_times = call_times
+        """Where each call this side makes records how long it took, if anywhere."""
 
         self.exports = ExportTable(max_exports=max_exports)
         if bootstrap is not None:
@@ -1157,6 +1162,10 @@ class Connection:
         self._next_call_id += 1
         future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
         self._calls[correlation_id] = future
+        times = self.call_times
+        if times is not None:
+            sent = time.monotonic()
+            future.add_done_callback(lambda _: times.record(method, time.monotonic() - sent))
         self._send(Frame(Kind.CALL, capability_id, correlation_id, payload))
         return PendingCall(self, capability_id, correlation_id, future)
 

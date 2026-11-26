@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 from io import BytesIO
@@ -157,6 +158,63 @@ async def test_bash_sees_the_environment_an_extension_set_after_the_executor_sta
     assert (await _tool(session, "env_of").execute("call-2", {})).text == "started"
     assert "TAU_FROM_SETUP" not in os.environ
     await session.aclose()
+
+
+async def test_executor_call_times_are_recorded_when_the_session_closes(
+    tmp_path: Path, placement: str
+) -> None:
+    provider = FakeProvider(
+        _calls(
+            ToolCall(id="c1", name="write", arguments={"path": "a.txt", "content": "a\n"}),
+            ToolCall(id="c2", name="read", arguments={"path": "a.txt"}),
+        )
+    )
+    session = await _load(tmp_path, placement, provider=provider)
+    await _prompt(session, "Write it, then read it.")
+    await session.aclose()
+
+    lines = (tmp_path / "session.jsonl").read_text().splitlines()
+    entries = [json.loads(line) for line in lines if '"executor_calls"' in line]
+    if placement == "in_process":
+        assert entries == []
+        return
+    [entry] = entries
+    methods = entry["data"]["methods"]
+    assert entry["data"]["restarts"] == 0
+    assert sum(row["count"] for row in methods.values()) >= 2, methods
+    assert all(set(row) == {"count", "mean_ms", "max_ms", "total_ms"} for row in methods.values())
+
+
+async def test_a_session_closed_idle_leaves_no_file(tmp_path: Path, placement: str) -> None:
+    session = await _load(tmp_path, placement)
+    await session.aclose()
+
+    assert not (tmp_path / "session.jsonl").exists()
+
+
+async def test_a_new_session_records_the_outgoing_executor_call_times(
+    tmp_path: Path, placement: str
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    write = ToolCall(id="c1", name="write", arguments={"path": "a.txt", "content": "a\n"})
+    session = await _load(
+        tmp_path,
+        placement,
+        provider=FakeProvider(_calls(write)),
+        session_manager=manager,
+        session_id=record.id,
+        storage=JsonlSessionStorage(record.path),
+    )
+    try:
+        await _prompt(session, "Write it.")
+        await asyncio.wait_for(session.new_session(), 20)
+    finally:
+        await session.aclose()
+
+    lines = Path(record.path).read_text().splitlines()
+    entries = [json.loads(line) for line in lines if '"executor_calls"' in line]
+    assert len(entries) == (1 if placement == "local_process" else 0)
 
 
 async def test_an_image_is_read_for_a_model_that_takes_one(tmp_path: Path, placement: str) -> None:

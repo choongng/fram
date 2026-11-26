@@ -6,6 +6,7 @@ nothing else of Tau's. Its one dependency outside the standard library is
 """
 
 from tau_wire.bootstrap import Acceptor, Hello, Welcome, connect, source_version
+from tau_wire.call_times import CallTimes, MethodTimes
 from tau_wire.connection import (
     Connection,
     InboundCall,
@@ -74,6 +75,7 @@ __all__ = [
     "HEADER_SIZE",
     "PREAMBLE",
     "CallTimeout",
+    "CallTimes",
     "Capability",
     "Connection",
     "Disconnected",
@@ -90,6 +92,7 @@ __all__ = [
     "Link",
     "LinkLost",
     "MemoryLink",
+    "MethodTimes",
     "PendingCall",
     "Reconnect",
     "ProtocolError",

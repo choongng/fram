@@ -10,7 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from os import environ
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from tau_agent.cache_hints import long_lived_conversation
 from tau_agent.events import (
@@ -301,8 +301,13 @@ from tau_exec.launcher import (
     WorkspaceRestart,
     launch_local_process,
 )
+from tau_wire import CallTimes
 
 _logger = logging.getLogger(__name__)
+
+#: The custom entry that keeps how long the executor process took to answer
+#: the session's calls, by method (`CodingSession._record_executor_calls`).
+EXECUTOR_CALLS_NAMESPACE = "executor_calls"
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -355,9 +360,24 @@ async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
         task.result()
 
 
-async def _finish_adopted_workspace_close(workspace: Workspace) -> None:
-    """Close the workspace a replaced session made, without failing adoption."""
-    task = asyncio.create_task(workspace.aclose(), name="tau-adopted-workspace-close")
+async def _finish_adopted_workspace_close(
+    workspace: Workspace, storage: SessionStorage, calls: CustomEntry | None
+) -> None:
+    """Close the workspace a replaced session made, without failing adoption.
+
+    `calls`, the replaced session's `executor_calls` entry when it has one,
+    is appended to that session's `storage` first.
+    """
+
+    async def close() -> None:
+        if calls is not None:
+            try:
+                await storage.append(calls)
+            except Exception:
+                _logger.warning("could not record the executor's call times", exc_info=True)
+        await workspace.aclose()
+
+    task = asyncio.create_task(close(), name="tau-adopted-workspace-close")
     await _await_cleanup_completion(task)
     with suppress(BaseException):
         task.result()
@@ -4057,6 +4077,14 @@ class CodingSession:
 
         # Every cancellable boundary has completed. Adopt synchronously so a
         # reported cancellation cannot expose only part of the destination.
+        # What the outgoing workspace's calls took goes in the outgoing
+        # session, read before its state is replaced.
+        outgoing_storage = self._config.storage
+        outgoing_calls = None
+        if self._owns_workspace and (data := self._executor_calls_data()) is not None:
+            outgoing_calls = CustomEntry(
+                parent_id=self._last_parent_id, namespace=EXECUTOR_CALLS_NAMESPACE, data=data
+            )
         old_runtime.retire()
         self._config = replacement._config
         self._state = replacement._state
@@ -4145,7 +4173,9 @@ class CodingSession:
         # the requested destination failed to replace the source session.
         await _finish_adopted_runtime_close(old_runtime)
         if outgoing_workspace is not None:
-            await _finish_adopted_workspace_close(outgoing_workspace)
+            await _finish_adopted_workspace_close(
+                outgoing_workspace, outgoing_storage, outgoing_calls
+            )
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
@@ -4296,6 +4326,7 @@ class CodingSession:
         # command still running there. One it was handed is left alone.
         if self._owns_workspace:
             self._owns_workspace = False
+            await self._record_executor_calls()
             try:
                 await self._workspace.aclose()
             except BaseException as exc:
@@ -4315,6 +4346,35 @@ class CodingSession:
 
         if error is not None:
             raise error
+
+    async def _record_executor_calls(self) -> None:
+        """Keep, as one `executor_calls` custom entry, how long the calls to the
+        executor process took to be answered, by method (`_executor_calls_data`).
+        A failure is logged, not raised: it must not stop the close."""
+        data = self._executor_calls_data()
+        if data is None:
+            return
+        try:
+            await self.append_custom_entry(EXECUTOR_CALLS_NAMESPACE, data)
+        except Exception:
+            _logger.warning("could not record the executor's call times", exc_info=True)
+
+    def _executor_calls_data(self) -> dict[str, JSONValue] | None:
+        """The `executor_calls` entry's data for this session's workspace.
+
+        None for a workspace in this process, one that made no call, and a
+        session that has written nothing yet: one left idle leaves no file, in
+        either placement, and the daemon's handshake is no reason to make one.
+        """
+        times = getattr(self._workspace, "call_times", None)
+        if not isinstance(times, CallTimes) or not times.methods:
+            return None
+        if self._pending_initial_entries:
+            return None
+        return {
+            "methods": cast(JSONValue, times.summary()),
+            "restarts": int(getattr(self._workspace, "restarts", 0) or 0),
+        }
 
     def handle_command(self, text: str) -> CommandResult:
         """Handle coding-session slash commands.
