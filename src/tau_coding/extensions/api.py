@@ -14,6 +14,7 @@ from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
 from tau_coding.model_profiles import ModelSpeed, measured_speed
+from tau_coding.skills import Skill, format_skill_invocation, with_workspace_path
 
 if TYPE_CHECKING:
     from textual import events
@@ -1172,6 +1173,21 @@ class ExtensionContext:
             context_tokens=context_tokens,
             paths=self._runtime.paths,
         )
+
+    def skill_invocation(self, name: str, path: Path, content: str, args: str | None = None) -> str:
+        """Return the turn `/skill:<name>` sends for a skill file at `path` on the host.
+
+        `content` is the skill's text, front matter off, and `args` follows it as
+        the user's instructions. Send it with `send_user_message`, and the TUI
+        shows it as a skill. The model is told the path the session's executor
+        reads `path` under, which can differ when it does not see the host's files.
+        """
+        self._generation.assert_active()
+        skill = Skill(name=name, path=path, content=content)
+        path_map = getattr(self._runtime.session_view, "path_map", None)
+        if path_map is not None:
+            skill = with_workspace_path(skill, path_map)
+        return format_skill_invocation(skill, args)
 
     @property
     def paths(self) -> TauPaths:

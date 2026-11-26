@@ -2293,6 +2293,39 @@ def test_context_paths_exposes_constructor_paths_during_extension_use(tmp_path: 
     assert api.context.paths is resolved
 
 
+def test_context_skill_invocation_names_the_skill_where_the_executor_reads_it(
+    tmp_path: Path,
+) -> None:
+    from tau_coding.extensions import parse_markdown_resource
+    from tau_coding.skills import parse_skill_invocation
+    from tau_exec.workspace import WsPath
+
+    class SandboxMap:
+        def to_workspace(self, host_path: Path) -> WsPath:
+            return WsPath(f"/sandbox{host_path}")
+
+    runtime = ExtensionRuntime()
+    runtime.load(TauResourcePaths(root=tmp_path))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "driver"))
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    metadata, body = parse_markdown_resource("---\ndescription: 'Drive it'\n---\nDo the step.\n")
+    path = Path("/plugin/commands/drive.md")
+
+    host = parse_skill_invocation(api.context.skill_invocation("drive", path, body, "  go on  "))
+    session.path_map = SandboxMap()  # type: ignore[attr-defined]
+    mapped = parse_skill_invocation(api.context.skill_invocation("drive", path, body))
+
+    assert metadata == {"description": "Drive it"}
+    assert host is not None
+    assert (host.name, host.location) == ("drive", "/plugin/commands/drive.md")
+    assert host.content == "References are relative to /plugin/commands.\n\nDo the step."
+    assert host.additional_instructions == "go on"
+    assert mapped is not None
+    assert mapped.location == "/sandbox/plugin/commands/drive.md"
+    assert mapped.additional_instructions is None
+
+
 def test_context_model_speed_reads_the_profiles_under_the_sessions_home(tmp_path: Path) -> None:
     from tau_ai.model_profile import AveragedValue, ModelProfile, ProfileKey
     from tau_coding.model_profiles import MIN_TRUSTED_RATIO_WEIGHT, ModelProfileStore

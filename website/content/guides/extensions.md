@@ -1166,6 +1166,22 @@ measurement with the most evidence answers. Use it to size a timeout before your
 own requests have measured anything; it reads a file, so call it off the event
 loop when that matters.
 
+### Skills and front matter
+
+To send a turn the way `/skill:<name>` does, so the TUI shows "Using skill"
+instead of the whole text, pass
+`tau.context.skill_invocation(name, path, content, args)` to
+`send_user_message`. `path` is the skill file on the host, `content` its text
+with the front matter off, and `args` follows the skill as the user's
+instructions. The model is told the path the session's executor reads the file
+under, which can differ when the executor does not see the host's files.
+
+`parse_markdown_resource(text)` reads the front matter of a skill, prompt or
+agent file the way Tau does, and returns it and the body after it. Front matter
+is `key: value` lines; each value is a string with its quotes stripped, and
+lists or values over several lines are not read. Parse a file you share with
+another extension with it, so both read it alike.
+
 ### Custom message rendering
 
 To format an injected message instead of showing it as raw text, register a
