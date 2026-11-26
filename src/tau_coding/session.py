@@ -2463,74 +2463,17 @@ class CodingSession:
                 self._persist_default_model_choice()
             return ModelSelectionResult(choice, changed=False)
 
-        candidate: ClosableModelProvider | None = None
-        selected_dynamic: DynamicProvider | None = None
-        selected_config: ProviderConfig | None = None
-        selected_inference: str | None = None
-        selected_inference_mode: InferenceProviderMode = "automatic"
-        selected_thinking = self._thinking_level
-        selected_image_support: bool | None = None
+        built = await self._build_model_provider(
+            choice, thinking_level=self._thinking_level, observe_headers=True
+        )
+        candidate = built.provider
+        selected_dynamic = built.dynamic
+        selected_config = built.config
+        selected_inference = built.inference_provider
+        selected_inference_mode = built.inference_provider_mode
+        selected_thinking = built.thinking_level
+        selected_image_support = built.image_support
         try:
-            effective = self._provider_registry.effective(choice.provider_name)
-            if effective is not None and isinstance(effective.definition, DynamicProvider):
-                selected_dynamic = effective.definition
-                selected_model = next(
-                    (item for item in selected_dynamic.models if item.id == choice.model), None
-                )
-                if selected_model is None:
-                    raise ProviderConfigError(
-                        "Model is not available for provider "
-                        f"{choice.provider_name}: {choice.model}"
-                    )
-                candidate = await create_dynamic_model_provider(
-                    selected_dynamic,
-                    model=choice.model,
-                    credential_store=self._credential_store,
-                )
-                if (
-                    selected_model.thinking_levels is not None
-                    and selected_thinking not in selected_model.thinking_levels
-                ):
-                    selected_thinking = (
-                        selected_model.thinking_levels[0]
-                        if selected_model.thinking_levels
-                        else DEFAULT_THINKING_LEVEL
-                    )
-                selected_image_support = (
-                    "image" in selected_model.input_modalities
-                    if selected_model.input_modalities is not None
-                    else None
-                )
-            else:
-                if self._provider_settings is None:
-                    raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
-                selected_config = self._provider_settings.get_provider(choice.provider_name)
-                validate_provider_model(selected_config, choice.model)
-                selected_inference = _configured_inference_provider(selected_config, choice.model)
-                selected_inference_mode = _configured_inference_provider_mode(
-                    selected_config, choice.model
-                )
-                selected_thinking = _coerced_thinking_level(
-                    selected_config,
-                    model=choice.model,
-                    current=self._thinking_level,
-                )
-                candidate = _create_runtime_provider(
-                    selected_config,
-                    credential_store=self._credential_store,
-                    model=choice.model,
-                    thinking_level=selected_thinking,
-                    inference_provider=selected_inference,
-                    response_headers_observer=(
-                        self._observe_response_headers
-                        if selected_config.name == "huggingface"
-                        else None
-                    ),
-                )
-                selected_image_support = provider_model_supports_images(
-                    selected_config, choice.model
-                )
-
             entry = ModelChangeEntry(
                 parent_id=self._last_parent_id,
                 model=choice.model,
@@ -2538,14 +2481,12 @@ class CodingSession:
             )
             await self._append_session_entry(entry)
         except BaseException:
-            if candidate is not None:
-                await candidate.aclose()
+            await candidate.aclose()
             raise
 
         # From this point the transcript is authoritative. Only synchronous
         # assignments happen before control returns to the frontend.
         old_provider = self._harness.config.provider
-        assert candidate is not None
         self._owned_providers.append(candidate)
         self._harness.config.provider = candidate
         self._harness.config.model = choice.model
@@ -2585,6 +2526,71 @@ class CodingSession:
         if selected_config is not None and persist_default:
             self._persist_default_model_choice()
         return ModelSelectionResult(choice, changed=True)
+
+    async def _build_model_provider(
+        self,
+        choice: ModelChoice,
+        *,
+        thinking_level: ThinkingLevel,
+        observe_headers: bool,
+    ) -> _BuiltProvider:
+        """Make a provider for `choice`, from the registry or the settings.
+
+        `thinking_level` is moved to one the model offers. `observe_headers`
+        feeds Hugging Face's response headers to the session's route tracking.
+        """
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            dynamic = effective.definition
+            dynamic_model = next((item for item in dynamic.models if item.id == choice.model), None)
+            if dynamic_model is None:
+                raise ProviderConfigError(
+                    f"Model is not available for provider {choice.provider_name}: {choice.model}"
+                )
+            provider = await create_dynamic_model_provider(
+                dynamic,
+                model=choice.model,
+                credential_store=self._credential_store,
+            )
+            levels = dynamic_model.thinking_levels
+            if levels is not None and thinking_level not in levels:
+                thinking_level = levels[0] if levels else DEFAULT_THINKING_LEVEL
+            return _BuiltProvider(
+                provider=provider,
+                thinking_level=thinking_level,
+                dynamic=dynamic,
+                image_support=(
+                    "image" in dynamic_model.input_modalities
+                    if dynamic_model.input_modalities is not None
+                    else None
+                ),
+            )
+        if self._provider_settings is None:
+            raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
+        config = self._provider_settings.get_provider(choice.provider_name)
+        validate_provider_model(config, choice.model)
+        inference_provider = _configured_inference_provider(config, choice.model)
+        thinking_level = _coerced_thinking_level(config, model=choice.model, current=thinking_level)
+        provider = _create_runtime_provider(
+            config,
+            credential_store=self._credential_store,
+            model=choice.model,
+            thinking_level=thinking_level,
+            inference_provider=inference_provider,
+            response_headers_observer=(
+                self._observe_response_headers
+                if observe_headers and config.name == "huggingface"
+                else None
+            ),
+        )
+        return _BuiltProvider(
+            provider=provider,
+            thinking_level=thinking_level,
+            config=config,
+            inference_provider=inference_provider,
+            inference_provider_mode=_configured_inference_provider_mode(config, choice.model),
+            image_support=provider_model_supports_images(config, choice.model),
+        )
 
     def set_inference_provider(self, route: str | None) -> str:
         """Select or reset the active Hugging Face session route."""
@@ -6472,6 +6478,19 @@ def _preferred_thinking_level_for_model(
         return fallback
     default = provider_default_thinking_level(provider, model=model)
     return default or levels[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _BuiltProvider:
+    """A provider `_build_model_provider` made, and what the session keeps of it."""
+
+    provider: ClosableModelProvider
+    thinking_level: ThinkingLevel
+    dynamic: DynamicProvider | None = None
+    config: ProviderConfig | None = None
+    inference_provider: str | None = None
+    inference_provider_mode: InferenceProviderMode = "automatic"
+    image_support: bool | None = None
 
 
 def _coerced_thinking_level(
