@@ -148,6 +148,7 @@ from tau_exec.workspace import (
     check_sweep_age,
 )
 from tau_wire import (
+    Disconnected,
     InterfaceSpec,
     RemoteError,
     WireError,
@@ -596,15 +597,23 @@ class WorkspaceServer:
     async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
         return await self.workspace.which(names)
 
-    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> ProcessServer:
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], stderr: Sink[bytes] | None = None
+    ) -> ProcessServer:
         try:
             self._refuse_when_closed()
-            process = await self.workspace.exec(spec, _PiecewiseSink(output))
+            process = await self.workspace.exec(
+                spec,
+                _PiecewiseSink(output),
+                stderr=None if stderr is None else _PiecewiseSink(stderr),
+            )
         except BaseException:
-            # Nothing will feed the caller's sink. Its end tells the caller so,
-            # and gives the sink back.
-            with suppress(Exception):
-                await output.end("the command did not start")
+            # Nothing will feed the caller's sinks. Their end tells the caller
+            # so, and gives each sink back.
+            for sink in (output, stderr):
+                if sink is not None:
+                    with suppress(Exception):
+                        await sink.end("the command did not start")
             raise
         served = ProcessServer(process, self._processes.discard)
         self._processes.add(served)
@@ -836,6 +845,9 @@ class _Relay[T]:
             raise
 
     async def end(self, error: str | None = None) -> None:
+        if self.ended.is_set():
+            # Ended here when the connection went; the sink is ended once.
+            return
         await self._settled.wait()
         try:
             if not self._dropped:
@@ -852,24 +864,36 @@ async def _settle(result: object) -> None:
             await result
 
 
-class RemoteProcess:
-    """A command running in a remote workspace."""
+async def _end_for_good[T](relays: Sequence[_Relay[T]], error: Disconnected) -> None:
+    """End the streams the far side can no longer end, its connection having gone."""
+    for relay in relays:
+        with suppress(Exception):
+            await relay.end(f"the connection ended: {error}")
 
-    def __init__(self, process: Process, relay: _Relay[bytes]) -> None:
+
+class RemoteProcess:
+    """A command running in a remote workspace, with a relay for each stream."""
+
+    def __init__(self, process: Process, relays: Sequence[_Relay[bytes]]) -> None:
         self._process = process
-        self._relay = relay
+        self._relays = relays
         self._status: ExecStatus | None = None
         self._killed = asyncio.Event()
 
     async def wait(self) -> ExecStatus:
         if self._status is None:
             # Cancelling this cancels the call, which stops the command.
-            self._status = await self._process.wait()
+            try:
+                self._status = await self._process.wait()
+            except Disconnected as error:
+                await _end_for_good(self._relays, error)
+                raise
         # The status can overtake the last of the output on its way to the
         # sink. After a kill, what has not come in a moment is not waited for.
-        await stream_end([self._relay.ended], self._killed)
-        if self._relay.failure is not None:
-            raise self._relay.failure
+        await stream_end([relay.ended for relay in self._relays], self._killed)
+        for relay in self._relays:
+            if relay.failure is not None:
+                raise relay.failure
         return self._status
 
     async def kill(self, *, how: KillHow = "kill") -> None:
@@ -889,7 +913,11 @@ class RemoteWatch:
     async def wait(self) -> ExecStatus:
         if self._status is None:
             # Cancelling this cancels the call, which stops the watch.
-            self._status = await self._watch.wait()
+            try:
+                self._status = await self._watch.wait()
+            except Disconnected as error:
+                await _end_for_good([self._relay], error)
+                raise
         await stream_end([self._relay.ended], self._killed)
         if self._relay.failure is not None:
             # The sink refused an item, here, and this side stopped the watch
@@ -1048,21 +1076,38 @@ class RemoteWorkspace:
     async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
         return await self._stub.which(names)
 
-    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], *, stderr: Sink[bytes] | None = None
+    ) -> Process:
+        """Start a command on the far side.
+
+        Standard error asked for apart travels as a second stream, to a sink of
+        its own, as standard output does: each is a sink capability passed with
+        the call.
+        """
         self._refuse_when_closed()
         relay = _Relay(output)
+        error_relay = None if stderr is None else _Relay(stderr)
+        relays = [relay] if error_relay is None else [relay, error_relay]
         try:
-            served = await self._stub.exec(spec, relay)
+            served = await self._stub.exec(spec, relay, stderr=error_relay)
         except BaseException:
-            relay.drop()
+            for each in relays:
+                each.drop()
             raise
-        process = RemoteProcess(served, relay)
+        process = RemoteProcess(served, relays)
         # Held until its output has ended: a caller that drops the process
         # while its command runs has not asked for the command to be stopped.
         self._running.add(process)
-        relay.on_end = lambda: self._running.discard(process)
-        relay.on_failure = served.kill
-        relay.start()
+
+        def ended() -> None:
+            if all(each.ended.is_set() for each in relays):
+                self._running.discard(process)
+
+        for each in relays:
+            each.on_end = ended
+            each.on_failure = served.kill
+            each.start()
         return process
 
     async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:

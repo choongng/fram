@@ -505,6 +505,44 @@ async def test_a_listener_that_raises_does_not_fail_the_call(
     assert [restart.pid for restart in heard] == [placed.pid]
 
 
+class _EndCounting(ListSink):
+    """A sink that keeps each end it was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ends: list[str | None] = []
+
+    async def end(self, error: str | None = None) -> None:
+        self.ends.append(error)
+        await super().end(error)
+
+
+async def test_a_command_in_flight_when_the_daemon_dies_ends_its_streams_once(
+    placed: LocalProcessWorkspace, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    output, errors = _EndCounting(), _EndCounting()
+    process = await placed.exec(
+        ExecSpec(command="echo $$ > command.pid; exec sleep 30"), output, stderr=errors
+    )
+    await eventually(lambda: (root / "command.pid").is_file())
+    dead = placed.pid
+
+    os.kill(dead, signal.SIGKILL)
+
+    with pytest.raises(ExecutorProcessGone, match=rf"\({dead}\) was killed by SIGKILL"):
+        await process.wait()
+    for sink in (output, errors):
+        [error] = sink.ends
+        assert error is not None and error.startswith("the connection ended")
+    # Waiting again, or killing it, says the same and ends nothing more.
+    with pytest.raises(ExecutorProcessGone):
+        await process.wait()
+    with pytest.raises(ExecutorProcessGone):
+        await process.kill()
+    assert len(output.ends) == len(errors.ends) == 1
+
+
 async def test_a_daemon_that_keeps_dying_is_let_go(tmp_path: Path) -> None:
     workspace = await launch_local_process(
         _options(tmp_path), log_file=tmp_path / "exec.log", restart_limit=1

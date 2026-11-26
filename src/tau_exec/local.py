@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
+import re
 import shutil
 import stat as stat_module
 import sys
@@ -30,7 +31,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from tau_exec.edits import edit_content, file_lock
 from tau_exec.errors import ToolInputError
 from tau_exec.job_watch import JobWatch
-from tau_exec.local_job_store import JobStore
+from tau_exec.local_job_store import JobStore, _pid_is_alive
 from tau_exec.local_jobs import (
     CLOSE_GRACE_SECONDS,
     WATCH_SECONDS,
@@ -128,6 +129,7 @@ class LocalWorkspace:
         self._forks: set[_WorktreeFork] = set()
         self._forked_repos: set[Path] = set()
         self._closed = False
+        self._scratch_swept = False
 
     async def info(self) -> WorkspaceInfo:
         if self._info is None:
@@ -205,18 +207,44 @@ class LocalWorkspace:
     async def which(self, names: Sequence[str]) -> Mapping[str, WsPath | None]:
         return await asyncio.to_thread(self._which, list(names))
 
-    async def exec(self, spec: ExecSpec, output: Sink[bytes]) -> Process:
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], *, stderr: Sink[bytes] | None = None
+    ) -> Process:
         """Start a command in a subprocess.
 
         A working directory that does not exist, or an argv whose program
         cannot be found, raises here, before anything has run. So does a
         workspace that has been closed, with `WorkspaceClosedError`.
+
+        A `scratch` directory is made under ``scratch`` in the state directory,
+        named after this process. The first one a workspace makes clears the
+        ones there whose process is gone: what a process that died left behind,
+        which nothing else would remove.
         """
         self._refuse_when_closed()
         info = await self.info()
         cwd = self._root if spec.cwd is None else self._resolve(spec.cwd)
-        process = await start_process(spec, cwd=cwd, shell=info.shell)
-        running = LocalProcess(process, spec, output, on_done=self._processes.discard)
+        scratch = self._scratch_path() if spec.scratch else None
+        try:
+            if scratch is not None:
+                await _to_thread_to_the_end(self._make_scratch, scratch)
+            process = await start_process(
+                spec, cwd=cwd, shell=info.shell, split=stderr is not None, scratch=scratch
+            )
+        except BaseException:
+            # Cancelled or failed after the directory was made, or while it was
+            # being made: nothing else will remove it.
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+            raise
+        running = LocalProcess(
+            process,
+            spec,
+            output,
+            stderr=stderr,
+            scratch=scratch,
+            on_done=self._processes.discard,
+        )
         self._processes.add(running)
         if self._closed:
             # Closed while the command was starting: `aclose` did not see it.
@@ -397,6 +425,19 @@ class LocalWorkspace:
         )
         self._job_watches[watch] = wake
         return watch
+
+    def _scratch_path(self) -> Path:
+        """Where one command's ``TMPDIR`` goes, named after this process."""
+        return self._state_dir / SCRATCH_DIR / f"exec-{os.getpid()}-{uuid.uuid4().hex}"
+
+    def _make_scratch(self, path: Path) -> None:
+        """Make `path`, this user's alone, after clearing what dead processes left."""
+        _make_private_dir(self._state_dir)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        if not self._scratch_swept:
+            self._scratch_swept = True
+            sweep_stale_scratch(path.parent)
+        path.mkdir(mode=0o700)
 
     def _refuse_when_closed(self) -> None:
         if self._closed:
@@ -611,6 +652,38 @@ def _read(path: Path, offset: int, limit: int | None) -> FileChunk:
         total_size=total_size,
         eof=offset + len(data) >= total_size,
     )
+
+
+SCRATCH_DIR = "scratch"
+"""Under the state directory, where `ExecSpec.scratch` directories are made."""
+
+_SCRATCH_NAME = re.compile(r"exec-(\d+)-[0-9a-f]+")
+
+
+def sweep_stale_scratch(parent: Path) -> None:
+    """Remove the scratch directories in `parent` whose process is gone.
+
+    A directory is named after the process that made it, which removes it when
+    its command ends. One whose process is no longer alive was left by a
+    process that died first, and no command of a live process can be using it.
+    A pid can be recycled, so one may be kept that could go; none is removed
+    that a live process made. A state directory can be shared by several
+    executors, so their age is no guide. Only on POSIX, where a pid can be
+    asked about without signalling it.
+    """
+    if os.name != "posix":
+        return
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        found = _SCRATCH_NAME.fullmatch(entry.name)
+        if found is None:
+            continue
+        pid = int(found.group(1))
+        if pid != os.getpid() and not _pid_is_alive(pid):
+            shutil.rmtree(entry, ignore_errors=True)
 
 
 def _make_private_dir(directory: Path) -> None:

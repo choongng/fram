@@ -59,7 +59,15 @@ from tau_exec.extension_host import (
 )
 from tau_exec.remote import RemoteWorkspace, wire_version
 from tau_exec.remote_executor import RemoteExecutor
-from tau_exec.workspace import Workspace
+from tau_exec.workspace import (
+    ExecSpec,
+    ExecStatus,
+    JobInfo,
+    KillHow,
+    Process,
+    Sink,
+    Workspace,
+)
 from tau_wire import Connection, Disconnected, RemoteError, WireError, connect, socket_link
 
 _log = logging.getLogger(__name__)
@@ -458,12 +466,28 @@ class LocalProcessWorkspace(RemoteWorkspace):
         self._generations.append(extensions)
         return extensions
 
+    async def exec(
+        self, spec: ExecSpec, output: Sink[bytes], *, stderr: Sink[bytes] | None = None
+    ) -> Process:
+        process = await super().exec(spec, output, stderr=stderr)
+        return _InDaemon(self, self._current, process)
+
+    async def watch_jobs(self, events: Sink[JobInfo]) -> Process:
+        watch = await super().watch_jobs(events)
+        return _InDaemon(self, self._current, watch)
+
     @contextlib.asynccontextmanager
     async def _translated(self) -> AsyncIterator[_Incarnation]:
         """Yield a live daemon, and turn its going mid-call into `ExecutorProcessGone`."""
         live = await self._live()
-        try:
+        async with self._gone_from(live):
             yield live
+
+    @contextlib.asynccontextmanager
+    async def _gone_from(self, live: _Incarnation) -> AsyncIterator[None]:
+        """Turn the going of `live` mid-call into `ExecutorProcessGone`."""
+        try:
+            yield
         except Disconnected as error:
             # The connection ends a moment before the process is reaped.
             await live.daemon.settle(1.0)
@@ -571,6 +595,27 @@ class LocalProcessWorkspace(RemoteWorkspace):
         finally:
             await current.connection.aclose()
             await current.daemon.stop(EXIT_SECONDS)
+
+
+class _InDaemon:
+    """A command or watch of one daemon, which says so when that daemon has gone.
+
+    It is not made again in a new daemon: its streams have ended, with an
+    error, and `wait` raises `ExecutorProcessGone`.
+    """
+
+    def __init__(self, owner: LocalProcessWorkspace, live: _Incarnation, process: Process) -> None:
+        self._owner = owner
+        self._live = live
+        self._process = process
+
+    async def wait(self) -> ExecStatus:
+        async with self._owner._gone_from(self._live):
+            return await self._process.wait()
+
+    async def kill(self, *, how: KillHow = "kill") -> None:
+        async with self._owner._gone_from(self._live):
+            await self._process.kill(how=how)
 
 
 async def launch_local_process(

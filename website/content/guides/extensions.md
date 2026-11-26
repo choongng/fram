@@ -483,6 +483,17 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   commands through it (`read_file`, `write_file`, `edit_file`, `list_dir`,
   `glob`, `exec`) and not through `open` or `subprocess`, so the tool keeps
   working when the workspace is not on the machine the loop runs on.
+  `exec(ExecSpec(...), output, stderr=None)` starts a command and streams its
+  output, standard error merged in, to the `output` sink; give `stderr` a sink
+  to have standard error apart. `run(workspace, spec)` returns
+  `(output, status)` and `run_split(workspace, spec)` returns
+  `(stdout, stderr, status)`. An `ExecSpec` has a `command` for the shell or an
+  `argv`, and may set `cwd`, `env` (variables added), `unset` (names removed
+  first; one in both is set), `stdin`, a `timeout`, `contained=True` (kill what
+  the command left in its process group when it exits) and `scratch=True` (a
+  fresh `TMPDIR`, removed when the command ends). These names, with `ListSink`,
+  `Process`, `Sink` and `ExecStatus`, import from `tau_coding.extensions`, as
+  does `Workspace`, the type of `tau.context.workspace`.
   `fork(kind="worktree", label=...)` gives a private copy of the workspace, a
   git worktree, for work that should not touch the original. End the copy with
   `conclude(description=...)`, which saves what changed on a `tau-agent-<label>`

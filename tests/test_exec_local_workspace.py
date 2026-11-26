@@ -1339,3 +1339,54 @@ async def test_replace_file_that_cannot_move_its_copy_leaves_the_file(
 
     assert target.read_bytes() == b"Original.\n"
     assert not tuple(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
+async def test_a_scratch_dir_made_as_the_exec_is_cancelled_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = LocalWorkspace(tmp_path / "root", state_dir=tmp_path / "state")
+    (tmp_path / "root").mkdir()
+    made = threading.Event()
+    real = LocalWorkspace._make_scratch
+
+    def slow(self: LocalWorkspace, path: Path) -> None:
+        real(self, path)
+        made.set()
+        sleep(0.3)
+
+    monkeypatch.setattr(LocalWorkspace, "_make_scratch", slow)
+    starting = asyncio.create_task(
+        workspace.exec(ExecSpec(command="true", scratch=True), ListSink())
+    )
+    while not made.is_set():
+        await asyncio.sleep(0.01)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    await workspace.aclose()
+
+    assert list((tmp_path / "state" / "scratch").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="pids are asked about on POSIX only")
+async def test_the_first_scratch_dir_clears_those_of_processes_that_are_gone(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "state" / "scratch"
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    left = scratch / f"exec-{gone.pid}-0a1b"
+    live = scratch / f"exec-{os.getppid()}-0a1b"
+    other = scratch / "not-a-scratch-dir"
+    for directory in (left, live, other):
+        directory.mkdir(parents=True)
+    workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
+
+    try:
+        output, _ = await run(workspace, ExecSpec(command='printf "%s" "$TMPDIR"', scratch=True))
+    finally:
+        await workspace.aclose()
+
+    assert sorted(path.name for path in scratch.iterdir()) == sorted([live.name, other.name])
+    assert not Path(output.decode()).exists()

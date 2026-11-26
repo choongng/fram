@@ -1148,7 +1148,7 @@ class NeverEndingWorkspace:
     def __init__(self) -> None:
         self.kept: list[object] = []
 
-    async def exec(self, spec: ExecSpec, output: Any) -> Any:
+    async def exec(self, spec: ExecSpec, output: Any, *, stderr: Any = None) -> Any:
         # Held, so that letting go does not end it either.
         self.kept.append(output)
         await output.put(b"some of it")

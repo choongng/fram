@@ -20,6 +20,8 @@ import asyncio
 import dataclasses
 import math
 import os
+import shutil
+import signal
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -38,12 +40,14 @@ from tau_exec import (
     JobSpec,
     ListSink,
     LocalWorkspace,
+    Process,
     TextEdit,
     ToolInputError,
     Workspace,
     WorkspaceClosedError,
     WsPath,
     run,
+    run_split,
 )
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import LocalProcessWorkspace, launch_local_process
@@ -62,6 +66,15 @@ PRINT_CWD = "pwd"
 PRINT_ADDED_VARIABLE = 'printf "%s" "$TAU_EXEC_ADDED"'
 COPY_STDIN = ("cat",)
 PRINT_ON_BOTH_STREAMS = "echo out; echo err >&2"
+PRINT_HOME = 'printf "%s" "${HOME-unset}"'
+# Processes left in the background, the first holding the command's output.
+LEAVE_A_CHILD_HOLDING_OUTPUT = "sleep 60 & echo $!"
+LEAVE_A_CHILD = "sleep 60 >/dev/null 2>&1 & echo $!"
+PRINT_TMPDIR = 'printf "%s" "$TMPDIR"; test -d "$TMPDIR" && touch "$TMPDIR/made" && printf " ok"'
+PRINT_TMPDIR_FOREVER = 'printf "%s" "$TMPDIR"; sleep 30'
+# A child that leaves the group and holds the output open past the exit.
+LEAVE_A_CHILD_OUTSIDE_THE_GROUP = "setsid sleep 3 & exit 0"
+LEAVE_A_CHILD_PRINTING_ON_BOTH = "sleep 60 & echo out; echo err >&2"
 # What the job cases run. A job is an argv, never a shell's command line.
 JOB_HELLO = ("sh", "-c", PRINT_HELLO)
 JOB_EXIT_THREE = ("sh", "-c", EXIT_THREE)
@@ -86,6 +99,16 @@ class Subject:
     """Put a runnable program at a path relative to the root."""
     aclose: Callable[[], Awaitable[None]] | None = None
     """Take down what the subject stands on, after its workspace is closed."""
+    runs_processes: bool = True
+    """Whether a command is a real process of this machine, one that can leave
+    others behind and see its environment."""
+
+
+def _prints_home(spec: ExecSpec) -> FakeExecResult:
+    env = spec.env or {}
+    if "HOME" in env:
+        return FakeExecResult(env["HOME"].encode())
+    return FakeExecResult(b"unset" if "HOME" in spec.unset else b"/home/fake")
 
 
 def fake_subject(tmp_path: Path) -> Subject:
@@ -103,7 +126,8 @@ def fake_subject(tmp_path: Path) -> Subject:
         lambda spec: FakeExecResult((spec.env or {}).get("TAU_EXEC_ADDED", "").encode()),
     )
     workspace.script(COPY_STDIN, lambda spec: FakeExecResult(spec.stdin or b""))
-    workspace.script(PRINT_ON_BOTH_STREAMS, output="out\nerr\n")
+    workspace.script(PRINT_ON_BOTH_STREAMS, FakeExecResult(b"out\n", stderr=b"err\n"))
+    workspace.script(PRINT_HOME, _prints_home)
     workspace.script(JOB_HELLO, output="hello")
     workspace.script(JOB_EXIT_THREE, output="failing", exit_code=3)
     workspace.script(JOB_RUN_FOREVER, output="started", hangs=True)
@@ -116,7 +140,9 @@ def fake_subject(tmp_path: Path) -> Subject:
         lambda spec: FakeExecResult((spec.env or {}).get("TAU_EXEC_ADDED", "").encode()),
     )
     workspace.script(JOB_PRINT_MUCH, output="0123456789", hangs=True)
-    return Subject(workspace, known_program="sh", add_program=workspace.add_program)
+    return Subject(
+        workspace, known_program="sh", add_program=workspace.add_program, runs_processes=False
+    )
 
 
 def local_subject(tmp_path: Path) -> Subject:
@@ -174,7 +200,9 @@ async def over_a_connection(
 async def remote_subject(served: Subject, link: str) -> Subject:
     """The subject's workspace, reached over a connection on that kind of link."""
     workspace, aclose = await over_a_connection(served.workspace, link)
-    return Subject(workspace, served.known_program, served.add_program, aclose)
+    return Subject(
+        workspace, served.known_program, served.add_program, aclose, served.runs_processes
+    )
 
 
 SUBJECTS: dict[str, Callable[[Path], Subject]] = {"fake": fake_subject, "local": local_subject}
@@ -1085,6 +1113,208 @@ async def test_exec_merges_stderr_into_the_one_stream(workspace: Workspace) -> N
     assert sorted(output.split()) == [b"err", b"out"]
 
 
+async def test_exec_takes_unset_names_out_of_the_environment(workspace: Workspace) -> None:
+    removed, _ = await run(workspace, ExecSpec(command=PRINT_HOME, unset=("HOME",)))
+    replaced, _ = await run(
+        workspace, ExecSpec(command=PRINT_HOME, unset=["HOME"], env={"HOME": "/elsewhere"})
+    )
+    kept, _ = await run(workspace, ExecSpec(command=PRINT_HOME))
+
+    assert (removed, replaced) == (b"unset", b"/elsewhere")
+    assert kept not in (b"", b"unset")
+
+
+def test_unset_is_a_sequence_of_names() -> None:
+    assert ExecSpec(command="true", unset=["A", "B"]).unset == ("A", "B")
+    with pytest.raises(ValueError, match="not one string"):
+        ExecSpec(command="true", unset="HOME")
+
+
+async def test_exec_delivers_stderr_apart_when_given_a_sink_for_it(
+    workspace: Workspace,
+) -> None:
+    stdout, stderr, status = await run_split(workspace, ExecSpec(command=PRINT_ON_BOTH_STREAMS))
+
+    assert (stdout, stderr, status.exit_code) == (b"out\n", b"err\n", 0)
+
+
+async def test_both_sinks_are_ended_once(workspace: Workspace) -> None:
+    stdout: ListSink[bytes] = ListSink()
+    stderr: ListSink[bytes] = ListSink()
+
+    process = await workspace.exec(ExecSpec(command=PRINT_ON_BOTH_STREAMS), stdout, stderr=stderr)
+    await asyncio.wait_for(process.wait(), timeout=5)
+
+    assert (stdout.ended, stdout.error, stderr.ended, stderr.error) == (True, None, True, None)
+
+
+def _running(pid: int) -> bool:
+    """Whether `pid` is a live process: there, and not a zombie."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+async def _gone(pid: int) -> bool:
+    for _ in range(100):
+        if not _running(pid):
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+def needs_processes(subject: Subject) -> None:
+    if not subject.runs_processes:
+        pytest.skip("a fake's commands are not processes")
+    if not Path("/proc/self/stat").exists():
+        pytest.skip("reads processes from /proc")
+
+
+@pytest.mark.parametrize("command", [LEAVE_A_CHILD_HOLDING_OUTPUT, LEAVE_A_CHILD])
+async def test_a_contained_command_leaves_nothing_running(subject: Subject, command: str) -> None:
+    needs_processes(subject)
+
+    output, status = await asyncio.wait_for(
+        run(subject.workspace, ExecSpec(command=command, contained=True, timeout=20)), timeout=10
+    )
+    pid = int(output)
+
+    assert await _gone(pid)
+    assert (status.exit_code, status.timed_out, status.killed) == (0, False, False)
+
+
+async def test_a_command_not_contained_leaves_its_children_running(subject: Subject) -> None:
+    needs_processes(subject)
+
+    output, status = await asyncio.wait_for(
+        run(subject.workspace, ExecSpec(command=LEAVE_A_CHILD)), timeout=10
+    )
+    pid = int(output)
+    try:
+        assert _running(pid)
+        assert status.exit_code == 0
+    finally:
+        os.kill(pid, signal.SIGKILL)
+
+
+async def test_a_scratch_tmpdir_is_there_while_the_command_runs_and_gone_after(
+    subject: Subject,
+) -> None:
+    needs_processes(subject)
+    workspace = subject.workspace
+    state_dir = (await workspace.info()).state_dir
+
+    output, status = await run(workspace, ExecSpec(command=PRINT_TMPDIR, scratch=True))
+    without, _ = await run(workspace, ExecSpec(command=PRINT_TMPDIR))
+    tmpdir, _, made = output.decode().partition(" ")
+
+    assert (made, status.exit_code) == ("ok", 0)
+    assert tmpdir.startswith(f"{state_dir}/")
+    assert await workspace.stat(tmpdir) is None
+    assert not without.decode().startswith(f"{state_dir}/")
+
+
+async def test_a_scratch_tmpdir_is_gone_after_a_timeout(subject: Subject) -> None:
+    needs_processes(subject)
+    workspace = subject.workspace
+
+    output, status = await asyncio.wait_for(
+        run(workspace, ExecSpec(command=PRINT_TMPDIR_FOREVER, scratch=True, timeout=0.3)),
+        timeout=5,
+    )
+
+    assert status.timed_out
+    assert output
+    assert await workspace.stat(output.decode()) is None
+
+
+async def test_a_contained_command_that_exits_in_time_has_not_timed_out(
+    subject: Subject,
+) -> None:
+    needs_processes(subject)
+    if shutil.which("setsid") is None:
+        pytest.skip("needs setsid")
+
+    _, status = await asyncio.wait_for(
+        run(
+            subject.workspace,
+            ExecSpec(command=LEAVE_A_CHILD_OUTSIDE_THE_GROUP, contained=True, timeout=0.3),
+        ),
+        timeout=5,
+    )
+
+    assert (status.exit_code, status.timed_out, status.killed) == (0, False, False)
+
+
+async def test_a_contained_command_keeps_its_streams_apart(subject: Subject) -> None:
+    needs_processes(subject)
+
+    stdout, stderr, status = await asyncio.wait_for(
+        run_split(
+            subject.workspace, ExecSpec(command=LEAVE_A_CHILD_PRINTING_ON_BOTH, contained=True)
+        ),
+        timeout=5,
+    )
+
+    assert (stdout, stderr, status.exit_code, status.killed) == (b"out\n", b"err\n", 0, False)
+
+
+async def _scratch_of_a_running_command(
+    workspace: Workspace,
+) -> tuple[Process, ListSink[bytes], str]:
+    """Start a command with a scratch directory, and return it once it has printed it."""
+    sink: ListSink[bytes] = ListSink()
+    process = await workspace.exec(ExecSpec(command=PRINT_TMPDIR_FOREVER, scratch=True), sink)
+    for _ in range(100):
+        if sink.items:
+            break
+        await asyncio.sleep(0.05)
+    tmpdir = b"".join(sink.items).decode()
+    assert tmpdir and await workspace.stat(tmpdir) is not None
+    return process, sink, tmpdir
+
+
+async def test_a_scratch_tmpdir_is_gone_after_a_kill(subject: Subject) -> None:
+    needs_processes(subject)
+    process, _, tmpdir = await _scratch_of_a_running_command(subject.workspace)
+
+    await process.kill()
+    status = await asyncio.wait_for(process.wait(), timeout=5)
+
+    assert status.killed
+    assert await subject.workspace.stat(tmpdir) is None
+
+
+async def test_a_scratch_tmpdir_is_gone_after_a_cancelled_wait(subject: Subject) -> None:
+    needs_processes(subject)
+    process, _, tmpdir = await _scratch_of_a_running_command(subject.workspace)
+    waiting = asyncio.create_task(process.wait())
+    await asyncio.sleep(0.05)
+
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    status = await asyncio.wait_for(process.wait(), timeout=5)
+
+    assert status.killed
+    assert await subject.workspace.stat(tmpdir) is None
+
+
+async def test_no_scratch_tmpdir_is_left_by_a_command_that_cannot_start(
+    subject: Subject,
+) -> None:
+    needs_processes(subject)
+    workspace = subject.workspace
+    scratch = f"{(await workspace.info()).state_dir}/scratch"
+
+    with pytest.raises(FileNotFoundError):
+        await workspace.exec(ExecSpec(argv=("no-such-program-here",), scratch=True), ListSink())
+
+    assert await workspace.stat(scratch) is None or await workspace.list_dir(scratch) == []
+
+
 class RefusingSink:
     """A sink whose receiver has gone away. It records how it was ended."""
 
@@ -1107,6 +1337,19 @@ async def test_a_sink_that_fails_is_ended_once_with_the_error(workspace: Workspa
     await process.kill()
 
     assert sink.ends == ["receiver went away"]
+
+
+async def test_a_stderr_sink_that_fails_fails_the_wait(workspace: Workspace) -> None:
+    stdout: ListSink[bytes] = ListSink()
+    stderr = RefusingSink()
+    process = await workspace.exec(ExecSpec(command=PRINT_ON_BOTH_STREAMS), stdout, stderr=stderr)
+
+    with pytest.raises(ConnectionError, match="receiver went away"):
+        await asyncio.wait_for(process.wait(), timeout=5)
+    await process.kill()
+
+    assert stderr.ends == ["receiver went away"]
+    assert stdout.ended
 
 
 # -- fork ------------------------------------------------------------------
