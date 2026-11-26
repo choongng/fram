@@ -44,8 +44,10 @@ from tau_coding.model_probe import CAP_MAX_TOKENS, ProbeError, cap_honoured, pro
 from tau_coding.model_profiles import (
     MIN_TRUSTED_RATIO_WEIGHT,
     ModelProfileStore,
+    ModelSpeed,
     context_chars_per_token,
     format_profile,
+    measured_speed,
     read_model_profiles,
 )
 from tau_coding.paths import TauPaths
@@ -739,3 +741,40 @@ def test_the_cached_profile_follows_a_model_change(tmp_path: Path) -> None:
         return before, session._context_chars_per_token()
 
     assert anyio.run(ratios) == (CHARS_PER_TOKEN, 2.0)
+
+
+def _rate(value: float, weight: int) -> AveragedValue:
+    return AveragedValue(value=value, samples=5, updated_at_ms=1, weight=weight)
+
+
+def test_measured_speed_reads_trusted_rates_nearest_the_context(tmp_path: Path) -> None:
+    paths = TauPaths(home=tmp_path)
+    trusted = MIN_TRUSTED_RATIO_WEIGHT
+    other_server = ProfileKey(provider="lan", endpoint="http://other:8080/v1", model="test-model")
+    ModelProfileStore.at(paths).save(
+        [
+            ModelProfile(
+                key=KEY,
+                decode_tokens_per_second={"lt_8k": _rate(40.0, trusted), "ge_32k": _rate(20.0, 1)},
+                prefill_tokens_per_second=_rate(900.0, trusted),
+            ),
+            ModelProfile(
+                key=other_server,
+                decode_tokens_per_second={"lt_8k": _rate(10.0, trusted * 2)},
+                prefill_tokens_per_second=_rate(100.0, trusted - 1),
+            ),
+        ]
+    )
+
+    # The 32k bucket rests on too few tokens; the nearest trusted one with the
+    # most evidence answers.
+    speed = measured_speed("test-model", context_tokens=40_000, paths=paths)
+    assert speed == ModelSpeed(decode_tokens_per_second=10.0, prefill_tokens_per_second=900.0)
+    assert measured_speed("test-model", provider="local", paths=paths) == ModelSpeed(40.0, 900.0)
+    # Of two rates measured equally near the context, the heavier answers.
+    assert (
+        measured_speed("test-model", context_tokens=16_000, paths=paths).decode_tokens_per_second
+        == 10.0
+    )
+    assert measured_speed("other-model", paths=paths) == ModelSpeed()
+    assert measured_speed("test-model", paths=TauPaths(home=tmp_path / "none")) == ModelSpeed()

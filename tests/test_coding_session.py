@@ -100,6 +100,7 @@ from tau_coding.session import (
     parse_terminal_command,
 )
 from tau_coding.session_recall import split_compaction_index
+from tau_coding.thinking import ThinkingLevel
 from tau_exec.line_anchors import strip_row_prefixes
 
 
@@ -8621,3 +8622,225 @@ async def test_a_cancelled_run_does_not_compact_between_turns(tmp_path: Path) ->
     session._harness._current_signal = signal
 
     assert not session.run_continues_after(turn)
+
+
+async def _session_with_two_providers(
+    tmp_path: Path, *, thinking_levels: tuple[ThinkingLevel, ...] | None = None
+) -> CodingSession:
+    settings = ProviderSettings(
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="main",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("big", "small"),
+                default_model="big",
+                thinking_levels=thinking_levels,
+                thinking_parameter="reasoning_effort" if thinking_levels else None,
+            ),
+            OpenAICompatibleProviderConfig(
+                name="other",
+                api_key_env="LOCAL_API_KEY",
+                credential_name=None,
+                models=("qwen",),
+                default_model="qwen",
+            ),
+        )
+    )
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="small",
+            provider_name="main",
+            provider_settings=settings,
+            system="Test",
+            cwd=tmp_path,
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            extensions_enabled=False,
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_defaults_to_the_sessions_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An extension's side request runs on the model the session runs, on a
+    # provider of its own, at the session's thinking level unless it names one.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+    created: list[tuple[str, str, object]] = []
+    made = FakeProvider([])
+
+    def create(provider: object, **kwargs: object) -> FakeProvider:
+        created.append(
+            (getattr(provider, "name", ""), str(kwargs["model"]), kwargs["thinking_level"])
+        )
+        return made
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create)
+
+    first = await session.create_model_provider()
+    await session.create_model_provider(thinking_level="high")
+
+    assert (first.provider, first.provider_name, first.model) == (made, "main", "small")
+    assert created == [("main", "small", session.thinking_level), ("main", "small", "high")]
+    assert session._harness.config.provider is not made
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_takes_another_providers_default_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The session's model is inherited only on its own provider: another
+    # provider may not serve a model of that name.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+    created: list[tuple[str, str]] = []
+
+    def create(provider: object, **kwargs: object) -> FakeProvider:
+        created.append((getattr(provider, "name", ""), str(kwargs["model"])))
+        return FakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create)
+
+    other = await session.create_model_provider(provider="other")
+    await session.create_model_provider(provider="main", model="big")
+
+    assert (other.provider_name, other.model) == ("other", "qwen")
+    assert created == [("other", "qwen"), ("main", "big")]
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_moves_a_level_the_model_does_not_offer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # As a model switch does: "off" on a model that cannot turn thinking off
+    # becomes a level it offers, rather than an error.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path, thinking_levels=("low", "high"))
+    levels: list[object] = []
+
+    def create(provider: object, **kwargs: object) -> FakeProvider:
+        levels.append(kwargs["thinking_level"])
+        return FakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create)
+
+    await session.create_model_provider(thinking_level="off")
+    await session.create_model_provider(thinking_level="high")
+
+    assert levels[1] == "high"
+    assert levels[0] in ("low", "high")
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_keeps_the_sessions_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The session's own model is made as the session has it, pinned route and
+    # all; another model gets its configured route.
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+    session._inference_provider = "pinned"
+    routes: list[tuple[str, object]] = []
+
+    def create(provider: object, **kwargs: object) -> FakeProvider:
+        routes.append((str(kwargs["model"]), kwargs.get("inference_provider")))
+        return FakeProvider([])
+
+    monkeypatch.setattr(coding_session_module, "create_model_provider", create)
+
+    await session.create_model_provider()
+    await session.create_model_provider(model="big")
+
+    assert routes == [("small", "pinned"), ("big", None)]
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_makes_an_extension_registered_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+    session.extension_runtime.provider_registry.register(
+        "test",
+        DynamicProvider(
+            id="local",
+            display_name="Local",
+            models=(ProviderModel("reasoner"), ProviderModel("tiny")),
+            default_model="tiny",
+            transport=OpenAICompatibleTransport("http://localhost:8080/v1"),
+        ),
+    )
+    made = FakeProvider([])
+    asked: list[str] = []
+
+    async def create_dynamic(provider: DynamicProvider, **kwargs: object) -> FakeProvider:
+        asked.append(str(kwargs["model"]))
+        return made
+
+    monkeypatch.setattr(coding_session_module, "create_dynamic_model_provider", create_dynamic)
+
+    created = await session.create_model_provider(provider="local")
+
+    assert (created.provider, created.provider_name, created.model) == (made, "local", "tiny")
+    assert asked == ["tiny"]
+    with pytest.raises(ProviderConfigError):
+        await session.create_model_provider(provider="local", model="absent")
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_refuses_an_unknown_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    session = await _session_with_two_providers(tmp_path)
+
+    with pytest.raises(ProviderConfigError):
+        await session.create_model_provider(provider="nowhere")
+    with pytest.raises(ProviderConfigError):
+        await session.create_model_provider(model="unlisted")
+    with pytest.raises(ValueError, match="Unknown thinking mode"):
+        await session.create_model_provider(thinking_level="hgih")
+
+
+@pytest.mark.anyio
+async def test_create_model_provider_defaults_on_a_session_running_a_registered_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The no-argument call on a session whose own provider an extension
+    # registered: it is not in the provider settings at all.
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="reasoner",
+            system="Test",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="local",
+            provider_settings=ProviderSettings(),
+            extensions_enabled=False,
+        )
+    )
+    session.extension_runtime.provider_registry.register(
+        "test",
+        DynamicProvider(
+            id="local",
+            display_name="Local",
+            models=(ProviderModel("reasoner"),),
+            default_model="reasoner",
+            transport=OpenAICompatibleTransport("http://localhost:8080/v1"),
+        ),
+    )
+    made = FakeProvider([])
+
+    async def create_dynamic(provider: DynamicProvider, **kwargs: object) -> FakeProvider:
+        return made
+
+    monkeypatch.setattr(coding_session_module, "create_dynamic_model_provider", create_dynamic)
+
+    created = await session.create_model_provider()
+
+    assert (created.provider, created.provider_name, created.model) == (made, "local", "reasoner")
+    await session.aclose()

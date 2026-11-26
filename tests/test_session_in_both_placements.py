@@ -120,6 +120,38 @@ async def test_the_builtin_tools_act_on_the_directory(tmp_path: Path, placement:
     await session.aclose()
 
 
+async def test_bash_sees_the_environment_an_extension_set_after_the_executor_started(
+    tmp_path: Path, placement: str
+) -> None:
+    extension = tmp_path / "env_ext.py"
+    extension.write_text(
+        "from tau_exec import TextPart, ToolOutcome, ToolSpec\n"
+        "async def env_of(arguments, ctx):\n"
+        "    return ToolOutcome(content=[TextPart(ctx.env.get('TAU_FROM_START', 'unset'))])\n"
+        "def setup_executor(api):\n"
+        "    spec = ToolSpec(name='env_of', label='env_of', description='Say the call env.',\n"
+        "                    parameters={'type': 'object', 'properties': {}})\n"
+        "    api.register_tool(spec, env_of)\n"
+        "def setup_loop(tau):\n"
+        "    tau.set_tool_env('TAU_FROM_SETUP', 'set-up')\n"
+        "    def started(event, ctx):\n"
+        "        tau.set_tool_env('TAU_FROM_START', 'started')\n"
+        "    tau.on('session_start', started)\n"
+    )
+    session = await _load(tmp_path, placement, extension_paths=[extension])
+    await session.emit_pending_session_start()
+    command = "echo ${TAU_FROM_SETUP-unset} ${TAU_FROM_START-unset}"
+
+    ran = await _tool(session, "bash").execute("call-1", {"command": command})
+
+    assert ran.text.split() == ["set-up", "started"]
+    typed = await session.run_terminal_command(command, add_to_context=False)
+    assert typed.output.split() == ["set-up", "started"]
+    assert (await _tool(session, "env_of").execute("call-2", {})).text == "started"
+    assert "TAU_FROM_SETUP" not in os.environ
+    await session.aclose()
+
+
 async def test_an_image_is_read_for_a_model_that_takes_one(tmp_path: Path, placement: str) -> None:
     output = BytesIO()
     Image.new("RGB", (4, 4), "navy").save(output, format="PNG")

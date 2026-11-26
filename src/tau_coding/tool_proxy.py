@@ -91,13 +91,16 @@ def executor_tool_proxy(
     *,
     workspace: Callable[[], Awaitable[Workspace]] | None = None,
     hints: Callable[[], ModelHints] = lambda: DEFAULT_MODEL_HINTS,
+    env: Callable[[], Mapping[str, str]] = dict,
 ) -> AgentTool:
     """Return the `AgentTool` that calls `spec`'s tool on `executor`.
 
     The workspace handle is asked for at each call, so a proxy holds no
     directory of its own. `workspace` says whose handle a call carries: a
     session passes its own, so that tools published once serve every session
-    that offers them. Left out, a call carries the executor's.
+    that offers them. Left out, a call carries the executor's. `env` is read at
+    each call too: what the commands the tool runs add to the executor's
+    environment.
     """
     call_workspace = executor.workspace if workspace is None else workspace
 
@@ -112,6 +115,7 @@ def executor_tool_proxy(
             tool_call_id=tool_call_id,
             hints=hints(),
             updates=None if on_update is None else _UpdateSink(on_update),
+            env=env(),
         )
         if signal is not None and signal.is_cancelled():
             # Cancelled before it began: the tool starts with its signal set.
@@ -201,10 +205,11 @@ async def executor_tool_proxies(
     *,
     workspace: Callable[[], Awaitable[Workspace]] | None = None,
     hints: Callable[[], ModelHints] = lambda: DEFAULT_MODEL_HINTS,
+    env: Callable[[], Mapping[str, str]] = dict,
 ) -> list[AgentTool]:
     """Return a proxy for every tool `executor` publishes, in its order."""
     return [
-        executor_tool_proxy(executor, spec, workspace=workspace, hints=hints)
+        executor_tool_proxy(executor, spec, workspace=workspace, hints=hints, env=env)
         for spec in await executor.tool_specs()
     ]
 

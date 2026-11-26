@@ -145,6 +145,7 @@ class ExecutorCalls(Protocol):
         workspace: Workspace | None,
         tool_call_id: str,
         hints: ModelHints,
+        env: Mapping[str, str],
         updates: Sink[ToolOutcome] | None,
         overflow: Sink[bytes],
     ) -> ToolOutcome | StreamedOutcome: ...
@@ -256,6 +257,7 @@ class ExecutorServer:
         workspace: object,
         tool_call_id: str,
         hints: ModelHints,
+        env: Mapping[str, str],
         updates: Sink[ToolOutcome] | None,
         overflow: Sink[bytes],
     ) -> ToolOutcome | StreamedOutcome:
@@ -281,6 +283,7 @@ class ExecutorServer:
                 hints=hints,
                 updates=None if updates is None else _Updates(updates),
                 cancel=signal,
+                env=env,
             )
             outcome = await self.executor.call_tool(tool, arguments, ctx)
             payload = encode_payload(to_wire(outcome, ToolOutcome))
@@ -450,6 +453,7 @@ class RemoteExecutor:
             named,
             ctx.tool_call_id,
             ctx.hints,
+            dict(ctx.env),
             updates,
             overflow,
         )

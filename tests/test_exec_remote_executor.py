@@ -847,6 +847,7 @@ class NeverEnds:
         workspace: Workspace | None,
         tool_call_id: str,
         hints: ModelHints,
+        env: Mapping[str, str],
         updates: Any,
         overflow: Any,
     ) -> object:

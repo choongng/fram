@@ -105,7 +105,7 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
 )
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
-from tau_coding.extensions.providers import DynamicProvider, ProviderModel
+from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
 from tau_coding.guards import TEXT_TOOL_CALL_NUDGE, OutputLimitNudges, ToolCallGuards
 from tau_coding.history_index import (
@@ -736,8 +736,8 @@ class CodingSession:
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
         self._prompt_cache_misses = PromptCacheMissDetector()
         self._recall_source = LateRecallSource()
-        self._model_hints_source = LateModelHints()
-        self._model_hints_source.bind(self.model_hints)
+        self._tool_call_source = LateSession()
+        self._tool_call_source.bind(self)
         self._text_call_nudge: UserMessage | None = None
         self._output_limit_nudges = OutputLimitNudges(
             queued=lambda: self._harness.queued_messages.follow_up
@@ -1004,7 +1004,7 @@ class CodingSession:
             supported=_configured_model_supports_images(config, active_model)
         )
         recall_source = LateRecallSource()
-        model_hints_source = LateModelHints()
+        tool_call_source = LateSession()
         # A session given its tools has no executor of its own to publish any.
         executor = None if config.tools is not None else await _session_executor(config, workspace)
         base_tools = (
@@ -1013,7 +1013,7 @@ class CodingSession:
             else await _default_tools(
                 executor=executor,
                 workspace=workspace,
-                hints=model_hints_source,
+                source=tool_call_source,
                 recall_source=recall_source,
             )
         )
@@ -1095,8 +1095,8 @@ class CodingSession:
         harness.config.before_tool_call = session._refuse_unproductive_call
         session._recall_source = recall_source
         recall_source.bind(session.recall_branch)
-        session._model_hints_source = model_hints_source
-        model_hints_source.bind(session.model_hints)
+        session._tool_call_source = tool_call_source
+        tool_call_source.bind(session)
         if config.owns_initial_provider:
             # Ownership starts before any repair/discovery work so every
             # failure path has exactly one closer for the candidate.
@@ -1171,6 +1171,71 @@ class CodingSession:
         were passed in.
         """
         return self._executor
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider:
+        """Return a model provider of the caller's own, made as a model switch makes one.
+
+        It uses the session's providers and credentials, but not its
+        conversation, so a request made with it leaves the session's context
+        and prompt cache as they were. `provider` defaults to the session's.
+        `model` defaults to the session's model on the session's provider, and
+        to the provider's default model on another. `thinking_level` defaults
+        to the session's, and a level the model does not offer is moved to one
+        it does; a provider an extension registers takes no level. The result
+        names the provider and model the defaults resolved to; the caller
+        closes it (`aclose`) when done.
+
+        Raises ProviderConfigError for an unknown provider or model, and
+        ValueError for an unknown thinking level.
+        """
+        level = self._thinking_level if thinking_level is None else thinking_level
+        level = normalize_thinking_level(level)
+        provider_name = provider or self._provider_name
+        if model is None:
+            model = (
+                self._harness.config.model
+                if provider_name == self._provider_name
+                else self._default_model(provider_name)
+            )
+        choice = ModelChoice(provider_name=provider_name, model=model)
+        try:
+            built = await self._build_model_provider(
+                choice,
+                thinking_level=level,
+                observe_headers=False,
+                as_session_has_it=(provider_name, model)
+                == (self._provider_name, self._harness.config.model),
+            )
+        except RuntimeError as exc:  # a provider that could not be made, e.g. no credentials
+            raise ProviderConfigError(str(exc)) from exc
+        return CreatedModelProvider(
+            provider=built.provider, provider_name=provider_name, model=model
+        )
+
+    def _default_model(self, provider_name: str) -> str:
+        effective = self._provider_registry.effective(provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            dynamic = effective.definition
+            only = dynamic.models[0].id if len(dynamic.models) == 1 else None
+            default = dynamic.default_model or only
+        elif self._provider_settings is not None:
+            default = self._provider_settings.get_provider(provider_name).default_model
+        else:
+            raise ProviderConfigError(f"Provider is not available: {provider_name}")
+        if not default:
+            raise ProviderConfigError(f"Provider {provider_name} has no default model; name one")
+        return default
+
+    @property
+    def tool_env(self) -> dict[str, str]:
+        """Return what extensions add to the environment of this session's tool calls."""
+        return self._extension_runtime.tool_env
 
     @property
     def path_map(self) -> PathMap:
@@ -2463,74 +2528,17 @@ class CodingSession:
                 self._persist_default_model_choice()
             return ModelSelectionResult(choice, changed=False)
 
-        candidate: ClosableModelProvider | None = None
-        selected_dynamic: DynamicProvider | None = None
-        selected_config: ProviderConfig | None = None
-        selected_inference: str | None = None
-        selected_inference_mode: InferenceProviderMode = "automatic"
-        selected_thinking = self._thinking_level
-        selected_image_support: bool | None = None
+        built = await self._build_model_provider(
+            choice, thinking_level=self._thinking_level, observe_headers=True
+        )
+        candidate = built.provider
+        selected_dynamic = built.dynamic
+        selected_config = built.config
+        selected_inference = built.inference_provider
+        selected_inference_mode = built.inference_provider_mode
+        selected_thinking = built.thinking_level
+        selected_image_support = built.image_support
         try:
-            effective = self._provider_registry.effective(choice.provider_name)
-            if effective is not None and isinstance(effective.definition, DynamicProvider):
-                selected_dynamic = effective.definition
-                selected_model = next(
-                    (item for item in selected_dynamic.models if item.id == choice.model), None
-                )
-                if selected_model is None:
-                    raise ProviderConfigError(
-                        "Model is not available for provider "
-                        f"{choice.provider_name}: {choice.model}"
-                    )
-                candidate = await create_dynamic_model_provider(
-                    selected_dynamic,
-                    model=choice.model,
-                    credential_store=self._credential_store,
-                )
-                if (
-                    selected_model.thinking_levels is not None
-                    and selected_thinking not in selected_model.thinking_levels
-                ):
-                    selected_thinking = (
-                        selected_model.thinking_levels[0]
-                        if selected_model.thinking_levels
-                        else DEFAULT_THINKING_LEVEL
-                    )
-                selected_image_support = (
-                    "image" in selected_model.input_modalities
-                    if selected_model.input_modalities is not None
-                    else None
-                )
-            else:
-                if self._provider_settings is None:
-                    raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
-                selected_config = self._provider_settings.get_provider(choice.provider_name)
-                validate_provider_model(selected_config, choice.model)
-                selected_inference = _configured_inference_provider(selected_config, choice.model)
-                selected_inference_mode = _configured_inference_provider_mode(
-                    selected_config, choice.model
-                )
-                selected_thinking = _coerced_thinking_level(
-                    selected_config,
-                    model=choice.model,
-                    current=self._thinking_level,
-                )
-                candidate = _create_runtime_provider(
-                    selected_config,
-                    credential_store=self._credential_store,
-                    model=choice.model,
-                    thinking_level=selected_thinking,
-                    inference_provider=selected_inference,
-                    response_headers_observer=(
-                        self._observe_response_headers
-                        if selected_config.name == "huggingface"
-                        else None
-                    ),
-                )
-                selected_image_support = provider_model_supports_images(
-                    selected_config, choice.model
-                )
-
             entry = ModelChangeEntry(
                 parent_id=self._last_parent_id,
                 model=choice.model,
@@ -2538,14 +2546,12 @@ class CodingSession:
             )
             await self._append_session_entry(entry)
         except BaseException:
-            if candidate is not None:
-                await candidate.aclose()
+            await candidate.aclose()
             raise
 
         # From this point the transcript is authoritative. Only synchronous
         # assignments happen before control returns to the frontend.
         old_provider = self._harness.config.provider
-        assert candidate is not None
         self._owned_providers.append(candidate)
         self._harness.config.provider = candidate
         self._harness.config.model = choice.model
@@ -2585,6 +2591,84 @@ class CodingSession:
         if selected_config is not None and persist_default:
             self._persist_default_model_choice()
         return ModelSelectionResult(choice, changed=True)
+
+    async def _build_model_provider(
+        self,
+        choice: ModelChoice,
+        *,
+        thinking_level: ThinkingLevel,
+        observe_headers: bool,
+        as_session_has_it: bool = False,
+    ) -> _BuiltProvider:
+        """Make a provider for `choice`, from the registry or the settings.
+
+        `as_session_has_it`, for the session's committed model only, makes it
+        with the session's provider config (which may hold a live-only Codex
+        model) and its pinned route, rather than the configured ones.
+
+        `thinking_level` is moved to one the model offers. `observe_headers`
+        feeds Hugging Face's response headers to the session's route tracking.
+        """
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            dynamic = effective.definition
+            dynamic_model = next((item for item in dynamic.models if item.id == choice.model), None)
+            if dynamic_model is None:
+                raise ProviderConfigError(
+                    f"Model is not available for provider {choice.provider_name}: {choice.model}"
+                )
+            provider = await create_dynamic_model_provider(
+                dynamic,
+                model=choice.model,
+                credential_store=self._credential_store,
+            )
+            levels = dynamic_model.thinking_levels
+            if levels is not None and thinking_level not in levels:
+                thinking_level = levels[0] if levels else DEFAULT_THINKING_LEVEL
+            return _BuiltProvider(
+                provider=provider,
+                thinking_level=thinking_level,
+                dynamic=dynamic,
+                image_support=(
+                    "image" in dynamic_model.input_modalities
+                    if dynamic_model.input_modalities is not None
+                    else None
+                ),
+            )
+        if self._provider_settings is None:
+            raise ProviderConfigError(f"Provider is not available: {choice.provider_name}")
+        own = as_session_has_it
+        config = (
+            self._active_provider_config() if own else None
+        ) or self._provider_settings.get_provider(choice.provider_name)
+        validate_provider_model(config, choice.model)
+        if own:
+            inference_provider = self._inference_provider
+            inference_provider_mode = self._inference_provider_mode
+        else:
+            inference_provider = _configured_inference_provider(config, choice.model)
+            inference_provider_mode = _configured_inference_provider_mode(config, choice.model)
+        thinking_level = _coerced_thinking_level(config, model=choice.model, current=thinking_level)
+        provider = _create_runtime_provider(
+            config,
+            credential_store=self._credential_store,
+            model=choice.model,
+            thinking_level=thinking_level,
+            inference_provider=inference_provider,
+            response_headers_observer=(
+                self._observe_response_headers
+                if observe_headers and config.name == "huggingface"
+                else None
+            ),
+        )
+        return _BuiltProvider(
+            provider=provider,
+            thinking_level=thinking_level,
+            config=config,
+            inference_provider=inference_provider,
+            inference_provider_mode=inference_provider_mode,
+            image_support=provider_model_supports_images(config, choice.model),
+        )
 
     def set_inference_provider(self, route: str | None) -> str:
         """Select or reset the active Hugging Face session route."""
@@ -3381,7 +3465,7 @@ class CodingSession:
             base_tools = await _default_tools(
                 executor=self._executor,
                 workspace=self._workspace,
-                hints=self._model_hints_source,
+                source=self._tool_call_source,
                 recall_source=self._recall_source,
             )
         staged_tools = _filter_tools(
@@ -4035,8 +4119,8 @@ class CodingSession:
         # point it at this session, which outlives the replacement object.
         self._recall_source = replacement._recall_source
         self._recall_source.bind(self.recall_branch)
-        self._model_hints_source = replacement._model_hints_source
-        self._model_hints_source.bind(self.model_hints)
+        self._tool_call_source = replacement._tool_call_source
+        self._tool_call_source.bind(self)
         self._project_trust_resolution = replacement._project_trust_resolution
         self._project_trust_path = replacement._project_trust_path
         self._project_trust_commit_pending = False
@@ -4223,6 +4307,7 @@ class CodingSession:
             # need a bound to get control back.
             default_timeout=None,
             hints=self.model_hints,
+            env=lambda: self.tool_env,
         )
         result = self._buffer_result(
             await bash_tool.execute("terminal-command", {"command": normalized_command}),
@@ -5644,23 +5729,26 @@ def _summary_reply_text(text: str, *, stop_reason: str | None) -> str:
     return text
 
 
-class LateModelHints:
-    """The model hints of a session, asked for by tools built before it exists.
+class LateSession:
+    """The session a tool call is for, asked for by tools built before it exists.
 
     A session's tool list is built before the session object is, so the
     proxies of its executor's tools hold this and the session binds itself to
     it once constructed. Each call then carries the hints of the model active
-    when it runs.
+    when it runs, and the environment the session's extensions set by then.
     """
 
     def __init__(self) -> None:
-        self._read: Callable[[], ModelHints] | None = None
+        self._session: CodingSession | None = None
 
-    def bind(self, read: Callable[[], ModelHints]) -> None:
-        self._read = read
+    def bind(self, session: CodingSession) -> None:
+        self._session = session
 
-    def __call__(self) -> ModelHints:
-        return DEFAULT_MODEL_HINTS if self._read is None else self._read()
+    def model_hints(self) -> ModelHints:
+        return DEFAULT_MODEL_HINTS if self._session is None else self._session.model_hints()
+
+    def tool_env(self) -> Mapping[str, str]:
+        return {} if self._session is None else self._session.tool_env
 
 
 async def _session_executor(config: CodingSessionConfig, workspace: Workspace) -> Executor:
@@ -5689,7 +5777,7 @@ async def _default_tools(
     *,
     executor: Executor,
     workspace: Workspace,
-    hints: Callable[[], ModelHints],
+    source: LateSession,
     recall_source: RecallSource,
 ) -> list[AgentTool]:
     """The workspace tools plus `history`, which reads this session's own file.
@@ -5703,7 +5791,9 @@ async def _default_tools(
         return workspace
 
     return [
-        *await executor_tool_proxies(executor, workspace=session_workspace, hints=hints),
+        *await executor_tool_proxies(
+            executor, workspace=session_workspace, hints=source.model_hints, env=source.tool_env
+        ),
         create_history_tool(recall_source),
     ]
 
@@ -6472,6 +6562,19 @@ def _preferred_thinking_level_for_model(
         return fallback
     default = provider_default_thinking_level(provider, model=model)
     return default or levels[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _BuiltProvider:
+    """A provider `_build_model_provider` made, and what the session keeps of it."""
+
+    provider: ClosableModelProvider
+    thinking_level: ThinkingLevel
+    dynamic: DynamicProvider | None = None
+    config: ProviderConfig | None = None
+    inference_provider: str | None = None
+    inference_provider_mode: InferenceProviderMode = "automatic"
+    image_support: bool | None = None
 
 
 def _coerced_thinking_level(

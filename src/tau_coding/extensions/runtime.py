@@ -83,7 +83,7 @@ from tau_coding.extensions.provider_registry import (
     DynamicProviderRegistry,
     ProviderRegistryCloseResult,
 )
-from tau_coding.extensions.providers import CredentialReader, DynamicProvider
+from tau_coding.extensions.providers import CreatedModelProvider, CredentialReader, DynamicProvider
 from tau_coding.local_backends import LocalBackend, LocalBackendRegistry
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import (
@@ -206,6 +206,14 @@ class BoundSession(Protocol):
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None: ...
 
     def read_custom_entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]: ...
+
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider: ...
 
     async def set_label(self, target_id: str, label: str | None) -> object: ...
 
@@ -445,6 +453,8 @@ class ExtensionRuntime:
         self._prompt_sections: list[tuple[str, str, PromptSection]] = []
         self._compaction_instructions: list[tuple[str, str, str]] = []
         self._skill_dirs: list[tuple[str, str, Path]] = []
+        # Variable name -> (owning source, value), for the session's tool calls.
+        self._tool_env: dict[str, tuple[str, str]] = {}
         self._message_renderers: dict[str, tuple[str, str, MessageRenderer]] = {}
         # Keyed by tool name and registering extension: which of them draws
         # a row is decided when the row is drawn, by who owns the tool then.
@@ -553,6 +563,7 @@ class ExtensionRuntime:
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
         self._skill_dirs.clear()
+        self._tool_env.clear()
         self._message_renderers.clear()
         self._tool_renderers.clear()
         self._executor = None
@@ -665,6 +676,7 @@ class ExtensionRuntime:
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
         self._skill_dirs.clear()
+        self._tool_env.clear()
         self._message_renderers.clear()
         self._tool_renderers.clear()
         self._executor = None
@@ -898,6 +910,7 @@ class ExtensionRuntime:
                         specs[name],
                         workspace=lambda: self._call_workspace(executor),
                         hints=self._call_hints,
+                        env=lambda: self.tool_env,
                     ),
                 )
 
@@ -1024,6 +1037,9 @@ class ExtensionRuntime:
             for owner, extension, skill_dir in self._skill_dirs
             if owner != source_id
         ]
+        self._tool_env = {
+            name: entry for name, entry in self._tool_env.items() if entry[0] != source_id
+        }
         self._message_renderers = {
             custom_type: registration
             for custom_type, registration in self._message_renderers.items()
@@ -1109,6 +1125,7 @@ class ExtensionRuntime:
                 spec,
                 workspace=lambda: self._call_workspace(executor),
                 hints=self._call_hints,
+                env=lambda: self.tool_env,
             ),
             executor_execute=execute,
         )
@@ -1567,6 +1584,26 @@ class ExtensionRuntime:
             return
         if self._session is not None:
             self._session.refresh_system_prompt()
+
+    def set_tool_env(self, source_id: str, name: str, value: str | None) -> None:
+        """Set, or with None unset, a variable of the session's tool calls.
+
+        See ``LoopAPI.set_tool_env``. The variable is owned by the source that
+        set it last, so failed setup and retirement drop it.
+        """
+        if not name or "=" in name or "\0" in name:
+            raise ValueError(f"not an environment variable name: {name!r}")
+        if value is None:
+            self._tool_env.pop(name, None)
+        elif "\0" in value:
+            raise ValueError(f"environment variable {name} holds a NUL byte")
+        else:
+            self._tool_env[name] = (source_id, value)
+
+    @property
+    def tool_env(self) -> dict[str, str]:
+        """Return what extensions add to the environment of the session's tool calls."""
+        return {name: value for name, (_owner, value) in self._tool_env.items()}
 
     def register_skill_dir(self, source_id: str, extension_name: str, path: str | Path) -> None:
         """Register a skills directory contributed by an extension.

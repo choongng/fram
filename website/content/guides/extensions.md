@@ -278,6 +278,8 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.is_running, tau.context.has_ui
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
+    await tau.context.create_model_provider()  # a provider of its own; see below
+    tau.context.model_speed("qwen3")  # measured tokens/s; see below
 
     # interactive UI dialogs (async; see "UI dialogs" below)
     await tau.context.ui.select("Title", ["a", "b"])   # -> str | None
@@ -1106,6 +1108,97 @@ What is returned are copies, and changing one does not change the session.
 `set_label(entry_id, label)` creates, changes, or clears (`None`/empty) a
 bookmark on an existing session entry using the same validation and append-only
 storage as the `/tree` label editor. It raises for an unknown entry ID.
+
+### Asking the model outside the conversation
+
+`await tau.context.create_model_provider(provider=None, model=None, thinking_level=None)`
+gives an extension a model provider of its own, made as a model switch makes
+one: from the session's providers, those an extension registers included, and
+its credentials. A request on it is not part of the conversation: the session's
+context and prompt cache are left as they were. Use it for a side question, such
+as classifying a short text, or to start a child session on a model of the
+extension's choosing.
+
+`provider` defaults to the session's provider. `model` defaults to the session's
+model on that provider, and to the provider's default model on another.
+`thinking_level` defaults to the session's, and a level the model does not offer
+is moved to one it does, as a model switch moves it. A provider an extension
+registers is made without a level and thinks as its factory set it up. The
+result, a `CreatedModelProvider`, names the provider and model the defaults
+resolved to; pass its `model` to `stream_response`, and close it when done. An
+unknown provider or model raises `ProviderConfigError`, and an unknown thinking
+level `ValueError`. A model the provider lists only once it has been reached,
+such as a live-only `openai-codex` model, can be named only for the session's
+own provider and model.
+
+```python
+from tau_agent import UserMessage
+from tau_ai import AssistantDoneEvent, AssistantErrorEvent
+
+
+async def ask(tau, system: str, prompt: str) -> str:
+    created = await tau.context.create_model_provider(thinking_level="off")
+    try:
+        async for event in created.provider.stream_response(
+            model=created.model,
+            system=system,
+            messages=[UserMessage(content=prompt)],
+            tools=[],
+        ):
+            if isinstance(event, AssistantDoneEvent):
+                return event.message.text
+            if isinstance(event, AssistantErrorEvent):
+                raise RuntimeError(event.error.error_message or event.reason)
+    finally:
+        await created.aclose()
+    return ""
+```
+
+### How fast a model runs
+
+`tau.context.model_speed(model, provider=None, context_tokens=0)` reads what Tau
+measured of a model across sessions, the profile `tau profile show` prints, as a
+`ModelSpeed`: `decode_tokens_per_second` at a prompt of `context_tokens` tokens,
+else at the nearest size measured, and `prefill_tokens_per_second`, the rate an
+uncached prompt is read at. Each is `None` until it rests on enough tokens to
+trust. `provider=None` (or `""`) takes the model on any provider, and the
+measurement with the most evidence answers. Use it to size a timeout before your
+own requests have measured anything; it reads a file, so call it off the event
+loop when that matters.
+
+### Skills and front matter
+
+To send a turn the way `/skill:<name>` does, so the TUI shows "Using skill"
+instead of the whole text, pass
+`tau.context.skill_invocation(name, path, content, args)` to
+`send_user_message`. `path` is the skill file on the host, `content` its text
+with the front matter off, and `args` follows the skill as the user's
+instructions. The model is told the path the session's executor reads the file
+under, which can differ when the executor does not see the host's files.
+
+`parse_markdown_resource(text)` reads the front matter of a skill, prompt or
+agent file the way Tau does, and returns it and the body after it. Front matter
+is `key: value` lines; each value is a string with its quotes stripped, and
+lists or values over several lines are not read. Parse a file you share with
+another extension with it, so both read it alike.
+
+### The environment of tool calls
+
+`tau.set_tool_env(name, value)` sets an environment variable for the commands
+`bash` runs, for the model and for a `!` command alike, from the next call on.
+An executor tool of an extension finds the set in its call's `ctx.env` and
+passes it on to the commands it runs itself; a `register_tool` tool on the loop
+side gets nothing. `None` removes the variable again, but cannot unset one the
+executor already had. Call it from `setup_loop`, or later from a handler through
+the `tau` it closed over, for a value known only then, such as the session's id
+at `session_start`. Setting `os.environ` instead reaches only this process: the
+executor runs in a process of its own by default, started before most handlers
+run, and keeps the environment it started with. A variable is dropped when the
+extension that set it last is reloaded or fails to load, and a child session
+does not inherit it. The value replaces the executor's own, so a variable such
+as `PATH` is best left alone: the loop's `os.environ` is not the executor's,
+which may run elsewhere. The set is one per session, and any extension may
+change or remove a variable another set.
 
 ### Custom message rendering
 

@@ -67,13 +67,13 @@ Tools from `setup_executor` stay on the extension runtime's `LocalExecutor`.
 Each call is bound to the workspace and the hints of the session that makes it.
 
 **Model hints arrive late.** Tools are built before the session exists, so the
-proxies hold a `LateModelHints` that the session binds itself to.
-`accepts_images` is true unless the model is known not to take images.
-`max_image_bytes` is `None`, because no provider reports one.
-`keep_copy_over_bytes` is the session's inline limit, so a copy exists whenever
-the loop would cut the result. That limit is counted in characters and the field
-in bytes. A character is at least one byte, so the copy is made for every result
-the loop cuts, and for some non-ASCII results that it leaves whole.
+proxies hold a `LateSession` that the session binds itself to. `accepts_images`
+is true unless the model is known not to take images. `max_image_bytes` is
+`None`, because no provider reports one. `keep_copy_over_bytes` is the session's
+inline limit, so a copy exists whenever the loop would cut the result. That
+limit is counted in characters and the field in bytes. A character is at least
+one byte, so the copy is made for every result the loop cuts, and for some
+non-ASCII results that it leaves whole.
 
 **A session passed a workspace will not resume a session of another directory.**
 Resuming builds the resumed session's own workspace only when the session made

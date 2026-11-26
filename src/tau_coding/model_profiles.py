@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -20,6 +21,7 @@ from tau_ai.model_profile import (
     ModelProfile,
     ProfileKey,
     PromptCacheCounts,
+    decode_bucket,
 )
 from tau_coding.catalog_loader import _atomic_write_text
 from tau_coding.context_window import CHARS_PER_TOKEN
@@ -110,6 +112,50 @@ def read_model_profiles(
         if (provider is None or profile.key.provider == provider)
         and (model is None or profile.key.model == model)
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpeed:
+    """How fast a model was measured to read and write, in tokens per second.
+
+    Each is None until a measurement rests on `MIN_TRUSTED_RATIO_WEIGHT` tokens.
+    """
+
+    decode_tokens_per_second: float | None = None
+    prefill_tokens_per_second: float | None = None
+
+
+def measured_speed(
+    model: str,
+    *,
+    provider: str | None = None,
+    context_tokens: int = 0,
+    paths: TauPaths | None = None,
+) -> ModelSpeed:
+    """The stored speeds of `model` (on `provider`, or any when None).
+
+    Decode is the rate at `context_tokens` prompt tokens, else in the nearest
+    bucket measured; among several endpoints or providers, the one with the
+    most evidence wins. An absent or unreadable profiles file gives no speeds.
+    """
+    profiles = read_model_profiles(provider=provider, model=model, paths=paths)
+    names = [name for name, _lower in DECODE_BUCKETS]
+    want = names.index(decode_bucket(max(context_tokens, 0)))
+    decodes = [
+        (abs(names.index(bucket) - want), -value.weight, value.value)
+        for profile in profiles
+        for bucket, value in profile.decode_tokens_per_second.items()
+        if bucket in names and trusted_ratio(value)
+    ]
+    prefills = [
+        (-value.weight, value.value)
+        for profile in profiles
+        if trusted_ratio(value := profile.prefill_tokens_per_second)
+    ]
+    return ModelSpeed(
+        decode_tokens_per_second=min(decodes)[2] if decodes else None,
+        prefill_tokens_per_second=min(prefills)[1] if prefills else None,
+    )
 
 
 def trusted_ratio(value: AveragedValue | None) -> TypeGuard[AveragedValue]:

@@ -15,10 +15,12 @@ Tau calls each once, in this order, with its own API object:
   `spec` is a `tau_exec.ToolSpec`; `execute(arguments, ctx)` is async and
   returns a `tau_exec.ToolOutcome`. Reach files and commands through
   `ctx.workspace`, never `open` or `subprocess`. `ctx.cancel` is the interrupt
-  signal and `ctx.updates` the progress sink (or `None`).
+  signal and `ctx.updates` the progress sink (or `None`). `ctx.env` holds what
+  the loop set with `set_tool_env`, for the commands the tool runs.
 - `setup_loop(tau)` runs beside the model's loop. Its `LoopAPI` has hooks
   (`on`), commands, providers, local backends, prompt guidelines and sections,
-  skill directories, `send_*`, `append_entry`, `set_label`, `notify`, `context`
+  skill directories, `set_tool_env` (the environment of `bash` and of executor
+  tools' calls), `send_*`, `append_entry`, `set_label`, `notify`, `context`
   (with the dialogs on `context.ui`), the event bus (`events.on` and
   `events.emit`), and `register_tool(AgentTool)` for a tool that needs the
   session.

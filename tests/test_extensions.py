@@ -45,6 +45,7 @@ from tau_coding.extensions import (
     InputHookResult,
     LoopAPI,
     MessageRenderOptions,
+    ModelSpeed,
     NoAuth,
     OpenAICompatibleTransport,
     ProviderModelSnapshot,
@@ -1724,6 +1725,35 @@ def test_a_stand_in_session_without_an_executor_has_none(tmp_path: Path) -> None
     assert api.context.executor is None  # type: ignore[attr-defined]
 
 
+def test_context_creates_a_model_provider_through_the_session(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    session = RecordingSession(tmp_path)
+    calls: list[dict[str, object]] = []
+    made = object()
+
+    async def create_model_provider(**kwargs: object) -> object:
+        calls.append(kwargs)
+        return made
+
+    session.create_model_provider = create_model_provider  # type: ignore[attr-defined]
+    runtime.bind(session)
+
+    got = asyncio.run(api.context.create_model_provider(thinking_level="off"))  # type: ignore[attr-defined]
+
+    assert got is made
+    assert calls == [{"provider": None, "model": None, "thinking_level": "off"}]
+
+
+def test_a_stand_in_session_cannot_create_a_model_provider(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = _register_inline_extension(runtime, "asker")
+    runtime.bind(RecordingSession(tmp_path))
+
+    with pytest.raises(ExtensionError, match="cannot create model providers"):
+        asyncio.run(api.context.create_model_provider())  # type: ignore[attr-defined]
+
+
 def test_context_exposes_project_trust_decision(tmp_path: Path) -> None:
     runtime = ExtensionRuntime()
     api = _register_inline_extension(runtime, "reader")
@@ -2261,6 +2291,58 @@ def test_context_paths_exposes_constructor_paths_during_extension_use(tmp_path: 
     runtime.bind(RecordingSession(tmp_path))
 
     assert api.context.paths is resolved
+
+
+def test_context_skill_invocation_names_the_skill_where_the_executor_reads_it(
+    tmp_path: Path,
+) -> None:
+    from tau_coding.extensions import parse_markdown_resource
+    from tau_coding.skills import parse_skill_invocation
+    from tau_exec.workspace import WsPath
+
+    class SandboxMap:
+        def to_workspace(self, host_path: Path) -> WsPath:
+            return WsPath(f"/sandbox{host_path}")
+
+    runtime = ExtensionRuntime()
+    runtime.load(TauResourcePaths(root=tmp_path))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "driver"))
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    metadata, body = parse_markdown_resource("---\ndescription: 'Drive it'\n---\nDo the step.\n")
+    path = Path("/plugin/commands/drive.md")
+
+    host = parse_skill_invocation(api.context.skill_invocation("drive", path, body, "  go on  "))
+    session.path_map = SandboxMap()  # type: ignore[attr-defined]
+    mapped = parse_skill_invocation(api.context.skill_invocation("drive", path, body))
+
+    assert metadata == {"description": "Drive it"}
+    assert host is not None
+    assert (host.name, host.location) == ("drive", "/plugin/commands/drive.md")
+    assert host.content == "References are relative to /plugin/commands.\n\nDo the step."
+    assert host.additional_instructions == "go on"
+    assert mapped is not None
+    assert mapped.location == "/sandbox/plugin/commands/drive.md"
+    assert mapped.additional_instructions is None
+
+
+def test_context_model_speed_reads_the_profiles_under_the_sessions_home(tmp_path: Path) -> None:
+    from tau_ai.model_profile import AveragedValue, ModelProfile, ProfileKey
+    from tau_coding.model_profiles import MIN_TRUSTED_RATIO_WEIGHT, ModelProfileStore
+
+    paths = TauPaths(home=tmp_path / "home")
+    rate = AveragedValue(value=900.0, samples=5, updated_at_ms=1, weight=MIN_TRUSTED_RATIO_WEIGHT)
+    key = ProfileKey(provider="local", endpoint="http://localhost:8080/v1", model="m")
+    ModelProfileStore.at(paths).save([ModelProfile(key=key, prefill_tokens_per_second=rate)])
+    runtime = ExtensionRuntime(paths=paths)
+    runtime.load(TauResourcePaths(root=tmp_path, paths=paths))
+    api = cast(LoopAPI, _register_inline_extension(runtime, "reader"))
+    runtime.bind(RecordingSession(tmp_path))
+
+    speed = api.context.model_speed("m")
+    assert speed == ModelSpeed(prefill_tokens_per_second=900.0)
+    assert api.context.model_speed("m", provider="") == speed
+    assert api.context.model_speed("m", provider="lan") == ModelSpeed()
 
 
 def test_context_paths_falls_back_to_resource_root_and_agents_root(tmp_path: Path) -> None:
@@ -4032,6 +4114,33 @@ def test_register_skill_dir_rolls_back_on_failed_setup(tmp_path: Path) -> None:
     runtime = _runtime_with(paths)
 
     assert runtime.skill_dirs == ()
+
+
+def test_tool_env_is_dropped_with_the_extension_that_set_it(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(
+        _user_extensions_dir(paths),
+        "a_env",
+        "def setup_loop(tau):\n"
+        "    tau.set_tool_env('KEPT', 'yes')\n"
+        "    tau.set_tool_env('GONE', 'soon')\n"
+        "    tau.set_tool_env('GONE', None)\n",
+    )
+    _write_extension(
+        _user_extensions_dir(paths),
+        "b_half_env",
+        "def setup_loop(tau):\n"
+        "    tau.set_tool_env('HALF', 'set')\n"
+        "    raise RuntimeError('boom')\n",
+    )
+    runtime = _runtime_with(paths)
+    assert runtime.tool_env == {"KEPT": "yes"}
+
+    with pytest.raises(ValueError, match="not an environment variable name"):
+        runtime.set_tool_env("x", "A=B", "1")
+    runtime.retire()
+
+    assert runtime.tool_env == {}
 
 
 def test_retire_clears_skill_dirs(tmp_path: Path) -> None:

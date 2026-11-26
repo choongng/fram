@@ -13,12 +13,14 @@ from uuid import uuid4
 from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
+from tau_coding.model_profiles import ModelSpeed, measured_speed
+from tau_coding.skills import Skill, format_skill_invocation, with_workspace_path
 
 if TYPE_CHECKING:
     from textual import events
     from textual.widget import Widget
 
-    from tau_coding.extensions.providers import DynamicProvider
+    from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider
     from tau_coding.extensions.runtime import ExtensionRuntime
     from tau_coding.local_backends import LocalBackend
     from tau_coding.paths import TauPaths
@@ -1119,6 +1121,74 @@ class ExtensionContext:
         read = getattr(self._runtime.session_view, "read_custom_entries", None)
         return () if read is None else tuple(copy.deepcopy(data) for data in read(namespace))
 
+    async def create_model_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CreatedModelProvider:
+        """Return a model provider of the extension's own, made as a model switch makes one.
+
+        For a request outside the conversation, such as a side question or a
+        child session: it uses the session's providers, extension-registered
+        ones included, and credentials, and leaves the session's context and
+        prompt cache as they were. `provider` defaults to the session's;
+        `model` to the session's model on the session's provider, else the
+        provider's default; `thinking_level` to the session's, moved to one the
+        model offers. The result names the model the defaults resolved to,
+        which is the one to pass to `stream_response`. Close it with `aclose`
+        when done.
+
+        Raises ProviderConfigError for an unknown provider or model,
+        ValueError for an unknown thinking level, and ExtensionError for a
+        session that cannot make one.
+        """
+        self._generation.assert_active()
+        # Read as the executor is: a stand-in for a session may have none.
+        create = getattr(self._runtime.session_view, "create_model_provider", None)
+        if create is None:
+            raise ExtensionError("This session cannot create model providers")
+        created: CreatedModelProvider = await create(
+            provider=provider, model=model, thinking_level=thinking_level
+        )
+        return created
+
+    def model_speed(
+        self, model: str, *, provider: str | None = None, context_tokens: int = 0
+    ) -> ModelSpeed:
+        """Return how fast `model` was measured to run, across sessions.
+
+        Tau measures every response into a profile kept under its home (`tau
+        profile show`). This reads it: the decode rate at `context_tokens`
+        prompt tokens, else the nearest measured, and the uncached prefill
+        rate, each None until it rests on enough tokens to trust. `provider`
+        None or empty takes the model on any provider. It reads a file; call it off the
+        event loop when that matters.
+        """
+        self._generation.assert_active()
+        return measured_speed(
+            model,
+            provider=provider or None,
+            context_tokens=context_tokens,
+            paths=self._runtime.paths,
+        )
+
+    def skill_invocation(self, name: str, path: Path, content: str, args: str | None = None) -> str:
+        """Return the turn `/skill:<name>` sends for a skill file at `path` on the host.
+
+        `content` is the skill's text, front matter off, and `args` follows it as
+        the user's instructions. Send it with `send_user_message`, and the TUI
+        shows it as a skill. The model is told the path the session's executor
+        reads `path` under, which can differ when it does not see the host's files.
+        """
+        self._generation.assert_active()
+        skill = Skill(name=name, path=path, content=content)
+        path_map = getattr(self._runtime.session_view, "path_map", None)
+        if path_map is not None:
+            skill = with_workspace_path(skill, path_map)
+        return format_skill_invocation(skill, args)
+
     @property
     def paths(self) -> TauPaths:
         """Return the resolved Tau filesystem paths for this session."""
@@ -1487,6 +1557,23 @@ class LoopAPI:
         """
         self._generation.assert_active()
         self._runtime.set_prompt_section(self._source_id, self._extension_name, title, body)
+
+    def set_tool_env(self, name: str, value: str | None) -> None:
+        """Set an environment variable for the commands the session's tools run.
+
+        From the next tool call on, `bash` runs its commands, the model's and
+        the user's `!` commands alike, with `name` set to `value`, and an
+        extension tool that runs in the executor finds it in its call's
+        `ToolCallContext.env`. None removes the addition; it cannot unset a
+        variable the executor inherited. It reaches the executor whether that
+        runs in this process or in its own, and survives that process
+        restarting. This process's own environment is not changed. The
+        variable belongs to the extension that set it last, and is dropped on
+        its failed setup, on reload, and on runtime retirement. A child
+        session does not inherit it.
+        """
+        self._generation.assert_active()
+        self._runtime.set_tool_env(self._source_id, name, value)
 
     def register_skill_dir(self, path: str | Path) -> None:
         """Contribute a directory of skills, loaded from disk without copying.

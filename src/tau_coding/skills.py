@@ -133,7 +133,7 @@ async def read_skills(
     for skills_dir in _ordered_skill_dirs(paths, project, extra_skill_dirs):
         skills, directory_diagnostics = await _load_skills_from_dir_with_diagnostics(skills_dir)
         if path_map is not None and isinstance(skills_dir.reader, HostReader):
-            skills = [_with_workspace_path(skill, path_map) for skill in skills]
+            skills = [with_workspace_path(skill, path_map) for skill in skills]
         diagnostics.extend(directory_diagnostics)
         for skill in skills:
             previous = skills_by_name.get(skill.name)
@@ -307,7 +307,8 @@ async def _load_skills_from_dir_with_diagnostics(
     return skills, diagnostics
 
 
-def _with_workspace_path(skill: Skill, path_map: PathMap) -> Skill:
+def with_workspace_path(skill: Skill, path_map: PathMap) -> Skill:
+    """Return `skill` named, to the model, by the path the executor reads it under."""
     mapped = Path(path_map.to_workspace(skill.path))
     return skill if mapped == skill.path else replace(skill, workspace_path=mapped)
 
