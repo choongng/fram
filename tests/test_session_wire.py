@@ -899,6 +899,30 @@ async def _session_using_nebius(tmp_path: Path, home: Path) -> CodingSession:
 
 
 @pytest.mark.anyio
+async def test_a_login_over_the_wire_reloads_the_sessions_provider_settings(
+    tmp_path: Path,
+) -> None:
+    session = await _session_using_nebius(tmp_path, tmp_path / "home")
+    assert session.provider_settings is not None
+    assert "acme" not in {provider.name for provider in session.provider_settings.providers}
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="acme",
+                display_name="Acme",
+                base_url="https://api.example.test/v1",
+                api_key_env="ACME_API_KEY",
+                models=("a1",),
+                default_model="a1",
+                api_key="sk-acme",
+            )
+        )
+    assert session.provider_settings.get_provider("acme").default_model == "a1"
+    assert session.provider_name == "nebius"
+    await session.aclose()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("key_in_environment", [False, True])
 async def test_a_logout_of_the_provider_in_use_says_whether_it_could_be_rebuilt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key_in_environment: bool
