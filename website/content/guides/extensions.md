@@ -384,6 +384,67 @@ fields are the seam for that:
   tool; unknown names are ignored. Pair it with `skills_enabled=False` for a
   child that should also get no skills.
 
+### Child sessions
+
+`await tau.start_child(spec)` starts a worker session of the extension's own,
+and returns a `ChildHandle` on its run. Everything that crosses this API is
+plain data. The spec is a `ChildSpec`:
+
+```python
+from tau_coding.extensions import ChildSpec
+
+handle = await tau.start_child(
+    ChildSpec(
+        prompt="Find where the config file is parsed, and report.",
+        append_system_prompt="You are a code reader. Change nothing.",
+        allowed_tool_names=frozenset({"read", "bash"}),
+        max_turns=6,
+    )
+)
+result = await handle.wait()
+print(result.final_text, result.stop_reason, result.usage.output)
+```
+
+- `provider`, `model` and `thinking` default to the parent's. `max_turns` is a
+  budget the child is told about, and its last turn is a report.
+  `allowed_tool_names` filters its tools.
+- The child acts on the parent's workspace, unless `cwd` gives it a directory of
+  its own, or `fork="worktree"` a git worktree of the parent's workspace. A
+  worktree's changes are saved on a branch when the child ends, named by
+  `result.fork_ref`.
+
+The handle:
+
+- `handle.events` iterates over the child's events in order, ending with the
+  run. They are kept until read, up to 1000. After that the oldest are dropped
+  and counted in `handle.dropped_events`, so a reader that is slow, or absent,
+  never holds the child up.
+- `handle.steer(text)` queues a message for the child's next turn.
+- `handle.cancel()` asks it to stop, and `wait()` then reports `"aborted"`. A
+  running `bash` command is killed. `write` and `edit` are left to finish.
+- `handle.wait()` returns a `ChildResult`: `final_text`, `stop_reason`, `usage`,
+  `session_path`, `error`, `fork_ref` and `dropped_events`. A child that fails
+  ends with `stop_reason="error"`, and the parent carries on.
+
+A child's session is a JSONL file under the project's session directory, in
+`children/<id>.jsonl`, and the parent records it as a `tau:child` entry.
+`await tau.resume_child(handle.id, "Now check the tests too.")` loads it again
+from that file, with its history, and returns a new handle. That works after the
+handle was dropped, after `/reload`, and after a restart, as long as the parent
+is still on the branch where it started the child. A child runs once at a time:
+resuming one that is still loading or running raises `RuntimeError`. A worktree
+child cannot be resumed, because its worktree is gone. Children do not show in
+`/resume`.
+
+Children do not outlive their parent. Quitting, `/reload`, `/new` and `/resume`
+cancel the children still loading or running, and wait for them to close, before
+`session_shutdown`. Until that is done, `start_child` raises `RuntimeError`,
+from a `session_shutdown` handler too. A child that a `session_start` handler
+starts on `/new` or `/resume` belongs to the session moved to. A `/new` or
+`/resume` that fails after `session_shutdown` leaves the parent where it was,
+with its children closed; they can be resumed by id. Several children can run at
+once, in Tau's process.
+
 ### Local-backend registrations
 
 An extension can pair a provider layer with a provider-neutral local backend:

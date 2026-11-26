@@ -31,6 +31,7 @@ from tau_agent.tools import (
 )
 from tau_agent.types import JSONValue
 from tau_coding.built_in_extensions import BuiltInExtension, BuiltInExtensionContext
+from tau_coding.child_sessions import ChildHandle, ChildSpec
 from tau_coding.commands import (
     CommandContext,
     CommandRegistry,
@@ -220,6 +221,10 @@ class BoundSession(Protocol):
     def set_inference_provider(self, route: str | None) -> str: ...
 
     def refresh_system_prompt(self) -> None: ...
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle: ...
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1887,6 +1892,14 @@ class ExtensionRuntime:
     async def set_label(self, target_id: str, label: str | None) -> None:
         """Set or clear a per-entry session bookmark through the bound session."""
         await self.session_view.set_label(target_id, label)
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session through the bound session."""
+        return await self.session_view.start_child(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Resume a child session through the bound session."""
+        return await self.session_view.resume_child(child_id, prompt)
 
     # -- tools ----------------------------------------------------------------
 

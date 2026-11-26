@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from textual import events
     from textual.widget import Widget
 
+    from tau_coding.child_sessions import ChildHandle, ChildSpec
     from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider
     from tau_coding.extensions.runtime import ExtensionRuntime
     from tau_coding.local_backends import LocalBackend
@@ -1397,6 +1398,8 @@ _LOOP_NAMES = dict.fromkeys(
         "append_entry",
         "set_label",
         "set_inference_provider",
+        "start_child",
+        "resume_child",
     ),
     "setup_loop",
 )
@@ -1658,6 +1661,42 @@ class LoopAPI:
         """Show a notification in the UI, if one is attached."""
         self._generation.assert_active()
         self._runtime.ui.notify(message, level)
+
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session, and return a hold on its run.
+
+        The child is a session of its own, loaded in this process with the
+        extensions this one loads. Unless `spec` gives it a `cwd` or a `fork`,
+        it acts on this session's workspace through its executor. Its session
+        is a JSONL file under the project's session directory, in
+        ``children/<id>.jsonl``, and this session records it as a
+        ``tau:child`` custom entry, which is how `resume_child` finds it.
+
+        Children do not outlive this session: closing it, `/reload`, and
+        moving to another session (`/new`, `/resume`) cancel and close the
+        children still loading or running, before `session_shutdown`, and
+        refuse new ones meanwhile with RuntimeError. A child whose run raises
+        ends with an ``"error"`` result; this session goes on. Raises what
+        loading the child raised, e.g. ProviderConfigError for an unknown
+        provider or model.
+        """
+        self._generation.assert_active()
+        return await self._runtime.start_child(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Continue child `child_id` from its session file, on `prompt`.
+
+        The child's history is read back from its file, so this works on a
+        dropped handle, after `/reload`, and after the process restarted, as
+        long as this session recorded the child on its current branch. It runs
+        with the model, tools and turn budget it was started with. Raises
+        ValueError for a child this session did not record, or one that ran in
+        a worktree (which was removed when it ended), FileNotFoundError when
+        its session file is gone, and RuntimeError while the child is still
+        loading or running, or this session is closing.
+        """
+        self._generation.assert_active()
+        return await self._runtime.resume_child(child_id, prompt)
 
 
 class ExecutorAPI:

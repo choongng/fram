@@ -62,6 +62,7 @@ from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
 from tau_ai.model_profile import ModelProfile, ProfileKey
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
+from tau_coding.child_sessions import ChildHandle, ChildSessions, ChildSpec
 from tau_coding.codex_model_store import (
     cached_codex_model_catalog,
     save_codex_model_catalog,
@@ -776,6 +777,7 @@ class CodingSession:
         self._stop_observing_queued_requests = observe_queued_requests(self._report_queued_request)
         self._restart_emits: set[asyncio.Task[None]] = set()
         self._stop_observing_restarts = self._observe_restarts(self._workspace)
+        self._children = ChildSessions(self)
 
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
@@ -2258,6 +2260,14 @@ class CodingSession:
         """Cancel the currently running agent turn, if any."""
         self._harness.cancel()
 
+    async def start_child(self, spec: ChildSpec) -> ChildHandle:
+        """Start a child session on `spec` (extension runtime seam)."""
+        return await self._children.start(spec)
+
+    async def resume_child(self, child_id: str, prompt: str) -> ChildHandle:
+        """Continue child `child_id` from its session file (extension runtime seam)."""
+        return await self._children.resume(child_id, prompt)
+
     def queue_update_event(self) -> QueueUpdateEvent:
         """Return the current queue state as a coding-session event."""
         return QueueUpdateEvent(
@@ -3548,7 +3558,12 @@ class CodingSession:
         # cancellation leaves that prior snapshot/runtime/cache untouched.
         old_runtime = self._extension_runtime
         await self._drain_restart_emits()
-        await old_runtime.emit_session_shutdown("reload")
+        try:
+            await self._children.aclose(final=False)
+            await old_runtime.emit_session_shutdown("reload")
+        finally:
+            # The session goes on, and the reloaded extensions may start more.
+            self._children.reopen()
         old_runtime.clear_ui_components()
         staged_runtime.set_ui_bridge(previous_ui)
         staged_runtime.bind(self)
@@ -4066,9 +4081,28 @@ class CodingSession:
             # The replacement remains the explicit owner of its providers
             # through every cancellable/erroring pre-publication seam.
             await self._drain_restart_emits()
-            await old_runtime.emit_session_shutdown(reason)
+            try:
+                await self._children.aclose(final=False)
+                await old_runtime.emit_session_shutdown(reason)
+            finally:
+                self._children.reopen()
             old_runtime.clear_ui_components()
-            await replacement._extension_runtime.emit_session_start(reason)
+            # A child a `session_start` handler starts is this session's, which
+            # outlives the replacement, so the handlers start it here. Should
+            # they fail, the children they started are closed with them.
+            replacement_children = replacement._children
+            replacement._children = self._children
+            self._children.rebind(replacement)
+            try:
+                await replacement._extension_runtime.emit_session_start(reason)
+            except BaseException:
+                self._children.rebind(self)
+                await self._children.aclose(final=False)
+                self._children.reopen()
+                raise
+            finally:
+                replacement._children = replacement_children
+                self._children.rebind(self)
             replacement._commit_project_trust_resolution()
             replacement._session_start_pending = False
         except BaseException:
@@ -4300,6 +4334,11 @@ class CodingSession:
             await self._drain_restart_emits()
         except BaseException as exc:
             error = exc
+        try:
+            await self._children.aclose()
+        except BaseException as exc:
+            if error is None:
+                error = exc
         try:
             if self._extension_runtime.active:
                 await self._extension_runtime.emit_session_shutdown("quit")

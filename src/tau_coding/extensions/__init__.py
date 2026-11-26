@@ -1,5 +1,6 @@
 """Tau extension system: discovery, loading, and the extension API."""
 
+from tau_coding.child_sessions import ChildHandle, ChildResult, ChildSpec
 from tau_coding.extensions.api import (
     AGENT_EVENT_TYPES,
     AGENT_EVENT_WILDCARD,
@@ -165,6 +166,9 @@ __all__ = [
     "LIFECYCLE_EVENT_TYPES",
     "LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS",
     "BoundSession",
+    "ChildHandle",
+    "ChildResult",
+    "ChildSpec",
     "ComponentBridge",
     "ConfigureLocalBackend",
     "CustomMessageMarkup",
