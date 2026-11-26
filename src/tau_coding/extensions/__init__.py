@@ -1,6 +1,12 @@
 """Tau extension system: discovery, loading, and the extension API."""
 
-from tau_coding.child_sessions import ChildHandle, ChildResult, ChildSpec
+from tau_coding.child_sessions import (
+    ChildHandle,
+    ChildLoad,
+    ChildResult,
+    ChildSpec,
+    current_child_load,
+)
 from tau_coding.extensions.api import (
     AGENT_EVENT_TYPES,
     AGENT_EVENT_WILDCARD,
@@ -170,6 +176,7 @@ __all__ = [
     "LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS",
     "BoundSession",
     "ChildHandle",
+    "ChildLoad",
     "ChildResult",
     "ChildSpec",
     "ComponentBridge",
@@ -290,6 +297,7 @@ __all__ = [
     "DEFAULT_THINKING_LEVEL",
     "THINKING_LEVELS",
     "CredentialReader",
+    "current_child_load",
     "discover_extensions",
     "extension_dirs",
     "load_extensions",

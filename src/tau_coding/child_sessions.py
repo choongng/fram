@@ -13,6 +13,8 @@ its callers changing:
 
 What a child's extensions can know of their launch is a `ChildLaunch`: the
 spec's `data`, the parent's session id, and the tool env the child was given.
+While a child loads, `current_child_load` names it, in the task that loads it
+and nowhere else.
 
 Children do not outlive their parent: closing, reloading or replacing the
 parent session cancels and closes the children still running, and those still
@@ -154,6 +156,39 @@ class ChildLaunch:
             return None
         copied: dict[str, JSONValue] = json.loads(json.dumps(self.data))
         return copied
+
+
+@dataclass(frozen=True, slots=True)
+class ChildLoad:
+    """Which child session the running task is loading. Plain data.
+
+    `parent_session_id` is the id of the session that starts or resumes the
+    child, and `child_id` the child's, which is its session id too.
+    """
+
+    parent_session_id: str | None
+    child_id: str
+
+
+#: Each task loading a child, while it runs, to the child it loads.
+_LOADS: dict[asyncio.Task[Any], ChildLoad] = {}
+
+
+def current_child_load() -> ChildLoad | None:
+    """Name the child session the running task loads, or None outside one.
+
+    `start_child` and `resume_child` load each child in a task of its own,
+    which ends when the load does; a child's extensions run their
+    `setup_loop` in it. So what is bound there, such as a context variable
+    set from `setup_loop`, reaches what the load starts and nothing after it.
+    This is None in any other task, a task the load task starts included, and
+    while a session an extension builds itself with `CodingSession.load` loads.
+    """
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    return None if task is None else _LOADS.get(task)
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +554,7 @@ class ChildSessions:
         """Run `load` as a task close can cancel, with `child_id` reserved meanwhile."""
         task = asyncio.get_running_loop().create_task(load(), name=f"tau-child-{child_id}-load")
         self._loading[child_id] = task
+        _LOADS[task] = ChildLoad(self._parent.session_id, child_id)
         try:
             try:
                 await asyncio.wait({task})
@@ -528,6 +564,7 @@ class ChildSessions:
                 raise
         finally:
             del self._loading[child_id]
+            del _LOADS[task]
         if task.cancelled():
             raise RuntimeError(
                 f"the parent session closed while child session {child_id} was loading"

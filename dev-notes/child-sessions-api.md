@@ -87,6 +87,15 @@ session is bound:
 - With `session_start=True`, the child's extensions get `session_start` with the
   new reason `"child"` before the run begins, each time the child is started or
   resumed. Without it they get none, as a child built by hand gets none today.
+- `current_child_load()`, from `tau_coding.extensions`, returns a
+  `ChildLoad(parent_session_id, child_id)` while the running task is the one
+  that loads that child, and None anywhere else. `start_child` and
+  `resume_child` load each child in a task of its own, which ends with the load,
+  and the child's `setup_loop` runs in it. So an extension that binds a context
+  variable there, from `setup_loop`, reaches what the load starts and nothing
+  after it. A task the load task starts gets None, as does a session an
+  extension builds itself with `CodingSession.load`. The load task's name is
+  private and may change, so do not match it.
 - A child saves no provider settings. It loads with
   `CodingSessionConfig(persist_provider_settings=False)`, because the settings
   it runs with are its parent's merged with model catalogs the parent found

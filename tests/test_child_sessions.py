@@ -28,7 +28,14 @@ from tau_ai import FakeProvider
 from tau_ai.events import AssistantMessageEvent
 from tau_coding.child_sessions import CHILD_EVENT_BUFFER, ChildHandle, ChildLaunch
 from tau_coding.events import AgentSettledEvent, SessionAgentEndEvent
-from tau_coding.extensions import ChildSpec, DynamicProvider, LoopAPI, ProviderModel
+from tau_coding.extensions import (
+    ChildLoad,
+    ChildSpec,
+    DynamicProvider,
+    LoopAPI,
+    ProviderModel,
+    current_child_load,
+)
 from tau_coding.paths import TauPaths
 from tau_coding.provider_config import (
     OpenAICompatibleProviderConfig,
@@ -629,6 +636,54 @@ async def test_launch_data_is_read_in_the_childs_setup_loop_and_none_at_top_leve
     assert top_level in api.context.system_prompt
     with pytest.raises(ValueError, match="JSON"):
         _spec("x", data={"not": object()})
+    await parent.aclose()
+
+
+LOAD_PROBE = """
+import asyncio
+import sys
+
+from tau_coding.extensions import current_child_load
+
+
+def setup_loop(tau):
+    seen = sys.modules["child_load_probe"].seen
+    seen.append(("setup", current_child_load()))
+
+    async def later():
+        seen.append(("started", current_child_load()))
+
+    asyncio.get_running_loop().create_task(later())
+"""
+
+
+async def test_current_child_load_names_the_child_in_its_load_task_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = types.ModuleType("child_load_probe")
+    probe.seen = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "child_load_probe", probe)
+    _extension(tmp_path, "load_probe", LOAD_PROBE)
+    child = ScriptedProvider([_reply("one"), _reply("two")])
+    parent, api = await _parent(tmp_path, {"m1": child}, session_id="parent-id")
+    seen: list[tuple[str, ChildLoad | None]] = probe.seen  # type: ignore[attr-defined]
+    # The parent's own load is no child's.
+    assert seen[0] == ("setup", None)
+    seen.clear()
+
+    handle = await api.start_child(_spec("look"))
+    await handle.wait()
+    await (await api.resume_child(handle.id, "again")).wait()
+    await asyncio.sleep(0)
+
+    expected = ChildLoad(parent_session_id="parent-id", child_id=handle.id)
+    assert sorted(seen, key=lambda item: item[0]) == [
+        ("setup", expected),
+        ("setup", expected),
+        ("started", None),
+        ("started", None),
+    ]
+    assert current_child_load() is None
     await parent.aclose()
 
 

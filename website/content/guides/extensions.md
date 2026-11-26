@@ -436,6 +436,11 @@ print(result.final_text, result.stop_reason, result.usage.output)
   `--reasoning-guard` takes it. Both default to the parent's.
 - With `session_start=True`, the child's extensions get `session_start` with
   reason `"child"` before its run, each time it starts or resumes.
+- `current_child_load()`, from `tau_coding.extensions`, tells a child's
+  `setup_loop` that it runs in the task loading that child: it returns
+  `ChildLoad(parent_session_id, child_id)` there and `None` anywhere else, the
+  tasks that task starts included. The task ends with the load, so a context
+  variable set in it reaches what the load starts and nothing after.
 
 The handle:
 
