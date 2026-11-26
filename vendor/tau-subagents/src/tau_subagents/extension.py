@@ -1171,18 +1171,14 @@ class SubagentManager:
             allowed = set(definition.tools)
             if memory_block is not None:
                 allowed |= {"read", "write", "edit"} if memory_rw else {"read"}
-            session._harness.config.tools = [  # noqa: SLF001 - scoped tool gating
-                tool for tool in session._harness.config.tools if tool.name in allowed
-            ]
+            session.remove_tools(
+                tool.name for tool in session.tools if tool.name not in allowed
+            )
         if not definition.fork and self.nesting.depth + 1 >= self.max_depth:
             # The backstop: a child at the nesting limit cannot spawn. A fork
             # keeps its tools, which must match the parent's, and has the
             # call refused instead (see run_agent_tool).
-            session._harness.config.tools = [  # noqa: SLF001 - scoped tool gating
-                tool
-                for tool in session._harness.config.tools
-                if tool.name not in SPAWN_TOOLS
-            ]
+            session.remove_tools(SPAWN_TOOLS)
         # A session learns its project's agent types when it starts, and a
         # child is loaded and prompted without that event. So a child that
         # can spawn is told them here. One whose prompt is its parent's (a
@@ -1190,7 +1186,7 @@ class SubagentManager:
         if (
             not definition.fork
             and not append_active
-            and any(tool.name == "agent" for tool in session._harness.config.tools)  # noqa: SLF001
+            and any(tool.name == "agent" for tool in session.tools)
         ):
             project_types = await load_project_agent_definitions(child_workspace)
             if project_types:
@@ -1200,10 +1196,6 @@ class SubagentManager:
                     PROJECT_TYPES_TITLE,
                     project_types_section(project_types),
                 )
-        # Tau listed the tools in the system prompt during the load, before
-        # any were removed above, so it is rebuilt.
-        if not definition.fork:
-            session.refresh_system_prompt()
         final_text: list[str] = []
         async for event in session.prompt(run.prompt):
             self._observe(run, event, final_text)
