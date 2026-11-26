@@ -324,6 +324,22 @@ Use these slash commands inside Tau:
 
 Saved credentials take precedence over environment variables. `/logout` only
 edits saved credentials — it never touches your environment or `providers.json`.
+The `/logout` picker lists each built-in provider that has a saved credential,
+then every other saved credential by the name it is stored under: a custom
+provider's key, or a key whose provider is gone. It leaves out the keys of
+llama.cpp servers, which `/local` keeps. `/logout <name>` takes a built-in
+provider, a stored name from that list, or a custom provider's name; for a name
+with nothing saved under it, Tau says so and lists what is saved. A custom
+provider whose key is removed stays defined in `catalog.toml` and can still read
+its key from the environment variable you gave it.
+
+Logging out of the provider the session is using does not take the key from the
+running session. Tau rebuilds the provider from what is left, such as the
+provider's environment variable; when nothing is, it says so, and the session
+keeps using the key it has until you switch provider or restart Tau.
+
+A session that does not save provider settings, such as a child session, refuses
+`/login` and saves nothing; log in from your main session instead.
 
 ### Multiple account profiles
 

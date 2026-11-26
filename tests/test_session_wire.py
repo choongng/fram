@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,12 +21,19 @@ from pi_event_helpers import assistant_done, assistant_start
 from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
-from tau_coding.catalog_loader import user_catalog_path
+from tau_coding.catalog_loader import save_user_catalog_entries, user_catalog_path
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
+from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.paths import TauPaths
-from tau_coding.provider_config import load_provider_settings
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_catalog import ProviderCatalogEntry
+from tau_coding.provider_config import ProviderConfigError, load_provider_settings
+from tau_coding.provider_login import (
+    CustomProviderLogin,
+    LogoutResult,
+    custom_provider_problem,
+    save_custom_provider,
+)
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_client import (
@@ -552,12 +560,422 @@ async def test_a_login_is_kept_in_the_served_sessions_home_not_the_attaching_one
         assert settings.get_provider("nebius").base_url == "https://api.example.test/v1"
         assert 'name = "nebius"' in user_catalog_path(served_paths).read_text("utf-8")
 
-        assert await remote.forget_login("openrouter") is True
-        assert await remote.forget_login("openrouter") is False
+        assert await remote.forget_login("openrouter") == LogoutResult(removed=True)
+        assert await remote.forget_login("openrouter") == LogoutResult(removed=False)
         assert served_store.get("openrouter") is None
         with pytest.raises(ValueError, match="Unknown provider"):
             await remote.save_api_key_login("no-such-provider", "key")
     assert not attaching_home.exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ({"api_key": "  "}, "API key is required"),
+        ({"default_model": "m2"}, "Default model must be included"),
+        ({"provider_name": "openai"}, "openai is a built-in provider"),
+        ({"provider_name": "OpenAI"}, "OpenAI is a built-in provider"),
+        ({"provider_name": " openai "}, "openai is a built-in provider"),
+        ({"provider_name": ""}, "Provider name is required"),
+        ({"provider_name": " \t"}, "Provider name is required"),
+        ({"models": ()}, "At least one model id is required"),
+        ({"models": ("m1", "  ")}, "At least one model id is required"),
+        ({"models": ("m1", " m1")}, "Each model id may be listed only once"),
+    ],
+)
+async def test_the_server_refuses_a_custom_provider_the_dialog_would_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], refusal: str
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    login = CustomProviderLogin(
+        provider_name="nebius",
+        display_name="Nebius",
+        base_url="https://api.example.test/v1",
+        api_key_env="NEBIUS_API_KEY",
+        models=("m1",),
+        default_model="m1",
+        api_key="sk-nebius",
+    )
+    bad = dataclasses.replace(login, **change)
+    assert custom_provider_problem(login) is None
+    problem = custom_provider_problem(bad)
+    assert problem is not None and refusal in problem.message
+    async with served(LocalSessionClient(session)) as remote:
+        with pytest.raises(ValueError, match=refusal):
+            await remote.save_custom_provider(bad)
+    assert not user_catalog_path(served_paths).exists()
+    assert not credentials_path(served_paths).exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_custom_providers_key_is_forgotten_and_its_definition_kept(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    store = FileCredentialStore(credentials_path(served_paths))
+
+    async def forget(client: SessionClient) -> None:
+        await client.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="nebius",
+                display_name="Nebius",
+                base_url="https://api.example.test/v1",
+                api_key_env="NEBIUS_API_KEY",
+                models=("m1",),
+                default_model="m1",
+                api_key="sk-nebius",
+            )
+        )
+        assert store.get("nebius") == "sk-nebius"
+        assert await client.forget_login("nebius") == LogoutResult(removed=True)
+        assert await client.forget_login("nebius") == LogoutResult(removed=False)
+        assert await client.forget_login("no-such-provider") == LogoutResult(removed=False)
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            await forget(remote)
+    else:
+        await forget(local)
+    assert store.get("nebius") is None
+    assert load_provider_settings(served_paths).get_provider("nebius").default_model == "m1"
+    assert 'name = "nebius"' in user_catalog_path(served_paths).read_text("utf-8")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_logout_forgets_a_key_by_the_name_the_picker_shows_it_under(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    # A provider whose key is kept under another name, and a key whose
+    # provider is gone: the picker lists both by the name they are stored under.
+    save_user_catalog_entries(
+        (
+            ProviderCatalogEntry(
+                name="acme",
+                display_name="Acme",
+                kind="openai-compatible",
+                base_url="https://api.example.test/v1",
+                api_key_env="ACME_API_KEY",
+                credential_name="acme-key",
+                models=("m1",),
+                default_model="m1",
+                docs_url="https://api.example.test/v1",
+            ),
+        ),
+        served_paths,
+    )
+    store = FileCredentialStore(credentials_path(served_paths))
+    store.set("acme-key", "sk-acme")
+    store.set("orphan", "sk-orphan")
+
+    async def forget(client: SessionClient) -> None:
+        assert await client.forget_login("acme-key") == LogoutResult(removed=True)
+        assert await client.forget_login("orphan") == LogoutResult(removed=True)
+        store.set("acme-key", "sk-acme")
+        assert await client.forget_login("acme") == LogoutResult(removed=True)
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            await forget(remote)
+    else:
+        await forget(local)
+    assert store.names() == ()
+    await session.aclose()
+
+
+def _catalog_entry(name: str, credential_name: str | None) -> ProviderCatalogEntry:
+    return ProviderCatalogEntry(
+        name=name,
+        display_name=name,
+        kind="openai-compatible",
+        base_url="https://api.example.test/v1",
+        api_key_env=f"{name.upper()}_API_KEY",
+        credential_name=credential_name,
+        models=("m1",),
+        default_model="m1",
+        docs_url="https://api.example.test/v1",
+    )
+
+
+@pytest.mark.anyio
+async def test_a_logout_forgets_the_key_stored_under_a_name_before_a_provider_of_that_name(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    # Acme keeps its key under "team", the name of a provider whose key is
+    # kept under "team-key": the picker shows both keys by their own names.
+    save_user_catalog_entries(
+        (_catalog_entry("acme", "team"), _catalog_entry("team", "team-key")), served_paths
+    )
+    store = FileCredentialStore(credentials_path(served_paths))
+    store.set("team", "sk-acme")
+    store.set("team-key", "sk-team")
+    async with served(LocalSessionClient(session)) as remote:
+        assert set(await remote.stored_credential_names()) == {"team", "team-key"}
+        assert await remote.forget_login("team") == LogoutResult(removed=True)
+        assert store.names() == ("team-key",)
+        # With nothing stored under it, the name is the provider's.
+        assert await remote.forget_login("team") == LogoutResult(removed=True)
+        assert store.names() == ()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_logout_forgets_a_key_the_catalog_cannot_name_by_the_name_given(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    store = FileCredentialStore(credentials_path(served_paths))
+    async with served(LocalSessionClient(session)) as remote:
+        # A provider that keeps no credential, with a key under its name.
+        save_user_catalog_entries((_catalog_entry("envonly", None),), served_paths)
+        store.set("envonly", "sk-env")
+        assert await remote.forget_login("envonly") == LogoutResult(removed=True)
+        assert await remote.forget_login("envonly") == LogoutResult(removed=False)
+        # A catalog that does not load.
+        user_catalog_path(served_paths).write_text("not = [toml", encoding="utf-8")
+        store.set("orphan", "sk-orphan")
+        assert await remote.forget_login("orphan") == LogoutResult(removed=True)
+        assert await remote.forget_login("orphan") == LogoutResult(removed=False)
+    assert store.names() == ()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_logout_neither_offers_nor_forgets_a_llama_cpp_servers_key(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    store = FileCredentialStore(credentials_path(TauPaths(home=served_home)))
+    store.set(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123", "local-key")
+    store.set("openai", "sk-openai")
+    async with served(LocalSessionClient(session)) as remote:
+        assert tuple(await remote.stored_credential_names()) == ("openai",)
+        with pytest.raises(ValueError, match="/local keeps it"):
+            await remote.forget_login(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123")
+    assert store.get(f"{LLAMA_CPP_CREDENTIAL_PREFIX}AbC-123") == "local-key"
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_session_that_saves_no_provider_settings_refuses_a_login_and_writes_nothing(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    home = tmp_path / "home"
+    paths = TauPaths(home=home)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=paths),
+            persist_provider_settings=False,
+        )
+    )
+    oauth = OAuthCredential(access="access", refresh="refresh", expires=123)
+    custom = CustomProviderLogin(
+        provider_name="nebius",
+        display_name="Nebius",
+        base_url="https://api.example.test/v1",
+        api_key_env="NEBIUS_API_KEY",
+        models=("m1",),
+        default_model="m1",
+        api_key="sk-nebius",
+    )
+
+    async def refused(client: SessionClient) -> None:
+        for login in (
+            client.save_api_key_login("openrouter", "sk-router"),
+            client.save_oauth_login("openai-codex", oauth),
+            client.save_custom_provider(custom),
+        ):
+            with pytest.raises(ValueError, match="does not save provider settings"):
+                await login
+
+    local = LocalSessionClient(session)
+    if over_the_wire:
+        async with served(local) as remote:
+            # What a frontend asks before it starts a login's dialog.
+            attached = await remote.attach(_Collector())
+            assert attached.snapshot.saves_provider_settings is False
+            await refused(remote)
+    else:
+        assert local.snapshot().saves_provider_settings is False
+        await refused(local)
+    assert not credentials_path(paths).exists()
+    assert not (home / "providers.json").exists()
+    assert not user_catalog_path(paths).exists()
+    await session.aclose()
+
+
+@dataclass
+class _ReloadFails(_Session):
+    """A session whose provider settings no longer load."""
+
+    def reload_provider_settings(self) -> None:
+        raise ProviderConfigError("providers.json names no such provider")
+
+
+@pytest.mark.anyio
+async def test_a_logout_whose_reload_fails_says_the_login_is_gone_and_what_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("TAU_HOME", str(home))
+    store = FileCredentialStore(credentials_path(TauPaths(home=home)))
+    store.set("openai", "sk-openai")
+    client = LocalSessionClient(_ReloadFails(tmp_path))
+    changes: _Collector[SessionEvent] = _Collector()
+    await client.attach(changes)
+    published: list[bool] = []
+    real_publish = client.publish
+
+    async def publish(*, transcript: bool = False) -> None:
+        published.append(transcript)
+        await real_publish(transcript=transcript)
+
+    monkeypatch.setattr(client, "publish", publish)
+    async with served(client) as remote:
+        outcome = await remote.forget_login("openai")
+
+    assert outcome == LogoutResult(
+        removed=True, reload_error="providers.json names no such provider"
+    )
+    assert store.get("openai") is None
+    assert published == [False]
+
+
+async def _session_using_nebius(tmp_path: Path, home: Path) -> CodingSession:
+    """A session that saves provider settings, its provider a custom one."""
+    paths = TauPaths(home=home)
+    save_custom_provider(
+        CustomProviderLogin(
+            provider_name="nebius",
+            display_name="Nebius",
+            base_url="https://api.example.test/v1",
+            api_key_env="NEBIUS_API_KEY",
+            models=("m1",),
+            default_model="m1",
+            api_key="sk-nebius",
+        ),
+        paths=paths,
+    )
+    settings = load_provider_settings(paths)
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="m1",
+            provider_name="nebius",
+            provider_settings=settings,
+            runtime_provider_config=settings.get_provider("nebius"),
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=paths),
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_a_login_over_the_wire_reloads_the_sessions_provider_settings(
+    tmp_path: Path,
+) -> None:
+    session = await _session_using_nebius(tmp_path, tmp_path / "home")
+    assert session.provider_settings is not None
+    assert "acme" not in {provider.name for provider in session.provider_settings.providers}
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="acme",
+                display_name="Acme",
+                base_url="https://api.example.test/v1",
+                api_key_env="ACME_API_KEY",
+                models=("a1",),
+                default_model="a1",
+                api_key="sk-acme",
+            )
+        )
+    assert session.provider_settings.get_provider("acme").default_model == "a1"
+    assert session.provider_name == "nebius"
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key_in_environment", [False, True])
+async def test_a_logout_of_the_provider_in_use_says_whether_it_could_be_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key_in_environment: bool
+) -> None:
+    if key_in_environment:
+        monkeypatch.setenv("NEBIUS_API_KEY", "sk-from-env")
+    else:
+        monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    home = tmp_path / "home"
+    session = await _session_using_nebius(tmp_path, home)
+    async with served(LocalSessionClient(session)) as remote:
+        outcome = await remote.forget_login("nebius")
+    assert outcome.removed is True
+    if key_in_environment:
+        assert outcome.reload_error is None
+    else:
+        # Nothing is left to build the provider with, so the session keeps
+        # the one it has, and the logout says why.
+        assert outcome.reload_error is not None
+        assert "NEBIUS_API_KEY" in outcome.reload_error
+    assert session.provider_name == "nebius"
+    assert FileCredentialStore(credentials_path(TauPaths(home=home))).names() == ()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_custom_provider_is_saved_as_it_was_checked_its_values_stripped(
+    tmp_path: Path,
+) -> None:
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+    padded = CustomProviderLogin(
+        provider_name=" nebius ",
+        display_name=" ",
+        base_url=" https://api.example.test/v1/ ",
+        api_key_env=" NEBIUS_API_KEY ",
+        models=(" m1 ", "m2"),
+        default_model="m1 ",
+        api_key=" sk-nebius\n",
+    )
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_custom_provider(padded)
+    store = FileCredentialStore(credentials_path(served_paths))
+    assert store.names() == ("nebius",)
+    assert store.get("nebius") == "sk-nebius"
+    provider = load_provider_settings(served_paths).get_provider("nebius")
+    assert provider.base_url == "https://api.example.test/v1"
+    assert provider.api_key_env == "NEBIUS_API_KEY"
+    assert provider.models == ("m1", "m2")
+    assert provider.default_model == "m1"
+    catalog = user_catalog_path(served_paths).read_text("utf-8")
+    assert 'name = "nebius"' in catalog and 'display_name = "nebius"' in catalog
     await session.aclose()
 
 

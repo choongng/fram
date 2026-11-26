@@ -1334,6 +1334,16 @@ class CodingSession:
         return self._provider_settings
 
     @property
+    def saves_provider_settings(self) -> bool:
+        """Whether this session writes its home's `providers.json`.
+
+        False for a child session, or any made with
+        `CodingSessionConfig.persist_provider_settings` off: its choices stay
+        in memory, and a login through it is refused.
+        """
+        return self._saves_provider_settings()
+
+    @property
     def resource_paths(self) -> TauResourcePaths:
         """Return where this session finds its home and its project's resources.
 

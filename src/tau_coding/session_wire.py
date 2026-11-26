@@ -93,7 +93,7 @@ from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
 from tau_coding.extensions.api import NotifyLevel, Placement
 from tau_coding.project_trust import ProjectTrustResolution
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_login import CustomProviderLogin, LogoutResult
 from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
 from tau_coding.resources import ResourceDiagnostic, ThemeFile
@@ -551,7 +551,7 @@ class SessionCalls(Protocol):
 
     async def save_custom_provider(self, login: CustomProviderLogin) -> None: ...
 
-    async def forget_login(self, provider_name: str) -> bool: ...
+    async def forget_login(self, provider_name: str) -> LogoutResult: ...
 
     async def refresh_model_catalogs(self) -> None: ...
 
@@ -1109,7 +1109,7 @@ class SessionServer:
     async def save_custom_provider(self, login: CustomProviderLogin) -> None:
         await self._client.save_custom_provider(login)
 
-    async def forget_login(self, provider_name: str) -> bool:
+    async def forget_login(self, provider_name: str) -> LogoutResult:
         return await self._client.forget_login(provider_name)
 
     async def refresh_model_catalogs(self) -> None:
@@ -1600,7 +1600,7 @@ class RemoteSessionClient:
         async with _login_calls():
             await self._calls.save_custom_provider(login)
 
-    async def forget_login(self, provider_name: str) -> bool:
+    async def forget_login(self, provider_name: str) -> LogoutResult:
         async with _login_calls():
             return await self._calls.forget_login(provider_name)
 

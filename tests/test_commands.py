@@ -511,12 +511,12 @@ def test_logout_command_requests_provider_logout(tmp_path: Path) -> None:
     assert result.logout_provider == "openai"
 
 
-def test_logout_command_rejects_unknown_provider(tmp_path: Path) -> None:
-    result = create_default_command_registry().execute(FakeSession(tmp_path), "/logout local")
+def test_logout_command_leaves_a_name_no_built_in_has_to_the_session(tmp_path: Path) -> None:
+    # It may be a custom provider's, which only the session's home defines.
+    result = create_default_command_registry().execute(FakeSession(tmp_path), "/logout nebius")
 
     assert result.handled is True
-    assert result.message is not None
-    assert "Unknown logout provider: local" in result.message
+    assert result.logout_provider == "nebius"
 
 
 def test_reload_command_requests_async_session_reload(tmp_path: Path) -> None:

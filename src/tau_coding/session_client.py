@@ -55,7 +55,7 @@ from tau_exec import Sink, Workspace
 if TYPE_CHECKING:
     from tau_coding.credentials import OAuthCredential
     from tau_coding.project_trust import ProjectTrustResolution
-    from tau_coding.provider_login import CustomProviderLogin
+    from tau_coding.provider_login import CustomProviderLogin, LogoutResult
     from tau_coding.reload import CodingReloadSummary
     from tau_coding.resources import ResourceDiagnostic, ThemeFile
 
@@ -170,6 +170,9 @@ class SessionSnapshot:
     project_trust_resolution: ProjectTrustResolution | None = None
     last_diagnostic_log_path: Path | None = None
     capabilities: frozenset[str] = frozenset()
+    #: False for a session that writes no `providers.json`, as a child
+    #: session does not; it refuses a login, so a frontend asks first.
+    saves_provider_settings: bool = True
 
 
 SNAPSHOT_FIELDS: tuple[str, ...] = tuple(field.name for field in fields(SessionSnapshot))
@@ -487,7 +490,8 @@ class SessionClient(Protocol):
     # A login is kept in the session's home, which need not be the frontend's:
     # one attached with `tau attach` holds a session another process serves.
     # Each save reloads the session's provider settings; choosing the provider
-    # is left to `set_provider`.
+    # is left to `set_provider`. A session that saves no provider settings, as
+    # a child session does not, refuses each save with `ValueError`.
 
     async def stored_credential_names(self) -> tuple[str, ...]:
         """Return the names of the credentials the session's home keeps."""
@@ -508,8 +512,12 @@ class SessionClient(Protocol):
         """Define an OpenAI-compatible provider, with its key, in the session's home."""
         ...
 
-    async def forget_login(self, provider_name: str) -> bool:
-        """Delete a built-in provider's stored credential. False when there was none."""
+    async def forget_login(self, provider_name: str) -> LogoutResult:
+        """Delete a provider's stored credential, and say what came of it.
+
+        The provider is a built-in one or a custom one the session's home
+        defines; a custom provider's definition is kept.
+        """
         ...
 
     async def refresh_model_catalogs(self) -> None: ...

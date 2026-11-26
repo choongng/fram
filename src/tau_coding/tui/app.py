@@ -121,7 +121,11 @@ from tau_coding.provider_catalog import (
     ProviderCatalogEntry,
     builtin_provider_entry,
 )
-from tau_coding.provider_login import CustomProviderLogin
+from tau_coding.provider_login import (
+    CustomProviderField,
+    CustomProviderLogin,
+    custom_provider_problem,
+)
 from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
@@ -210,6 +214,10 @@ COMPLETION_MAX_VISIBLE_LINES = 16
 COMPLETION_MIN_TRANSCRIPT_LINES = 4
 # The completion list's top and bottom border.
 COMPLETION_WIDGET_CHROME_LINES = 2
+LOGIN_REFUSED_MESSAGE = (
+    "This session does not save provider settings, so it cannot keep a login; "
+    "log in from a session that does."
+)
 NO_STORED_CREDENTIALS_MESSAGE = (
     "No stored credentials to remove. /logout only removes credentials saved by /login; "
     "environment variables and providers.json config are unchanged."
@@ -3465,6 +3473,17 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         self.query_one("#model-picker-help", Static).update(help_text)
 
 
+#: The dialog's input for each field a custom provider's check can fault.
+_CUSTOM_PROVIDER_INPUTS: dict[CustomProviderField, str] = {
+    "provider_name": "custom-provider-name",
+    "base_url": "custom-provider-base-url",
+    "api_key_env": "custom-provider-api-key-env",
+    "models": "custom-provider-models",
+    "default_model": "custom-provider-default-model",
+    "api_key": "custom-provider-api-key",
+}
+
+
 class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFlowAction | None]):
     """Prompt for adding an OpenAI-compatible custom provider."""
 
@@ -3548,57 +3567,40 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
         self.query_one(f"#{self._INPUT_ORDER[index + 1]}", Input).focus()
 
     def _collect_result(self) -> CustomProviderLoginResult | None:
-        provider_name = self._field("custom-provider-name", "Provider name")
-        if provider_name is None:
-            return None
-        base_url = self._field("custom-provider-base-url", "Base URL")
-        if base_url is None:
-            return None
-        api_key_env = self._field("custom-provider-api-key-env", "API key environment variable")
-        if api_key_env is None:
-            return None
-        models_text = self._field("custom-provider-models", "Model ids")
-        if models_text is None:
-            return None
-        models = tuple(
-            dict.fromkeys(item.strip() for item in models_text.split(",") if item.strip())
-        )
-        if not models:
-            self.query_one("#custom-provider-help", Static).update(
-                "At least one model id is required."
-            )
-            self.query_one("#custom-provider-models", Input).focus()
-            return None
-        default_model = self._field("custom-provider-default-model", "Default model")
-        if default_model is None:
-            return None
-        if default_model not in models:
-            self.query_one("#custom-provider-help", Static).update(
-                "Default model must be included in the model list."
-            )
-            self.query_one("#custom-provider-default-model", Input).focus()
-            return None
-        api_key = self._field("custom-provider-api-key", "API key")
-        if api_key is None:
-            return None
-        display_name = self.query_one("#custom-provider-display-name", Input).value.strip()
-        return CustomProviderLoginResult(
-            provider_name=provider_name,
-            display_name=display_name or provider_name,
-            base_url=base_url,
-            api_key_env=api_key_env,
-            models=models,
-            default_model=default_model,
-            api_key=api_key,
-        )
+        def value(input_id: str) -> str:
+            return self.query_one(f"#{input_id}", Input).value.strip()
 
-    def _field(self, input_id: str, label: str) -> str | None:
-        value = self.query_one(f"#{input_id}", Input).value.strip()
-        if value:
-            return value
-        self.query_one("#custom-provider-help", Static).update(f"{label} is required.")
-        self.query_one(f"#{input_id}", Input).focus()
-        return None
+        provider_name = value("custom-provider-name")
+        login = CustomProviderLogin(
+            provider_name=provider_name,
+            display_name=value("custom-provider-display-name") or provider_name,
+            base_url=value("custom-provider-base-url"),
+            api_key_env=value("custom-provider-api-key-env"),
+            models=tuple(
+                dict.fromkeys(
+                    item.strip()
+                    for item in value("custom-provider-models").split(",")
+                    if item.strip()
+                )
+            ),
+            default_model=value("custom-provider-default-model"),
+            api_key=value("custom-provider-api-key"),
+        )
+        # The session refuses the same, so the dialog and it cannot disagree.
+        problem = custom_provider_problem(login)
+        if problem is not None:
+            self.query_one("#custom-provider-help", Static).update(problem.message)
+            self.query_one(f"#{_CUSTOM_PROVIDER_INPUTS[problem.field]}", Input).focus()
+            return None
+        return CustomProviderLoginResult(
+            provider_name=login.provider_name,
+            display_name=login.display_name,
+            base_url=login.base_url,
+            api_key_env=login.api_key_env,
+            models=login.models,
+            default_model=login.default_model,
+            api_key=login.api_key,
+        )
 
     def action_back(self) -> None:
         """Return to the login method picker."""
@@ -7701,7 +7703,20 @@ class TauTuiApp(App[None]):
             )
         )
 
+    def _refuses_login(self) -> bool:
+        """Say so, and return True, when the session would refuse a login.
+
+        Asked before a dialog opens, so that a subscription login's browser
+        flow is not run only for the session to refuse what it got.
+        """
+        if self.session_state.saves_provider_settings:
+            return False
+        self._notify(LOGIN_REFUSED_MESSAGE, severity="error")
+        return True
+
     def _open_login_picker(self) -> None:
+        if self._refuses_login():
+            return
         self.push_screen(
             LoginMethodPickerScreen(theme=self.tui_settings.resolved_theme),
             callback=self._handle_login_method_result,
@@ -7747,6 +7762,8 @@ class TauTuiApp(App[None]):
             self._open_login(provider_name, method=method)
 
     def _open_custom_provider_login(self) -> None:
+        if self._refuses_login():
+            return
         self.push_screen(
             CustomProviderLoginScreen(theme=self.tui_settings.resolved_theme),
             callback=self._handle_custom_provider_login_result,
@@ -7783,6 +7800,8 @@ class TauTuiApp(App[None]):
         self._refresh()
 
     def _open_login(self, provider_name: str, *, method: str | None = None) -> None:
+        if self._refuses_login():
+            return
         entry = builtin_provider_entry(provider_name)
         if entry is None:
             self._notify(f"Unknown provider: {provider_name}", severity="error")
@@ -7839,9 +7858,17 @@ class TauTuiApp(App[None]):
             return
         try:
             await self.client.save_api_key_login(entry.name, api_key)
-            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
+            return
+        try:
+            await self.client.set_provider(entry.name, persist_default=False)
+        except Exception as exc:  # noqa: BLE001 - the login is kept; say what failed
+            self._notify(
+                f"Saved login for {entry.display_name}, but could not switch to it: {exc}",
+                severity="error",
+            )
+            self._refresh()
             return
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()
@@ -7873,9 +7900,17 @@ class TauTuiApp(App[None]):
             # The browser flow ran here, where the browser is; the credential
             # it got is kept in the session's home.
             await self.client.save_oauth_login(entry.name, credential)
-            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
+            return
+        try:
+            await self.client.set_provider(entry.name, persist_default=False)
+        except Exception as exc:  # noqa: BLE001 - the login is kept; say what failed
+            self._notify(
+                f"Saved login for {entry.display_name}, but could not switch to it: {exc}",
+                severity="error",
+            )
+            self._refresh()
             return
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()
@@ -7887,6 +7922,7 @@ class TauTuiApp(App[None]):
             self._notify(f"Could not list stored credentials: {exc}", severity="error")
             return
         providers = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG, names)
+        providers += _stored_custom_providers(BUILTIN_PROVIDER_CATALOG, names)
         if not providers:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
@@ -7906,32 +7942,60 @@ class TauTuiApp(App[None]):
             await self._logout(provider_name)
 
     async def _logout(self, provider_name: str) -> None:
-        entry = builtin_provider_entry(provider_name)
-        if entry is None:
-            self._notify(f"Unknown provider: {provider_name}", severity="error")
-            return
+        # A name that is no built-in provider's may be a custom provider the
+        # session's home defines, which only the session can tell.
+        entry = builtin_provider_entry(provider_name) or _custom_provider_entry(provider_name)
 
         if entry.credential_name is None:
             self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
 
         try:
-            forgotten = await self.client.forget_login(entry.name)
+            outcome = await self.client.forget_login(entry.name)
         except Exception as exc:  # noqa: BLE001 - surface logout failures in the TUI
             self._notify(f"Could not log out: {exc}", severity="error")
             return
-        if not forgotten:
-            self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
+        if not outcome.removed:
+            if builtin_provider_entry(provider_name) is None:
+                await self._notify_unknown_logout(provider_name)
+            else:
+                self._notify(NO_STORED_CREDENTIALS_MESSAGE, severity="warning")
             return
 
         if entry.kind == "openai-codex":
-            self._notify(f"Logged out of {entry.display_name}.")
+            message = f"Logged out of {entry.display_name}."
         else:
-            self._notify(
+            message = (
                 f"Removed stored API key for {entry.display_name}. "
                 "Environment variables and providers.json config are unchanged."
             )
+        if outcome.reload_error is None:
+            self._notify(message)
+        else:
+            # The session kept its provider as it was built, with the key it
+            # held, which may be the one just removed.
+            failure = outcome.reload_error.rstrip(".")
+            self._notify(
+                f"{message} Provider settings could not be reloaded: {failure}. "
+                "This session keeps using its provider's key until you switch provider "
+                "or restart.",
+                severity="warning",
+            )
         self._refresh()
+
+    async def _notify_unknown_logout(self, provider_name: str) -> None:
+        """Say that nothing is stored under `provider_name`, and what is."""
+        try:
+            names = await self.client.stored_credential_names()
+        except Exception:  # noqa: BLE001 - the listing only helps the message
+            names = ()
+        removable = _stored_credential_providers(BUILTIN_PROVIDER_CATALOG, names)
+        removable += _stored_custom_providers(BUILTIN_PROVIDER_CATALOG, names)
+        listing = ", ".join(provider.name for provider in removable) or "none"
+        self._notify(
+            f"Unknown logout provider: {provider_name}\nStored credentials: {listing}",
+            severity="warning",
+        )
 
     def _available_model_choices(self) -> tuple[ModelChoice, ...]:
         return self.session_state.available_model_choices
@@ -8943,6 +9007,8 @@ def _named_session_title(title: str | None) -> str | None:
 
 
 def _login_provider_label(provider: ProviderCatalogEntry) -> str:
+    if provider.display_name == provider.name:  # a custom provider known by name alone
+        return provider.name
     return f"{provider.display_name} — {provider.name}"
 
 
@@ -8968,6 +9034,36 @@ def _stored_credential_providers(
         provider
         for provider in providers
         if provider.credential_name is not None and provider.credential_name in stored
+    )
+
+
+def _stored_custom_providers(
+    providers: Sequence[ProviderCatalogEntry],
+    stored_names: Sequence[str],
+) -> tuple[ProviderCatalogEntry, ...]:
+    """Entries for the stored credentials no built-in provider keeps.
+
+    A custom provider keeps its key under its own name. Its definition is in
+    the session's home, which an attached TUI cannot read, so the entry is
+    made from the name alone, for the picker and for `forget_login`.
+    """
+    builtin_names = frozenset(
+        provider.credential_name for provider in providers if provider.credential_name
+    )
+    return tuple(_custom_provider_entry(name) for name in stored_names if name not in builtin_names)
+
+
+def _custom_provider_entry(name: str) -> ProviderCatalogEntry:
+    return ProviderCatalogEntry(
+        name=name,
+        display_name=name,
+        kind="openai-compatible",
+        base_url="",
+        api_key_env="",
+        credential_name=name,
+        models=(),
+        default_model="",
+        docs_url="",
     )
 
 
