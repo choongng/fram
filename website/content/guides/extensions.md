@@ -627,6 +627,20 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   `await ctx.updates.put(ToolOutcome(...))` becomes a `tool_execution_update`
   event and drives the TUI's live progress line.
 
+An extension can also run a command for a model to read:
+`run_kept(workspace, spec, name=...)` runs a command to its end and returns a
+`KeptRun`, the record the bash tool's results get on their way to the
+transcript: `exit_code`, `timed_out`, `killed`, `duration_seconds` and `passed`,
+the whole `output` (standard error merged in), `kept_at`, the copy saved as
+`run-<name>.txt` in the workspace's kept-output directory, and `view`, the
+output as a bash result shows it, with `(no output)` for none, a closing line
+for a command that did not exit 0, and long output cut in the middle with a
+marker naming `kept_at`. Pass `limits=BufferLimits(...)` to cut it elsewhere.
+Use it for a command the extension runs on its own behalf, a check say, whose
+result a model will read. It is not a tool call: it is not in the transcript and
+no `tool_result` hook sees it. `run_kept`, `KeptRun` and `BufferLimits` import
+from `tau_coding.extensions`.
+
 To report a failure to the model, return `ToolOutcome(..., is_error=True)` with
 the explanation as its text, or raise. Raise `tau_exec.ToolInputError` for
 arguments the tool cannot accept.
