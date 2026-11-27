@@ -118,8 +118,9 @@ def bash_tool_spec(
                 "under the system shell, not bash, so avoid bash-only syntax. "
             )
             + "Returns stdout and stderr. "
-            "In a session, long output is shortened to its end and the full output is saved "
-            "to a file named in the result. " + _timeout_sentence(default_timeout)
+            "In a session, long output keeps its start and end, with the middle cut, and the "
+            "full output is saved to a file named in the result. "
+            + _timeout_sentence(default_timeout)
         ),
         prompt_snippet=(
             "Execute bash commands (ls, grep, find, etc.)"

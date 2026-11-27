@@ -126,7 +126,7 @@ Current working directory: <tmp>/project
   },
   {
     "name": "bash",
-    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. In a session, long output is shortened to its end and the full output is saved to a file named in the result. Optionally provide a timeout in seconds; without one the command is killed after 600 seconds.",
+    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. In a session, long output keeps its start and end, with the middle cut, and the full output is saved to a file named in the result. Optionally provide a timeout in seconds; without one the command is killed after 600 seconds.",
     "input_schema": {
       "type": "object",
       "properties": {
