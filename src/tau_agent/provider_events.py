@@ -77,6 +77,10 @@ class ToolCallEndEvent(WireModel):
 DoneReason = Literal["stop", "length", "toolUse"]
 ErrorReason = Literal["aborted", "error"]
 
+#: The error a provider bridge reports for a stream that stopped with no
+#: terminal event; a stream cut by a cancel stops this way too.
+STREAM_ENDED_WITHOUT_TERMINAL = "Provider stream ended without a terminal event"
+
 
 class AssistantDoneEvent(WireModel):
     type: Literal["done"] = "done"

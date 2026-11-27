@@ -40,6 +40,7 @@ from tau_agent.messages import (
 )
 from tau_agent.provider import CancellationToken, ModelProvider
 from tau_agent.provider_events import (
+    STREAM_ENDED_WITHOUT_TERMINAL,
     AssistantDoneEvent,
     AssistantErrorEvent,
     AssistantMessageEvent,
@@ -484,6 +485,14 @@ async def _assistant_events(
                 yield MessageStartEvent(message=event.message)
             yield MessageEndEvent(message=event.message)
         elif isinstance(event, AssistantErrorEvent):
+            if event.reason == "error" and signal is not None and signal.is_cancelled():
+                # A stream cut by a cancel stops with no terminal event, which
+                # the provider bridge reports as its own error. The caller
+                # stopped it: record the turn as aborted, not as a provider
+                # fault, keeping a real provider error's own text.
+                event.error.stop_reason = "aborted"
+                if event.error.error_message in (None, STREAM_ENDED_WITHOUT_TERMINAL):
+                    event.error.error_message = "Operation aborted"
             event.error.timing = _response_timing(
                 first_output_elapsed_ns,
                 provider_elapsed_ns,

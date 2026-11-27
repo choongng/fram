@@ -13,6 +13,7 @@ from tau_agent.messages import (
     ThinkingContent,
     Usage,
 )
+from tau_agent.provider_events import STREAM_ENDED_WITHOUT_TERMINAL
 from tau_ai._provider_events import (
     ProviderErrorEvent,
     ProviderEvent,
@@ -266,6 +267,6 @@ async def canonicalize_provider_stream(
     if not terminal:
         error = partial.model_copy(deep=True)
         error.stop_reason = "error"
-        error.error_message = "Provider stream ended without a terminal event"
+        error.error_message = STREAM_ENDED_WITHOUT_TERMINAL
         error.usage = Usage()
         yield AssistantErrorEvent(reason="error", error=error)
