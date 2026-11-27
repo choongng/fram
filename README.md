@@ -31,9 +31,9 @@ plugin is included so that sub-agents work out of the box.
 Philosophically, given a user directive Fram should continue to execute against
 that until successful, avoiding or recovering from faults and obstacles.
 
-Hackability is a primary goal, Fram is written in Python. If you want to extend
-it with your own memory, steering, or other integrations it should be easy to do
-so.
+Hackability is a primary goal, Fram is written in Python and follows the modular
+design approach of Pi/Tau. If you want to extend it with your own memory,
+steering, or other integrations it should be easy to do so.
 
 ### Model Support
 
