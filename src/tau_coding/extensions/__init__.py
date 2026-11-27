@@ -103,6 +103,7 @@ from tau_coding.extensions.runtime import (
     ExtensionRuntime,
     InputHookOutcome,
 )
+from tau_coding.kept_run import KeptRun, run_kept
 from tau_coding.local_backends import (
     LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS,
     ConfigureLocalBackend,
@@ -145,6 +146,7 @@ from tau_coding.resources import parse_markdown_resource
 from tau_coding.session_types import ModelChoice
 from tau_coding.skills import Skill, format_skill_invocation
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
+from tau_coding.tool_buffers import BufferLimits
 
 # What an extension needs to run a command through `context.workspace`.
 from tau_exec.workspace import (
@@ -175,6 +177,7 @@ __all__ = [
     "LIFECYCLE_EVENT_TYPES",
     "LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS",
     "BoundSession",
+    "BufferLimits",
     "ChildHandle",
     "ChildLoad",
     "ChildResult",
@@ -240,6 +243,7 @@ __all__ = [
     "NoAuth",
     "OpenAICompatibleTransport",
     "OptionalApiKey",
+    "KeptRun",
     "KeyInterceptor",
     "LoadedExtension",
     "LoopAPI",
@@ -310,5 +314,6 @@ __all__ = [
     "Sink",
     "Workspace",
     "run",
+    "run_kept",
     "run_split",
 ]

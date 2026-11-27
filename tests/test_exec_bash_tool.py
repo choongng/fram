@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from tau_exec import LocalExecutor, ModelHints, TextPart, ToolCallContext, ToolOutcome
+from tau_exec.bash_tool import bash_tool_spec
 from tau_exec.builtin_tools import register_bash_tool, register_builtin_tools
 from tau_exec.errors import ToolInputError
 from tau_exec.testing import FakeWorkspace
@@ -128,3 +129,13 @@ async def test_cancelling_the_task_that_awaits_a_command_kills_the_command() -> 
         await call
 
     assert not workspace._processes
+
+
+def test_bash_describes_the_cut_its_output_window_makes() -> None:
+    spec = bash_tool_spec()
+
+    # The session keeps both ends of an oversized result and cuts the middle,
+    # so the description must not say only the end is kept.
+    assert spec.output_window == "ends"
+    assert "keeps its start and end" in spec.description
+    assert "shortened to its end" not in spec.description

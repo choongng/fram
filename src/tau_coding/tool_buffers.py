@@ -264,10 +264,31 @@ def buffer_tool_result(
         if ends is None:
             return result
         body, omitted = ends, "middle"
-    noun = "line" if total_lines == 1 else "lines"
-    top = f"[Output cut: {total_lines:,} {noun}, {omitted} omitted, see marker below.]"
+    top = _cut_top(total_lines, omitted)
     images = [block for block in result.content if isinstance(block, ImageContent)]
     return result.model_copy(update={"content": [TextContent(text=f"{top}\n{body}"), *images]})
+
+
+def ends_view(text: str, limits: BufferLimits, *, location: str | None, failure: str = "") -> str:
+    """`text` as the transcript shows an oversized result of the "ends" window.
+
+    Text within `limits.inline_chars` comes back whole. Longer text keeps its
+    start and end, with a marker where the middle was that names `location`,
+    the saved full output, or says why there is none (`failure`).
+    """
+    if len(text) <= limits.inline_chars:
+        return text
+    body = _ends_window(text, limits, location=location, failure=failure)
+    if body is None:
+        return text
+    total_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
+    return f"{_cut_top(total_lines, 'middle')}\n{body}"
+
+
+def _cut_top(total_lines: int, omitted: str) -> str:
+    """The first line of a cut result: how long it was and which part is gone."""
+    noun = "line" if total_lines == 1 else "lines"
+    return f"[Output cut: {total_lines:,} {noun}, {omitted} omitted, see marker below.]"
 
 
 def _where_the_rest_is(location: str | None, failure: str, *, capital: bool = False) -> str:

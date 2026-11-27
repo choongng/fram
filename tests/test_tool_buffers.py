@@ -16,6 +16,7 @@ from tau_coding.tool_buffers import (
     INLINE_TOKENS_ENV,
     BufferLimits,
     buffer_tool_result,
+    ends_view,
     read_first_line,
 )
 from tau_coding.tools import create_read_tool
@@ -614,3 +615,20 @@ def test_the_inline_floor_is_2000_tokens_and_less_on_a_small_window(
     }
     limits = BufferLimits.for_context_window(32_000)
     assert (limits.inline_chars, limits.window_chars) == (8_000, 4_000)
+
+
+@pytest.mark.parametrize("size", [199, 200, 201, 5000])
+def test_ends_view_matches_an_ends_result_cut(tmp_path: Path, size: int) -> None:
+    # Text an extension shows a model must read as that model's own oversized
+    # tool results do, at the limit, one past it and well past it.
+    limits = BufferLimits(inline_chars=200, window_chars=120, window_lines=6)
+    text = "".join(f"line {n}\n" for n in range(size))[:size]
+    result = AgentToolResult(content=[TextContent(text=text)])
+
+    cut = buffer_tool_result(
+        result, buffer_dir=tmp_path, limits=limits, kept_at="/state/kept/run.txt"
+    )
+
+    shown = cut.content[0]
+    assert isinstance(shown, TextContent)
+    assert ends_view(text, limits, location="/state/kept/run.txt") == shown.text
