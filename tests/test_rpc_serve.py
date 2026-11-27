@@ -448,12 +448,16 @@ def test_a_lock_taken_on_a_file_removed_meanwhile_is_taken_again(
     lock = short_tmp / "s.sock.lock"
     flock = fcntl.flock
     removed = []
+    held: list[int] = []
 
     def flock_after_the_holder_left(descriptor: int, operation: int) -> None:
         # A server on its way out removes the lock file between our opening
         # it and our locking it.
         if not removed:
             removed.append(os.fstat(descriptor).st_ino)
+            # Keep the removed file open, so that its inode number is not
+            # handed to the file made in its place, as ext4 is apt to do.
+            held.append(os.open(lock, os.O_RDONLY))
             lock.unlink()
         flock(descriptor, operation)
 
@@ -465,6 +469,7 @@ def test_a_lock_taken_on_a_file_removed_meanwhile_is_taken_again(
     with pytest.raises(ServeError, match="already listening"):
         rpc_serve._Claim(path)
     claim.release()
+    os.close(held[0])
 
 
 def test_a_lock_on_a_file_that_was_removed_is_not_taken_for_the_lock(short_tmp: Path) -> None:
