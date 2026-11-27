@@ -25,14 +25,33 @@ Fram is a coding agent similar to Claude Code, [Pi](https://pi.dev), or
 to perform well out of the box on complex and long-running tasks across a range
 of open models, incorporating accumulated lessons about effective context
 management, and how to mitigate the failure modes of small and locally hosted
-models. Philosophically, given a user directive Fram should continue to execute
-against that until successful, avoiding or recovering from any faults it
-encounters.
+models. The [tau-subagents](https://github.com/rian-dolphin/tau-subagents)
+plugin is included so that sub-agents work out of the box.
 
-Hackability is a primary goal, Fram is written in Python and structured as a
-contributing fork of Tau, maintaining Tau's repo layout and conventions. If you
-want to extend it with your own memory, steering, or other integrations it
-should be easy to do so.
+Philosophically, given a user directive Fram should continue to execute against
+that until successful, avoiding or recovering from faults and obstacles.
+
+Hackability is a primary goal, Fram is written in Python. If you want to extend
+it with your own memory, steering, or other integrations it should be easy to do
+so.
+
+### Model Support
+
+Fram is regularly tested against the following models:
+
+- LFM 3 VL 2B
+- Nanbeige 4.2 3B
+- Qwen 3.5 4B, 9B
+- Qwen 3.6 35B
+- Qwen 3.8 Flash Next 125B
+- Gemma 4 26B
+- DeepSeek 4.1 Flash 1017
+- Sonnet 5.5
+- Opus 5.5
+
+Qwen Flash Next is the smallest model that is likely to work for long-running
+coding tasks, the smaller models are usable for a variety of other automation
+applications.
 
 ## Install
 
