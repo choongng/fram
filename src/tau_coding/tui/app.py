@@ -7858,9 +7858,17 @@ class TauTuiApp(App[None]):
             return
         try:
             await self.client.save_api_key_login(entry.name, api_key)
-            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
+            return
+        try:
+            await self.client.set_provider(entry.name, persist_default=False)
+        except Exception as exc:  # noqa: BLE001 - the login is kept; say what failed
+            self._notify(
+                f"Saved login for {entry.display_name}, but could not switch to it: {exc}",
+                severity="error",
+            )
+            self._refresh()
             return
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()
@@ -7892,9 +7900,17 @@ class TauTuiApp(App[None]):
             # The browser flow ran here, where the browser is; the credential
             # it got is kept in the session's home.
             await self.client.save_oauth_login(entry.name, credential)
-            await self.client.set_provider(entry.name, persist_default=False)
         except Exception as exc:  # noqa: BLE001 - surface login failures in the TUI
             self._notify(f"Could not save login: {exc}", severity="error")
+            return
+        try:
+            await self.client.set_provider(entry.name, persist_default=False)
+        except Exception as exc:  # noqa: BLE001 - the login is kept; say what failed
+            self._notify(
+                f"Saved login for {entry.display_name}, but could not switch to it: {exc}",
+                severity="error",
+            )
+            self._refresh()
             return
         self._notify(f"Saved login for {entry.display_name}.")
         self._refresh()

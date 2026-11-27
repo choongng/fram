@@ -11531,6 +11531,39 @@ async def test_tui_login_on_a_server_without_login_calls_says_so_and_writes_noth
 
 
 @pytest.mark.anyio
+async def test_tui_login_whose_switch_fails_says_the_login_was_saved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[tuple[str, str | None]] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notifications.append((message, severity if isinstance(severity, str) else None))
+
+    async def reload_fails(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("model list unavailable")
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    monkeypatch.setattr(app.client, "set_provider", reload_fails)
+    entry = tui_app.builtin_provider_entry("openrouter")
+    assert entry is not None
+
+    async with app.run_test():
+        await app._handle_login_result(entry, "stored-openrouter-key")
+
+    assert len(notifications) == 1
+    message, severity = notifications[0]
+    assert message.startswith(f"Saved login for {entry.display_name}, but could not switch")
+    assert "model list unavailable" in message
+    assert severity == "error"
+    assert (tmp_path / ".tau" / "credentials.json").exists()
+
+
+@pytest.mark.anyio
 async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session_does() -> None:
     app = TauTuiApp(FakeSession())
 
