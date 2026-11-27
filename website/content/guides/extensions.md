@@ -1485,6 +1485,9 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
   (`setup_loop` counts, `setup_frontend` draws).
 - **`prompt_section.py`** — appends a labeled multi-line system-prompt section
   (`setup_loop`).
+- **`check_flips.py`** — notes when a bash command that passed earlier in the
+  session now fails, from the `exit_code` in its `details`, with the
+  `tool_result` hook (`setup_loop`).
 
 A larger, real-world extension is
 [rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents), a

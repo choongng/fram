@@ -280,3 +280,44 @@ async def test_sidebar_status_draws_the_count_the_loop_half_publishes(tmp_path: 
     await runtime.emit_session_shutdown("quit")
     assert bridge.sections == {}
     assert runtime.diagnostics == ()
+
+
+# -- check_flips.py -------------------------------------------------------------
+
+
+def _scripted_bash(codes: list[int]) -> AgentTool:
+    """A bash stand-in that exits with each of `codes` in turn."""
+    remaining = list(codes)
+
+    async def executor(tool_call_id, arguments, signal=None, on_update=None):  # noqa: ANN001, ANN202
+        del tool_call_id, signal, on_update
+        code = remaining.pop(0)
+        return AgentToolResult(
+            content=[TextContent(text=f"exit {code}")],
+            details={"command": arguments["command"], "exit_code": code, "timed_out": False},
+        )
+
+    return AgentTool(
+        name="bash", label="bash", description="fake", parameters={}, execute_fn=executor
+    )
+
+
+async def test_check_flips_notes_a_command_that_passed_and_now_fails(tmp_path: Path) -> None:
+    runtime = _runtime_with_examples(tmp_path, "check_flips.py")
+    bash = runtime.compose_tools([_scripted_bash([1, 0, 0, 2, 2])])[0]
+    texts = [(await bash.execute(f"call-{n}", {"command": "cargo test"})).text for n in range(5)]
+
+    # A first failure is not a flip; a pass then a failure is, once.
+    assert ["check_flips" in text for text in texts] == [False, False, False, True, False]
+    assert "now exits 2" in texts[3]
+    assert texts[3].startswith("exit 2")
+
+
+async def test_check_flips_keeps_each_command_apart(tmp_path: Path) -> None:
+    runtime = _runtime_with_examples(tmp_path, "check_flips.py")
+    bash = runtime.compose_tools([_scripted_bash([0, 1])])[0]
+
+    await bash.execute("call-1", {"command": "make check"})
+    other = await bash.execute("call-2", {"command": "make lint"})
+
+    assert "check_flips" not in other.text
