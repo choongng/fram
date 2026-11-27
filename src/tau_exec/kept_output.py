@@ -20,6 +20,7 @@ from itertools import count
 from pathlib import PurePosixPath, PureWindowsPath
 
 from tau_exec.executor import TextPart, ToolCallContext, ToolOutcome
+from tau_exec.workspace import Workspace, WsPath
 
 #: The directory, under a workspace's state directory, that holds kept outputs.
 KEPT_OUTPUT_DIR = "outputs"
@@ -53,21 +54,36 @@ async def keeping_large_output(
     if len(data) <= ctx.hints.keep_copy_over_bytes:
         return outcome
     try:
-        info = await ctx.workspace.info()
-        flavour = PureWindowsPath if info.platform == "win32" else PurePosixPath
-        directory = flavour(info.state_dir) / KEPT_OUTPUT_DIR
-        name = flavour(output_file_name(tool_name, ctx.tool_call_id))
-        path = str(directory / name)
-        # Some providers reuse short call ids, and the marker of an earlier
-        # result must keep pointing at the output it named.
-        for number in count(2):
-            if await ctx.workspace.stat(path) is None:
-                break
-            path = str(directory / f"{name.stem}-{number}{name.suffix}")
-        written = await ctx.workspace.write_file(path, data)
+        path = await keep_text(ctx.workspace, output_file_name(tool_name, ctx.tool_call_id), data)
     except OSError:
         return outcome
-    return replace(outcome, kept_at=written.path)
+    return replace(outcome, kept_at=path)
 
 
-__all__ = ["KEPT_OUTPUT_DIR", "keeping_large_output", "output_file_name", "output_text"]
+async def keep_text(workspace: Workspace, file_name: str, data: bytes) -> WsPath:
+    """Write `data` as `file_name` under the workspace's kept-output directory.
+
+    Returns the path written, a path on the executor. A file already there is
+    left alone, and the copy goes beside it with a number added: some providers
+    reuse short call ids, and the marker of an earlier result must keep pointing
+    at the output it named. Raises `OSError` when it cannot be written.
+    """
+    info = await workspace.info()
+    flavour = PureWindowsPath if info.platform == "win32" else PurePosixPath
+    directory = flavour(info.state_dir) / KEPT_OUTPUT_DIR
+    name = flavour(file_name)
+    path = str(directory / name)
+    for number in count(2):
+        if await workspace.stat(path) is None:
+            break
+        path = str(directory / f"{name.stem}-{number}{name.suffix}")
+    return (await workspace.write_file(path, data)).path
+
+
+__all__ = [
+    "KEPT_OUTPUT_DIR",
+    "keep_text",
+    "keeping_large_output",
+    "output_file_name",
+    "output_text",
+]

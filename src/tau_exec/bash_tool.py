@@ -190,20 +190,13 @@ def bash_tool(
         # A cancelled command was killed by this call, not by its timeout.
         timed_out = status.timed_out and not cancelled
         text = output or NO_OUTPUT
-        note: str | None = None
-        if timed_out:
-            note = (
-                f"Command timed out after {timeout:g} seconds" if timeout else "Command timed out"
-            )
-            if timeout_defaulted:
-                note += (
-                    " (the default; pass a larger `timeout` if the command"
-                    " is expected to run longer)"
-                )
-        elif cancelled:
-            note = "Command cancelled"
-        elif status.exit_code not in (0, None):
-            note = f"Command exited with code {status.exit_code}"
+        note = end_note(
+            status.exit_code,
+            timed_out=timed_out,
+            cancelled=cancelled,
+            timeout=timeout,
+            timeout_defaulted=timeout_defaulted,
+        )
         if note:
             text = append_status_block(text, note)
 
@@ -221,6 +214,30 @@ def bash_tool(
         )
 
     return bash
+
+
+def end_note(
+    exit_code: int | None,
+    *,
+    timed_out: bool,
+    cancelled: bool = False,
+    timeout: float | None = None,
+    timeout_defaulted: bool = False,
+) -> str | None:
+    """The line put after a command's output to say how it ended, or None for a
+    command that exited 0."""
+    if timed_out:
+        note = f"Command timed out after {timeout:g} seconds" if timeout else "Command timed out"
+        if timeout_defaulted:
+            note += (
+                " (the default; pass a larger `timeout` if the command is expected to run longer)"
+            )
+        return note
+    if cancelled:
+        return "Command cancelled"
+    if exit_code not in (0, None):
+        return f"Command exited with code {exit_code}"
+    return None
 
 
 async def _run(
@@ -281,4 +298,5 @@ __all__ = [
     "bash_tool",
     "bash_tool_spec",
     "described_as_bash",
+    "end_note",
 ]
