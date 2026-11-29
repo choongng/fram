@@ -7060,6 +7060,157 @@ async def test_session_new_session_uses_default_provider_model(
     assert session.provider.config.name == "openai"
 
 
+async def _session_on_openai_with_openrouter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    persist_provider_settings: bool = True,
+    extension_paths: tuple[Path, ...] = (),
+) -> tuple[CodingSession, SessionManager, TauPaths]:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test")
+    tau_paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
+    manager = SessionManager(tau_paths)
+    record = manager.create_session(cwd=tmp_path, model="gpt-5", provider_name="openai")
+    settings = ProviderSettings(
+        default_provider="openai",
+        providers=(
+            OpenAICompatibleProviderConfig(
+                name="openai",
+                models=("gpt-5",),
+                default_model="gpt-5",
+                thinking_levels=("low", "high"),
+                thinking_models=("gpt-5",),
+            ),
+            OpenAICompatibleProviderConfig(
+                name="openrouter",
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                models=("openai/gpt-5.5",),
+                default_model="openai/gpt-5.5",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        coding_session_module,
+        "create_model_provider",
+        lambda provider_config, **_kwargs: SwitchableFakeProvider(provider_config),
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=SwitchableFakeProvider(settings.get_provider("openai")),
+            model="gpt-5",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            cwd=record.cwd,
+            session_id=record.id,
+            session_manager=manager,
+            provider_name="openai",
+            provider_settings=settings,
+            runtime_provider_config=settings.get_provider("openai"),
+            resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
+            persist_provider_settings=persist_provider_settings,
+            extension_paths=extension_paths,
+            extensions_enabled=False,
+        )
+    )
+    return session, manager, tau_paths
+
+
+@pytest.mark.anyio
+async def test_session_new_session_starts_on_a_pending_model_pick(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model picked in the TUI but not yet sent a prompt carries into /new."""
+    session, manager, tau_paths = await _session_on_openai_with_openrouter(monkeypatch, tmp_path)
+    session.preview_model_choice(ModelChoice("openrouter", "openai/gpt-5.5"))
+
+    await session.new_session()
+
+    assert (session.provider_name, session.model) == ("openrouter", "openai/gpt-5.5")
+    assert session.provider.config.name == "openrouter"
+    # The pick is the default, as the next prompt would have made it, and the
+    # new session is still unindexed until its first message.
+    saved = load_provider_settings(tau_paths)
+    assert saved.default_provider == "openrouter"
+    assert manager.get_session(session.session_id) is None
+
+
+@pytest.mark.anyio
+async def test_session_new_session_starts_on_a_pending_pick_when_choices_are_not_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With saving switched off, the pick still carries into /new, unsaved."""
+    session, _manager, tau_paths = await _session_on_openai_with_openrouter(
+        monkeypatch, tmp_path, persist_provider_settings=False
+    )
+    session.preview_model_choice(ModelChoice("openrouter", "openai/gpt-5.5"))
+
+    await session.new_session()
+
+    assert (session.provider_name, session.model) == ("openrouter", "openai/gpt-5.5")
+    assert session.provider.config.name == "openrouter"
+    assert load_provider_settings(tau_paths).default_provider != "openrouter"
+
+
+@pytest.mark.anyio
+async def test_session_new_session_starts_on_a_pending_extension_provider_pick(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pending pick of an extension-registered provider carries into /new.
+
+    Such a provider is not in the provider settings, so it is not saved as the
+    default, and /new must not look it up there.
+    """
+    extension = tmp_path / "local_provider.py"
+    extension.write_text(
+        """
+from tau_coding.extensions import DynamicProvider, OpenAICompatibleTransport, ProviderModel
+
+
+def setup_loop(tau):
+    tau.register_provider(DynamicProvider(
+        id="local",
+        display_name="Local",
+        models=(ProviderModel("reasoner"), ProviderModel("tiny")),
+        default_model="tiny",
+        transport=OpenAICompatibleTransport(base_url="http://example.test/v1"),
+    ))
+""".lstrip(),
+        encoding="utf-8",
+    )
+    session, _manager, tau_paths = await _session_on_openai_with_openrouter(
+        monkeypatch, tmp_path, extension_paths=(extension,)
+    )
+    made = FakeProvider([])
+
+    async def create_dynamic(provider: DynamicProvider, **kwargs: object) -> FakeProvider:
+        return made
+
+    monkeypatch.setattr(coding_session_module, "create_dynamic_model_provider", create_dynamic)
+    session.preview_model_choice(ModelChoice("local", "reasoner"))
+
+    await session.new_session()
+
+    assert (session.provider_name, session.model) == ("local", "reasoner")
+    assert session.provider is made
+    assert load_provider_settings(tau_paths).default_provider != "local"
+
+
+@pytest.mark.anyio
+async def test_session_new_session_starts_on_a_pending_thinking_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A thinking level picked but not yet sent a prompt carries into /new."""
+    session, _manager, _tau_paths = await _session_on_openai_with_openrouter(monkeypatch, tmp_path)
+    session.preview_thinking_level("low")
+    session.preview_thinking_level("high")
+
+    await session.new_session()
+
+    assert session.thinking_level == "high"
+    assert not session.has_pending_selection
+
+
 @pytest.mark.anyio
 async def test_session_new_session_is_indexed_after_first_message(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

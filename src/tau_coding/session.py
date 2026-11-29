@@ -4127,11 +4127,34 @@ class CodingSession:
         if manager is None:
             raise ValueError("Session manager is not available")
 
+        # A model or thinking level picked but not yet committed by a prompt is
+        # still the user's choice, and the new session starts on it. A picked
+        # model would have become the default on the next prompt, so it becomes
+        # the default now, where the next prompt would have saved it: a model of
+        # a configured provider, when choices are saved. The new session takes
+        # the pick itself, so a pick that is not saved (an extension-registered
+        # provider, or saving switched off) still carries over.
+        picked = self._preview_model
+        thinking = self._preview_thinking or self._thinking_level
         provider_name = self._provider_name
         model = self._harness.config.model
         runtime_provider_config = self._runtime_provider_config
-        thinking_level = self._thinking_level
-        if self._provider_settings is not None:
+        thinking_level = thinking
+        if picked is not None:
+            provider_name, model = picked.provider_name, picked.model
+            runtime_provider_config = None
+            if self._provider_settings is not None:
+                with suppress(ProviderConfigError):
+                    runtime_provider_config = self._provider_settings.get_provider(provider_name)
+            if runtime_provider_config is not None:
+                thinking_level = _coerced_thinking_level(
+                    runtime_provider_config, model=model, current=thinking
+                )
+                if self._durable_provider_settings is not None and any(
+                    item.name == provider_name for item in self._durable_provider_settings.providers
+                ):
+                    self._persist_default_model_choice()
+        elif self._provider_settings is not None:
             selection = resolve_provider_selection(self._provider_settings)
             provider_name = selection.provider.name
             model = selection.model
@@ -4139,7 +4162,7 @@ class CodingSession:
             thinking_level = _coerced_thinking_level(
                 selection.provider,
                 model=model,
-                current=self._thinking_level,
+                current=thinking,
             )
 
         effective = self._provider_registry.effective(provider_name)
