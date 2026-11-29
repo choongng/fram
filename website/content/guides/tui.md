@@ -82,6 +82,8 @@ to search and run them. Common ones:
 - `/system` — show the active system prompt grouped by source in the transcript without adding it to context or session history
 - `/model` — pick the active model
 - `/tools` — search active tools by origin and open their full descriptions
+- `/extensions` — switch extensions off or on: **Enter** or **Space** switches
+  the highlighted one, and **Escape** applies the changes and reloads
 - `/compact` — summarize and shrink the context
 - `/resume`, `/tree` — open previous sessions or branch from history
 - `/prompts` — search prompt templates, insert an invocation, or edit the template file with **Ctrl+E**
