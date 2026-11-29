@@ -2659,6 +2659,39 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
         # A coroutine: the project's agent types are the workspace's to read.
         return agents_summary()
 
+    def subagents_command(args: str, context):  # noqa: ANN001, ANN202
+        """`/subagents [on|off]`: switch the spawn tools; bare, flip them."""
+        del context
+        word = args.strip().lower()
+        if word not in ("", "on", "off"):
+            return "Usage: /subagents [on|off]"
+        was_off = "agent" in tau.context.switched_off_tools
+        enable = was_off if word == "" else word == "on"
+        # Runs still going need the tools that read, steer and stop them, so
+        # while there are any only `agent` goes.
+        live = [run for run in manager.runs.values() if run.status not in TERMINAL_STATUSES]
+        names = SPAWN_TOOLS if enable or not live else frozenset({"agent"})
+        try:
+            changed = tau.set_tools_enabled(sorted(names), enable)
+        except RuntimeError:
+            return "Sub-agents can be switched only between runs."
+        if enable:
+            if "agent" in changed:
+                return "Sub-agents are on: the model can start them again."
+            if was_off:
+                return "Sub-agents are not on: this session has no `agent` tool."
+            return "Sub-agents are already on."
+        if not live:
+            return (
+                "Sub-agents are off: the model has no `agent` tool until "
+                "/subagents on."
+            )
+        return (
+            f"Sub-agents are off: the model can start no more until /subagents"
+            f" on. The {len(live)} still going carry on, and the model can"
+            " still read, steer and stop them; /agents lists them."
+        )
+
     async def agents_summary() -> str:
         definitions = await manager.definitions()
         lines = ["Agent types:", format_agent_type_list(definitions)]
@@ -2897,6 +2930,12 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
         jobs_command,
         description="List background jobs, or tail one by id.",
         usage="/jobs [id]",
+    )
+    tau.register_command(
+        "subagents",
+        subagents_command,
+        description="Switch sub-agents off or on for the model.",
+        usage="/subagents [on|off]",
     )
 
     async def on_parent_turn_end(event: object, context) -> None:  # noqa: ANN001
