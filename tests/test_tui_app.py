@@ -12948,6 +12948,38 @@ async def test_tui_app_up_arrow_recalls_latest_restored_user_message() -> None:
 
 
 @pytest.mark.anyio
+async def test_tui_app_up_arrow_skips_summaries_and_recalls_skill_commands() -> None:
+    app = TauTuiApp(
+        FakeSession(
+            messages=[
+                UserMessage(content="Previous conversation summary:\nwhat happened"),
+                UserMessage(content="restored prompt"),
+                AssistantMessage(content="response"),
+                UserMessage(
+                    content='<skill name="review" location="/s/SKILL.md">\nbody\n</skill>'
+                    "\n\nthe diff"
+                ),
+                AssistantMessage(content="response"),
+                UserMessage(
+                    content="The following is a summary of a branch that this conversation "
+                    "came back from:\n<summary>\nbranch work\n</summary>"
+                ),
+            ]
+        )
+    )
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.focus()
+        prompt.text = ""
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert prompt.text == "/skill:review the diff"
+        assert app._prompt_history == ("restored prompt", "/skill:review the diff")
+
+
+@pytest.mark.anyio
 async def test_tui_app_up_arrow_preserves_non_empty_prompt_movement() -> None:
     app = TauTuiApp(FakeSession(messages=[UserMessage(content="remembered prompt")]))
 
