@@ -170,15 +170,22 @@ A model can lock onto one tool call, or a pair it takes in turn, and repeat it
 for as long as a run lasts. Tau refuses a call that has already run twice among
 the last ten calls with the same result each time. The refusal goes back to the
 model in place of a result and says what to do instead, usually quoting what the
-call gave. A call whose result changes is never refused, and a `write` or `edit`
-clears the record of earlier results, because a read may now give something
-else. So does a `bash` command whose result differs from its last run, since it
-may have changed files too.
+call gave. After plain output, such as a search's, it tells the model to use
+what it has and answer if that is enough. A call whose result changes is never
+refused, and a `write` or `edit` clears the record of earlier results, because a
+read may now give something else. So does a `bash` command whose result differs
+from its last run, or that has not run before, since it may have changed files
+too. A call refused once is still refused after such a clear as soon as it gives
+the same result again, unless it gave a different one in between.
 
 Tau also refuses a `bash` command that runs one of the session's tools as a
 program, unless a program by that name exists on your `PATH`.
 
-Eight refusals in a row stop the run, which ends as aborted with that reason.
+Eight refusals in a row stop the run, which ends as aborted with that reason. A
+call that runs between them takes half a refusal off the count, but only when
+its result is new in the run. So a model that slips new calls between repeats is
+still stopped, unless at least two of its calls give something new for each
+refusal.
 
 A refusal is an ordinary tool result, so it does not invalidate the provider's
 prompt cache.

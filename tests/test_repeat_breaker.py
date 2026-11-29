@@ -17,7 +17,14 @@ from tau_agent.session import JsonlSessionStorage
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig
-from tau_coding.guards import ToolCallGuards, call_key, command_heads
+from tau_coding.guards import (
+    REPEATED_CALL_STEP,
+    REPEATED_CALL_STOP,
+    REPEATED_OUTPUT_STEP,
+    ToolCallGuards,
+    call_key,
+    command_heads,
+)
 from tau_exec import WsPath
 from tau_exec.testing import FakeWorkspace
 
@@ -294,6 +301,27 @@ async def test_a_repeated_failed_change_quotes_the_failure(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
+async def test_a_repeated_error_is_asked_to_be_acted_on(tmp_path: Path) -> None:
+    async def fail(
+        tool_call_id: object, arguments: object, signal: object = None, on_update: object = None
+    ) -> AgentToolResult:
+        raise ValueError("no such table: users")
+
+    tool = AgentTool(
+        name="query",
+        label="query",
+        description="Query something.",
+        parameters={"type": "object"},
+        execute_fn=fail,
+    )
+
+    session, _ = await _run(tmp_path, [tool], [("query", {"sql": "x"})] * 3)
+
+    assert "It said: no such table: users Do what that result asks" in _results(session)[2]
+    assert "answer now" not in _results(session)[2]
+
+
+@pytest.mark.anyio
 async def test_a_repeated_empty_result_asks_for_a_different_step(tmp_path: Path) -> None:
     ran: list[str] = []
     same: Args = {"where": "logs"}
@@ -513,7 +541,8 @@ async def test_a_run_that_keeps_repeating_ends_aborted_with_the_reason(tmp_path:
     assert isinstance(final, AssistantMessage)
     assert final.stop_reason == "aborted"
     assert final.error_message == (
-        "Not run, and the run is stopped: 8 tool calls in a row were refused."
+        "Not run, and the run is stopped: 8 tool calls were refused this run, with too few "
+        "new results between them."
     )
 
 
@@ -576,3 +605,220 @@ async def test_each_run_starts_with_a_clean_record(tmp_path: Path) -> None:
             pass
 
     assert len(ran) == 4
+
+
+def test_the_refusal_countdown_reads_as_a_sentence() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    call = ToolCall(id="c", name="read", arguments={"path": "a.py"})
+
+    notes = [guards.verdict(call, "it repeats.")[1] for _ in range(REPEATED_CALL_STOP - 1)]
+
+    assert notes[-2] is not None and notes[-2].endswith("2 more refused calls stop the run.")
+    assert notes[-1] is not None and notes[-1].endswith("1 more refused call stops the run.")
+
+
+def test_a_refused_search_is_refused_again_after_a_new_command_clears_the_record() -> None:
+    # New bash commands clear the record of earlier calls, so a model could
+    # slip a couple in between repeats and run a refused grep twice more.
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n execute a.py"})
+    other = ToolCall(id="o", name="bash", arguments={"command": "grep -n other b.py"})
+    out = AgentToolResult(content=[TextContent(text="12: execute()")])
+    guards.record(grep, out, out, False)
+    guards.record(grep, out, out, False)
+    assert guards.check(grep)[0]
+
+    guards.record(other, out, out, False)
+    assert guards.problem(grep) is None  # the new command may have changed a.py
+    guards.record(grep, out, out, False)
+
+    problem = guards.problem(grep)
+    assert problem is not None
+    assert "was refused as a repeat before, and ran again with the same result" in problem
+
+
+def test_a_refused_search_that_now_gives_something_new_is_not_refused() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n execute a.py"})
+    other = ToolCall(id="o", name="bash", arguments={"command": "sed -i s/x/execute/ a.py"})
+    out = AgentToolResult(content=[TextContent(text="12: execute()")])
+    new = AgentToolResult(content=[TextContent(text="3: execute\n12: execute()")])
+    guards.record(grep, out, out, False)
+    guards.record(grep, out, out, False)
+    assert guards.check(grep)[0]
+
+    guards.record(other, out, out, False)
+    guards.record(grep, new, new, False)
+
+    assert guards.problem(grep) is None
+
+
+def _out(text: str) -> AgentToolResult:
+    return AgentToolResult(content=[TextContent(text=text)])
+
+
+def _step(guards: ToolCallGuards, call: ToolCall, result: AgentToolResult) -> bool:
+    """Offer `call` to the guards, as a session does; run it if let through.
+
+    Returns whether it was refused.
+    """
+    refused, _ = guards.check(call)
+    if not refused and guards.take_cleared(call):
+        guards.record(call, result, result, False)
+    return refused
+
+
+def _grep_loop(guards: ToolCallGuards, new_calls_per_refusal: int, cycles: int) -> int:
+    """Re-run one grep, each time after new commands with new output.
+
+    Each new command clears the record of earlier reads, so the grep runs
+    once and is then refused. Returns the refusals.
+    """
+    grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n execute a.py"})
+    same = _out("12: execute()")
+    refusals = sum(_step(guards, grep, same) for _ in range(3))
+    for i in range(cycles):
+        for j in range(new_calls_per_refusal):
+            ls = ToolCall(id=f"l{i}.{j}", name="bash", arguments={"command": f"ls d{i}.{j}"})
+            _step(guards, ls, _out(f"file{i}.{j}"))
+        refusals += sum(_step(guards, grep, same) for _ in range(2))
+    return refusals
+
+
+def test_a_run_that_slips_a_new_call_between_repeats_is_stopped() -> None:
+    stopped: list[bool] = []
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: stopped.append(True))
+
+    _grep_loop(guards, new_calls_per_refusal=1, cycles=200)
+
+    assert stopped
+
+
+def test_refusals_taken_in_turn_with_new_results_are_stopped() -> None:
+    stopped: list[bool] = []
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: stopped.append(True))
+    call = ToolCall(id="c", name="read", arguments={"path": "a.py"})
+
+    for i in range(200):
+        guards.verdict(call, "it repeats.")
+        read = ToolCall(id=f"r{i}", name="read", arguments={"path": f"b{i}.py"})
+        assert not _step(guards, read, _out(f"b{i}"))
+
+    assert stopped
+
+
+def test_a_run_whose_calls_mostly_give_new_results_is_not_stopped() -> None:
+    stopped: list[bool] = []
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: stopped.append(True))
+
+    refusals = _grep_loop(guards, new_calls_per_refusal=2, cycles=200)
+
+    assert refusals > REPEATED_CALL_STOP
+    assert not stopped
+
+
+def test_a_result_seen_before_takes_nothing_off_the_count() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    call = ToolCall(id="c", name="read", arguments={"path": "a.py"})
+    other = ToolCall(id="o", name="read", arguments={"path": "b.py"})
+    _step(guards, other, _out("b"))
+
+    for _ in range(3):
+        guards.verdict(call, "it repeats.")
+    _step(guards, other, _out("b"))
+    note = guards.verdict(call, "it repeats.")[1]
+
+    assert note is not None and note.endswith(
+        f"{REPEATED_CALL_STOP - 4} more refused calls stop the run."
+    )
+
+
+def test_the_stop_reports_every_refusal_of_the_run() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    notes: list[str | None] = []
+    call = ToolCall(id="c", name="read", arguments={"path": "a.py"})
+
+    for i in range(3 * REPEATED_CALL_STOP):
+        _step(guards, ToolCall(id=f"n{i}", name="read", arguments={"path": f"{i}"}), _out(f"{i}"))
+        notes.append(guards.verdict(call, "it repeats.")[1])
+
+    last = next(note for note in notes if note is not None and "the run is stopped" in note)
+    total = notes.index(last) + 1
+    assert total > REPEATED_CALL_STOP
+    assert f"{total} tool calls were refused this run" in last
+
+
+def test_a_call_whose_result_changed_since_its_refusal_is_not_refused() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    read = ToolCall(id="r", name="read", arguments={"path": "a.py"})
+    clear = ToolCall(id="b", name="bash", arguments={"command": "make"})
+    old, new = _out("def f(): pass"), _out("def f(): return 1")
+    guards.record(read, old, old, False)
+    guards.record(read, old, old, False)
+    assert guards.problem(read) is not None
+    guards.problem(read)  # the refusal
+
+    guards.record(clear, _out("built"), _out("built"), False)
+    guards.record(read, new, new, False)
+    guards.record(read, old, old, False)
+
+    assert guards.problem(read) is None
+
+
+def test_only_the_latest_refusals_are_remembered() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    reads = [ToolCall(id=f"r{i}", name="read", arguments={"path": f"{i}.py"}) for i in range(12)]
+    same = _out("same")
+    for read in reads:
+        guards.record(read, same, same, False)
+        guards.record(read, same, same, False)
+        assert guards.problem(read) is not None
+    guards.record(
+        ToolCall(id="b", name="bash", arguments={"command": "make"}), _out("x"), _out("x"), False
+    )
+
+    guards.record(reads[0], same, same, False)
+    guards.record(reads[-1], same, same, False)
+
+    assert guards.problem(reads[0]) is None
+    assert guards.problem(reads[-1]) is not None
+
+
+def test_a_repeated_search_is_told_to_use_its_output() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n execute a.py"})
+    out = _out("12: execute()")
+    guards.record(grep, out, out, False)
+    guards.record(grep, out, out, False)
+
+    problem = guards.problem(grep)
+
+    assert problem is not None and problem.endswith(
+        f"It said: 12: execute() {REPEATED_OUTPUT_STEP}"
+    )
+
+
+def test_output_naming_a_tool_below_its_quote_is_still_plain_output() -> None:
+    tools = [_tool("read", [])]
+    guards = ToolCallGuards(tools=lambda: tools, stop_run=lambda: None)
+    grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n data a.py"})
+    out = _out("12: data = 1\n40: data = read(path)")
+    guards.record(grep, out, out, False)
+    guards.record(grep, out, out, False)
+
+    problem = guards.problem(grep)
+
+    assert problem is not None and problem.endswith(REPEATED_OUTPUT_STEP)
+
+
+def test_a_repeat_of_a_cut_read_is_asked_to_go_on_from_the_cut() -> None:
+    guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+    call = ToolCall(id="c", name="read", arguments={"path": "a.py"})
+    result = _out("first line\nsecond line")
+    shown = _out("first line\n[Read cut: lines 1-1. Use offset=2 to continue.]")
+    guards.record(call, result, shown, False)
+    guards.record(call, result, shown, False)
+
+    problem = guards.problem(call)
+
+    assert problem is not None and problem.endswith(REPEATED_CALL_STEP)

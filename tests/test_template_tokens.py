@@ -127,11 +127,11 @@ async def test_tool_args_with_template_tokens_refused(tmp_path: Path) -> None:
         "(`<tool_call|>` in `summary`), so the reply's next call ran into this one; "
         "send one call per reply, with the text alone. If the text must really hold that "
         "token, split it across strings in a script that joins them. 7 more refused calls "
-        "in a row stop the run."
+        "stop the run."
     )
     # A string at any depth is read, and the refusals count toward the stop.
     assert "(`<tool_call|>` in `items[0].description`)" in results[1]
-    assert "6 more refused calls in a row" in results[1]
+    assert "6 more refused calls stop the run" in results[1]
 
 
 @pytest.mark.anyio
@@ -453,7 +453,7 @@ async def test_leak_inside_required_argument_still_refused(tmp_path: Path) -> No
         "(`<tool_call|>` in `command`)"
     )
     assert "(`<tool_call|>` in `command`)" in results[1]
-    assert "6 more refused calls in a row" in results[1]
+    assert "6 more refused calls stop the run" in results[1]
 
 
 @pytest.mark.anyio
