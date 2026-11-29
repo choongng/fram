@@ -2640,11 +2640,11 @@ async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> No
         [
             [
                 assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="Fix pane title")),
+                assistant_done(message=AssistantMessage(content="Done")),
             ],
             [
                 assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="Done")),
+                assistant_done(message=AssistantMessage(content="Fix pane title")),
             ],
         ]
     )
@@ -2669,6 +2669,7 @@ async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> No
     )
 
     _ = [event async for event in session.prompt("Please fix the pane title")]
+    await session.wait_for_session_name()
 
     assert seen == [("Fix pane title", "Fix pane title")]
 
