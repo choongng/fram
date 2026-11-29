@@ -1,11 +1,21 @@
+from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
+
 from coding_tool_helpers import local_coding_tools
-from tau_coding.commands import CommandRegistry, SlashCommand, create_default_command_registry
+from tau_coding.commands import (
+    EXTENSIONS_USAGE,
+    CommandRegistry,
+    SlashCommand,
+    create_default_command_registry,
+    format_extension_choices,
+)
 from tau_coding.paths import TauPaths
 from tau_coding.reload import CodingReloadSummary, ReloadCategorySummary
 from tau_coding.session import ModelChoice
 from tau_coding.session_manager import SessionManager
+from tau_coding.session_types import ExtensionChoice
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import ProjectContextFile
 
@@ -103,6 +113,21 @@ class FakeSession:
     def reload_provider_settings(self) -> None:
         self.provider_reload_called = True
 
+    extension_choices: tuple[ExtensionChoice, ...] = ()
+    extension_switches: list[dict[str, bool]] | None = None
+    extensions_running = False
+
+    def set_extensions_enabled(self, changes: Mapping[str, bool]) -> tuple[str, ...]:
+        if self.extensions_running:
+            raise RuntimeError("running")
+        offered = {choice.name: choice.enabled for choice in self.extension_choices}
+        if set(changes) - set(offered):
+            raise ValueError("No extension to switch named missing.")
+        if self.extension_switches is None:
+            self.extension_switches = []
+        self.extension_switches.append(dict(changes))
+        return tuple(sorted(name for name, on in changes.items() if offered[name] != on))
+
 
 def test_registry_ignores_ordinary_prompts_and_skill_expansion(tmp_path: Path) -> None:
     registry = create_default_command_registry()
@@ -129,6 +154,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "autocompact",
         "compact",
         "export",
+        "extensions",
         "hotkeys",
         "local",
         "login",
@@ -637,3 +663,55 @@ def test_registry_rejects_duplicate_commands_and_aliases() -> None:
         assert "Duplicate slash command" in str(exc)
     else:  # pragma: no cover - defensive assertion
         raise AssertionError("expected duplicate command to fail")
+
+
+def _extension_session(tmp_path: Path) -> FakeSession:
+    session = FakeSession(tmp_path)
+    session.extension_choices = (
+        ExtensionChoice("linter", "user", "/home/me/.tau/extensions/linter.py", True),
+        ExtensionChoice("helper", "package", "helper.extension", False),
+    )
+    return session
+
+
+def test_bare_extensions_opens_the_screen(tmp_path: Path) -> None:
+    result = create_default_command_registry().execute(_extension_session(tmp_path), "/extensions")
+    assert result.extensions_picker_requested
+    assert not result.reload_requested
+
+
+def test_extensions_switches_some_off_and_others_on_in_one_reload(tmp_path: Path) -> None:
+    session = _extension_session(tmp_path)
+    result = create_default_command_registry().execute(session, "/extensions off linter on helper")
+    assert session.extension_switches == [{"linter": False, "helper": True}]
+    assert result.reload_requested
+    assert result.message == "Switched off: linter. Switched on: helper."
+
+
+@pytest.mark.parametrize("text", ["/extensions linter", "/extensions off", "/extensions on off"])
+def test_extensions_needs_a_state_before_each_name(tmp_path: Path, text: str) -> None:
+    session = _extension_session(tmp_path)
+    result = create_default_command_registry().execute(session, text)
+    assert result.message == EXTENSIONS_USAGE
+    assert session.extension_switches is None
+
+
+def test_extensions_reports_what_it_cannot_switch(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = _extension_session(tmp_path)
+    unknown = registry.execute(session, "/extensions off missing")
+    assert unknown.message == "No extension to switch named missing. /extensions lists them."
+    assert not unknown.reload_requested
+    unchanged = registry.execute(session, "/extensions on linter")
+    assert unchanged.message == "Those extensions are already switched so."
+    assert not unchanged.reload_requested
+    session.extensions_running = True
+    running = registry.execute(session, "/extensions off linter")
+    assert running.message == "Extensions can be switched only between runs."
+
+
+def test_extension_choices_format_for_print_mode() -> None:
+    assert format_extension_choices(
+        (ExtensionChoice("linter", "user", "/x/linter.py", False),)
+    ) == ("Extensions (/extensions on|off <name> to switch):\n  off  linter  (user: /x/linter.py)")
+    assert format_extension_choices(()).startswith("No extensions to switch")

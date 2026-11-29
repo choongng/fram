@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -20,6 +20,7 @@ from tau_coding.session_manager import (
     SessionManager,
     normalize_session_name,
 )
+from tau_coding.session_types import ExtensionChoice
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import (
     ProjectContextFile,
@@ -93,6 +94,11 @@ class CommandSession(Protocol):
     def declared_context_window_tokens(self) -> int | None: ...
 
     @property
+    def extension_choices(self) -> Sequence[ExtensionChoice]: ...
+
+    def set_extensions_enabled(self, changes: Mapping[str, bool]) -> tuple[str, ...]: ...
+
+    @property
     def thinking_level(self) -> str: ...
 
     @property
@@ -150,6 +156,7 @@ class CommandResult:
     model_selection_provider: str | None = None
     model_selection_model: str | None = None
     tools_picker_requested: bool = False
+    extensions_picker_requested: bool = False
     scoped_models_picker_requested: bool = False
     skills_picker_requested: bool = False
     theme_picker_requested: bool = False
@@ -405,6 +412,15 @@ def create_default_command_registry() -> CommandRegistry:
             usage="/model",
             description="Choose the active model.",
             handler=_model_command,
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="extensions",
+            usage="/extensions [on|off <name>...]",
+            description="Switch your extensions off or on.",
+            handler=_extensions_command,
+            search_terms=("plugins", "disable", "enable"),
         )
     )
     registry.register(
@@ -776,6 +792,55 @@ def _format_sessions(context: CommandContext) -> str:
     return "\n".join(lines)
 
 
+EXTENSIONS_USAGE = "Usage: /extensions [on|off <name>...]"
+
+
+def _extensions_command(context: CommandContext) -> CommandResult:
+    words = context.args.split()
+    if not words:
+        return CommandResult(handled=True, extensions_picker_requested=True)
+    # `on` and `off` set the state of the names after them, so one command,
+    # and one reload, can switch some extensions off and others on.
+    changes: dict[str, bool] = {}
+    enabled: bool | None = None
+    for word in words:
+        if word.lower() in ("on", "off"):
+            enabled = word.lower() == "on"
+        elif enabled is None:
+            return CommandResult(handled=True, message=EXTENSIONS_USAGE)
+        else:
+            changes[word] = enabled
+    if not changes:
+        return CommandResult(handled=True, message=EXTENSIONS_USAGE)
+    try:
+        changed = context.session.set_extensions_enabled(changes)
+    except RuntimeError:
+        return CommandResult(handled=True, message="Extensions can be switched only between runs.")
+    except ValueError as exc:
+        return CommandResult(handled=True, message=f"{exc} /extensions lists them.")
+    if not changed:
+        return CommandResult(handled=True, message="Those extensions are already switched so.")
+    lines = []
+    switched_on = [name for name in changed if changes[name]]
+    switched_off = [name for name in changed if not changes[name]]
+    if switched_off:
+        lines.append(f"Switched off: {', '.join(switched_off)}.")
+    if switched_on:
+        lines.append(f"Switched on: {', '.join(switched_on)}.")
+    return CommandResult(handled=True, reload_requested=True, message=" ".join(lines))
+
+
+def format_extension_choices(choices: Sequence[ExtensionChoice]) -> str:
+    """List the extensions `/extensions` can switch, for a frontend with no screen."""
+    if not choices:
+        return "No extensions to switch: none were found, or this launch loads none."
+    lines = ["Extensions (/extensions on|off <name> to switch):"]
+    for choice in choices:
+        state = "on " if choice.enabled else "off"
+        lines.append(f"  {state}  {choice.name}  ({choice.source}: {choice.location})")
+    return "\n".join(lines)
+
+
 def _tools_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, tools_picker_requested=True)
 
@@ -955,6 +1020,11 @@ def _format_diagnostics(
     lines = ["Resource diagnostics:"]
     lines.extend(f"- {diagnostic.format()}" for diagnostic in filtered)
     return lines
+
+
+def with_reload_summary(message: str | None, summary: str) -> str:
+    """Put a reload's ``summary`` after what the command that asked for it said."""
+    return summary if not message else f"{message}\n\n{summary}"
 
 
 def format_reload_summary(summary: CodingReloadSummary) -> str:

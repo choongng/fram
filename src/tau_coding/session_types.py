@@ -27,6 +27,21 @@ class ModelChoice:
 
 
 @dataclass(frozen=True, slots=True)
+class ExtensionChoice:
+    """An extension the user can switch off or on, as `/extensions` lists it.
+
+    ``source`` is ``"user"`` for the user's extension directory and
+    ``"package"`` for an installed package; ``location`` is the entry file or
+    the package's entry point.
+    """
+
+    name: str
+    source: str
+    location: str
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ModelSelectionResult:
     """Result of a candidate-first provider/model selection."""
 

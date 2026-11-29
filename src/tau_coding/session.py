@@ -112,6 +112,8 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
     WorkspaceRestartedEvent,
 )
+from tau_coding.extension_settings import read_disabled_extensions, write_disabled_extensions
+from tau_coding.extensions import SWITCHABLE_EXTENSION_SOURCES, discover_extensions
 from tau_coding.extensions.api import SessionLifecycleReason
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
@@ -230,6 +232,7 @@ from tau_coding.session_stats import SessionStats, calculate_session_stats
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE as TREE_RUNNING_MESSAGE,
 )
+from tau_coding.session_types import ExtensionChoice
 from tau_coding.session_types import (
     ManualCompactionResult as ManualCompactionResult,
 )
@@ -791,6 +794,7 @@ class CodingSession:
         # back (None when the last composition had no tool by that name) and the
         # names that came after it, so it goes back where it was.
         self._switched_off_tools: dict[str, tuple[AgentTool | None, tuple[str, ...]]] = {}
+        self._extension_choices: tuple[ExtensionChoice, ...] | None = None
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
@@ -2277,6 +2281,75 @@ class CodingSession:
         return self._extension_runtime.extension_names
 
     @property
+    def extension_choices(self) -> tuple[ExtensionChoice, ...]:
+        """Return the user and package extensions that can be switched off or on.
+
+        Found as the next load or reload finds them, explicit ``-e`` paths
+        included, so a package an explicit path shadows is not offered. A user
+        extension comes before a same-named explicit path and is offered;
+        switching it off lets the explicit path load. Empty when this launch
+        loads no discovered extensions (``--no-extensions``).
+        """
+        if self._extension_choices is None:
+            self._extension_choices = self._find_extension_choices()
+        return self._extension_choices
+
+    def _find_extension_choices(self) -> tuple[ExtensionChoice, ...]:
+        if not self._config.extensions_enabled:
+            return ()
+        paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
+        discovered, _ = discover_extensions(paths, extra_paths=self._config.extension_paths)
+        disabled = read_disabled_extensions(paths.root)
+        return tuple(
+            ExtensionChoice(
+                name=entry.name,
+                source=entry.source,
+                location=(
+                    str(entry.path)
+                    if entry.path is not None
+                    else entry.entry_point.value
+                    if entry.entry_point is not None
+                    else ""
+                ),
+                enabled=entry.name not in disabled,
+            )
+            for entry in discovered
+            if entry.source in SWITCHABLE_EXTENSION_SOURCES
+        )
+
+    def set_extensions_enabled(self, changes: Mapping[str, bool]) -> tuple[str, ...]:
+        """Switch extensions off (False) or on (True) from the next load on.
+
+        Saves the choice in the Tau home, for every session; the caller
+        reloads to apply it. Returns the names whose state changed. Raises
+        RuntimeError during a run and ValueError for a name `extension_choices`
+        does not offer, except that any name switched off can be switched on,
+        so one no longer installed can still be taken off the list.
+        """
+        self._require_idle("switch extensions")
+        home = resource_paths_with_cwd(self._config.resource_paths, self.cwd).root
+        before = read_disabled_extensions(home)
+        offered = {choice.name for choice in self.extension_choices}
+        unknown = sorted(
+            name
+            for name, enabled in changes.items()
+            if name not in offered and not (enabled and name in before)
+        )
+        if unknown:
+            raise ValueError(f"No extension to switch named {', '.join(unknown)}.")
+        disabled = set(before)
+        for name, enabled in changes.items():
+            if enabled:
+                disabled.discard(name)
+            else:
+                disabled.add(name)
+        if disabled == before:
+            return ()
+        write_disabled_extensions(home, disabled)
+        self._extension_choices = None
+        return tuple(sorted(before ^ disabled))
+
+    @property
     def session_stats(self) -> SessionStats:
         """Return cumulative activity and billed usage for the active branch."""
         cached = self._session_stats_cache
@@ -3605,6 +3678,7 @@ class CodingSession:
     async def reload(self) -> CodingReloadSummary:
         """Stage and atomically publish a complete replacement snapshot."""
         self._require_idle("reload")
+        self._extension_choices = None
         before_skills = _skill_signatures(self._skills)
         before_prompt_templates = _prompt_template_signatures(self._prompt_templates)
         before_context_files = _context_file_signatures(self._context_files)

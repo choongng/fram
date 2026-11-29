@@ -26,7 +26,12 @@ from tau_ai.env import (
 )
 from tau_coding.branding import BRANDING
 from tau_coding.catalog_loader import user_catalog_path
-from tau_coding.commands import format_reload_summary, resolve_command_message
+from tau_coding.commands import (
+    format_extension_choices,
+    format_reload_summary,
+    resolve_command_message,
+    with_reload_summary,
+)
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
@@ -1838,13 +1843,15 @@ async def run_print_mode(
                 )
             if command.sidebar_toggle_requested:
                 message = "The /sidebar command is interactive-only."
+            if command.extensions_picker_requested:
+                message = format_extension_choices(session.extension_choices)
             if command.reload_requested:
                 try:
                     summary = await session.reload()
                 except ValueError as exc:
                     message = f"Could not reload: {exc}"
                 else:
-                    message = format_reload_summary(summary)
+                    message = with_reload_summary(message, format_reload_summary(summary))
             if command.session_name is not None:
                 try:
                     renamed = await session.set_session_name(command.session_name)

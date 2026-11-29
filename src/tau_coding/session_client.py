@@ -41,6 +41,7 @@ from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
 from tau_coding.session_types import (
+    ExtensionChoice,
     ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
@@ -144,6 +145,8 @@ class SessionSnapshot:
     tools: tuple[AgentTool, ...] = ()
     extension_tool_sources: Mapping[str, str] | None = None
     extension_names: tuple[str, ...] = ()
+    #: The user and package extensions `/extensions` can switch off or on.
+    available_extensions: tuple[ExtensionChoice, ...] = ()
     skills: tuple[Skill, ...] = ()
     prompt_templates: tuple[PromptTemplate, ...] = ()
     context_files: tuple[ProjectContextFile, ...] = ()

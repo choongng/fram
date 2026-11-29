@@ -251,6 +251,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "tools": lambda s: tuple(s.tools),
     "extension_tool_sources": lambda s: getattr(s, "extension_tool_sources", None),
     "extension_names": lambda s: tuple(s.extension_names),
+    "available_extensions": lambda s: tuple(getattr(s, "extension_choices", ())),
     "skills": lambda s: tuple(s.skills),
     "prompt_templates": lambda s: tuple(s.prompt_templates),
     "context_files": lambda s: tuple(s.context_files),

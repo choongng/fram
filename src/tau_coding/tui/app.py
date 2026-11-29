@@ -84,6 +84,7 @@ from tau_coding.commands import (
     CommandRegistry,
     create_default_command_registry,
     format_reload_summary,
+    with_reload_summary,
 )
 from tau_coding.credentials import OAuthCredential
 from tau_coding.events import (
@@ -130,6 +131,7 @@ from tau_coding.session_client import FrontendHost, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE,
+    ExtensionChoice,
     ModelChoice,
     SessionTreeBranchResult,
     SessionTreeChoice,
@@ -3168,6 +3170,98 @@ class ThemePickerScreen(ModalScreen[TuiThemeName | None]):
         self.dismiss(None)
 
 
+class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
+    """Switch the user's extensions off and on, one row each.
+
+    Enter or Space switches the highlighted row. Closing returns the rows
+    whose state differs from when the screen opened, or None when none do,
+    so all the switches made here apply in one reload.
+    """
+
+    BINDINGS: ClassVar[list[BindingEntry]] = [
+        Binding("escape", "close", "Close", priority=True),
+        Binding("up", "cursor_up", "Up", show=False, priority=True),
+        Binding("down", "cursor_down", "Down", show=False, priority=True),
+        Binding("enter", "toggle_cursor", "Switch", show=False, priority=True),
+        Binding("space", "toggle_cursor", "Switch", show=False, priority=True),
+    ]
+
+    def __init__(self, choices: Sequence[ExtensionChoice], *, theme: TuiTheme) -> None:
+        super().__init__()
+        self.choices = tuple(choices)
+        self.theme = theme
+        self.enabled = {choice.name: choice.enabled for choice in self.choices}
+
+    def compose(self) -> ComposeResult:
+        """Compose the extensions screen."""
+        with Vertical(id="extensions-screen"):
+            yield Static("Extensions", id="extensions-title")
+            if self.choices:
+                yield ListView(
+                    *[
+                        ListItem(Label(self._label(choice), markup=False))
+                        for choice in self.choices
+                    ],
+                    id="extensions-list",
+                )
+                help_text = "Enter or Space switches - Escape applies and closes"
+            else:
+                yield Static(
+                    "No extensions to switch. None were found in your extensions"
+                    " directory or installed packages, or this launch loads none"
+                    " (--no-extensions).",
+                    id="extensions-empty",
+                )
+                help_text = "Escape closes"
+            yield Static(help_text, id="extensions-help")
+
+    def on_mount(self) -> None:
+        """Focus the first extension."""
+        if self.choices:
+            extension_list = self.query_one("#extensions-list", ListView)
+            extension_list.index = 0
+            extension_list.focus()
+
+    def _label(self, choice: ExtensionChoice) -> str:
+        marker = "[x]" if self.enabled[choice.name] else "[ ]"
+        location = (
+            _short_path(Path(choice.location)) if choice.source == "user" else choice.location
+        )
+        return f"{marker} {choice.name}  ({choice.source}: {location})"
+
+    def action_cursor_up(self) -> None:
+        """Move to the previous extension."""
+        if self.choices:
+            self.query_one("#extensions-list", ListView).action_cursor_up()
+
+    def action_cursor_down(self) -> None:
+        """Move to the next extension."""
+        if self.choices:
+            self.query_one("#extensions-list", ListView).action_cursor_down()
+
+    def action_toggle_cursor(self) -> None:
+        """Switch the highlighted extension."""
+        if not self.choices:
+            return
+        extension_list = self.query_one("#extensions-list", ListView)
+        index = extension_list.index
+        if index is None:
+            return
+        choice = self.choices[index]
+        self.enabled[choice.name] = not self.enabled[choice.name]
+        item = extension_list.children[index]
+        item.query_one(Label).update(self._label(choice))
+
+    def action_close(self) -> None:
+        """Close, returning the switches made here."""
+        changes = {
+            choice.name: self.enabled[choice.name]
+            for choice in self.choices
+            if self.enabled[choice.name] != choice.enabled
+        }
+        self.dismiss(changes or None)
+
+
 class ModelPickerSearchInput(Input):
     """Search input that keeps model-picker control keys local to the picker."""
 
@@ -4549,6 +4643,7 @@ class TauTuiApp(App[None]):
     LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     ThemePickerScreen,
+    ExtensionsScreen,
     ModelPickerScreen {
         align: center middle;
     }
@@ -4556,6 +4651,7 @@ class TauTuiApp(App[None]):
     #login-method-picker,
     #login-provider-picker,
     #theme-picker,
+    #extensions-screen,
     #model-picker {
         width: 76;
         max-width: 90%;
@@ -4570,6 +4666,7 @@ class TauTuiApp(App[None]):
     #login-method-title,
     #login-provider-title,
     #theme-picker-title,
+    #extensions-title,
     #model-picker-title {
         height: 1;
         color: $tau-chrome-text;
@@ -4586,6 +4683,7 @@ class TauTuiApp(App[None]):
     #login-method-list,
     #login-provider-list,
     #theme-picker-list,
+    #extensions-list,
     #model-picker-list {
         height: auto;
         max-height: 12;
@@ -4597,13 +4695,15 @@ class TauTuiApp(App[None]):
     #login-method-list ListItem Label,
     #login-provider-list ListItem Label,
     #theme-picker-list ListItem Label,
+    #extensions-list ListItem Label,
     #model-picker-list {
         color: $tau-screen-text;
     }
 
     #login-method-list ListItem.-highlight Label,
     #login-provider-list ListItem.-highlight Label,
-    #theme-picker-list ListItem.-highlight Label {
+    #theme-picker-list ListItem.-highlight Label,
+    #extensions-list ListItem.-highlight Label {
         background: $tau-highlight-background;
         color: $tau-highlight-text;
     }
@@ -4636,6 +4736,7 @@ class TauTuiApp(App[None]):
     #login-method-help,
     #login-provider-help,
     #theme-picker-help,
+    #extensions-help,
     #model-picker-help {
         height: 1;
         margin-top: 1;
@@ -5361,7 +5462,12 @@ class TauTuiApp(App[None]):
                     command = replace(command, message=f"Could not reload: {exc}")
                 else:
                     await self._reload_session_themes()
-                    command = replace(command, message=format_reload_summary(summary))
+                    command = replace(
+                        command,
+                        message=with_reload_summary(
+                            command.message, format_reload_summary(summary)
+                        ),
+                    )
             if command.new_session_requested:
                 await self._new_session()
             if command.compact_summary is not None:
@@ -5433,6 +5539,8 @@ class TauTuiApp(App[None]):
                 )
             if command.tools_picker_requested:
                 self._open_tools_reference()
+            if command.extensions_picker_requested:
+                self._open_extensions_screen()
             if command.skills_picker_requested:
                 self._open_skills_picker()
             if command.theme_picker_requested:
@@ -7035,6 +7143,9 @@ class TauTuiApp(App[None]):
         if isinstance(self.screen, ToolsReferenceScreen):
             self.screen.action_open_selected()
             return
+        if isinstance(self.screen, ExtensionsScreen):
+            self.screen.action_toggle_cursor()
+            return
         if isinstance(
             self.screen,
             SessionPickerScreen
@@ -7086,6 +7197,7 @@ class TauTuiApp(App[None]):
             | LoginMethodPickerScreen
             | LoginProviderPickerScreen
             | ThemePickerScreen
+            | ExtensionsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
             | ExtensionSelectScreen
@@ -7127,6 +7239,7 @@ class TauTuiApp(App[None]):
             | LoginMethodPickerScreen
             | LoginProviderPickerScreen
             | ThemePickerScreen
+            | ExtensionsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
             | ExtensionSelectScreen
@@ -8069,6 +8182,45 @@ class TauTuiApp(App[None]):
                 theme=self.tui_settings.resolved_theme,
             )
         )
+
+    def _open_extensions_screen(self) -> None:
+        """Open the screen that switches the user's extensions off and on."""
+        if self._is_session_running():
+            self._notify("Extensions can be switched only between runs.", severity="warning")
+            return
+        self.push_screen(
+            ExtensionsScreen(
+                self.session_state.available_extensions,
+                theme=self.tui_settings.resolved_theme,
+            ),
+            callback=self._handle_extensions_result,
+        )
+
+    def _handle_extensions_result(self, changes: dict[str, bool] | None) -> None:
+        if changes:
+            self.run_worker(self._apply_extension_changes(changes), exclusive=False)
+
+    async def _apply_extension_changes(self, changes: Mapping[str, bool]) -> None:
+        """Switch extensions as `/extensions on|off` would, in one reload."""
+        words = ["/extensions"]
+        for state in ("off", "on"):
+            names = [name for name, enabled in changes.items() if enabled == (state == "on")]
+            if names:
+                words += [state, *names]
+        text = " ".join(words)
+        command = await self.client.handle_command(text)
+        message = command.message
+        if command.reload_requested:
+            try:
+                summary = await self.client.reload()
+            except (RuntimeError, ValueError) as exc:
+                message = f"Could not reload: {exc}"
+            else:
+                await self._reload_session_themes()
+                message = with_reload_summary(message, format_reload_summary(summary))
+        if message:
+            self._append_command_message(text, message)
+        self._refresh()
 
     def _open_model_picker(self) -> None:
         choices = self._available_model_choices()
@@ -9119,7 +9271,7 @@ def _filter_model_choices(choices: Sequence[ModelChoice], query: str) -> tuple[M
 def _command_message_uses_transcript(command_text: str) -> bool:
     """Return whether slash-command output should appear inline in the transcript."""
     command_name = command_text.split(maxsplit=1)[0].casefold()
-    return command_name in {"/reload", "/system"}
+    return command_name in {"/reload", "/system", "/extensions"}
 
 
 def _command_message_uses_notification(command_text: str, message: str) -> bool:
