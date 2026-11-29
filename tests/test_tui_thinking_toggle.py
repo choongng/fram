@@ -650,6 +650,29 @@ async def test_a_row_mounted_after_the_placeholder_retires_it_in_the_same_call()
 
 
 @pytest.mark.anyio
+async def test_a_row_mounted_while_the_transcript_closes_does_not_fail() -> None:
+    """Closing, a widget mounts nothing, so a placeholder placed then never
+    joins the transcript. A row that arrives next, as a run's last events do
+    when the app quits mid-turn, must not look for it among the children."""
+    app = TauTuiApp(FakeSession())
+    stream = _streamer(app)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        for event in _turn_events(0, with_tool=False)[:AFTER_FIRST_THINKING_DELTA]:
+            await stream(event)
+        await pilot.pause()
+        transcript = app.query_one("#transcript", TranscriptView)
+        transcript._retire_thinking_placeholder()
+        await pilot.pause()
+        transcript._closing = True
+        try:
+            transcript.sync_thinking_placeholder()
+            transcript.mount(Static("next row"), before=transcript._bottom_boundary)
+        finally:
+            transcript._closing = False
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("between", ["queued messages", "extension widget"])
 async def test_the_notice_covers_nothing_between_the_transcript_and_it(between: str) -> None:
     """Lifted one row, the notice lands on the transcript's placeholder only

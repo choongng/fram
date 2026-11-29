@@ -1796,6 +1796,25 @@ def provider_model_max_tokens(provider: ProviderConfig, model: str | None = None
     return metadata.max_tokens if metadata is not None else None
 
 
+def _openai_compatible_max_tokens(provider: ProviderConfig, model: str) -> int | None:
+    """The catalog output limit to send as ``max_tokens``, when it fits the window.
+
+    Catalogs often give an output limit equal to the context window, or above
+    it. Sent as ``max_tokens``, it leaves no room for the prompt, and a server
+    that checks prompt plus ``max_tokens`` against the window rejects every
+    request. Such a limit is left unset, so the server applies its own.
+    (Anthropic requires ``max_tokens``, so its path sends the limit as is.)
+    """
+    max_tokens = provider_model_max_tokens(provider, model)
+    if max_tokens is None:
+        return None
+    window = provider.context_windows.get(model)
+    if window is None:
+        metadata = _metadata_for_model(provider, model)
+        window = metadata.context_window if metadata is not None else None
+    return None if window is not None and max_tokens >= window else max_tokens
+
+
 def provider_model_supports_images(provider: ProviderConfig, model: str | None = None) -> bool:
     selected_model = model or provider.default_model
     metadata = _metadata_for_model(provider, selected_model)
@@ -1898,6 +1917,7 @@ def openai_compatible_config_from_provider(
         timeout_seconds=provider.timeout_seconds,
         max_retries=provider.max_retries,
         max_retry_delay_seconds=provider.max_retry_delay_seconds,
+        max_tokens=_openai_compatible_max_tokens(provider, selected_model),
         supports_images=provider_model_supports_images(provider, selected_model),
         reasoning_effort=reasoning_effort,
         reasoning_effort_parameter=provider.thinking_parameter or "reasoning_effort",

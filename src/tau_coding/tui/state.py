@@ -813,6 +813,27 @@ def _is_tool_only_message(message: AssistantMessage) -> bool:
     return True
 
 
+def typed_prompt_text(content: str) -> str | None:
+    """The text that would resend a user message, for prompt recall.
+
+    A compaction or branch summary is a user message no prompt sends, so it
+    gives None. A skill invocation gives back the `/skill:` command that
+    expands to it, whether the user typed it or an extension sent it.
+    """
+    if (
+        _parse_compaction_summary_message(content) is not None
+        or _parse_branch_summary_message(content) is not None
+    ):
+        return None
+    skill_invocation = parse_skill_invocation(content)
+    if skill_invocation is None:
+        return content
+    command = f"/skill:{skill_invocation.name}"
+    if skill_invocation.additional_instructions:
+        return f"{command} {skill_invocation.additional_instructions}"
+    return command
+
+
 def _parse_branch_summary_message(content: str) -> str | None:
     prefix = (
         "The following is a summary of a branch that this conversation came back from:\n<summary>\n"

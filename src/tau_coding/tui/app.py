@@ -171,6 +171,7 @@ from tau_coding.tui.state import (
     TuiState,
     assistant_block_is_visible,
     format_terminal_command_result_block,
+    typed_prompt_text,
 )
 from tau_coding.tui.terminal_background import (
     install_modal_backdrop,
@@ -5627,11 +5628,12 @@ class TauTuiApp(App[None]):
     def _load_session_messages_from_session(self) -> None:
         """Load visible session messages and reseed prompt history from them."""
         self.state.load_messages(self.session_state.messages)
-        self._prompt_history = tuple(
-            message.text
+        typed = (
+            typed_prompt_text(message.text)
             for message in self.session_state.messages
-            if isinstance(message, UserMessage) and message.text.strip()
+            if isinstance(message, UserMessage)
         )
+        self._prompt_history = tuple(text for text in typed if text and text.strip())
 
     def _is_compaction_active(self) -> bool:
         """Return whether a manual compaction worker is still running."""
