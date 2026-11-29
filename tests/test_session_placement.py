@@ -74,7 +74,9 @@ async def test_a_local_process_session_runs_its_tools_in_the_daemon(tmp_path: Pa
     wrote = await _tool(session, "write").execute(
         "call-1", {"path": "notes.txt", "content": "alpha\n"}
     )
-    ran = await _tool(session, "bash").execute("call-2", {"command": "echo $PPID"})
+    ran = await _tool(session, "bash").execute(
+        "call-2", {"description": "Testing", "command": "echo $PPID"}
+    )
     typed = await session.run_terminal_command("cat notes.txt", add_to_context=False)
 
     assert wrote.text == f"Successfully wrote to {tmp_path}/notes.txt."
@@ -103,7 +105,11 @@ async def test_a_reload_keeps_the_daemon(tmp_path: Path) -> None:
 
     assert session.workspace is workspace
     assert session.executor is executor
-    assert (await _tool(session, "bash").execute("call-1", {"command": "true"})).text
+    assert (
+        await _tool(session, "bash").execute(
+            "call-1", {"description": "Testing", "command": "true"}
+        )
+    ).text
     await session.aclose()
 
 

@@ -111,14 +111,17 @@ results include a diff, a unified patch, and the first changed line number.
 Runs a shell command in the working directory.
 
 ```json
-{ "command": "pytest -q", "timeout": 30 }
+{ "description": "Running tests", "command": "pytest -q", "timeout": 30 }
 ```
 
 | Argument | Required | Type | Description |
 | --- | --- | --- | --- |
-| `command` | yes | string | Shell command to run. |
 | `description` | no | string | Short summary of the command's purpose, shown as the call's label. |
+| `command` | yes | string | Shell command to run. |
 | `timeout` | no | number | Max runtime in seconds (> 0). Default `600`. |
+
+A call without a `description` still runs, and its result ends with a note
+asking for one.
 
 Runs under `bash` from `PATH` on macOS and Linux, or `/bin/sh` when bash is not
 installed (see [Shell settings](/reference/configuration/#shell-settings)).

@@ -171,6 +171,7 @@ def create_bash_tool(
     default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
     hints: Callable[[], ModelHints] = lambda: STANDALONE_MODEL_HINTS,
     env: Callable[[], Mapping[str, str]] = dict,
+    asks_for_description: bool = True,
 ) -> AgentTool:
     """Create an `AgentTool` for executing shell commands with captured output.
 
@@ -182,12 +183,17 @@ def create_bash_tool(
     about the model. Left out, the executor keeps no copy of a large output
     (see `STANDALONE_MODEL_HINTS`); a session passes its own. `env`, read at
     each call too, is added to the environment of the commands.
+    `asks_for_description` is passed on to `tau_exec.bash_tool`.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
     _shell, is_bash = resolve_shell()
     spec = bash_tool_spec(
         runs_bash=is_bash or sys.platform == "win32", default_timeout=default_timeout
     )
-    execute = bash_tool(shell_command_prefix=shell_command_prefix, default_timeout=default_timeout)
+    execute = bash_tool(
+        shell_command_prefix=shell_command_prefix,
+        default_timeout=default_timeout,
+        asks_for_description=asks_for_description,
+    )
     executor.register_tool(spec, refusing_cut_off_arguments(spec, execute))
     return executor_tool_proxy(executor, spec, hints=hints, env=env)

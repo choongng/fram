@@ -22,11 +22,15 @@ description-only row.
 ## Architecture
 
 The provider-visible bash schema and tool prompt guideline live in
-`src/tau_coding/tools.py`. The schema requires `description` to make compliant
-models return the display metadata consistently. The executor remains tolerant
-of omissions and ignores the value, so malformed provider output, custom
-integrations, and older history cannot prevent command execution. The value is
-display metadata carried inside the existing `ToolCall.arguments` mapping.
+`src/tau_exec/bash_tool.py`. The schema lists `description` before `command`,
+because a model tends to write arguments in the order they are listed, and one
+that writes `command` first often ends the call without a label. `description`
+stays optional, so malformed provider output, custom integrations, and older
+history cannot prevent command execution. A model's call without one still runs,
+and its result ends with a note asking for one; a model copies its own earlier
+calls, so without the note one unlabelled call tends to become a whole session
+of them. The user's own `!cmd` commands get no note. The value is display
+metadata carried inside the existing `ToolCall.arguments` mapping.
 
 Formatting lives in `src/tau_coding/tui/state.py`. The state shows supplied
 descriptions without command text and uses a generic label when no description

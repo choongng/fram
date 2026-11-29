@@ -168,7 +168,9 @@ async def test_a_tool_call_survives_a_lost_link_with_nothing_for_its_caller_to_s
         hints=ModelHints(accepts_images=False, max_image_bytes=None, keep_copy_over_bytes=10**9),
     )
     command = "echo before; touch started; cat gate; echo after"
-    running = asyncio.ensure_future(executor.call_tool("bash", {"command": command}, ctx))
+    running = asyncio.ensure_future(
+        executor.call_tool("bash", {"description": "Testing", "command": command}, ctx)
+    )
     await eventually(lambda: (served.root / "started").exists())
 
     await served.cut()

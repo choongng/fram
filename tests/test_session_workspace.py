@@ -537,7 +537,9 @@ async def test_bash_and_the_users_shell_commands_run_in_the_sessions_workspace(
     workspace.script("ls", output="notes.txt\n")
     session = await CodingSession.load(_config(tmp_path, workspace=workspace))
 
-    ran = await _tool(session, "bash").execute("call-1", {"command": "make", "timeout": 5})
+    ran = await _tool(session, "bash").execute(
+        "call-1", {"description": "Testing", "command": "make", "timeout": 5}
+    )
     typed = await session.run_terminal_command("ls", add_to_context=False)
 
     assert ran.text == "built\n\n\nCommand exited with code 2"
@@ -562,7 +564,9 @@ async def test_a_session_offers_the_tools_its_executor_publishes(tmp_path: Path)
 
     assert [tool.name for tool in session.tools] == ["read", "bash", "history"]
 
-    ran = await _tool(session, "bash").execute("call-1", {"command": "pwd"})
+    ran = await _tool(session, "bash").execute(
+        "call-1", {"description": "Testing", "command": "pwd"}
+    )
 
     # The executor is shared; the call acted on this session's own workspace.
     assert ran.text == "/fake-workspace/fork\n"

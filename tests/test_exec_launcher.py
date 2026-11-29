@@ -87,7 +87,10 @@ async def test_the_workspace_and_its_tools_live_in_another_process(
     assert placed.pid != os.getpid()
     await _call(placed, "write", path="a.txt", content="written\n")
     assert (tmp_path / "project" / "a.txt").read_text() == "written\n"
-    assert await _call(placed, "bash", command="echo $PPID") == f"{placed.pid}\n"
+    assert (
+        await _call(placed, "bash", description="Testing", command="echo $PPID")
+        == f"{placed.pid}\n"
+    )
     assert (await placed.info()).root == str(tmp_path / "project")
 
 
@@ -150,7 +153,7 @@ async def test_a_module_in_the_working_directory_is_not_imported_by_the_daemon(
 
     workspace = await launch_local_process(_options(tmp_path))
     try:
-        assert await _call(workspace, "bash", command="echo ok") == "ok\n"
+        assert await _call(workspace, "bash", description="Testing", command="echo ok") == "ok\n"
     finally:
         await workspace.aclose()
 
@@ -185,7 +188,9 @@ async def _kill_under_a_call(workspace: LocalProcessWorkspace, root: Path) -> tu
     async with anyio.create_task_group() as group:
         group.start_soon(kill_when_started)
         with pytest.raises(ExecutorProcessGone) as caught:
-            await _call(workspace, "bash", command="echo $$ > started; exec sleep 30")
+            await _call(
+                workspace, "bash", description="Testing", command="echo $$ > started; exec sleep 30"
+            )
     with contextlib.suppress(ProcessLookupError):
         os.kill(int(started.read_text()), signal.SIGKILL)
     [pid] = killed
@@ -206,7 +211,10 @@ async def test_the_next_call_runs_in_a_new_daemon(
 ) -> None:
     dead, _ = await _kill_under_a_call(placed, tmp_path / "project")
 
-    assert await _call(placed, "bash", command="echo $PPID") == f"{placed.pid}\n"
+    assert (
+        await _call(placed, "bash", description="Testing", command="echo $PPID")
+        == f"{placed.pid}\n"
+    )
     assert placed.pid != dead
     assert placed.restarts == 1
     # The workspace's own calls reach the new daemon too.
@@ -220,7 +228,7 @@ async def test_a_daemon_dead_between_calls_is_replaced_before_the_next(
     os.kill(dead, signal.SIGKILL)
     await eventually(lambda: placed.returncode is not None)
 
-    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert await _call(placed, "bash", description="Testing", command="echo ok") == "ok\n"
     assert placed.pid != dead
 
 
@@ -235,7 +243,7 @@ async def test_each_restart_is_told_to_the_restart_listeners(
     assert heard == []
     # This call starts the second daemon, and is killed in it.
     second, _ = await _kill_under_a_call(placed, tmp_path / "project")
-    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert await _call(placed, "bash", description="Testing", command="echo ok") == "ok\n"
 
     assert heard == [
         WorkspaceRestart(
@@ -254,7 +262,7 @@ async def test_each_restart_is_told_to_the_restart_listeners(
     stop()
     os.kill(placed.pid, signal.SIGKILL)
     await eventually(lambda: placed.returncode is not None)
-    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert await _call(placed, "bash", description="Testing", command="echo ok") == "ok\n"
     assert len(heard) == 2
 
 
@@ -501,7 +509,7 @@ async def test_a_listener_that_raises_does_not_fail_the_call(
     os.kill(placed.pid, signal.SIGKILL)
     await eventually(lambda: placed.returncode is not None)
 
-    assert await _call(placed, "bash", command="echo ok") == "ok\n"
+    assert await _call(placed, "bash", description="Testing", command="echo ok") == "ok\n"
     assert [restart.pid for restart in heard] == [placed.pid]
 
 
@@ -553,7 +561,7 @@ async def test_a_daemon_that_keeps_dying_is_let_go(tmp_path: Path) -> None:
         assert "restarted too often to be started again" in message
 
         with pytest.raises(ExecutorProcessGone, match="is not restarted again"):
-            await _call(workspace, "bash", command="true")
+            await _call(workspace, "bash", description="Testing", command="true")
         assert workspace.restarts == 1
     finally:
         await workspace.aclose()
