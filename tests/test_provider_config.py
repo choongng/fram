@@ -1163,6 +1163,50 @@ def test_runtime_config_uses_selected_model_image_capability(
     assert openai_compatible_config_from_provider(provider, model="vision").supports_images
 
 
+def test_runtime_config_uses_selected_model_output_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUSTOM_API_KEY", "secret")
+    provider = OpenAICompatibleProviderConfig(
+        name="custom",
+        api_key_env="CUSTOM_API_KEY",
+        models=("capped", "open"),
+        default_model="open",
+        model_metadata={"capped": ProviderModelMetadata(max_tokens=8192)},
+    )
+
+    assert openai_compatible_config_from_provider(provider, model="capped").max_tokens == 8192
+    assert openai_compatible_config_from_provider(provider).max_tokens is None
+
+
+def test_runtime_config_leaves_output_limit_unset_when_it_fills_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An output limit at or above the context window leaves no room for a prompt."""
+    monkeypatch.setenv("CUSTOM_API_KEY", "secret")
+    provider = OpenAICompatibleProviderConfig(
+        name="custom",
+        api_key_env="CUSTOM_API_KEY",
+        models=("equal", "above", "configured", "below"),
+        default_model="below",
+        model_metadata={
+            "equal": ProviderModelMetadata(max_tokens=131072, context_window=131072),
+            "above": ProviderModelMetadata(max_tokens=262144, context_window=131072),
+            "configured": ProviderModelMetadata(max_tokens=65536, context_window=131072),
+            "below": ProviderModelMetadata(max_tokens=32768, context_window=131072),
+        },
+        context_windows={"configured": 65536},
+    )
+
+    def max_tokens(model: str) -> int | None:
+        return openai_compatible_config_from_provider(provider, model=model).max_tokens
+
+    assert max_tokens("equal") is None
+    assert max_tokens("above") is None
+    assert max_tokens("configured") is None
+    assert max_tokens("below") == 32768
+
+
 def test_openai_compatible_config_from_provider_uses_configured_env_var(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
