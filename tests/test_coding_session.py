@@ -3606,6 +3606,42 @@ async def test_session_auto_name_does_not_index_new_session_before_first_persist
 
 
 @pytest.mark.anyio
+async def test_a_new_session_is_not_resumable_until_it_has_a_message(tmp_path: Path) -> None:
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.prepare_session(cwd=tmp_path, model="fake")
+    provider = FakeProvider(
+        [
+            [
+                assistant_start(model="fake"),
+                assistant_done(message=AssistantMessage(content="Done")),
+            ]
+        ]
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=storage,
+            cwd=record.cwd,
+            session_id=record.id,
+            session_manager=manager,
+            index_on_first_persist=True,
+        )
+    )
+
+    # Writing the session's header is not enough to list it in /resume.
+    await session.set_thinking_level("high", persist_preference=False)
+    assert await storage.read_all() != []
+    assert manager.get_session(record.id) is None
+
+    await _collect_session_events(session.prompt("hello"))
+
+    assert manager.get_session(record.id) is not None
+
+
+@pytest.mark.anyio
 async def test_session_loads_and_expands_skills(tmp_path: Path) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills" / "testing"
@@ -5324,7 +5360,8 @@ async def test_deferred_index_preserves_automatic_observation_mode(tmp_path: Pat
     )
 
     session._observe_response_headers({"x-inference-provider": "openrouter"})
-    await session._append_session_entry(MessageEntry(message=UserMessage(content="Continue")))
+    # A deferred session is indexed when its first message is saved.
+    await session._persist_message(UserMessage(content="Continue"))
 
     record = manager.get_session("deferred-index")
     assert record is not None

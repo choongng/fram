@@ -638,6 +638,12 @@ class CodingSessionConfig:
     remembered default.
     """
     index_on_first_persist: bool = False
+    """Add the session to the resume index when its first message is saved.
+
+    A session's header (its model, thinking level and so on) can be written
+    before any message; it is not resumable until there is a message to
+    resume.
+    """
     shell_command_prefix: str | None = None
     workspace_placement: WorkspacePlacement = "in_process"
     """Where the workspace this session makes for itself runs.
@@ -5520,6 +5526,7 @@ class CodingSession:
         if pending.entry.id not in durable_ids:
             await self._append_session_entry(pending.entry)
         self._last_parent_id = pending.entry.id
+        self._index_on_first_message()
 
         await self._refresh_persisted_state(leaf_id=self._last_parent_id)
         self._persisted_message_ids.add(message_id)
@@ -5639,11 +5646,6 @@ class CodingSession:
         self._pending_initial_entries = ()
         self._prepared_entries.clear()
         self._config = replace(self._config, defer_authoritative_writes=False)
-        try:
-            if self._config.index_on_first_persist:
-                self._index_current_session()
-        except Exception as exc:  # index is a rebuildable cache, not authority
-            self._record_session_index_diagnostic(exc)
 
     async def _append_session_entry(self, entry: SessionEntry) -> None:
         """Append one durable entry after flushing deferred session metadata."""
@@ -5676,11 +5678,6 @@ class CodingSession:
         if not self._pending_initial_entries:
             return
         await self._write_pending_initial_entries()
-        if self._config.index_on_first_persist:
-            try:
-                self._index_current_session()
-            except Exception as exc:
-                self._record_session_index_diagnostic(exc)
 
     async def _write_pending_initial_entries(self) -> None:
         durable_ids = {entry.id for entry in await self._config.storage.read_all()}
@@ -5712,6 +5709,17 @@ class CodingSession:
                 severity="warning",
             ),
         )
+
+    def _index_on_first_message(self) -> None:
+        """Make a session that was waiting for a message resumable."""
+        if not self._config.index_on_first_persist:
+            return
+        try:
+            self._index_current_session()
+        except Exception as exc:  # index is a rebuildable cache, not authority
+            self._record_session_index_diagnostic(exc)
+            return
+        self._config = replace(self._config, index_on_first_persist=False)
 
     def _index_current_session(self) -> None:
         if self._config.session_id is None or self._config.session_manager is None:

@@ -13,7 +13,10 @@ per working directory, so resume flows focus on the project you're in.
 tau sessions
 ```
 
-Each row shows the session id, title, model, and working directory.
+Each row shows the session id, title, model, and working directory. A session is
+listed, and can be resumed, once it has its first message, so one you open and
+leave without a prompt is not, and the picker's first session is the last one
+you worked in rather than the one you are in.
 
 ## Resuming
 
@@ -51,7 +54,7 @@ The search field filters session names and models within the selected project.
 To deliberately start fresh instead of resuming, use `tau --new-session` (or
 `/new` in the TUI).
 
-When you quit the TUI and the session was persisted, Tau prints a reminder of
+When you quit the TUI and the session has a message, Tau prints a reminder of
 the exact command to resume it:
 
 ```text

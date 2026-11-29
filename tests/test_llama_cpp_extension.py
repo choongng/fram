@@ -951,13 +951,12 @@ async def test_tui_explicit_dynamic_startup_uses_cached_state_during_downtime(
 
     monkeypatch.setattr(tui_launch, "TauTuiApp", HeadlessTui)
     monkeypatch.setattr(llama_service, "create_async_client", unavailable_client)
-    session_id = await tui_launch.run_tui_app(
+    await tui_launch.run_tui_app(
         model="qwen-local",
         provider_name="llama.cpp",
         cwd=project,
         session_manager=manager,
     )
-    assert session_id is not None
     session = captured["session"]
     assert session.provider._config.base_url == f"{SERVER}/v1"  # type: ignore[union-attr]
     assert session.provider_name == "llama.cpp"  # type: ignore[union-attr]
