@@ -261,6 +261,7 @@ def setup_loop(tau):                         # LoopAPI
     await tau.set_label(entry_id, "checkpoint")  # None or empty clears
     tau.notify("message", "info")            # "info" | "warning" | "error"
     tau.set_inference_provider("deepinfra")   # Hugging Face route; None resets
+    tau.set_tools_enabled(["agent"], False)   # switch tools off; True puts them back
 
     # read-only context
     tau.context.cwd, tau.context.model, tau.context.provider_name
@@ -276,6 +277,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.project_trusted       # bool: were this cwd's project inputs approved?
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
     tau.context.is_running, tau.context.has_ui
+    tau.context.switched_off_tools    # names set_tools_enabled switched off
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
     await tau.context.create_model_provider()  # a provider of its own; see below
@@ -666,6 +668,13 @@ Either way, give the tool a `prompt_snippet` to list it in the system prompt's
 the tool. Registering a tool with a built-in's name (`read`, `write`, `edit`,
 `bash`) replaces the built-in. Between extensions, the first registration of a
 name wins.
+
+`set_tools_enabled(names, enabled)` switches registered tools off, or back on,
+for a person choosing what the model may use. It returns the names it changed. A
+tool switched off leaves the model's tool list and the system prompt, and stays
+off across `/reload` and across `/new` and `/resume`, until it is switched on
+again. It raises `RuntimeError` during a run, which keeps the tools it started
+with. `tau.context.switched_off_tools` lists the names that are off.
 
 Before a tool runs, the agent loop checks the call's arguments against
 `parameters`. A call that does not fit is not run: the model gets one error

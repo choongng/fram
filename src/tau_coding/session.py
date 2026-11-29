@@ -787,6 +787,10 @@ class CodingSession:
         self._harness_unsubscribe: Callable[[], None] | None = None
         # What `remove_tools` took, kept from what a reload composes.
         self._removed_tool_names: frozenset[str] = frozenset()
+        # What `set_tools_enabled` switched off, by name, with the tool to put
+        # back (None when the last composition had no tool by that name) and the
+        # names that came after it, so it goes back where it was.
+        self._switched_off_tools: dict[str, tuple[AgentTool | None, tuple[str, ...]]] = {}
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
@@ -1574,6 +1578,16 @@ class CodingSession:
             raise RuntimeError("Tools cannot be removed while the session is running")
         wanted = frozenset(names)
         removed = tuple(tool.name for tool in self._harness.config.tools if tool.name in wanted)
+        # A tool switched off is still the session's, and removing it means it
+        # is not put back when it is switched on.
+        held = tuple(
+            name
+            for name, (tool, _) in self._switched_off_tools.items()
+            if name in wanted and tool is not None
+        )
+        for name in held:
+            del self._switched_off_tools[name]
+        removed += held
         if removed:
             self._removed_tool_names |= frozenset(removed)
             self._harness.config.tools = _without_tools(
@@ -1581,6 +1595,57 @@ class CodingSession:
             )
             self.refresh_system_prompt()
         return removed
+
+    @property
+    def switched_off_tool_names(self) -> frozenset[str]:
+        """The names `set_tools_enabled` has switched off."""
+        return frozenset(self._switched_off_tools)
+
+    def set_tools_enabled(self, names: Iterable[str], enabled: bool) -> tuple[str, ...]:
+        """Switch the named tools off, or back on, and return the names that changed.
+
+        For a person choosing what the model may use, as `/subagents off`
+        does. Unlike `remove_tools` it can be undone: a tool switched off is
+        kept, and comes back when it is switched on. A name stays off across a
+        reload and across starting or resuming another session, and a tool
+        composed by that name then is held back too. A name the session has no
+        tool by, or one already as asked, is ignored, and switching on a name
+        whose tool is no longer composed puts nothing back and reports nothing.
+        The system prompt lists the tools, so it is rebuilt.
+
+        Raises `RuntimeError` while a run is going on, since the run keeps the
+        tools it started with.
+        """
+        if self.is_running:
+            raise RuntimeError("Tools cannot be switched while the session is running")
+        wanted = frozenset(names)
+        tools = list(self._harness.config.tools)
+        if enabled:
+            # A name whose tool the last composition did not make is no longer
+            # held back, but nothing was put back, so it is not reported.
+            put_back: list[str] = []
+            for name in [name for name in self._switched_off_tools if name in wanted]:
+                tool, following = self._switched_off_tools.pop(name)
+                if tool is not None:
+                    tools = _with_tool_before(tools, tool, following)
+                    put_back.append(name)
+            changed = tuple(put_back)
+        else:
+            changed = tuple(tool.name for tool in tools if tool.name in wanted)
+            self._switched_off_tools.update(_held_back(tools, wanted))
+            tools = [tool for tool in tools if tool.name not in wanted]
+        if changed:
+            self._harness.config.tools = tools
+            self.refresh_system_prompt()
+        return changed
+
+    def _hold_back_switched_off(self, tools: Sequence[AgentTool]) -> list[AgentTool]:
+        """Take the switched-off tools out of a fresh composition, kept to put back."""
+        names = frozenset(self._switched_off_tools)
+        for name in names:
+            self._switched_off_tools[name] = (None, ())
+        self._switched_off_tools.update(_held_back(tools, names))
+        return [tool for tool in tools if tool.name not in names]
 
     @property
     def extension_tool_sources(self) -> dict[str, str]:
@@ -3655,12 +3720,13 @@ class CodingSession:
                 recall_source=self._recall_source,
                 bash_timeout=self._config.bash_timeout,
             )
-        staged_tools = _without_tools(
+        composed_tools = _without_tools(
             _filter_tools(
                 staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
             ),
             self._removed_tool_names,
         )
+        staged_tools = _without_tools(composed_tools, frozenset(self._switched_off_tools))
         staged_commands = self._config.command_registry or staged_runtime.build_command_registry()
         after_system_prompt_inputs = _system_prompt_resource_signatures(
             skills=resources.skills,
@@ -3748,9 +3814,11 @@ class CodingSession:
         self._command_registry = staged_commands
         self._extension_runtime = staged_runtime
         self._provider_registry = staged_runtime.provider_registry
-        # A handler above may have removed tools from the live session, which
-        # the staged tools predate, so its removal is applied to them too.
-        self._harness.config.tools = _without_tools(staged_tools, self._removed_tool_names)
+        # A handler above may have removed or switched off tools in the live
+        # session, which the staged tools predate, so that applies to them too.
+        self._harness.config.tools = self._hold_back_switched_off(
+            _without_tools(composed_tools, self._removed_tool_names)
+        )
         self._harness.config.system = staged_system
         if system_prompt_rebuilt:
             self._invalidate_context_usage_cache()
@@ -4391,11 +4459,11 @@ class CodingSession:
         self._extension_runtime.attach_harness_listener(self._harness.subscribe)
         if not same_session:
             self._removed_tool_names = frozenset()
-        elif self._removed_tool_names:
+        if self._removed_tool_names or self._switched_off_tools:
             # The destination composed its tools afresh; what `remove_tools`
-            # took stays taken.
-            self._harness.config.tools = _without_tools(
-                self._harness.config.tools, self._removed_tool_names
+            # took stays taken, and what was switched off stays off.
+            self._harness.config.tools = self._hold_back_switched_off(
+                _without_tools(self._harness.config.tools, self._removed_tool_names)
             )
             self.refresh_system_prompt()
         # Adoption is already committed. Finish outgoing cleanup under a
@@ -6775,6 +6843,27 @@ def _filter_tools(
 def _without_tools(tools: Sequence[AgentTool], names: frozenset[str]) -> list[AgentTool]:
     """Drop the tools `CodingSession.remove_tools` took from a tool list."""
     return [tool for tool in tools if tool.name not in names]
+
+
+def _held_back(
+    tools: Sequence[AgentTool], names: frozenset[str]
+) -> dict[str, tuple[AgentTool | None, tuple[str, ...]]]:
+    """Return the named tools, each with the names of the tools after it."""
+    order = [tool.name for tool in tools]
+    return {
+        tool.name: (tool, tuple(order[index + 1 :]))
+        for index, tool in enumerate(tools)
+        if tool.name in names
+    }
+
+
+def _with_tool_before(
+    tools: Sequence[AgentTool], tool: AgentTool, following: Sequence[str]
+) -> list[AgentTool]:
+    """Put ``tool`` back before the first tool that came after it, else last."""
+    after = frozenset(following)
+    index = next((i for i, current in enumerate(tools) if current.name in after), len(tools))
+    return [*tools[:index], tool, *tools[index:]]
 
 
 def _configured_model_supports_images(config: CodingSessionConfig, model: str) -> bool | None:

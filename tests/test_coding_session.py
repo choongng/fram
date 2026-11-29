@@ -1517,6 +1517,24 @@ async def test_remove_tools_refuses_while_a_run_is_going_on(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
+async def test_set_tools_enabled_refuses_while_a_run_is_going_on(tmp_path: Path) -> None:
+    provider = WaitingProvider()
+    session = await CodingSession.load(
+        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl"))
+    )
+    task = asyncio.create_task(_collect_session_events(session.prompt("Hello")))
+    await provider.started.wait()
+
+    with pytest.raises(RuntimeError, match="while the session is running"):
+        session.set_tools_enabled(["bash"], False)
+    assert "bash" in [tool.name for tool in session.tools]
+
+    provider.release.set()
+    await task
+    assert session.set_tools_enabled(["bash"], False) == ("bash",)
+
+
+@pytest.mark.anyio
 async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = WaitingProvider()

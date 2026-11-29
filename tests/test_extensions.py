@@ -3326,6 +3326,133 @@ async def test_remove_tools_keeps_no_name_it_had_no_tool_by(tmp_path: Path) -> N
     await session.aclose()
 
 
+async def test_set_tools_enabled_switches_a_tool_off_and_back_on(tmp_path: Path) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+
+    assert session.set_tools_enabled(["hello", "not-a-tool"], False) == ("hello",)
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+    assert session.switched_off_tool_names == frozenset({"hello"})
+    assert session.set_tools_enabled(["hello"], False) == ()
+
+    assert session.set_tools_enabled(["hello"], True) == ("hello",)
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    assert session.switched_off_tool_names == frozenset()
+    assert session.set_tools_enabled(["hello"], True) == ()
+    await session.aclose()
+
+
+async def test_a_switched_off_tool_stays_off_across_reload_and_another_session(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(
+        TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents")
+    )
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    initial = manager.create_session(cwd=config.cwd, model="fake")
+    destination = manager.create_session(cwd=config.cwd, model="fake")
+    session = await CodingSession.load(
+        replace(config, session_manager=manager, session_id=initial.id)
+    )
+    session.set_tools_enabled(["hello"], False)
+
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    # A person's switch, unlike `remove_tools`, is kept into another session.
+    await session.resume(destination.id)
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    # What comes back is the tool the latest composition made.
+    assert session.set_tools_enabled(["hello"], True) == ("hello",)
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+async def test_a_tool_switched_back_on_returns_to_its_place(tmp_path: Path) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+    order = [tool.name for tool in session.tools]
+    first, second = order[1], order[2]
+
+    session.set_tools_enabled([first], False)
+    session.set_tools_enabled([second], False)
+    session.set_tools_enabled([second], True)
+    session.set_tools_enabled([first], True)
+    assert [tool.name for tool in session.tools] == order
+
+    session.set_tools_enabled([first, second], False)
+    await session.reload()
+    session.set_tools_enabled([first], True)
+    session.set_tools_enabled([second], True)
+    assert [tool.name for tool in session.tools] == order
+    await session.aclose()
+
+
+async def test_removing_a_switched_off_tool_keeps_it_from_coming_back(
+    tmp_path: Path,
+) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+    session.set_tools_enabled(["hello"], False)
+
+    assert session.remove_tools(["hello"]) == ("hello",)
+    assert session.switched_off_tool_names == frozenset()
+    assert session.set_tools_enabled(["hello"], True) == ()
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    await session.aclose()
+
+
+async def test_switching_on_a_tool_no_longer_composed_reports_nothing(
+    tmp_path: Path,
+) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    session.set_tools_enabled(["hello"], False)
+    (_user_extensions_dir(_paths(tmp_path)) / "integration.py").unlink()
+    await session.reload()
+
+    assert session.set_tools_enabled(["hello"], True) == ()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert session.switched_off_tool_names == frozenset()
+    await session.aclose()
+
+
+SWITCH_FROM_EXTENSION = """
+import switch_gate
+
+def setup_loop(tau):
+    switch_gate.api = tau
+"""
+
+
+async def test_an_extension_switches_tools_through_its_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = types.ModuleType("switch_gate")
+    monkeypatch.setitem(sys.modules, "switch_gate", gate)
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=SWITCH_FROM_EXTENSION)
+    )
+    api = gate.api  # type: ignore[attr-defined]
+
+    assert api.set_tools_enabled(["bash"], False) == ("bash",)
+    assert api.context.switched_off_tools == frozenset({"bash"})
+    assert "bash" not in [tool.name for tool in session.tools]
+    assert api.set_tools_enabled(["bash"], True) == ("bash",)
+    assert api.context.switched_off_tools == frozenset()
+    await session.aclose()
+
+
 async def test_allowed_tool_names_none_keeps_every_composed_tool(tmp_path: Path) -> None:
     session = await CodingSession.load(
         _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -1386,6 +1386,12 @@ class ExtensionContext:
         return self._runtime.session_view.is_running
 
     @property
+    def switched_off_tools(self) -> frozenset[str]:
+        """The tool names switched off with `LoopAPI.set_tools_enabled`."""
+        self._generation.assert_active()
+        return self._runtime.session_view.switched_off_tool_names
+
+    @property
     def transcript(self) -> tuple[AgentMessage, ...]:
         """Return the active-path parent conversation as read-only copies.
 
@@ -1579,6 +1585,17 @@ class LoopAPI:
         """
         self._generation.assert_active()
         self._runtime.register_tool(self._source_id, self._extension_name, tool)
+
+    def set_tools_enabled(self, names: Iterable[str], enabled: bool) -> tuple[str, ...]:
+        """Switch the named tools off, or back on; return the names that changed.
+
+        A tool switched off leaves the model's tool list and the system prompt
+        until it is switched on again, across a reload and across starting or
+        resuming another session. Names the session has no tool by, or that
+        are already as asked, are ignored. Raises `RuntimeError` during a run.
+        """
+        self._generation.assert_active()
+        return self._runtime.session_view.set_tools_enabled(names, enabled)
 
     def register_provider(self, provider: DynamicProvider) -> None:
         """Register or atomically replace this source's dynamic provider layer."""
