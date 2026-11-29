@@ -789,3 +789,82 @@ async def test_a_session_is_found_by_its_id_or_by_its_file(tmp_path: Path) -> No
     assert await client.find_session(str(tmp_path / "one.jsonl")) == "s1"
     with pytest.raises(ValueError, match="Unknown session: nowhere"):
         await client.find_session("nowhere")
+
+
+@pytest.mark.anyio
+async def test_the_name_asked_for_after_the_first_run_reaches_an_attached_frontend(
+    tmp_path: Path,
+) -> None:
+    from tau_agent.messages import AgentMessage, AssistantMessage, UserMessage
+    from tau_coding.paths import TauPaths
+    from tau_coding.session import SESSION_NAME_REQUEST
+    from tau_coding.session_manager import SessionManager
+
+    release = asyncio.Event()
+
+    class Provider:
+        def stream_response(self, **kwargs: Any) -> AsyncIterator[Any]:
+            messages: list[AgentMessage] = kwargs["messages"]
+            last = messages[-1]
+            naming = isinstance(last, UserMessage) and last.text == SESSION_NAME_REQUEST
+
+            async def iterator() -> AsyncIterator[Any]:
+                yield assistant_start(model="fake")
+                if naming:
+                    await release.wait()
+                text = "Named later" if naming else "Done"
+                yield assistant_done(message=AssistantMessage(content=text))
+
+            return iterator()
+
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=Provider(),  # type: ignore[arg-type]
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            cwd=tmp_path,
+            session_id=record.id,
+            session_manager=manager,
+        )
+    )
+    client = LocalSessionClient(session)
+    events: _Collector[SessionEvent] = _Collector()
+    state = SessionState(await client.attach(events))
+    try:
+        await client.prompt("Hello", _Collector())
+        for event in events.items:
+            state.apply(event)
+        assert state.session_title is None
+
+        release.set()
+        await session.wait_for_session_name()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        for event in events.items:
+            state.apply(event)
+        assert state.session_title == "Named later"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_failure_publishing_the_session_name_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Session:
+        async def wait_for_session_name(self) -> None:
+            raise RuntimeError("naming broke")
+
+    client = LocalSessionClient(Session())
+    client._publish_session_name_when_ready()  # noqa: SLF001
+    publisher = client._name_publisher  # noqa: SLF001
+    assert publisher is not None
+
+    with caplog.at_level("ERROR", logger="tau_coding.local_session_client"):
+        await asyncio.wait({publisher})
+
+    assert publisher.exception() is None
+    assert "Could not publish the session name" in caplog.text

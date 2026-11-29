@@ -322,10 +322,14 @@ _logger = logging.getLogger(__name__)
 EXECUTOR_CALLS_NAMESPACE = "executor_calls"
 
 StreamingBehavior = Literal["steer", "follow_up"]
-SESSION_NAME_SYSTEM_PROMPT = (
-    "You write concise coding-agent session names. Reply with only a short title, "
-    "maximum four words, no quotes, no punctuation-only output."
+#: The question that names a session, asked at the end of its own
+#: conversation once the first run has settled (`_generate_session_name`).
+SESSION_NAME_REQUEST = (
+    "Name this session. Reply with only a short title for what I asked for, at "
+    "most four words, with no quotes. Do not call any tools."
 )
+#: Output tokens kept free for the naming reply, reasoning included.
+SESSION_NAME_OUTPUT_TOKENS = 1_024
 #: Characters a compaction summary is held to. The cut reserves this much for
 #: the summary before it is written, so a long summary cannot push the
 #: compacted context past the headroom the cut left.
@@ -521,6 +525,17 @@ class _PendingMessageWrite:
 
     message: AgentMessage
     entry: MessageEntry | CustomMessageEntry
+
+
+@dataclass(frozen=True, slots=True)
+class _AutoNaming:
+    """A naming request in flight, with what its fallback name needs."""
+
+    task: asyncio.Task[None]
+    first_message: str
+    session_id: str | None
+    manager: SessionManager | None
+    context: AgentCallDiagnosticContext
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,6 +737,9 @@ class CodingSession:
         self._workspace_diagnostics = workspace_diagnostics
         self._state = state
         self._harness = harness
+        # (session id, title) once the index has a title for the session; every
+        # index read refreshes it, and a session switch changes the id.
+        self._session_title_cache: tuple[str, str] | None = None
         self._extension_runtime = extension_runtime or ExtensionRuntime()
         self._provider_registry = self._extension_runtime.provider_registry
         self._image_support = image_support or ImageSupportState()
@@ -798,6 +816,7 @@ class CodingSession:
         self._persisted_message_ids: set[int] = set()
         self._ended_message_ids: set[int] = set()
         self._settle_task: asyncio.Task[AgentSettledEvent] | None = None
+        self._auto_naming: _AutoNaming | None = None
         self._settle_hooks_abandoned = False
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
         self._prompt_cache_misses = PromptCacheMissDetector()
@@ -2467,12 +2486,26 @@ class CodingSession:
     @property
     def session_title(self) -> str | None:
         """Return this session's indexed human-friendly title, if named."""
-        if self._config.session_id is None or self._config.session_manager is None:
+        session_id = self._config.session_id
+        if session_id is None or self._config.session_manager is None:
             return None
-        record = self._config.session_manager.get_session(self._config.session_id, cwd=self.cwd)
-        if record is None:
-            return None
-        return record.title
+        cached = self._session_title_cache
+        if cached is not None and cached[0] == session_id:
+            return cached[1]
+        record = self._config.session_manager.get_session(session_id, cwd=self.cwd)
+        return self._remember_session_title(session_id, record)
+
+    def _remember_session_title(
+        self, session_id: str, record: CodingSessionRecord | None
+    ) -> str | None:
+        """Keep the title just read from the index and return it.
+
+        An unnamed or missing session is not kept, so the next read sees a name
+        written since, by this process or another one.
+        """
+        title = record.title if record is not None else None
+        self._session_title_cache = (session_id, title) if title else None
+        return title
 
     @property
     def session_name(self) -> str | None:
@@ -3678,6 +3711,7 @@ class CodingSession:
     async def reload(self) -> CodingReloadSummary:
         """Stage and atomically publish a complete replacement snapshot."""
         self._require_idle("reload")
+        await self._stop_auto_naming()
         self._extension_choices = None
         before_skills = _skill_signatures(self._skills)
         before_prompt_templates = _prompt_template_signatures(self._prompt_templates)
@@ -4243,6 +4277,7 @@ class CodingSession:
         if record is None and index_if_missing:
             self.ensure_session_indexed()
             record = manager.get_session(session_id)
+        self._remember_session_title(session_id, record)
         if record is None:
             return None
         if only_if_unnamed and record.title:
@@ -4259,6 +4294,7 @@ class CodingSession:
             if index_if_missing:
                 raise ValueError(f"Unknown session: {session_id}")
             return None
+        self._remember_session_title(session_id, updated)
         return updated.title or normalized
 
     async def new_session(self) -> str:
@@ -4390,6 +4426,7 @@ class CodingSession:
         (transcript persistence, parent ids) mutates here, not on the discarded
         replacement instance.
         """
+        await self._stop_auto_naming()
         old_runtime = self._extension_runtime
         # What `remove_tools` took belongs to this session, not another one.
         # Two sessions with no id are not known to be one.
@@ -4551,6 +4588,7 @@ class CodingSession:
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
+        await self._stop_auto_naming()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         plan = self._recent_preserving_compaction_plan()
         if plan is None:
@@ -4668,6 +4706,10 @@ class CodingSession:
         self._stop_observing_queued_requests()
         self._stop_observing_restarts()
         error: BaseException | None = None
+        try:
+            await self._stop_auto_naming()
+        except BaseException as exc:
+            error = exc
         try:
             await self._drain_restart_emits()
         except BaseException as exc:
@@ -4879,6 +4921,7 @@ class CodingSession:
             )
 
         self._settle_hooks_abandoned = False
+        await self._stop_auto_naming()
         await self._flush_pending_message_writes(context=context)
         await self._commit_preview()
         await self._refresh_runtime_model_limits()
@@ -4888,8 +4931,11 @@ class CodingSession:
         self._persisted_message_ids.clear()
         events: AsyncIterator[AgentEvent] | None = None
         settled_event: AgentSettledEvent | None = None
-        auto_name_attempted = False
-        auto_name_task: asyncio.Task[None] | None = None
+        # A run that starts with no user message in the conversation is the one
+        # that names the session, whatever else it delivers.
+        first_run = not any(isinstance(message, UserMessage) for message in self._harness.messages)
+        first_user_text: str | None = None
+        run_completed = False
         overflow_message: AssistantMessage | None = None
         route_failure_message: AssistantMessage | None = None
         try:
@@ -4908,14 +4954,12 @@ class CodingSession:
             events = self._harness.prompt_message(prompt_message)
             self._invalidate_context_usage_cache()
             async for event in events:
-                auto_name_message: str | None = None
                 if (
                     isinstance(event, MessageEndEvent)
-                    and not auto_name_attempted
+                    and first_user_text is None
                     and isinstance(event.message, UserMessage)
                 ):
-                    auto_name_attempted = True
-                    auto_name_message = event.message.text
+                    first_user_text = event.message.text
                 if isinstance(event, ToolExecutionEndEvent):
                     self._invalidate_context_usage_cache()
                 if (
@@ -4943,17 +4987,6 @@ class CodingSession:
                     yield event
                 async for signal in self._signals_after(event):
                     yield signal
-                # Frontends have rendered the confirmed, expanded prompt. Name
-                # the session alongside the agent's reply instead of delaying
-                # the reply's request behind the naming request.
-                if auto_name_message is not None:
-                    auto_name_task = asyncio.create_task(
-                        self._try_auto_name_session(auto_name_message, context=context),
-                        name="tau-auto-name-session",
-                    )
-                    # Let the naming request start first so provider calls keep
-                    # a deterministic order.
-                    await asyncio.sleep(0)
             if overflow_message is not None:
                 session_event_1 = CompactionStartEvent(reason="overflow")
                 await self._extension_runtime.emit_event(session_event_1)
@@ -5019,8 +5052,7 @@ class CodingSession:
             elif route_failure_message is not None:
                 async for failover_event in self._run_huggingface_route_failover(context=context):
                     yield failover_event
-            if auto_name_task is not None:
-                await auto_name_task
+            run_completed = True
         except Exception as exc:
             self._last_diagnostic_log_path = self._diagnostic_logger.log_exception(
                 context=context,
@@ -5030,13 +5062,18 @@ class CodingSession:
             raise
         finally:
             self._unguard_requests()
-            if auto_name_task is not None and not auto_name_task.done():
-                auto_name_task.cancel()
             try:
                 await self._reconcile_run_persistence(events, context=context)
             finally:
                 if events is not None:
                     settled_event = await self._settle_run()
+                if first_run and first_user_text is not None:
+                    if run_completed:
+                        self._start_auto_naming(first_user_text, context=context)
+                    else:
+                        # The first reply did not finish, but the question was
+                        # kept: name the session from it.
+                        await self._name_from_first_message(first_user_text, context=context)
         if settled_event is not None:
             yield settled_event
 
@@ -5138,6 +5175,7 @@ class CodingSession:
         self._settle_hooks_abandoned = False
         await self._flush_pending_message_writes(context=context)
         await self._refresh_runtime_model_limits()
+        await self._stop_auto_naming()
         await self._try_auto_compact(context=context, phase="auto_compact_before_continue")
         # id() values can be reused once earlier message objects are freed.
         self._ended_message_ids.clear()
@@ -5626,89 +5664,188 @@ class CodingSession:
             )
             return False
 
+    def _start_auto_naming(
+        self, first_message: str, *, context: AgentCallDiagnosticContext
+    ) -> None:
+        """Name the session in the background, after its first run has settled.
+
+        The next prompt, continue, compaction, reload, session switch or close
+        stops the request first (`_stop_auto_naming`), so naming never holds the
+        provider while the user is waiting on it.
+        """
+        if self._auto_naming is not None or not self._should_auto_name_session():
+            return
+        self._auto_naming = _AutoNaming(
+            task=asyncio.create_task(
+                self._try_auto_name_session(first_message, context=context),
+                name="tau-auto-name-session",
+            ),
+            first_message=first_message,
+            session_id=self._config.session_id,
+            manager=self._config.session_manager,
+            context=context,
+        )
+
+    async def _stop_auto_naming(self) -> None:
+        """Stop a naming request that is still going and use the fallback name."""
+        naming = self._auto_naming
+        self._auto_naming = None
+        if naming is None or naming.task.done():
+            return
+        # Named here, not in the task: a task cancelled before its first step
+        # never runs any of its code.
+        persisted = self._persist_fallback_name(
+            naming.first_message,
+            session_id=naming.session_id,
+            manager=naming.manager,
+            context=naming.context,
+        )
+        naming.task.cancel()
+        await asyncio.wait({naming.task})
+        if persisted is not None:
+            await self._extension_runtime.emit_event(SessionInfoChangedEvent(name=persisted))
+
+    async def wait_for_session_name(self, *, timeout: float | None = None) -> None:
+        """Wait for the naming request started after the first run, if any.
+
+        Print mode waits for it before closing, so a one-shot session is named
+        as an interactive one is. After `timeout` seconds the request is stopped
+        and the fallback name is used.
+        """
+        naming = self._auto_naming
+        if naming is None:
+            return
+        done, _pending = await asyncio.wait({naming.task}, timeout=timeout)
+        if not done:
+            await self._stop_auto_naming()
+
+    async def _name_from_first_message(
+        self, first_message: str, *, context: AgentCallDiagnosticContext
+    ) -> None:
+        persisted = self._persist_fallback_name(
+            first_message,
+            session_id=self._config.session_id,
+            manager=self._config.session_manager,
+            context=context,
+        )
+        if persisted is not None:
+            await self._extension_runtime.emit_event(SessionInfoChangedEvent(name=persisted))
+
+    def _persist_fallback_name(
+        self,
+        first_message: str,
+        *,
+        session_id: str | None,
+        manager: SessionManager | None,
+        context: AgentCallDiagnosticContext,
+    ) -> str | None:
+        """Name the session from its first message; never raises."""
+        try:
+            return self._persist_auto_name(
+                _fallback_session_name(first_message), session_id=session_id, manager=manager
+            )
+        except Exception as exc:  # noqa: BLE001 - naming must not interrupt the session
+            self._last_diagnostic_log_path = self._diagnostic_logger.log_exception(
+                context=context,
+                phase="auto_name_session",
+                exc=exc,
+            )
+            return None
+
     async def _try_auto_name_session(
         self,
         first_message: str,
         *,
         context: AgentCallDiagnosticContext,
     ) -> None:
-        # Bind the naming result to the session that requested it: a concurrent
-        # resume/new adopts a different config and harness on this object while
-        # the naming request is in flight, and a late result must not rename the
-        # adopted session.
+        # Bind the naming result to the session that requested it: a late
+        # result must not rename a session adopted since.
         bound_session_id = self._config.session_id
         bound_manager = self._config.session_manager
-        bound_provider = self._harness.config.provider
-        bound_model = self.model
-        if not self._should_auto_name_session():
-            return
+        title: str | None = None
         try:
-            title = await self._generate_session_name(
-                first_message, provider=bound_provider, model=bound_model
-            )
-        except Exception as exc:  # noqa: BLE001 - naming must not interrupt the agent turn
+            title = await self._generate_session_name()
+        except Exception as exc:  # noqa: BLE001 - naming must not interrupt the session
             self._last_diagnostic_log_path = self._diagnostic_logger.log_exception(
                 context=context,
                 phase="auto_name_session",
                 exc=exc,
             )
-            title = _fallback_session_name(first_message)
-        if title is None:
-            title = _fallback_session_name(first_message)
-        if title is None:
-            return
-        if (
-            self._config.session_id != bound_session_id
-            or self._config.session_manager is not bound_manager
-        ):
-            # The session was replaced while naming ran; drop the stale result
-            # instead of retitling the adopted session.
-            return
-        persisted = self._persist_session_name(
-            title,
-            only_if_unnamed=True,
-            index_if_missing=False,
+        persisted = self._persist_auto_name(
+            title or _fallback_session_name(first_message),
+            session_id=bound_session_id,
+            manager=bound_manager,
         )
         if persisted is not None:
             await self._extension_runtime.emit_event(SessionInfoChangedEvent(name=persisted))
+
+    def _persist_auto_name(
+        self,
+        title: str | None,
+        *,
+        session_id: str | None,
+        manager: SessionManager | None,
+    ) -> str | None:
+        if title is None or session_id is None or manager is None:
+            return None
+        if self._config.session_id != session_id or self._config.session_manager is not manager:
+            # The session was replaced while naming ran; drop the stale result
+            # instead of retitling the adopted session.
+            return None
+        return self._persist_session_name(title, only_if_unnamed=True, index_if_missing=False)
 
     def _should_auto_name_session(self) -> bool:
         if self._config.session_id is None or self._config.session_manager is None:
             return False
         record = self._config.session_manager.get_session(self._config.session_id, cwd=self.cwd)
-        if record is not None and record.title:
-            return False
-        return sum(isinstance(message, UserMessage) for message in self._harness.messages) == 1
+        return not self._remember_session_title(self._config.session_id, record)
 
-    async def _generate_session_name(
-        self,
-        first_message: str,
-        *,
-        provider: ModelProvider,
-        model: str,
-    ) -> str | None:
-        prompt = (
-            "Create a concise session name for this first user message. "
-            "Use at most four words.\n\n"
-            f"User message:\n{first_message}"
+    async def _generate_session_name(self) -> str | None:
+        """Ask the conversation itself for its name, or None when it cannot.
+
+        Like `_continuation_summary`, the request is the one the agent loop
+        would send next (same system prompt, tools, messages and cache
+        lifetime) plus one user message, so the conversation is read from the
+        prompt cache. The question and its answer are never added to the
+        conversation or saved. None when that does not fit the window or the
+        reply calls a tool.
+        """
+        system = self._harness.config.system
+        tools = list(self._harness.config.tools)
+        messages = provider_context(
+            [*self._harness.messages, UserMessage(content=SESSION_NAME_REQUEST)]
         )
-        text_parts: list[str] = []
-        final_text: str | None = None
-        async for event in provider.stream_response(
-            model=model,
-            system=SESSION_NAME_SYSTEM_PROMPT,
-            messages=[UserMessage(content=prompt)],
-            tools=[],
+        needed = estimate_context_tokens(
+            system=system,
+            messages=tuple(messages),
+            tools=tuple(tools),
+            chars_per_token=self._context_chars_per_token(),
+        )
+        if needed + SESSION_NAME_OUTPUT_TOKENS > self.context_window_tokens:
+            return None
+        final: AssistantMessage | None = None
+        # This request carries the run's tools and goes past the run's guard,
+        # so it is marked with the session's switch here.
+        with (
+            long_lived_conversation(self._config.long_lived),
+            cutting_looping_tool_arguments(self._reasoning_guard.enabled),
         ):
-            if isinstance(event, TextDeltaEvent):
-                text_parts.append(event.delta)
-            elif isinstance(event, AssistantDoneEvent):
-                final_text = event.message.text
-            elif isinstance(event, AssistantErrorEvent):
-                raise RuntimeError(
-                    f"Session naming failed: {event.error.error_message or event.reason}"
-                )
-        return _sanitize_session_name(final_text if final_text is not None else "".join(text_parts))
+            async for event in self._harness.config.provider.stream_response(
+                model=self.model,
+                system=system,
+                messages=messages,
+                tools=tools,
+                session_id=self._config.session_id,
+            ):
+                if isinstance(event, AssistantDoneEvent):
+                    final = event.message
+                elif isinstance(event, AssistantErrorEvent):
+                    raise RuntimeError(
+                        f"Session naming failed: {event.error.error_message or event.reason}"
+                    )
+        if final is None or final.tool_calls:
+            return None
+        return _sanitize_session_name(final.text)
 
     def _provider_is_usable(self, provider: ProviderConfig) -> bool:
         return provider_has_usable_credentials(

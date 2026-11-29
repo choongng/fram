@@ -13,6 +13,7 @@ with a handful of members is a session as far as a frontend can tell.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -68,6 +69,8 @@ from tau_coding.session_types import (
 from tau_exec import Sink, Workspace
 from tau_exec.edits import file_lock
 from tau_exec.local import replace_host_file
+
+_logger = logging.getLogger(__name__)
 
 #: Calls named in `capabilities` when the session has a method of that name.
 _SESSION_CALLS: tuple[str, ...] = (
@@ -355,6 +358,7 @@ class LocalSessionClient:
     def __init__(self, session: Any) -> None:
         self._session = session
         self._attached: list[_Attached] = []
+        self._name_publisher: asyncio.Task[None] | None = None
 
     @property
     def session(self) -> Any:
@@ -497,6 +501,30 @@ class LocalSessionClient:
                 finally:
                     with suppress(Exception):
                         await events.end(error)
+                    self._publish_session_name_when_ready()
+
+    def _publish_session_name_when_ready(self) -> None:
+        """Send the state again once the name asked for after a run arrives.
+
+        A new session is named after its first run, in the background, so the
+        name lands when nothing else would publish it.
+        """
+        wait = getattr(self._session, "wait_for_session_name", None)
+        if not callable(wait) or (
+            self._name_publisher is not None and not self._name_publisher.done()
+        ):
+            return
+
+        async def publish_when_named() -> None:
+            try:
+                await wait()
+                await self.publish()
+            except Exception:  # noqa: BLE001 - nothing awaits this task
+                _logger.exception("Could not publish the session name")
+
+        self._name_publisher = asyncio.create_task(
+            publish_when_named(), name="tau-publish-session-name"
+        )
 
     async def queue_prompt(
         self,
@@ -882,6 +910,9 @@ class LocalSessionClient:
         return bool(await asyncio.to_thread(method, argument))
 
     async def aclose(self) -> None:
+        if self._name_publisher is not None:
+            self._name_publisher.cancel()
+            await asyncio.wait({self._name_publisher})
         for attached in tuple(self._attached):
             await self.detach(attached.sink)
         aclose = getattr(self._session, "aclose", None)

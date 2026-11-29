@@ -105,18 +105,22 @@ not append another repair when history is already valid.
 
 ## Renaming
 
-New sessions are automatically given a short name from the first message when
-Tau can generate one. Tau shows the confirmed message first—including the
-expanded text from a prompt-template slash command—then sends the naming request
-alongside the agent's reply, so naming delays neither the transcript nor the
-response. The name appears anywhere session names are already shown, including
-the `/resume` picker and id completions.
+New sessions are automatically given a short name once their first run has
+finished. Tau asks the conversation itself: the request is the one the agent
+would send next, with one question added at the end. A provider with a prompt
+cache reads the conversation from the cache, so only the question is new;
+without one, the whole conversation is sent again. The tokens naming uses are
+not counted in the session's usage stats. The question and its answer are not
+added to the conversation or saved in the session file. Because naming waits for
+the first reply, it never delays it. The name appears anywhere session names are
+already shown, including the `/resume` picker and id completions.
 
-Auto-naming makes one high-level provider request. The provider adapter may retry
-transient failures according to its configured `max_retries`. If those attempts
-are exhausted, or the response is not a usable title, Tau does not start another
-naming request: the session continues normally and uses a short local fallback
-when possible.
+If you send the next message, compact, reload, switch sessions or quit before
+the name arrives, Tau stops the naming request and uses a short name made from
+your first message instead. It does the same when the request fails, calls a
+tool, does not fit the context window, or does not give a usable title, and when
+the first run fails before it finishes. Print mode waits up to 15 seconds for
+the name before it exits.
 
 ```text
 /name My refactor session

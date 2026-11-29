@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -81,7 +81,7 @@ from tau_coding.events import (
     AgentSettledEvent,
     PromptCacheMissEvent,
     QueueUpdateEvent,
-    SessionAgentEndEvent,
+    SessionInfoChangedEvent,
 )
 from tau_coding.extensions import (
     DynamicProvider,
@@ -92,7 +92,7 @@ from tau_coding.extensions.runtime import InputHookOutcome
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_config import ProviderModelMetadata, provider_thinking_levels
 from tau_coding.session import (
-    SESSION_NAME_SYSTEM_PROMPT,
+    SESSION_NAME_REQUEST,
     QueuePromptResult,
     _ordered_tree_entries,
     _tree_branch_indents,
@@ -2962,6 +2962,70 @@ async def test_session_builds_system_prompt_when_system_is_omitted(tmp_path: Pat
     assert [Path(context_file.path).name for context_file in session.context_files] == ["AGENTS.md"]
 
 
+async def _load_indexed_session(
+    tmp_path: Path, manager: SessionManager, session_id: str
+) -> CodingSession:
+    record = manager.get_session(session_id)
+    assert record is not None
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            cwd=tmp_path,
+            session_id=session_id,
+            session_manager=manager,
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_session_title_reads_the_index_once_for_a_named_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake", title="Named")
+    session = await _load_indexed_session(tmp_path, manager, record.id)
+    reads: list[str] = []
+    original_get_session = manager.get_session
+
+    def counting_get_session(session_id: str, *, cwd: Path | None = None) -> object:
+        reads.append(session_id)
+        return original_get_session(session_id, cwd=cwd)
+
+    monkeypatch.setattr(manager, "get_session", counting_get_session)
+
+    assert [session.session_title for _ in range(5)] == ["Named"] * 5
+    assert reads == [record.id]
+
+
+@pytest.mark.anyio
+async def test_session_title_is_read_again_after_switching_sessions(tmp_path: Path) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first = manager.create_session(cwd=tmp_path, model="fake", title="First")
+    second = manager.create_session(cwd=tmp_path, model="fake", title="Second")
+    session = await _load_indexed_session(tmp_path, manager, first.id)
+    assert session.session_title == "First"
+
+    await session.resume(second.id)
+
+    assert session.session_title == "Second"
+
+
+@pytest.mark.anyio
+async def test_session_title_sees_a_name_written_by_another_process(tmp_path: Path) -> None:
+    paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
+    manager = SessionManager(paths)
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    session = await _load_indexed_session(tmp_path, manager, record.id)
+    assert session.session_title is None
+
+    SessionManager(paths).touch_session(record.id, title="Named elsewhere")
+
+    assert session.session_title == "Named elsewhere"
+
+
 @pytest.mark.anyio
 async def test_session_touches_session_manager_after_persisting_messages(tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2998,153 +3062,59 @@ async def test_session_touches_session_manager_after_persisting_messages(tmp_pat
     assert updated.updated_at >= record.updated_at
 
 
-@pytest.mark.anyio
-async def test_session_auto_names_first_unnamed_managed_session(tmp_path: Path) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
-    provider = FakeProvider(
-        [
-            [
-                assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content='"Fix broken CLI output now"')),
-            ],
-            [
-                assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="Done")),
-            ],
-        ]
-    )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
-
-    await _collect_session_events(session.prompt("Please fix the broken CLI output."))
-
-    renamed = manager.get_session(record.id)
-    assert renamed is not None
-    assert renamed.title == "Fix broken CLI output"
-    assert provider.calls[0][0] == "fake"
-    assert provider.calls[0][3] == []
-    assert "Please fix the broken CLI output." in provider.calls[0][2][0].content
-    _assert_messages(
-        provider.calls[1][2], [UserMessage(content="Please fix the broken CLI output.")]
-    )
+def _is_naming_request(messages: Sequence[AgentMessage]) -> bool:
+    last = messages[-1] if messages else None
+    return isinstance(last, UserMessage) and last.text == SESSION_NAME_REQUEST
 
 
-@pytest.mark.anyio
-async def test_session_auto_naming_does_not_delay_the_agent_request(tmp_path: Path) -> None:
-    class NamingWaitsForReplyProvider:
-        def __init__(self) -> None:
-            self.reply_requested = asyncio.Event()
-            self.systems: list[str] = []
+class NamingGateProvider:
+    """Replies at once; holds the naming request until `naming_release` is set."""
 
-        def stream_response(
-            self,
-            *,
-            model: str,
-            system: str,
-            messages: list[AgentMessage],
-            tools: list[AgentTool],
-            signal: CancellationToken | None = None,
-            session_id: str | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del model, messages, tools, signal, session_id
-            self.systems.append(system)
-            is_naming = system == SESSION_NAME_SYSTEM_PROMPT
+    def __init__(self, name: str = "Gated name") -> None:
+        self.name = name
+        self.naming_started = asyncio.Event()
+        self.naming_release = asyncio.Event()
+        self.naming_cancelled = False
+        self.calls: list[list[AgentMessage]] = []
 
-            async def iterator() -> AsyncIterator[AssistantMessageEvent]:
-                if is_naming:
-                    # Serial naming would deadlock here: the reply request
-                    # would only be sent after naming finished.
-                    await self.reply_requested.wait()
-                    yield assistant_start(model="fake")
-                    yield assistant_done(message=AssistantMessage(content="Parallel name"))
-                    return
-                self.reply_requested.set()
-                yield assistant_start(model="fake")
-                yield assistant_done(message=AssistantMessage(content="Done"))
+    def stream_response(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[AgentMessage],
+        tools: list[AgentTool],
+        signal: CancellationToken | None = None,
+        session_id: str | None = None,
+    ) -> AsyncIterator[AssistantMessageEvent]:
+        del model, system, tools, signal, session_id
+        self.calls.append(list(messages))
+        naming = _is_naming_request(messages)
 
-            return iterator()
-
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
-    provider = NamingWaitsForReplyProvider()
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
-
-    await asyncio.wait_for(_collect_session_events(session.prompt("Name me in parallel")), 2)
-
-    assert provider.systems[0] == SESSION_NAME_SYSTEM_PROMPT
-    assert len(provider.systems) == 2
-    renamed = manager.get_session(record.id)
-    assert renamed is not None
-    assert renamed.title == "Parallel name"
-    _assert_messages(
-        session.messages,
-        (UserMessage(content="Name me in parallel"), AssistantMessage(content="Done")),
-    )
-
-
-@pytest.mark.anyio
-async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_path: Path) -> None:
-    """Naming outliving the reply must not retitle a session adopted meanwhile."""
-
-    class NamingBlocksUntilReleasedProvider:
-        def __init__(self) -> None:
-            self.naming_release = asyncio.Event()
-            self.systems: list[str] = []
-
-        def stream_response(
-            self,
-            *,
-            model: str,
-            system: str,
-            messages: list[AgentMessage],
-            tools: list[AgentTool],
-            signal: CancellationToken | None = None,
-            session_id: str | None = None,
-        ) -> AsyncIterator[AssistantMessageEvent]:
-            del model, tools, signal, session_id
-            self.systems.append(system)
-            is_naming = system == SESSION_NAME_SYSTEM_PROMPT
-
-            async def iterator() -> AsyncIterator[AssistantMessageEvent]:
-                if is_naming:
+        async def iterator() -> AsyncIterator[AssistantMessageEvent]:
+            yield assistant_start(model="fake")
+            if naming:
+                self.naming_started.set()
+                try:
                     await self.naming_release.wait()
-                    yield assistant_start(model="fake")
-                    yield assistant_done(message=AssistantMessage(content="Late name"))
-                    return
-                yield assistant_start(model="fake")
-                yield assistant_done(message=AssistantMessage(content="Done"))
+                except asyncio.CancelledError:
+                    self.naming_cancelled = True
+                    raise
+                yield assistant_done(message=AssistantMessage(content=self.name))
+                return
+            yield assistant_done(message=AssistantMessage(content="Done"))
 
-            return iterator()
+        return iterator()
 
+
+async def _managed_session(
+    tmp_path: Path, provider: object, *, title: str | None = None
+) -> tuple[CodingSession, SessionManager, str]:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
-    other = manager.create_session(cwd=tmp_path / "other", model="fake")
-    provider = NamingBlocksUntilReleasedProvider()
+    record = manager.create_session(cwd=tmp_path, model="fake", title=title)
     session = await CodingSession.load(
         CodingSessionConfig(
-            provider=provider,
+            provider=provider,  # type: ignore[arg-type]
             model="fake",
             system="You are Tau.",
             storage=JsonlSessionStorage(record.path),
@@ -3153,6 +3123,116 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
             session_manager=manager,
         )
     )
+    return session, manager, record.id
+
+
+def _title(manager: SessionManager, session_id: str) -> str | None:
+    record = manager.get_session(session_id)
+    assert record is not None
+    return record.title
+
+
+@pytest.mark.anyio
+async def test_session_auto_names_by_asking_the_conversation_after_its_first_run(
+    tmp_path: Path,
+) -> None:
+    provider = FakeProvider(
+        [
+            [
+                assistant_start(model="fake"),
+                assistant_done(message=AssistantMessage(content="Done")),
+            ],
+            [
+                assistant_start(model="fake"),
+                assistant_done(message=AssistantMessage(content='"Fix broken CLI output now"')),
+            ],
+        ]
+    )
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    await _collect_session_events(session.prompt("Please fix the broken CLI output."))
+    await session.wait_for_session_name()
+
+    assert _title(manager, session_id) == "Fix broken CLI output"
+    (_, reply_system, reply_messages, reply_tools) = provider.calls[0]
+    (naming_model, naming_system, naming_messages, naming_tools) = provider.calls[1]
+    # The naming request is the conversation's next request plus one question,
+    # so its prefix is the one the provider has just cached.
+    assert naming_model == "fake"
+    assert naming_system == reply_system
+    assert [tool.name for tool in naming_tools] == [tool.name for tool in reply_tools]
+    _assert_messages(
+        naming_messages,
+        [
+            *reply_messages,
+            AssistantMessage(content="Done"),
+            UserMessage(content=SESSION_NAME_REQUEST),
+        ],
+    )
+    assert provider.session_ids[1] == session_id
+    # Neither the question nor its answer joins the conversation or the file.
+    expected = (
+        UserMessage(content="Please fix the broken CLI output."),
+        AssistantMessage(content="Done"),
+    )
+    _assert_messages(session.messages, expected)
+    record = manager.get_session(session_id)
+    assert record is not None
+    saved = record.path.read_text(encoding="utf-8")
+    assert "Please fix the broken CLI output." in saved
+    assert SESSION_NAME_REQUEST not in saved
+    assert "Fix broken CLI output now" not in saved
+
+
+@pytest.mark.anyio
+async def test_session_auto_naming_waits_for_the_run_and_does_not_hold_it(
+    tmp_path: Path,
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    # The prompt finishes while the naming request is still held.
+    await asyncio.wait_for(_collect_session_events(session.prompt("Name me later")), 2)
+    await asyncio.wait_for(provider.naming_started.wait(), 2)
+
+    assert not _is_naming_request(provider.calls[0])
+    assert len(provider.calls) == 2
+    assert _title(manager, session_id) is None
+    provider.naming_release.set()
+    await session.wait_for_session_name()
+    assert _title(manager, session_id) == "Gated name"
+
+
+@pytest.mark.anyio
+async def test_the_next_prompt_stops_auto_naming_and_uses_the_fallback_name(
+    tmp_path: Path,
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+    await asyncio.wait_for(provider.naming_started.wait(), 2)
+    await asyncio.wait_for(_collect_session_events(session.prompt("And then?")), 2)
+
+    assert provider.naming_cancelled
+    assert _title(manager, session_id) == "Investigate flaky session restore"
+    assert [_is_naming_request(call) for call in provider.calls] == [False, True, False]
+    _assert_messages(
+        provider.calls[2],
+        [
+            UserMessage(content="Investigate flaky session restore tests"),
+            AssistantMessage(content="Done"),
+            UserMessage(content="And then?"),
+        ],
+    )
+
+
+@pytest.mark.anyio
+async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_path: Path) -> None:
+    """Adopting a session stops naming; only the original gets the fallback."""
+    provider = NamingGateProvider(name="Late name")
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    other = manager.create_session(cwd=tmp_path / "other", model="fake")
     from dataclasses import replace as dataclass_replace
 
     replacement = await CodingSession.load(
@@ -3164,73 +3244,158 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
         )
     )
 
-    stream = session.prompt("Name me in parallel")
-    async for event in stream:
-        if isinstance(event, SessionAgentEndEvent):
-            break
-
-    async def drain() -> None:
-        async for _event in stream:
-            pass
-
-    # A pending collector pulls the harness stream to exhaustion, leaving the
-    # harness idle while the naming request is still in flight.
-    collector = asyncio.create_task(drain())
-    while session.is_running:
-        await asyncio.sleep(0)
-    assert not session.is_running
+    await _collect_session_events(session.prompt("Name me in parallel"))
+    await asyncio.wait_for(provider.naming_started.wait(), 2)
     await session._adopt_replacement(replacement, reason="branch")  # noqa: SLF001
-
     provider.naming_release.set()
-    await asyncio.wait_for(collector, 2)
+    await session.wait_for_session_name()
 
-    # The stale naming result is dropped: the adopted session keeps its own
-    # (missing) title and the originating record is not retitled with a result
-    # generated under the adopted runtime's metadata.
-    adopted = manager.get_session(other.id)
-    assert adopted is not None
-    assert adopted.title is None
-    original = manager.get_session(record.id)
-    assert original is not None
-    assert original.title is None
+    assert provider.naming_cancelled
+    assert _title(manager, other.id) is None
+    assert _title(manager, session_id) == "Name me in parallel"
 
 
 @pytest.mark.anyio
-async def test_session_cancels_auto_naming_when_prompt_stream_closes(tmp_path: Path) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
+async def test_a_closed_first_run_names_the_session_without_asking(tmp_path: Path) -> None:
     provider = WaitingProvider()
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
-    stream = session.prompt("Close before naming finishes")
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    stream = session.prompt("Close before the reply finishes")
     async for event in stream:
         if isinstance(event, MessageEndEvent) and isinstance(event.message, UserMessage):
             break
     await anext(stream)
-    await asyncio.wait_for(provider.started.wait(), 1)
 
     await stream.aclose()
     provider.release.set()
-    for _ in range(10):
-        await asyncio.sleep(0)
+    await session.wait_for_session_name()
 
-    unnamed = manager.get_session(record.id)
-    assert unnamed is not None
-    assert unnamed.title is None
+    assert provider.call_count == 1
+    assert _title(manager, session_id) == "Close before the reply"
 
 
 @pytest.mark.anyio
-async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path: Path) -> None:
+async def test_a_first_run_that_raises_names_the_session_from_its_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    signals_after = session._signals_after  # noqa: SLF001
+
+    async def raise_after_the_reply(event: object) -> AsyncIterator[object]:
+        if isinstance(event, MessageEndEvent) and isinstance(event.message, AssistantMessage):
+            raise RuntimeError("run failed")
+        async for signal in signals_after(event):  # type: ignore[arg-type]
+            yield signal
+
+    monkeypatch.setattr(session, "_signals_after", raise_after_the_reply)
+
+    with pytest.raises(RuntimeError, match="run failed"):
+        await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+
+    assert not provider.naming_started.is_set()
+    assert _title(manager, session_id) == "Investigate flaky session restore"
+
+
+@pytest.mark.anyio
+async def test_naming_stopped_before_it_starts_still_names_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    names: list[str | None] = []
+    original_emit = session.extension_runtime.emit_event
+
+    async def record_names(event: object) -> None:
+        if isinstance(event, SessionInfoChangedEvent):
+            names.append(event.name)
+        await original_emit(event)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session.extension_runtime, "emit_event", record_names)
+
+    # Back to back, so the naming task is cancelled before it ever runs.
+    await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+    await _collect_session_events(session.prompt("And then?"))
+
+    assert not provider.naming_started.is_set()
+    assert _title(manager, session_id) == "Investigate flaky session restore"
+    assert names == ["Investigate flaky session restore"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delivery", ["follow_up", "steer"])
+async def test_a_message_queued_into_the_first_run_does_not_stop_naming(
+    tmp_path: Path, delivery: str
+) -> None:
+    provider = NamingGateProvider()
+    provider.naming_release.set()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    if delivery == "follow_up":
+        session.queue_follow_up_message("Also check the docs")
+    else:
+        session.queue_steering_message("Also check the docs")
+
+    await _collect_session_events(session.prompt("Fix the build"))
+    await session.wait_for_session_name()
+
+    assert sum(isinstance(message, UserMessage) for message in session.messages) == 2
+    assert _is_naming_request(provider.calls[-1])
+    assert _title(manager, session_id) == "Gated name"
+
+
+@pytest.mark.anyio
+async def test_waiting_for_a_stalled_name_gives_up_and_uses_the_fallback(
+    tmp_path: Path,
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+    await asyncio.wait_for(session.wait_for_session_name(timeout=0.05), 2)
+
+    assert provider.naming_cancelled
+    assert _title(manager, session_id) == "Investigate flaky session restore"
+
+
+async def _stop_by_continuing(session: CodingSession) -> None:
+    await _collect_session_events(session.continue_())
+
+
+async def _stop_by_compacting(session: CodingSession) -> None:
+    # One exchange is too short to compact; naming is stopped before that check.
+    with pytest.raises(ValueError, match="Not enough context"):
+        await session.compact_detailed()
+
+
+async def _stop_by_reloading(session: CodingSession) -> None:
+    await session.reload()
+
+
+async def _stop_by_closing(session: CodingSession) -> None:
+    await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stop",
+    [_stop_by_continuing, _stop_by_compacting, _stop_by_reloading, _stop_by_closing],
+    ids=["continue", "compact", "reload", "close"],
+)
+async def test_session_actions_stop_auto_naming_and_use_the_fallback_name(
+    tmp_path: Path, stop: object
+) -> None:
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+    await asyncio.wait_for(provider.naming_started.wait(), 2)
+    await asyncio.wait_for(stop(session), 2)  # type: ignore[operator]
+
+    assert provider.naming_cancelled
+    assert _title(manager, session_id) == "Investigate flaky session restore"
+
+
+@pytest.mark.anyio
+async def test_session_names_from_the_expanded_custom_prompt(tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -3242,11 +3407,11 @@ async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path
         [
             [
                 assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="Review target")),
+                assistant_done(message=AssistantMessage(content="Done")),
             ],
             [
                 assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="Done")),
+                assistant_done(message=AssistantMessage(content="Review target")),
             ],
         ]
     )
@@ -3263,55 +3428,32 @@ async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path
         )
     )
 
-    stream = session.prompt("/review src/app.py")
-    for _ in range(3):
-        await anext(stream)
-    prompt_event = await asyncio.wait_for(anext(stream), timeout=1)
+    await _collect_session_events(session.prompt("/review src/app.py"))
+    await session.wait_for_session_name()
 
-    assert isinstance(prompt_event, MessageEndEvent)
-    assert isinstance(prompt_event.message, UserMessage)
-    assert prompt_event.message.text == "Review this target:\nsrc/app.py"
-    assert provider.calls == []
-
-    await _collect_session_events(stream)
-    renamed = manager.get_session(record.id)
-    assert renamed is not None
-    assert renamed.title == "Review target"
+    assert _title(manager, record.id) == "Review target"
+    naming_messages = provider.calls[1][2]
+    assert isinstance(naming_messages[0], UserMessage)
+    assert naming_messages[0].text == "Review this target:\nsrc/app.py"
 
 
 @pytest.mark.anyio
 async def test_session_auto_name_falls_back_when_provider_fails(tmp_path: Path) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
     provider = FakeProvider(
         [
-            [
-                assistant_error(message="naming failed"),
-            ],
             [
                 assistant_start(model="fake"),
                 assistant_done(message=AssistantMessage(content="Done")),
             ],
+            [assistant_error(message="naming failed")],
         ]
     )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
+    session, manager, session_id = await _managed_session(tmp_path, provider)
 
     await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
+    await session.wait_for_session_name()
 
-    renamed = manager.get_session(record.id)
-    assert renamed is not None
-    assert renamed.title == "Investigate flaky session restore"
+    assert _title(manager, session_id) == "Investigate flaky session restore"
     _assert_messages(
         session.messages,
         (
@@ -3322,48 +3464,61 @@ async def test_session_auto_name_falls_back_when_provider_fails(tmp_path: Path) 
 
 
 @pytest.mark.anyio
-async def test_session_auto_name_falls_back_when_provider_returns_unusable_title(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "naming_reply",
+    [
+        AssistantMessage(content="!!!"),
+        # The text alone would make a usable title; the tool call rules it out.
+        AssistantMessage(
+            content=[
+                TextContent(text="Reading the picker"),
+                ToolCall(id="call-1", name="read", arguments={"path": "a"}),
+            ]
+        ),
+    ],
+    ids=["unusable-title", "tool-call"],
+)
+async def test_session_auto_name_falls_back_on_an_unusable_reply(
+    tmp_path: Path, naming_reply: AssistantMessage
 ) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
     provider = FakeProvider(
         [
             [
                 assistant_start(model="fake"),
-                assistant_done(message=AssistantMessage(content="!!!")),
-            ],
-            [
-                assistant_start(model="fake"),
                 assistant_done(message=AssistantMessage(content="Done")),
             ],
+            [assistant_start(model="fake"), assistant_done(message=naming_reply)],
         ]
     )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+
+    await _collect_session_events(session.prompt("Debug failing model picker"))
+    await session.wait_for_session_name()
+
+    assert _title(manager, session_id) == "Debug failing model picker"
+    assert len(session.messages) == 2
+
+
+@pytest.mark.anyio
+async def test_session_auto_name_falls_back_when_the_request_does_not_fit_the_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = NamingGateProvider(name="Over window name")
+    provider.naming_release.set()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
+    monkeypatch.setattr(
+        coding_session_module, "SESSION_NAME_OUTPUT_TOKENS", session.context_window_tokens
     )
 
     await _collect_session_events(session.prompt("Debug failing model picker"))
+    await session.wait_for_session_name()
 
-    renamed = manager.get_session(record.id)
-    assert renamed is not None
-    assert renamed.title == "Debug failing model picker"
+    assert len(provider.calls) == 1
+    assert _title(manager, session_id) == "Debug failing model picker"
 
 
 @pytest.mark.anyio
 async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake", title="Manual name")
     provider = FakeProvider(
         [
             [
@@ -3372,23 +3527,12 @@ async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) 
             ],
         ]
     )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
+    session, manager, session_id = await _managed_session(tmp_path, provider, title="Manual name")
 
     await _collect_session_events(session.prompt("Rename this automatically"))
+    await session.wait_for_session_name()
 
-    unchanged = manager.get_session(record.id)
-    assert unchanged is not None
-    assert unchanged.title == "Manual name"
+    assert _title(manager, session_id) == "Manual name"
     assert len(provider.calls) == 1
 
 
@@ -3396,21 +3540,8 @@ async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) 
 async def test_manual_name_wins_while_auto_name_is_in_flight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
-    record = manager.create_session(cwd=tmp_path, model="fake")
-    provider = WaitingProvider()
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model="fake",
-            system="You are Tau.",
-            storage=storage,
-            cwd=tmp_path,
-            session_id=record.id,
-            session_manager=manager,
-        )
-    )
+    provider = NamingGateProvider()
+    session, manager, session_id = await _managed_session(tmp_path, provider)
     metadata_names: list[str | None] = []
     original_emit = session.extension_runtime.emit_event
 
@@ -3420,18 +3551,14 @@ async def test_manual_name_wins_while_auto_name_is_in_flight(
         await original_emit(event)
 
     monkeypatch.setattr(session.extension_runtime, "emit_event", record_metadata_event)
-    prompt_task = asyncio.create_task(
-        _collect_session_events(session.prompt("Generate a session name"))
-    )
-    await provider.started.wait()
+    await _collect_session_events(session.prompt("Generate a session name"))
+    await asyncio.wait_for(provider.naming_started.wait(), 2)
 
     assert await session.set_session_name("Manual name") == "Manual name"
-    provider.release.set()
-    await prompt_task
+    provider.naming_release.set()
+    await session.wait_for_session_name()
 
-    updated = manager.get_session(record.id)
-    assert updated is not None
-    assert updated.title == "Manual name"
+    assert _title(manager, session_id) == "Manual name"
     assert metadata_names == ["Manual name"]
 
 
@@ -7277,11 +7404,11 @@ async def test_session_new_session_is_indexed_after_first_message(
             [
                 [
                     assistant_start(model="gpt-5"),
-                    assistant_done(message=AssistantMessage(content="Greeting")),
+                    assistant_done(message=AssistantMessage(content="Done")),
                 ],
                 [
                     assistant_start(model="gpt-5"),
-                    assistant_done(message=AssistantMessage(content="Done")),
+                    assistant_done(message=AssistantMessage(content="Greeting")),
                 ],
             ]
         )
@@ -7309,6 +7436,7 @@ async def test_session_new_session_is_indexed_after_first_message(
     assert all(record.id != pending_id for record in manager.list_sessions(tmp_path))
 
     _events = await _collect_session_events(session.prompt("Hello"))
+    await session.wait_for_session_name()
 
     indexed = manager.get_session(pending_id)
     assert indexed is not None

@@ -154,6 +154,9 @@ PROBE_USAGE = f"Usage: {BRANDING.command_name} probe [--provider P] [--model M]"
 PROFILE_SHOW_USAGE = (
     f"Usage: {BRANDING.command_name} profile show [--provider P] [--model M] [--json]"
 )
+#: Seconds print mode waits for a new session's name after the reply, before it
+#: stops the request and names the session from the first message.
+PRINT_MODE_SESSION_NAME_TIMEOUT_SECONDS = 15.0
 
 
 class _TauGroup(TyperGroup):
@@ -1864,7 +1867,10 @@ async def run_print_mode(
             return True
         async for event in session.prompt(prompt):
             renderer.render(event)
-        return renderer.finish()
+        finished = renderer.finish()
+        # The reply is out; a new session is named before the process ends.
+        await session.wait_for_session_name(timeout=PRINT_MODE_SESSION_NAME_TIMEOUT_SECONDS)
+        return finished
     finally:
         await session.aclose()
 

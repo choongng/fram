@@ -1016,6 +1016,53 @@ async def test_run_print_mode_persists_session_entries(
 
 
 @pytest.mark.anyio
+async def test_run_print_mode_stops_waiting_for_a_stalled_session_name(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from tau_coding.session import SESSION_NAME_REQUEST
+
+    class NamingStallsProvider:
+        def stream_response(self, **kwargs: Any) -> AsyncIterator[Any]:
+            last = kwargs["messages"][-1]
+            naming = isinstance(last, UserMessage) and last.text == SESSION_NAME_REQUEST
+
+            async def iterator() -> AsyncIterator[Any]:
+                yield assistant_start(model="fake")
+                if naming:
+                    await asyncio.Event().wait()
+                yield assistant_done(message=AssistantMessage(content="Done"))
+
+            return iterator()
+
+    monkeypatch.setattr(cli, "PRINT_MODE_SESSION_NAME_TIMEOUT_SECONDS", 0.05)
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake")
+
+    ok = await asyncio.wait_for(
+        run_print_mode(
+            prompt="Investigate flaky session restore tests",
+            model="fake",
+            cwd=tmp_path,
+            provider=NamingStallsProvider(),  # type: ignore[arg-type]
+            storage=JsonlSessionStorage(record.path),
+            session_id=record.id,
+            session_manager=manager,
+        ),
+        5,
+    )
+
+    assert ok is True
+    assert "Done" in capsys.readouterr().out
+    named = manager.get_session(record.id)
+    assert named is not None
+    assert named.title == "Investigate flaky session restore"
+
+
+@pytest.mark.anyio
 async def test_run_print_mode_resumes_persisted_conversation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
