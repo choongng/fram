@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from inspect import isawaitable
@@ -183,6 +183,11 @@ class BoundSession(Protocol):
 
     @property
     def can_queue_messages(self) -> bool: ...
+
+    @property
+    def switched_off_tool_names(self) -> frozenset[str]: ...
+
+    def set_tools_enabled(self, names: Iterable[str], enabled: bool) -> tuple[str, ...]: ...
 
     def run_continues_after(self, event: AgentTurnEndEvent) -> bool: ...
 

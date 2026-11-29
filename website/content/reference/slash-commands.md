@@ -28,6 +28,7 @@ command palette with **Ctrl+K**.
 | `/sidebar` | Toggle the sidebar for this session without changing `tui.json` |
 | `/logout [provider]` | Remove saved credentials for a built-in or custom provider |
 | `/reload` | Reload local skills, prompts, extensions, and project context |
+| `/extensions [on\|off <name>...]` | Switch your own and installed package extensions off or on; the choice holds for later launches, and Tau reloads to apply it. Bare, it opens a checklist in the TUI and prints the list in print mode. |
 | `/prompts` | Search loaded prompt templates; press Enter to insert an invocation or Ctrl+E to edit the file |
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/skills` | Open a searchable picker of loaded skills and insert a selection into the prompt |

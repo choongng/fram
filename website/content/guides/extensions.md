@@ -199,6 +199,25 @@ The module imports under its own package name, like any installed package, so
 `/reload` re-runs its entry points but does not re-import its code. Their source
 is `package` and their source ID `package:<module>`.
 
+### Switching extensions off
+
+`/extensions` lists the extensions in your extension directory and the installed
+package extensions, and switches them off or on without moving files or
+uninstalling anything. In the TUI it opens a checklist; **Enter** or **Space**
+switches the highlighted extension, and **Escape** applies the changes.
+Elsewhere, name them: `/extensions off my_ext`, or `/extensions off a on b` to
+make several changes in one go. Tau reloads after a change, so it takes effect
+at once.
+
+The names switched off are saved in `extension-settings.json` in the Tau home,
+as `{"disabled": [...]}`, so they stay off in every project and later launch
+until switched back on. A `tau -e` path is never skipped. An extension in your
+extension directory shadows a `tau -e` path of the same name, and switching it
+off lets the `-e` path load instead; a package extension that a `-e` path
+shadows is not offered. Built-in and project extensions are not listed here:
+built-ins always load, and project extensions follow project trust. Switching is
+refused while a run is going.
+
 ### Project extensions
 
 An extension under `<project>/.tau/extensions/` is code that lives in the
@@ -261,6 +280,7 @@ def setup_loop(tau):                         # LoopAPI
     await tau.set_label(entry_id, "checkpoint")  # None or empty clears
     tau.notify("message", "info")            # "info" | "warning" | "error"
     tau.set_inference_provider("deepinfra")   # Hugging Face route; None resets
+    tau.set_tools_enabled(["agent"], False)   # switch tools off; True puts them back
 
     # read-only context
     tau.context.cwd, tau.context.model, tau.context.provider_name
@@ -276,6 +296,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.context.project_trusted       # bool: were this cwd's project inputs approved?
     tau.context.project_trust_resolution  # full ProjectTrustResolution, or None
     tau.context.is_running, tau.context.has_ui
+    tau.context.switched_off_tools    # names set_tools_enabled switched off
     tau.context.transcript   # parent conversation, deep-copied AgentMessages
     tau.context.entries("my-ext:records")   # what append_entry wrote there, oldest first
     await tau.context.create_model_provider()  # a provider of its own; see below
@@ -666,6 +687,13 @@ Either way, give the tool a `prompt_snippet` to list it in the system prompt's
 the tool. Registering a tool with a built-in's name (`read`, `write`, `edit`,
 `bash`) replaces the built-in. Between extensions, the first registration of a
 name wins.
+
+`set_tools_enabled(names, enabled)` switches registered tools off, or back on,
+for a person choosing what the model may use. It returns the names it changed. A
+tool switched off leaves the model's tool list and the system prompt, and stays
+off across `/reload` and across `/new` and `/resume`, until it is switched on
+again. It raises `RuntimeError` during a run, which keeps the tools it started
+with. `tau.context.switched_off_tools` lists the names that are off.
 
 Before a tool runs, the agent loop checks the call's arguments against
 `parameters`. A call that does not fit is not run: the model gets one error

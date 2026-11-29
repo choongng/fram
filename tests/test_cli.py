@@ -905,6 +905,34 @@ async def test_run_print_mode_prints_a_command_message_it_had_to_wait_for(
 
 
 @pytest.mark.anyio
+async def test_run_print_mode_lists_and_switches_extensions(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    resources = TauResourcePaths(root=tmp_path / "resources", agents_root=None)
+    (resources.root / "extensions").mkdir(parents=True)
+    (resources.root / "extensions" / "linter.py").write_text(
+        "def setup_loop(tau):\n    pass\n", encoding="utf-8"
+    )
+    provider = FakeProvider([])
+
+    async def run(prompt: str) -> str:
+        ok = await run_print_mode(
+            prompt=prompt, model="fake", cwd=tmp_path, provider=provider, resource_paths=resources
+        )
+        assert ok is True
+        return capsys.readouterr().out
+
+    listed = await run("/extensions")
+    assert listed.startswith("Extensions (/extensions on|off <name> to switch):")
+    assert "on   linter  (user: " in listed
+
+    # What the command did is printed ahead of the reload it asked for.
+    switched = await run("/extensions off linter")
+    assert switched.startswith("Switched off: linter.\n\nReloaded local coding resources")
+    assert provider.calls == []
+
+
+@pytest.mark.anyio
 async def test_run_print_mode_fails_on_non_recoverable_error(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

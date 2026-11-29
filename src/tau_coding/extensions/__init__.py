@@ -54,6 +54,7 @@ from tau_coding.extensions.api import (
 )
 from tau_coding.extensions.loader import (
     REMOVED_API_NAMES,
+    SWITCHABLE_EXTENSION_SOURCES,
     DiscoveredExtension,
     ExtensionLoadResult,
     ExtensionSource,
@@ -302,6 +303,7 @@ __all__ = [
     "THINKING_LEVELS",
     "CredentialReader",
     "current_child_load",
+    "SWITCHABLE_EXTENSION_SOURCES",
     "discover_extensions",
     "extension_dirs",
     "load_extensions",

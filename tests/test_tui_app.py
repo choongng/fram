@@ -105,6 +105,7 @@ from tau_coding.provider_config import (
 from tau_coding.provider_login import CustomProviderLogin, save_custom_provider
 from tau_coding.resources import ResourceDiagnostic
 from tau_coding.session import (
+    ExtensionChoice,
     ModelChoice,
     QueuePromptResult,
     SessionTreeBranchResult,
@@ -135,6 +136,7 @@ from tau_coding.tui.app import (
     ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
+    ExtensionsScreen,
     LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
@@ -374,6 +376,8 @@ class FakeSession:
                 return "Worked out since"
 
             return CommandResult(handled=True, pending_message=answer())
+        if text == "/extensions":
+            return CommandResult(handled=True, extensions_picker_requested=True)
         if text == "/reload":
             self.reload_count += 1
             self.skills = (
@@ -10480,7 +10484,7 @@ async def test_tui_app_scrolls_completion_selection_into_view() -> None:
         )
         assert visible.items[0].display != "/prompt-00"
 
-        for _ in range(35):
+        for _ in range(40):
             app.action_completion_next()
             await pilot.pause()
 
@@ -15991,3 +15995,103 @@ async def test_tui_app_down_moves_the_cursor_inside_a_recalled_multiline_prompt(
         await pilot.pause()
 
         assert prompt.text == "one\ntwo"
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_switches_extensions_in_one_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    session.extension_choices = (
+        ExtensionChoice("linter", "user", "/x/extensions/linter.py", True),
+        ExtensionChoice("helper", "package", "helper.extension", False),
+        ExtensionChoice("other", "user", "/x/extensions/other.py", True),
+    )
+    app = TauTuiApp(session)
+    commands: list[str] = []
+    reloads: list[None] = []
+
+    async def handle_command(text: str) -> CommandResult:
+        commands.append(text)
+        return CommandResult(handled=True, reload_requested=True, message="Switched.")
+
+    async def reload() -> object:
+        reloads.append(None)
+        return object()
+
+    monkeypatch.setattr(tui_app, "format_reload_summary", lambda summary: "Reloaded.")
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/extensions"
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ExtensionsScreen)
+        labels = [str(item.query_one(Label).render()) for item in screen.query(ListItem)]
+        assert labels == [
+            "[x] linter  (user: /x/extensions/linter.py)",
+            "[ ] helper  (package: helper.extension)",
+            "[x] other  (user: /x/extensions/other.py)",
+        ]
+        monkeypatch.setattr(app.client, "handle_command", handle_command)
+        monkeypatch.setattr(app.client, "reload", reload)
+        # Switch linter off and helper on; other twice, back to where it was.
+        await pilot.press("enter", "down", "space", "down", "space", "space")
+        await pilot.pause()
+        assert str(screen.query(ListItem)[0].query_one(Label).render()).startswith("[ ] linter")
+        await pilot.press("escape")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert commands == ["/extensions off linter on helper"]
+        assert len(reloads) == 1
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_closed_unchanged_switches_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    session.extension_choices = ()
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/extensions"
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ExtensionsScreen)
+        assert "No extensions to switch" in str(screen.query_one("#extensions-empty").render())
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ExtensionsScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_does_not_open_during_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    session.extension_choices = (ExtensionChoice("linter", "user", "/x/linter.py", True),)
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        session.is_running = True
+        app._open_extensions_screen()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert notifications == ["Extensions can be switched only between runs."]

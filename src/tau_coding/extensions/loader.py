@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import EntryPoint, entry_points
 from importlib.util import module_from_spec, spec_from_file_location
@@ -13,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Literal
 
+from tau_coding.extension_settings import read_disabled_extensions
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_exec.extension_discovery import (
     DiscoveryProblem,
@@ -66,6 +67,10 @@ _load_counter = 0
 
 
 ExtensionSource = Literal["built-in", "user", "explicit", "project", "package"]
+
+#: The sources whose extensions the user can switch off: the ones that load at
+#: every launch without being asked for.
+SWITCHABLE_EXTENSION_SOURCES: frozenset[ExtensionSource] = frozenset({"user", "package"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +153,7 @@ def discover_extensions(
     include_project_dir: bool = False,
     include_user_dir: bool = True,
     include_packages: bool = True,
+    switched_off: Collection[str] = (),
 ) -> tuple[tuple[DiscoveredExtension, ...], tuple[ResourceDiagnostic, ...]]:
     """Discover extension entry files and installed package extensions.
 
@@ -159,6 +165,9 @@ def discover_extensions(
     they need `include_resource_dirs` and `include_user_dir`. They come last, so
     a same-named extension from a directory or `-e` path shadows the installed
     one, which is how a working copy of an installed extension is developed.
+
+    A user or package extension named in `switched_off` is left out before it
+    claims its name, so a same-named extension from another source still loads.
     """
     discovered: list[DiscoveredExtension] = []
     diagnostics: list[ResourceDiagnostic] = []
@@ -168,6 +177,8 @@ def discover_extensions(
     def add(entry: DiscoveredExtension) -> None:
         resolved = entry.path.resolve() if entry.path is not None else None
         if resolved in seen_paths:
+            return
+        if entry.name in switched_off and entry.source in SWITCHABLE_EXTENSION_SOURCES:
             return
         if entry.name in seen_names:
             diagnostics.append(
@@ -278,13 +289,18 @@ def load_extensions(
     include_project_dir: bool = False,
     include_user_dir: bool = True,
 ) -> ExtensionLoadResult:
-    """Discover and import extensions, isolating per-extension failures."""
+    """Discover and import extensions, isolating per-extension failures.
+
+    A user or package extension the user switched off (see
+    `tau_coding.extension_settings`) is not imported.
+    """
     discovered, diagnostics = discover_extensions(
         paths,
         extra_paths=extra_paths,
         include_resource_dirs=include_resource_dirs,
         include_project_dir=include_project_dir,
         include_user_dir=include_user_dir,
+        switched_off=read_disabled_extensions(paths.root),
     )
     # Discovery freezes every source before any import. Extension code may
     # mutate entry or parent symlinks during import/setup, but ownership stays

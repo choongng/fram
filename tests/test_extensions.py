@@ -37,6 +37,11 @@ from tau_coding import (
 )
 from tau_coding.commands import resolve_command_message
 from tau_coding.credentials import FileCredentialStore
+from tau_coding.extension_settings import (
+    extension_settings_path,
+    read_disabled_extensions,
+    write_disabled_extensions,
+)
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
@@ -3326,6 +3331,133 @@ async def test_remove_tools_keeps_no_name_it_had_no_tool_by(tmp_path: Path) -> N
     await session.aclose()
 
 
+async def test_set_tools_enabled_switches_a_tool_off_and_back_on(tmp_path: Path) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+
+    assert session.set_tools_enabled(["hello", "not-a-tool"], False) == ("hello",)
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+    assert session.switched_off_tool_names == frozenset({"hello"})
+    assert session.set_tools_enabled(["hello"], False) == ()
+
+    assert session.set_tools_enabled(["hello"], True) == ("hello",)
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    assert session.switched_off_tool_names == frozenset()
+    assert session.set_tools_enabled(["hello"], True) == ()
+    await session.aclose()
+
+
+async def test_a_switched_off_tool_stays_off_across_reload_and_another_session(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(
+        TauPaths(home=tmp_path / "home-tau", agents_home=tmp_path / "home-agents")
+    )
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    initial = manager.create_session(cwd=config.cwd, model="fake")
+    destination = manager.create_session(cwd=config.cwd, model="fake")
+    session = await CodingSession.load(
+        replace(config, session_manager=manager, session_id=initial.id)
+    )
+    session.set_tools_enabled(["hello"], False)
+
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    # A person's switch, unlike `remove_tools`, is kept into another session.
+    await session.resume(destination.id)
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert "hello" not in session.system_prompt
+
+    # What comes back is the tool the latest composition made.
+    assert session.set_tools_enabled(["hello"], True) == ("hello",)
+    assert "hello" in [tool.name for tool in session.tools]
+    assert "hello" in session.system_prompt
+    await session.aclose()
+
+
+async def test_a_tool_switched_back_on_returns_to_its_place(tmp_path: Path) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+    order = [tool.name for tool in session.tools]
+    first, second = order[1], order[2]
+
+    session.set_tools_enabled([first], False)
+    session.set_tools_enabled([second], False)
+    session.set_tools_enabled([second], True)
+    session.set_tools_enabled([first], True)
+    assert [tool.name for tool in session.tools] == order
+
+    session.set_tools_enabled([first, second], False)
+    await session.reload()
+    session.set_tools_enabled([first], True)
+    session.set_tools_enabled([second], True)
+    assert [tool.name for tool in session.tools] == order
+    await session.aclose()
+
+
+async def test_removing_a_switched_off_tool_keeps_it_from_coming_back(
+    tmp_path: Path,
+) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+    session.set_tools_enabled(["hello"], False)
+
+    assert session.remove_tools(["hello"]) == ("hello",)
+    assert session.switched_off_tool_names == frozenset()
+    assert session.set_tools_enabled(["hello"], True) == ()
+    await session.reload()
+    assert "hello" not in [tool.name for tool in session.tools]
+    await session.aclose()
+
+
+async def test_switching_on_a_tool_no_longer_composed_reports_nothing(
+    tmp_path: Path,
+) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    session.set_tools_enabled(["hello"], False)
+    (_user_extensions_dir(_paths(tmp_path)) / "integration.py").unlink()
+    await session.reload()
+
+    assert session.set_tools_enabled(["hello"], True) == ()
+    assert "hello" not in [tool.name for tool in session.tools]
+    assert session.switched_off_tool_names == frozenset()
+    await session.aclose()
+
+
+SWITCH_FROM_EXTENSION = """
+import switch_gate
+
+def setup_loop(tau):
+    switch_gate.api = tau
+"""
+
+
+async def test_an_extension_switches_tools_through_its_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = types.ModuleType("switch_gate")
+    monkeypatch.setitem(sys.modules, "switch_gate", gate)
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=SWITCH_FROM_EXTENSION)
+    )
+    api = gate.api  # type: ignore[attr-defined]
+
+    assert api.set_tools_enabled(["bash"], False) == ("bash",)
+    assert api.context.switched_off_tools == frozenset({"bash"})
+    assert "bash" not in [tool.name for tool in session.tools]
+    assert api.set_tools_enabled(["bash"], True) == ("bash",)
+    assert api.context.switched_off_tools == frozenset()
+    await session.aclose()
+
+
 async def test_allowed_tool_names_none_keeps_every_composed_tool(tmp_path: Path) -> None:
     session = await CodingSession.load(
         _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
@@ -4646,3 +4778,119 @@ def test_prompt_section_set_to_nothing_is_removed(tmp_path: Path) -> None:
     api.set_prompt_section("Absent", None)
 
     assert runtime.prompt_sections == ()
+
+
+async def test_switching_an_extension_off_skips_it_from_the_next_reload_on(
+    tmp_path: Path,
+) -> None:
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    )
+    [choice] = [c for c in session.extension_choices if c.name == "integration"]
+    assert (choice.source, choice.enabled) == ("user", True)
+    assert choice.location.endswith("integration.py")
+
+    assert session.set_extensions_enabled({"integration": False}) == ("integration",)
+    # Saved for every session, applied by the reload the caller runs.
+    assert read_disabled_extensions(tmp_path / "home-tau") == {"integration"}
+    await session.reload()
+    assert "integration" not in session.extension_names
+    assert "hello" not in [tool.name for tool in session.tools]
+    [choice] = [c for c in session.extension_choices if c.name == "integration"]
+    assert not choice.enabled
+
+    # Already off: nothing changes.
+    assert session.set_extensions_enabled({"integration": False}) == ()
+    assert session.set_extensions_enabled({"integration": True}) == ("integration",)
+    await session.reload()
+    assert "hello" in [tool.name for tool in session.tools]
+    await session.aclose()
+
+
+async def test_a_reload_finds_the_extensions_to_switch_afresh(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(config)
+    assert [c.name for c in session.extension_choices] == ["integration"]
+
+    _write_extension(
+        _user_extensions_dir(_paths(tmp_path)), "added", "def setup_loop(tau):\n    pass\n"
+    )
+    await session.reload()
+
+    assert [c.name for c in session.extension_choices] == ["added", "integration"]
+    await session.aclose()
+
+
+async def test_a_switched_off_extension_stays_off_for_a_new_launch(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    write_disabled_extensions(tmp_path / "home-tau", ["integration"])
+    session = await CodingSession.load(config)
+    assert "integration" not in session.extension_names
+    await session.aclose()
+
+
+async def test_only_offered_extensions_can_be_switched(tmp_path: Path) -> None:
+    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+    with pytest.raises(ValueError, match="missing"):
+        session.set_extensions_enabled({"missing": False})
+    assert read_disabled_extensions(tmp_path / "home-tau") == frozenset()
+    await session.aclose()
+
+
+async def test_an_extension_no_longer_installed_can_be_switched_back_on(
+    tmp_path: Path,
+) -> None:
+    write_disabled_extensions(tmp_path / "home-tau", ["gone", "kept"])
+    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+
+    assert session.set_extensions_enabled({"gone": True}) == ("gone",)
+    assert read_disabled_extensions(tmp_path / "home-tau") == {"kept"}
+    with pytest.raises(ValueError, match="gone"):
+        session.set_extensions_enabled({"gone": False})
+    await session.aclose()
+
+
+async def test_no_extensions_offers_none_to_switch(tmp_path: Path) -> None:
+    config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+    session = await CodingSession.load(replace(config, extensions_enabled=False))
+    assert session.extension_choices == ()
+    await session.aclose()
+
+
+def test_an_unreadable_settings_file_switches_nothing_off(tmp_path: Path) -> None:
+    extension_settings_path(tmp_path).write_text("{not json", encoding="utf-8")
+    assert read_disabled_extensions(tmp_path) == frozenset()
+    extension_settings_path(tmp_path).write_text('{"disabled": "linter"}', encoding="utf-8")
+    assert read_disabled_extensions(tmp_path) == frozenset()
+
+
+def test_a_switched_off_user_extension_leaves_its_name_to_an_explicit_one(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(_user_extensions_dir(paths), "integration", "def setup_loop(tau):\n    pass\n")
+    explicit = _write_extension(
+        tmp_path / "elsewhere", "integration", "def setup_loop(tau):\n    pass\n"
+    )
+    write_disabled_extensions(paths.root, ["integration"])
+
+    result = load_extensions(paths, extra_paths=(explicit,))
+
+    assert [(ext.name, ext.source, ext.path) for ext in result.extensions] == [
+        ("integration", "explicit", explicit)
+    ]
+
+
+def test_the_off_list_skips_no_project_or_explicit_extension(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    _write_extension(
+        _project_extensions_dir(paths), "from_project", "def setup_loop(tau):\n    pass\n"
+    )
+    explicit = _write_extension(
+        tmp_path / "elsewhere", "from_path", "def setup_loop(tau):\n    pass\n"
+    )
+    write_disabled_extensions(paths.root, ["from_project", "from_path"])
+
+    result = load_extensions(paths, extra_paths=(explicit,), include_project_dir=True)
+
+    assert [ext.name for ext in result.extensions] == ["from_project", "from_path"]

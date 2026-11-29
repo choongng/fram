@@ -23,6 +23,7 @@ Also registers:
 - `steer_subagent` — inject a message into a running (or queued) agent
 - `stop_subagent` — end a running (or queued) agent, killing the tool it is in
 - `/agents` — interactive menu over agent types, runs, and scheduled jobs
+- `/subagents [on|off]` — switch the spawn tools off or on for the model
 - an **agents strip** under the prompt (TUI mode): live subagent list with an
   embedded conversation viewer (see "The agents strip")
 
@@ -61,6 +62,13 @@ from pi's showAgentsMenu): selecting a run opens its conversation viewer (see
 stop) on hosts without mounted components. pi's create wizard and settings
 menu are not ported yet. Headless (print mode) it prints the plain-text list
 instead.
+
+`/subagents off` takes `agent` and the three tools that manage runs out of the
+model's tool list and the system prompt, so it works alone. While agents are
+still running or queued, only `agent` goes: those agents carry on, and the model
+can still read, steer and stop them. `/subagents on` gives the tools back, and a
+bare `/subagents` flips them. The switch stays across `/reload`, `/new` and
+`/resume` for as long as the process runs, and can be made only between runs.
 
 ## The agents strip
 

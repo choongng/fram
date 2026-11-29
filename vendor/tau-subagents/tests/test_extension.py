@@ -144,6 +144,17 @@ class RecordingSession:
         self.provider_settings: object | None = None
         self.skills: tuple[object, ...] = ()
         self.available_providers: tuple[str, ...] = ("fake",)
+        self.switched_off_tool_names: frozenset[str] = frozenset()
+
+    def set_tools_enabled(self, names: object, enabled: bool) -> tuple[str, ...]:
+        """Tau's switch, over a session that has a tool by every name."""
+        if self.is_running:
+            raise RuntimeError("Tools cannot be switched while the session is running")
+        wanted = frozenset(names)  # type: ignore[arg-type]
+        off = self.switched_off_tool_names
+        changed = wanted & off if enabled else wanted - off
+        self.switched_off_tool_names = off - changed if enabled else off | changed
+        return tuple(sorted(changed))
 
     def resolve_model_choice(
         self, *, provider: str | None = None, model: str | None = None
@@ -2657,6 +2668,67 @@ def test_jobs_command_lists_through_the_registry(tmp_path: Path) -> None:
     assert "No jobs in this project's registry" in message
     assert "tau-job --help" in message
     assert not [diag for diag in runtime.diagnostics if diag.severity == "error"]
+
+
+def test_subagents_command_switches_the_spawn_tools(tmp_path: Path) -> None:
+    """`/subagents off|on` switches every spawn tool; bare, it flips them."""
+    runtime = _load_runtime(tmp_path)
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    spawn_tools = frozenset(
+        {"agent", "get_subagent_result", "steer_subagent", "stop_subagent"}
+    )
+
+    def run(text: str) -> str:
+        message = asyncio.run(_command_text_of(runtime, session, text))
+        assert message is not None
+        return message
+
+    assert "Sub-agents are off" in run("/subagents off")
+    assert session.switched_off_tool_names == spawn_tools
+    assert "Sub-agents are on" in run("/subagents")
+    assert session.switched_off_tool_names == frozenset()
+    assert "Sub-agents are off" in run("/subagents")
+    assert "Sub-agents are on" in run("/subagents on")
+    assert run("/subagents maybe") == "Usage: /subagents [on|off]"
+
+    session.is_running = True
+    assert "only between runs" in run("/subagents off")
+    assert session.switched_off_tool_names == frozenset()
+
+
+async def test_subagents_off_keeps_the_tools_for_runs_already_started(
+    tmp_path: Path,
+) -> None:
+    """A run still going keeps the tools that read, steer and stop it."""
+    runtime = _load_runtime(tmp_path)
+    session = RecordingSession(tmp_path)
+    runtime.bind(session)
+    release = asyncio.Event()
+    _patch_provider_sequence([BlockingProvider(release, "First done")])
+    await _agent_tool(runtime).execute(
+        "call-1",
+        {"prompt": "one", "description": "one", "run_in_background": True},
+    )
+
+    assert await _command_text_of(runtime, session, "/subagents on") == (
+        "Sub-agents are already on."
+    )
+    message = await _command_text_of(runtime, session, "/subagents off")
+    assert message is not None
+    assert "still read, steer and stop them" in message
+    assert session.switched_off_tool_names == frozenset({"agent"})
+    message = await _command_text_of(runtime, session, "/subagents on")
+    assert message is not None
+    assert "Sub-agents are on" in message
+    assert session.switched_off_tool_names == frozenset()
+
+    release.set()
+    await _wait_for(lambda: session.followed_up)
+    await _command_text_of(runtime, session, "/subagents off")
+    assert session.switched_off_tool_names == frozenset(
+        {"agent", "get_subagent_result", "steer_subagent", "stop_subagent"}
+    )
 
 
 def test_jobs_command_tails_one_job_and_names_an_unknown_id(
