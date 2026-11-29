@@ -1185,12 +1185,13 @@ class TranscriptView(VerticalScroll):
         has the row and not the placeholder, so no frame shows both or neither.
         """
         placeholder = self._thinking_placeholder
-        if (
-            placeholder is not None
-            and placeholder not in widgets
-            and self._mount_index(before, after) > self._nodes.index(placeholder)
-        ):
-            self._retire_thinking_placeholder()
+        if placeholder is not None and placeholder not in widgets:
+            if placeholder not in self._nodes:
+                # Placed while the transcript was closing, when a mount adds
+                # nothing, or taken out with other rows: there is no row to hide.
+                self._thinking_placeholder = None
+            elif self._mount_index(before, after) > self._nodes.index(placeholder):
+                self._retire_thinking_placeholder()
         return super().mount(*widgets, before=before, after=after)
 
     def _mount_index(
