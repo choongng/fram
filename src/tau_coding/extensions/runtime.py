@@ -1974,21 +1974,7 @@ class ExtensionRuntime:
                 ) from None
             return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
 
-        return AgentTool(
-            name=tool.name,
-            label=tool.label,
-            description=tool.description,
-            parameters=tool.parameters,
-            execute_fn=executor,
-            prompt_snippet=tool.prompt_snippet,
-            prompt_guidelines=tool.prompt_guidelines,
-            prepare_arguments=tool.prepare_arguments,
-            execution_mode=tool.execution_mode,
-            changes_workspace=tool.changes_workspace,
-            render_call=tool.render_call,
-            render_result=tool.render_result,
-            output_window=tool.output_window,
-        )
+        return replace(tool, execute_fn=executor)
 
     async def _run_tool_call_hooks(
         self,
