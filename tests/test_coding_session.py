@@ -2962,6 +2962,70 @@ async def test_session_builds_system_prompt_when_system_is_omitted(tmp_path: Pat
     assert [Path(context_file.path).name for context_file in session.context_files] == ["AGENTS.md"]
 
 
+async def _load_indexed_session(
+    tmp_path: Path, manager: SessionManager, session_id: str
+) -> CodingSession:
+    record = manager.get_session(session_id)
+    assert record is not None
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            cwd=tmp_path,
+            session_id=session_id,
+            session_manager=manager,
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_session_title_reads_the_index_once_for_a_named_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(cwd=tmp_path, model="fake", title="Named")
+    session = await _load_indexed_session(tmp_path, manager, record.id)
+    reads: list[str] = []
+    original_get_session = manager.get_session
+
+    def counting_get_session(session_id: str, *, cwd: Path | None = None) -> object:
+        reads.append(session_id)
+        return original_get_session(session_id, cwd=cwd)
+
+    monkeypatch.setattr(manager, "get_session", counting_get_session)
+
+    assert [session.session_title for _ in range(5)] == ["Named"] * 5
+    assert reads == [record.id]
+
+
+@pytest.mark.anyio
+async def test_session_title_is_read_again_after_switching_sessions(tmp_path: Path) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first = manager.create_session(cwd=tmp_path, model="fake", title="First")
+    second = manager.create_session(cwd=tmp_path, model="fake", title="Second")
+    session = await _load_indexed_session(tmp_path, manager, first.id)
+    assert session.session_title == "First"
+
+    await session.resume(second.id)
+
+    assert session.session_title == "Second"
+
+
+@pytest.mark.anyio
+async def test_session_title_sees_a_name_written_by_another_process(tmp_path: Path) -> None:
+    paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
+    manager = SessionManager(paths)
+    record = manager.create_session(cwd=tmp_path, model="fake")
+    session = await _load_indexed_session(tmp_path, manager, record.id)
+    assert session.session_title is None
+
+    SessionManager(paths).touch_session(record.id, title="Named elsewhere")
+
+    assert session.session_title == "Named elsewhere"
+
+
 @pytest.mark.anyio
 async def test_session_touches_session_manager_after_persisting_messages(tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")

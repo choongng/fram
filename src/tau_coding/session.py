@@ -722,6 +722,9 @@ class CodingSession:
         self._workspace_diagnostics = workspace_diagnostics
         self._state = state
         self._harness = harness
+        # (session id, title) once the index has a title for the session; every
+        # index read refreshes it, and a session switch changes the id.
+        self._session_title_cache: tuple[str, str] | None = None
         self._extension_runtime = extension_runtime or ExtensionRuntime()
         self._provider_registry = self._extension_runtime.provider_registry
         self._image_support = image_support or ImageSupportState()
@@ -2467,12 +2470,26 @@ class CodingSession:
     @property
     def session_title(self) -> str | None:
         """Return this session's indexed human-friendly title, if named."""
-        if self._config.session_id is None or self._config.session_manager is None:
+        session_id = self._config.session_id
+        if session_id is None or self._config.session_manager is None:
             return None
-        record = self._config.session_manager.get_session(self._config.session_id, cwd=self.cwd)
-        if record is None:
-            return None
-        return record.title
+        cached = self._session_title_cache
+        if cached is not None and cached[0] == session_id:
+            return cached[1]
+        record = self._config.session_manager.get_session(session_id, cwd=self.cwd)
+        return self._remember_session_title(session_id, record)
+
+    def _remember_session_title(
+        self, session_id: str, record: CodingSessionRecord | None
+    ) -> str | None:
+        """Keep the title just read from the index and return it.
+
+        An unnamed or missing session is not kept, so the next read sees a name
+        written since, by this process or another one.
+        """
+        title = record.title if record is not None else None
+        self._session_title_cache = (session_id, title) if title else None
+        return title
 
     @property
     def session_name(self) -> str | None:
@@ -4243,6 +4260,7 @@ class CodingSession:
         if record is None and index_if_missing:
             self.ensure_session_indexed()
             record = manager.get_session(session_id)
+        self._remember_session_title(session_id, record)
         if record is None:
             return None
         if only_if_unnamed and record.title:
@@ -4259,6 +4277,7 @@ class CodingSession:
             if index_if_missing:
                 raise ValueError(f"Unknown session: {session_id}")
             return None
+        self._remember_session_title(session_id, updated)
         return updated.title or normalized
 
     async def new_session(self) -> str:
@@ -5676,7 +5695,7 @@ class CodingSession:
         if self._config.session_id is None or self._config.session_manager is None:
             return False
         record = self._config.session_manager.get_session(self._config.session_id, cwd=self.cwd)
-        if record is not None and record.title:
+        if self._remember_session_title(self._config.session_id, record):
             return False
         return sum(isinstance(message, UserMessage) for message in self._harness.messages) == 1
 
