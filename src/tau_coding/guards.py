@@ -35,12 +35,24 @@ REPEATED_CALL_LIMIT = 2
 #: The runs are counted over this many of the latest calls, so two calls
 #: taken in turn repeat as surely as one call taken twice.
 REPEATED_CALL_WINDOW = 10
-#: Refusals in a row after which the run is stopped.
+#: Refusals in a row after which the run is stopped. A call that runs takes
+#: half a refusal off the count only when its result is new this run, and a
+#: call that gives a result seen before takes nothing off. So a model that
+#: slips new calls between repeats is still stopped, unless at least two of
+#: its calls give something new for each refusal, as a run getting on with the
+#: work does.
 REPEATED_CALL_STOP = 8
 #: Characters of a repeated call's earlier result its refusal quotes.
 REPEATED_CALL_QUOTE = 300
-#: What a repeat refusal tells the model to do after quoting the result.
+#: What a repeat refusal tells the model to do after quoting a result that
+#: asks for something: an error, a cut read, or a result that names a call.
 REPEATED_CALL_STEP = "Do what that result asks, or take a different step."
+#: The same, after a result that only showed output, which asks nothing. A model
+#: that keeps re-running a search often has its answer already.
+REPEATED_OUTPUT_STEP = (
+    "Running it again shows you the same output. Use what it showed you: if you "
+    "have enough to answer the user, answer now. Otherwise take a different step."
+)
 #: The same, after a result that was empty and so asks nothing.
 REPEATED_EMPTY_STEP = (
     "It gave no output each time, so it cannot show you what you are looking for. "
@@ -364,7 +376,18 @@ class ToolCallGuards:
         #: already when no other change came after it.
         self._changes = 0
         self._changes_at: dict[str, int] = {}
-        self._refused_in_a_row = 0
+        #: Twice the refusals so far, less one for each new result since: the
+        #: run is stopped at twice `REPEATED_CALL_STOP`.
+        self._stop_count = 0
+        #: The refusals this run, to report when it is stopped.
+        self._refused_total = 0
+        #: The result digests this run's calls gave.
+        self._seen_digests: set[int] = set()
+        #: The result digest each call had when it was refused as a repeat,
+        #: oldest first. It outlasts a clear of the recent calls, so a call
+        #: refused once is refused again as soon as it gives the same result
+        #: again, and is dropped once the call gives a different one.
+        self._refused_digests: dict[str, int] = {}
         #: The calls this guard let through, so the only ones that can have run.
         self._cleared_call_ids: set[str] = set()
         #: The note each call whose leaked template tail was cut adds to its result.
@@ -387,7 +410,9 @@ class ToolCallGuards:
         self._bash_digests.clear()
         self._changes = 0
         self._changes_at.clear()
-        self._refused_in_a_row = 0
+        self._stop_count = self._refused_total = 0
+        self._seen_digests.clear()
+        self._refused_digests.clear()
         self._cleared_call_ids.clear()
         self._template_cut_notes.clear()
         self._text_call_follow_ups = self._run_text_call_follow_ups = 0
@@ -443,25 +468,25 @@ class ToolCallGuards:
     def verdict(self, call: ToolCall, problem: str | None) -> tuple[bool, str | None]:
         """Answer `call` given its `problem`, and stop a run that keeps at it.
 
-        Each refusal says what to do instead. After `REPEATED_CALL_STOP`
-        refusals in a row the run is stopped: a model that ignores the note
-        that many times will not take it.
+        Each refusal says what to do instead. When refusals reach
+        `REPEATED_CALL_STOP`, less half of one for each new result between
+        them (see `record`), the run is stopped: a model that ignores the note
+        that often will not take it.
         """
         if problem is None:
-            self._refused_in_a_row = 0
             self._cleared_call_ids.add(call.id)
             return False, None
-        self._refused_in_a_row += 1
-        if self._refused_in_a_row >= REPEATED_CALL_STOP:
+        self._stop_count += 2
+        self._refused_total += 1
+        if self._stop_count >= 2 * REPEATED_CALL_STOP:
             self._stop_run()
             return True, (
-                f"Not run, and the run is stopped: {self._refused_in_a_row} tool calls in "
-                "a row were refused."
+                f"Not run, and the run is stopped: {self._refused_total} tool calls were "
+                "refused this run, with too few new results between them."
             )
-        return True, (
-            f"Not run: {problem} {REPEATED_CALL_STOP - self._refused_in_a_row} more refused "
-            "calls in a row stop the run."
-        )
+        left = (2 * REPEATED_CALL_STOP - self._stop_count + 1) // 2
+        calls = "call stops" if left == 1 else "calls stop"
+        return True, f"Not run: {problem} {left} more refused {calls} the run."
 
     def take_cleared(self, call: ToolCall) -> bool:
         """Whether this guard let `call` through, which also clears the mark.
@@ -483,6 +508,14 @@ class ToolCallGuards:
         digest = hash((is_error, text))
         changing = {tool.name for tool in self._tools() if tool.changes_workspace}
         key = call_key(call)
+        if digest not in self._seen_digests:
+            # Only a new result is progress: a call slipped between repeats
+            # that gives what it gave before takes nothing off.
+            self._seen_digests.add(digest)
+            self._stop_count = max(0, self._stop_count - 1)
+        if self._refused_digests.get(key, digest) != digest:
+            # Its result changed since it was refused, so it is not a repeat.
+            del self._refused_digests[key]
         # A shell command may change anything, and nothing says whether it did.
         # One whose result differs from its last run is taken as a change; one
         # that gives the same as before is not, so a pair of commands taken in
@@ -506,13 +539,22 @@ class ToolCallGuards:
             self._recent_calls.extend(kept)
         self._recent_calls.append((key, digest))
         self._repeat_quoted.discard(key)  # it ran again: its next repeat quotes anew
+        head = self._quote(text, shown, result)
         if text.strip() in ("", NO_OUTPUT):
             step = REPEATED_EMPTY_STEP
         elif call.name in changing and not is_error:
             step = REPEATED_CHANGE_STEP
-        else:
+        # Only the quoted part counts: output that names a tool further down,
+        # such as a search hit in code, asks for nothing.
+        elif (
+            is_error
+            or shown is not result
+            or _named_call(head, {tool.name for tool in self._tools()}) is not None
+        ):
             step = REPEATED_CALL_STEP
-        self._recent_heads[key] = (self._quote(text, shown, result), step)
+        else:
+            step = REPEATED_OUTPUT_STEP
+        self._recent_heads[key] = (head, step)
         live = {seen for seen, _ in self._recent_calls}
         for stale in [seen for seen in self._recent_heads if seen not in live]:
             del self._recent_heads[stale]
@@ -612,15 +654,24 @@ class ToolCallGuards:
         key = call_key(call)
         results = [digest for seen, digest in self._recent_calls if seen == key]
         latest = results[-REPEATED_CALL_LIMIT:]
-        if len(latest) < REPEATED_CALL_LIMIT or len(set(latest)) > 1:
+        # A call refused before that gave the same result again is a repeat
+        # after one run. A new shell command clears the recent calls, since it
+        # may have changed files, and must not buy the repeat two more runs.
+        refused_again = bool(results) and self._refused_digests.get(key) == results[-1]
+        if not refused_again and (len(latest) < REPEATED_CALL_LIMIT or len(set(latest)) > 1):
             return None
         if key in self._changes_at and self._changes_at[key] != self._changes:
             # Another change came after this one's last run, so the workspace
             # is not as it left it, and running it again does change it.
             return None
+        # Moved to the end, so the oldest refusal is the one dropped.
+        self._refused_digests.pop(key, None)
+        self._refused_digests[key] = results[-1]
+        while len(self._refused_digests) > REPEATED_CALL_WINDOW:
+            del self._refused_digests[next(iter(self._refused_digests))]
         head, step = self._recent_heads.get(key, ("", REPEATED_CALL_STEP))
-        if step != REPEATED_CALL_STEP:
-            # An empty result or a made change asks nothing, so the step says
+        if step not in (REPEATED_CALL_STEP, REPEATED_OUTPUT_STEP):
+            # An empty result or a made change shows nothing, so the step says
             # what it means and nothing is quoted.
             quoted = ""
         elif key in self._repeat_quoted:
@@ -629,11 +680,14 @@ class ToolCallGuards:
         else:
             quoted = f" It said: {head}" if head else ""
             self._repeat_quoted.add(key)
-        return (
-            f"this `{call.name}` call ran {len(results)} times in the last "
-            f"{len(self._recent_calls)} calls with the same result each time, and would "
-            f"give it again.{quoted} {step}"
-        )
+        if len(latest) == REPEATED_CALL_LIMIT and len(set(latest)) == 1:
+            ran = (
+                f"ran {len(results)} times in the last {len(self._recent_calls)} calls "
+                "with the same result each time"
+            )
+        else:
+            ran = "was refused as a repeat before, and ran again with the same result"
+        return f"this `{call.name}` call {ran}, and would give it again.{quoted} {step}"
 
     def programs_to_look_up(self, call: ToolCall) -> list[str]:
         """The tool names `call` runs as commands that are not known to be programs.
