@@ -19,6 +19,7 @@ from tau_exec.extension_host import (
     ShippedFile,
 )
 from tau_exec.launcher import LaunchError, LocalProcessWorkspace
+from tau_exec.remote_executor import RemoteExecutor
 from tau_wire import RemoteError
 
 pytestmark = pytest.mark.anyio
@@ -339,6 +340,24 @@ async def test_a_generation_that_cannot_be_opened_unloads_the_extension(
     [error] = _errors(session)
     assert error.startswith("setup_executor could not run in the executor process:")
     assert "no generation today" in error
+    await session.aclose()
+
+
+async def test_a_tool_the_executor_names_but_does_not_describe_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An executor that is not trusted may say anything; this one says it
+    # loaded `where` and then describes no tools at all.
+    async def no_specs(self: RemoteExecutor) -> list[object]:
+        return []
+
+    monkeypatch.setattr(RemoteExecutor, "tool_specs", no_specs)
+    _user_extension(tmp_path, "where", _where("single"))
+    session = await CodingSession.load(_config(tmp_path))
+
+    assert all(tool.name != "where" for tool in session.tools)
+    [error] = _errors(session)
+    assert "tool `where` was reported loaded" in error
     await session.aclose()
 
 

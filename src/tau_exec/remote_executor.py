@@ -77,6 +77,7 @@ from tau_exec.local_process import KILL_GRACE_SECONDS
 from tau_exec.remote import (
     OUTPUT_ITEM_BYTES,
     RemoteWorkspace,
+    Vouched,
     WorkspaceServer,
     error_raised,
     error_reply,
@@ -389,6 +390,9 @@ class RemoteExecutor:
     With `lend_workspace`, a call whose context names a workspace of the
     caller's own serves it to the executor until the call ends. Without, such
     a call runs on the executor's workspace. See the module's notes.
+
+    `vouched` is what the host knows of the executor's workspace, as for
+    `RemoteWorkspace`.
     """
 
     def __init__(
@@ -397,15 +401,17 @@ class RemoteExecutor:
         *,
         max_outcome_bytes: int = MAX_OUTCOME_BYTES,
         lend_workspace: bool = False,
+        vouched: Vouched | None = None,
     ) -> None:
         self._stub = stub
+        self._vouched = vouched
         self._max_outcome_bytes = max_outcome_bytes
         self._lend_workspace = lend_workspace
         self._workspace: RemoteWorkspace | None = None
 
     async def workspace(self) -> Workspace:
         if self._workspace is None:
-            self._workspace = RemoteWorkspace(await self._stub.workspace())
+            self._workspace = RemoteWorkspace(await self._stub.workspace(), vouched=self._vouched)
         return self._workspace
 
     async def tool_specs(self) -> Sequence[ToolSpec]:

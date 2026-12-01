@@ -45,6 +45,8 @@ asked for.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -636,14 +638,32 @@ class ForkedWorkspace(Workspace, Protocol):
 
 
 class ListSink[T]:
-    """A sink that keeps what it is given, for callers that want a stream whole."""
+    """A sink that keeps what it is given, for callers that want a stream whole.
 
-    def __init__(self) -> None:
+    Given `max_bytes`, it keeps items of bytes up to that many in all, and the
+    `put` that would pass it raises `OutputStreamError`, which ends the stream
+    and sets `overflow`. Ending the stream does not stop the command: `run`
+    waits on `overflow` too, and kills it.
+    """
+
+    def __init__(self, *, max_bytes: int | None = None) -> None:
         self.items: list[T] = []
         self.ended = False
         self.error: str | None = None
+        self.max_bytes = max_bytes
+        self.overflow = asyncio.Event()
+        self._size = 0
+
+    @property
+    def overflowed(self) -> bool:
+        return self.overflow.is_set()
 
     async def put(self, item: T) -> None:
+        if self.max_bytes is not None and isinstance(item, (bytes, bytearray)):
+            self._size += len(item)
+            if self._size > self.max_bytes:
+                self.overflow.set()
+                raise OutputStreamError(_over_limit(self.max_bytes))
         self.items.append(item)
 
     async def end(self, error: str | None = None) -> None:
@@ -733,35 +753,84 @@ class WorkspaceClosedError(RuntimeError):
     """
 
 
-async def run(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, ExecStatus]:
+RUN_OUTPUT_BYTES = 64 * 1024 * 1024
+"""The most output `run` and `run_split` keep of one stream by default."""
+
+
+def _over_limit(max_bytes: int) -> str:
+    return f"the output passed its limit of {max_bytes} bytes"
+
+
+async def run(
+    workspace: Workspace, spec: ExecSpec, *, max_bytes: int = RUN_OUTPUT_BYTES
+) -> tuple[bytes, ExecStatus]:
     """Run a command to its end and return its whole output with its status.
 
     Raises `OutputStreamError` when the stream ended with an error: output that
-    may be cut short is not returned as though it were whole.
+    may be cut short is not returned as though it were whole. Output past
+    `max_bytes` is such an error: the command is stopped, and the output is
+    not kept in memory past it.
     """
-    sink: ListSink[bytes] = ListSink()
+    sink: ListSink[bytes] = ListSink(max_bytes=max_bytes)
     process = await workspace.exec(spec, sink)
-    status = await process.wait()
-    if sink.error is not None:
-        raise OutputStreamError(sink.error)
+    status = await _wait_within(process, sink)
+    _check_whole(sink)
     return b"".join(sink.items), status
 
 
-async def run_split(workspace: Workspace, spec: ExecSpec) -> tuple[bytes, bytes, ExecStatus]:
+async def run_split(
+    workspace: Workspace, spec: ExecSpec, *, max_bytes: int = RUN_OUTPUT_BYTES
+) -> tuple[bytes, bytes, ExecStatus]:
     """Run a command to its end and return its standard output, its standard
     error and its status, the two streams kept apart.
 
     Raises `OutputStreamError` as `run` does, when either stream ended with an
-    error.
+    error or passed `max_bytes`.
     """
-    stdout: ListSink[bytes] = ListSink()
-    stderr: ListSink[bytes] = ListSink()
+    stdout: ListSink[bytes] = ListSink(max_bytes=max_bytes)
+    stderr: ListSink[bytes] = ListSink(max_bytes=max_bytes)
     process = await workspace.exec(spec, stdout, stderr=stderr)
-    status = await process.wait()
+    status = await _wait_within(process, stdout, stderr)
     for sink in (stdout, stderr):
-        if sink.error is not None:
-            raise OutputStreamError(sink.error)
+        _check_whole(sink)
     return b"".join(stdout.items), b"".join(stderr.items), status
+
+
+_KILL_SECONDS = 30.0
+"""How long a command whose output passed its cap is given to be killed."""
+
+
+async def _wait_within(process: Process, *sinks: ListSink[bytes]) -> ExecStatus:
+    """Wait for `process`, killing it if any of `sinks` overflows first.
+
+    An overflow raises `OutputStreamError` once the command is killed, or
+    after `_KILL_SECONDS` if a workspace that is not trusted never says so.
+    """
+    waiting = asyncio.ensure_future(process.wait())
+    overflows = [asyncio.ensure_future(sink.overflow.wait()) for sink in sinks]
+    try:
+        await asyncio.wait([waiting, *overflows], return_when=asyncio.FIRST_COMPLETED)
+        if waiting.done():
+            return waiting.result()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_KILL_SECONDS):
+                await process.kill()
+                await waiting
+        over = next(sink for sink in sinks if sink.overflowed)
+        assert over.max_bytes is not None
+        raise OutputStreamError(_over_limit(over.max_bytes))
+    finally:
+        for task in (waiting, *overflows):
+            task.cancel()
+        await asyncio.gather(waiting, *overflows, return_exceptions=True)
+
+
+def _check_whole(sink: ListSink[bytes]) -> None:
+    if sink.overflowed:
+        assert sink.max_bytes is not None
+        raise OutputStreamError(_over_limit(sink.max_bytes))
+    if sink.error is not None:
+        raise OutputStreamError(sink.error)
 
 
 def split_glob_pattern(pattern: str) -> tuple[list[str], bool]:
@@ -783,6 +852,7 @@ def split_glob_pattern(pattern: str) -> tuple[list[str], bool]:
 
 __all__ = [
     "NO_HOME_DIRECTORY",
+    "RUN_OUTPUT_BYTES",
     "EditResult",
     "ExecSpec",
     "ExecStatus",

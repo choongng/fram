@@ -605,10 +605,12 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   command and streams its output, standard error merged in, to the `output`
   sink; give `stderr` a sink to have standard error apart.
   `run(workspace, spec)` returns `(output, status)` and
-  `run_split(workspace, spec)` returns `(stdout, stderr, status)`. An `ExecSpec`
-  has a `command` for the shell or an `argv`, and may set `cwd`, `env`
-  (variables added), `unset` (names removed first; one in both is set), `stdin`,
-  a `timeout`, `contained=True` (kill what the command left in its process group
+  `run_split(workspace, spec)` returns `(stdout, stderr, status)`. Each keeps at
+  most 64 MiB of a stream: past that the command is killed and the call raises
+  `OutputStreamError`, as `run_kept` below does too. An `ExecSpec` has a
+  `command` for the shell or an `argv`, and may set `cwd`, `env` (variables
+  added), `unset` (names removed first; one in both is set), `stdin`, a
+  `timeout`, `contained=True` (kill what the command left in its process group
   when it exits) and `scratch=True` (a fresh `TMPDIR`, removed when the command
   ends). These names, with `ListSink`, `Process`, `Sink` and `ExecStatus`,
   import from `tau_coding.extensions`, as does `Workspace`, the type of

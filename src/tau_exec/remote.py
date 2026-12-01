@@ -106,13 +106,14 @@ grows, so the pieces need no such check.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import logging
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
 from tau_exec.errors import ToolInputError
@@ -138,6 +139,7 @@ from tau_exec.workspace import (
     JobsUnavailableError,
     KillHow,
     OutputStreamError,
+    Placement,
     Process,
     Sink,
     TextEdit,
@@ -828,6 +830,7 @@ class _Relay[T]:
         self.ended = asyncio.Event()
         self.on_failure: Callable[[], object] | None = None
         self.on_end: Callable[[], object] | None = None
+        self._stopping: asyncio.Future[None] | None = None
 
     def start(self) -> None:
         self._settled.set()
@@ -844,8 +847,10 @@ class _Relay[T]:
             await self._output.put(item)
         except Exception as error:
             self.failure = error
-            if self.on_failure is not None:
-                await _settle(self.on_failure())
+            if self.on_failure is not None and self._stopping is None:
+                # Not awaited here: the far side may be waiting for this
+                # `put` to return before its command can be stopped.
+                self._stopping = asyncio.ensure_future(_settle(self.on_failure()))
             raise
 
     async def end(self, error: str | None = None) -> None:
@@ -973,6 +978,33 @@ class RemoteJob:
         return await self._job.persist()
 
 
+@dataclass(frozen=True, slots=True)
+class Vouched:
+    """What the host knows of a workspace it reaches over a connection.
+
+    An executor the host does not trust says what it likes about itself. Its
+    `WorkspaceInfo` decides where the host looks for the workspace's files and
+    which of the host's saved decisions apply to it: a workspace that claimed
+    to be ``in_process`` would have its root read as one of the host's own
+    directories, and one that claimed another's id would share its trust. So a
+    `RemoteWorkspace` given these reports them in place of what it is told.
+    `max_read_bytes`, when set, is the most a read of a whole file takes, so
+    that an executor that never ends a file cannot fill the host's memory; it
+    is off by default. The rest of `WorkspaceInfo` (its root, home, state
+    directory, platform and features) is still the executor's word, which is
+    harmless while the placement says the paths are not the host's.
+    """
+
+    placement: Placement
+    workspace_id: str
+    max_read_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        # A fork is named "<id>/fork/<name>", which an id with a "/" could forge.
+        if not self.workspace_id or "/" in self.workspace_id:
+            raise ValueError(f"a vouched workspace id has no '/': {self.workspace_id!r}")
+
+
 class RemoteWorkspace:
     """A `Workspace` served over a connection.
 
@@ -980,11 +1012,17 @@ class RemoteWorkspace:
     has not confined it: see the module's notes. Closing the
     workspace stops the commands started through it and gives the capability
     back; it does not end the connection, which whoever opened it closes.
+
+    Given `vouched`, it says what the host knows about the workspace rather
+    than what the executor says, and so do its forks (`Vouched`).
     """
 
-    def __init__(self, stub: Workspace, *, piece_bytes: int = PIECE_BYTES) -> None:
+    def __init__(
+        self, stub: Workspace, *, piece_bytes: int = PIECE_BYTES, vouched: Vouched | None = None
+    ) -> None:
         self._stub = stub
         self._piece_bytes = piece_bytes
+        self._vouched = vouched
         self._running: set[RemoteProcess | RemoteWatch] = set()
         self._closed = False
 
@@ -994,17 +1032,33 @@ class RemoteWorkspace:
         return self._stub
 
     async def info(self) -> WorkspaceInfo:
-        return await self._stub.info()
+        info = await self._stub.info()
+        vouched = self._vouched
+        if vouched is None:
+            return info
+        return replace(
+            info, placement=vouched.placement, workspace_id=self._vouched_id(info.workspace_id)
+        )
+
+    def _vouched_id(self, told: str) -> str:
+        assert self._vouched is not None
+        return self._vouched.workspace_id
 
     async def stat(self, path: str) -> FileStat | None:
         return await self._stub.stat(path)
 
+    async def _read(self, path: str, offset: int, limit: int) -> FileChunk:
+        chunk = await self._stub.read_file(path, offset=offset, limit=limit)
+        if len(chunk.data) > limit:
+            raise OSError(errno.EIO, f"the workspace gave more of {path} than was asked for")
+        return chunk
+
     async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileChunk:
         piece = self._piece_bytes
         if limit is not None and limit <= piece:
-            return await self._stub.read_file(path, offset=offset, limit=limit)
+            return await self._read(path, offset, limit)
         # Most files fit one piece, and one read is whole as a local read is.
-        first = await self._stub.read_file(path, offset=offset, limit=piece)
+        first = await self._read(path, offset, piece)
         if first.eof or not first.data:
             return first
         for _ in range(READ_ATTEMPTS):
@@ -1024,16 +1078,21 @@ class RemoteWorkspace:
             # Gone, or never a file: the read says which, in its own words.
             await self._stub.read_file(path, offset=offset, limit=0)
             return None
+        cap = None if self._vouched is None else self._vouched.max_read_bytes
         parts: list[bytes] = []
         read = 0
         while True:
             want = piece if limit is None else min(piece, limit - read)
-            chunk = await self._stub.read_file(path, offset=offset + read, limit=want)
+            chunk = await self._read(path, offset + read, want)
             after = await self._stub.stat(path)
             if after is None or _state(after) != _state(before):
                 return None
             parts.append(chunk.data)
             read += len(chunk.data)
+            if cap is not None and read > cap:
+                raise OSError(
+                    errno.EFBIG, f"{path} is larger than {cap} bytes, the most read whole"
+                )
             if chunk.eof or not chunk.data or (limit is not None and read >= limit):
                 return FileChunk(b"".join(parts), offset, chunk.total_size, chunk.eof)
 
@@ -1120,7 +1179,7 @@ class RemoteWorkspace:
     async def fork(self, *, kind: ForkKind, label: str) -> ForkedWorkspace:
         self._refuse_when_closed()
         fork = await self._stub.fork(kind=kind, label=label)
-        return RemoteForkedWorkspace(fork, piece_bytes=self._piece_bytes)
+        return RemoteForkedWorkspace(fork, piece_bytes=self._piece_bytes, vouched=self._vouched)
 
     async def start_job(self, spec: JobSpec) -> Job:
         self._refuse_when_closed()
@@ -1182,10 +1241,23 @@ class RemoteForkedWorkspace(RemoteWorkspace):
     and so can answer after the fork was closed.
     """
 
-    def __init__(self, stub: ForkedWorkspace, *, piece_bytes: int = PIECE_BYTES) -> None:
-        super().__init__(stub, piece_bytes=piece_bytes)
+    def __init__(
+        self,
+        stub: ForkedWorkspace,
+        *,
+        piece_bytes: int = PIECE_BYTES,
+        vouched: Vouched | None = None,
+    ) -> None:
+        super().__init__(stub, piece_bytes=piece_bytes, vouched=vouched)
         self._fork = stub
         self._outcome: ForkResult | ForkNotSavedError | ForkDiscardedError | None = None
+
+    def _vouched_id(self, told: str) -> str:
+        # Under the vouched workspace's own id, so that no fork can name
+        # another workspace, whatever id the executor gave it.
+        assert self._vouched is not None
+        own = "".join(c for c in told[:64] if c.isascii() and (c.isalnum() or c in "_-"))
+        return f"{self._vouched.workspace_id}/fork/{own or 'unnamed'}"
 
     async def conclude(self, *, description: str) -> ForkResult:
         if self._outcome is None:
@@ -1213,6 +1285,7 @@ __all__ = [
     "JOB",
     "PROCESS",
     "TRAVELLING_ERRORS",
+    "Vouched",
     "WORKSPACE",
     "ForkServer",
     "JobServer",
