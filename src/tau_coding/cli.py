@@ -424,7 +424,8 @@ def main(
         int | None,
         typer.Option(
             "--auto-compact-threshold",
-            help="Automatically compact TUI context above this rough token estimate.",
+            min=1,
+            help="Automatically compact context above this rough token estimate.",
         ),
     ] = None,
     reasoning_guard: Annotated[
@@ -710,6 +711,7 @@ def main(
                     thinking_level_override=thinking_level_override,
                     run=partial(run_serve, options=serve_options),
                     workspace_placement=workspace_placement,
+                    auto_compact_token_threshold=auto_compact_threshold,
                 ),
                 model,
                 cwd or Path.cwd(),
@@ -737,6 +739,7 @@ def main(
                     run_openai_rpc_mode,
                     thinking_level_override=thinking_level_override,
                     workspace_placement=workspace_placement,
+                    auto_compact_token_threshold=auto_compact_threshold,
                 ),
                 model,
                 cwd or Path.cwd(),
@@ -821,6 +824,7 @@ def main(
             run_openai_print_mode,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_threshold,
             workspace_placement=workspace_placement,
         )
         if session is not None:
@@ -1383,6 +1387,7 @@ async def run_openai_rpc_mode(
     thinking_level_override: ThinkingLevel | None = None,
     run: Callable[[CodingSession], Awaitable[None]] | None = None,
     workspace_placement: WorkspacePlacement | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> None:
     """Run a persistent Pi-compatible JSONL RPC session.
 
@@ -1461,6 +1466,7 @@ async def run_openai_rpc_mode(
             requested_model=selected_model if explicit_selection else None,
             session_provider_name=record.provider_name,
             thinking_level_override=thinking_level_override,
+            auto_compact_token_threshold=auto_compact_token_threshold,
             cwd=record.cwd,
             storage=jsonl_session_storage(record.path),
             session_id=record.id,
@@ -1531,6 +1537,7 @@ async def run_openai_print_mode(
     thinking_level_override: ThinkingLevel | None = None,
     max_turns: int | None = None,
     workspace_placement: WorkspacePlacement | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> bool:
     """Run a new or resumed print-mode turn using the configured provider.
 
@@ -1672,6 +1679,7 @@ async def run_openai_print_mode(
             inference_provider_mode=runtime_inference_mode,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_token_threshold,
         )
     finally:
         # This remains the ownership path for the compatibility provider
@@ -1777,6 +1785,7 @@ async def run_print_mode(
     startup_model_override: bool = False,
     thinking_level_override: ThinkingLevel | None = None,
     max_turns: int | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> bool:
     """Run one non-interactive prompt and print streamed events.
 
@@ -1789,6 +1798,7 @@ async def run_print_mode(
             model=model,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_token_threshold,
             cwd=cwd,
             storage=storage or _MemorySessionStorage(),
             resource_paths=resource_paths,
