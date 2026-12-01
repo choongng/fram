@@ -32,14 +32,14 @@ Both are off by default: a local daemon is the host's own process.
 
 - **The host says where a workspace is.**
   `RemoteWorkspace(vouched=Vouched(placement, workspace_id))`, and the same
-  `vouched=` on `RemoteExecutor`. `info()` reports the vouched placement and id
-  in place of what the executor claims. This matters because the placement
-  decides where the host looks for a workspace's files: `in_process` and
-  `local_process` workspaces have their root read as a host directory
-  (`resource_files.py`, `child_sessions.py`), and the workspace id keys the
-  host's saved trust decisions (`project_trust.py`). An executor that claimed
-  `in_process` would have its paths read on the host; one that claimed another's
-  id would inherit its trust. Forks inherit the voucher, named
+  `vouched=` on `RemoteExecutor` and `attach`. `info()` reports the vouched
+  placement and id in place of what the executor claims. This matters because
+  the placement decides where the host looks for a workspace's files:
+  `in_process` and `local_process` workspaces have their root read as a host
+  directory (`resource_files.py`, `child_sessions.py`), and the workspace id
+  keys the host's saved trust decisions (`project_trust.py`). An executor that
+  claimed `in_process` would have its paths read on the host; one that claimed
+  another's id would inherit its trust. Forks inherit the voucher, named
   `<id>/fork/<sanitised executor id>`, so no fork can name another workspace; a
   vouched id may not contain `/`, so none can forge a fork's. A workspace the
   host started itself passes no voucher and is believed. The rest of the info

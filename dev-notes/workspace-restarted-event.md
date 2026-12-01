@@ -5,11 +5,11 @@
 - `LocalProcessWorkspace.add_restart_listener(listener)` in `tau_exec.launcher`.
   After each daemon it starts in place of a dead one, it calls every listener
   with a `WorkspaceRestart`: `ended` (how the old daemon ended, as
-  `describe_exit` says it), `pid` (the new daemon's), `restarts` (the count,
-  this one included) and `reload_problems` (what the extension generations could
-  not load again, which before was only logged). It returns a function that
-  removes the listener. A listener that raises is logged and does not fail the
-  call.
+  `describe_exit` says it), `pid` (the new daemon's, or None for an executor
+  attached rather than started), `restarts` (the count, this one included) and
+  `reload_problems` (what the extension generations could not load again, which
+  before was only logged). It returns a function that removes the listener. A
+  listener that raises is logged and does not fail the call.
 - `WorkspaceRestartedEvent` in `tau_coding.events`, a member of
   `SessionOwnEvent` beside `PromptCacheMissEvent`, with the same four fields and
   a `status_text`. `workspace_restarted` is in `AGENT_EVENT_TYPES`, so an

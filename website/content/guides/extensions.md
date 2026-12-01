@@ -1122,7 +1122,7 @@ Observation events mirror the canonical agent/session stream. Handlers receive
 | `auto_retry_end` | `success`, `attempt`, `final_error` |
 | `provider_retry` | `attempt`, `max_attempts`, `delay_seconds`, `message`; a provider's own transport retry, transient and not persisted |
 | `prompt_cache_miss` | `provider`, `model`, `prompt_tokens`; a large prompt was fully reprocessed by a provider and model that reported a cache hit earlier in the session |
-| `workspace_restarted` | `ended`, `pid`, `restarts`, `reload_problems`; the workspace's `tau-exec` process died and a new one was started in its place. Never sent for an in-process or remote workspace |
+| `workspace_restarted` | `ended`, `pid`, `restarts`, `reload_problems`; the workspace's `tau-exec` died and a new one was started in its place. `pid` is the new process's ID, or null for an executor that is not a process of this host's. Never sent for an in-process workspace |
 
 `message_update.assistant_message_event` is the provider-neutral incremental
 stream. Its nested `type` is one of `text_start`, `text_delta`, `text_end`,

@@ -47,7 +47,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any, Protocol, cast
 
 from tau_exec.daemon import DAEMON, ExecutorHostCalls, WorkspaceOptions
 from tau_exec.executor import Executor, ToolCallContext, ToolOutcome, ToolSpec
@@ -57,7 +57,7 @@ from tau_exec.extension_host import (
     ExtensionRequest,
     ProjectExtensions,
 )
-from tau_exec.remote import RemoteWorkspace, wire_version
+from tau_exec.remote import RemoteWorkspace, Vouched, wire_version
 from tau_exec.remote_executor import RemoteExecutor
 from tau_exec.workspace import (
     ExecSpec,
@@ -72,6 +72,7 @@ from tau_wire import (
     CallTimes,
     Connection,
     Disconnected,
+    Link,
     RemoteError,
     WireError,
     connect,
@@ -123,6 +124,61 @@ class ExecutorProcessGone(RuntimeError):
     """
 
 
+class ExecutorPeer(Protocol):
+    """What the host knows of an executor besides its connection.
+
+    A daemon the host started is a process it can wait for and kill; an
+    executor reached another way is whatever placed it. Either way the
+    workspace asks the same things of it: whether it is known to have ended,
+    how, and to stop it.
+    """
+
+    @property
+    def name(self) -> str:
+        """What a message calls it, as in "the executor process (1234)"."""
+        ...
+
+    @property
+    def pid(self) -> int | None:
+        """Its process ID on this host, when it is a process of this host's."""
+        ...
+
+    @property
+    def ended(self) -> bool:
+        """Whether it is known to have ended, without asking it."""
+        ...
+
+    @property
+    def note(self) -> str:
+        """Where to look for more, as "; its log is ...", or nothing."""
+        ...
+
+    def describe_exit(self, when: str = "") -> str:
+        """How it ended, as far as is known now, `when`, and where to look."""
+        ...
+
+    async def settle(self, seconds: float) -> None:
+        """Wait up to `seconds` for it to finish ending."""
+        ...
+
+    async def stop(self, seconds: float) -> None:
+        """Wait up to `seconds` for it to end, then end it.
+
+        Called once its connection has closed, which for now is taken as the
+        executor's end: nothing resumes a connection to it. It may be called
+        more than once and must be harmless after the first. What it raises
+        is logged and otherwise ignored.
+        """
+        ...
+
+
+async def _stop_quietly(peer: ExecutorPeer, seconds: float) -> None:
+    try:
+        await peer.stop(seconds)
+    except Exception:
+        _log.warning("could not stop %s", peer.name, exc_info=True)
+
+
 class _Daemon:
     """The daemon process, as far as the loop can see it."""
 
@@ -131,23 +187,35 @@ class _Daemon:
         self.log_file = log_file
 
     @property
+    def name(self) -> str:
+        return f"the executor process ({self.pid})"
+
+    @property
     def pid(self) -> int:
         return self.process.pid
+
+    @property
+    def ended(self) -> bool:
+        return self.process.returncode is not None
+
+    @property
+    def note(self) -> str:
+        return "" if self.log_file is None else f"; its log is {self.log_file}"
 
     def describe_exit(self, when: str = "") -> str:
         """How the daemon ended, as far as is known now, `when`, and where to look."""
         status = self.process.returncode
         if status is None:
-            ended = f"the executor process ({self.pid}) is no longer answering"
+            ended = f"{self.name} is no longer answering"
         elif status < 0:
             try:
                 name = signal.Signals(-status).name
             except ValueError:
                 name = f"signal {-status}"
-            ended = f"the executor process ({self.pid}) was killed by {name}"
+            ended = f"{self.name} was killed by {name}"
         else:
-            ended = f"the executor process ({self.pid}) exited with status {status}"
-        return ended + when + _log_note(self)
+            ended = f"{self.name} exited with status {status}"
+        return ended + when + self.note
 
     async def settle(self, seconds: float) -> None:
         """Wait up to `seconds` for the process to finish exiting."""
@@ -170,9 +238,9 @@ class _Daemon:
 
 @dataclass(slots=True)
 class _Incarnation:
-    """One daemon, and the workspace and executor opened in it."""
+    """One executor, and the workspace and executor opened in it."""
 
-    daemon: _Daemon
+    daemon: ExecutorPeer
     connection: Connection
     host: ExecutorHostCalls
     remote: RemoteExecutor
@@ -181,12 +249,12 @@ class _Incarnation:
     @property
     def gone(self) -> bool:
         """Whether the daemon is known to have ended, without asking it."""
-        return self.connection.closed or self.daemon.process.returncode is not None
+        return self.connection.closed or self.daemon.ended
 
     async def discard(self) -> None:
         """Let go of a daemon that has ended, and reap it."""
         await self.connection.aclose()
-        await self.daemon.stop(1.0)
+        await _stop_quietly(self.daemon, 1.0)
 
 
 class LocalProcessExecutor:
@@ -315,7 +383,7 @@ class RemoteExtensions:
                 return
             try:
                 generation = await live.host.extensions()
-                remote = RemoteExecutor(await generation.executor())
+                remote = RemoteExecutor(await generation.executor(), vouched=self._owner._vouched)
                 for item in self._loaded:
                     if isinstance(item, str):
                         found = await generation.load_project(item)
@@ -358,8 +426,8 @@ class WorkspaceRestart:
 
     ended: str
     """How the daemon that died ended, as `describe_exit` says it."""
-    pid: int
-    """The new daemon's process ID."""
+    pid: int | None
+    """The new daemon's process ID, when it is a process of this host's."""
     restarts: int
     """How many daemons have been started in place of dead ones, this one included."""
     reload_problems: tuple[str, ...]
@@ -415,8 +483,9 @@ class LocalProcessWorkspace(RemoteWorkspace):
         restart_limit: int = RESTART_LIMIT,
         restart_window: float = RESTART_WINDOW_SECONDS,
         call_times: CallTimes | None = None,
+        vouched: Vouched | None = None,
     ) -> None:
-        super().__init__(cast(Workspace, _LiveStub(self)))
+        super().__init__(cast(Workspace, _LiveStub(self)), vouched=vouched)
         self._current = first
         self._relaunch = relaunch
         self._restart_limit = restart_limit
@@ -440,14 +509,15 @@ class LocalProcessWorkspace(RemoteWorkspace):
         return self._current.stub
 
     @property
-    def pid(self) -> int:
-        """The current daemon's process ID."""
+    def pid(self) -> int | None:
+        """The current daemon's process ID, when it is a process of this host's."""
         return self._current.daemon.pid
 
     @property
     def returncode(self) -> int | None:
         """The current daemon's exit status once it has exited and been reaped."""
-        return self._current.daemon.process.returncode
+        daemon = self._current.daemon
+        return daemon.process.returncode if isinstance(daemon, _Daemon) else None
 
     def describe_exit(self) -> str:
         return self._current.daemon.describe_exit()
@@ -472,7 +542,7 @@ class LocalProcessWorkspace(RemoteWorkspace):
         """Start a generation of extensions in the daemon, over this workspace."""
         async with self._translated() as live:
             generation = await live.host.extensions()
-            remote = RemoteExecutor(await generation.executor())
+            remote = RemoteExecutor(await generation.executor(), vouched=self._vouched)
         extensions = RemoteExtensions(self, generation, remote, live)
         self._generations.append(extensions)
         return extensions
@@ -553,13 +623,11 @@ class LocalProcessWorkspace(RemoteWorkspace):
                 # Closed while it started: what the close did not see is
                 # closed here, so that no daemon outlives the workspace.
                 await fresh.connection.aclose()
-                await fresh.daemon.stop(EXIT_SECONDS)
+                await _stop_quietly(fresh.daemon, EXIT_SECONDS)
                 raise ExecutorProcessGone(f"{ended}; the workspace has been closed")
             self._current = fresh
             self.restarts += 1
-            _log.warning(
-                "%s; started the executor process %d in its place", ended, fresh.daemon.pid
-            )
+            _log.warning("%s; started %s in its place", ended, fresh.daemon.name)
             problems: list[str] = []
             try:
                 for generation in list(self._generations):
@@ -599,13 +667,13 @@ class LocalProcessWorkspace(RemoteWorkspace):
                         await current.host.aclose()
             except TimeoutError:
                 _log.warning(
-                    "the executor process %d did not close its workspace within %g seconds",
-                    current.daemon.pid,
+                    "%s did not close its workspace within %g seconds",
+                    current.daemon.name,
                     CLOSE_SECONDS,
                 )
         finally:
             await current.connection.aclose()
-            await current.daemon.stop(EXIT_SECONDS)
+            await _stop_quietly(current.daemon, EXIT_SECONDS)
 
 
 class _InDaemon:
@@ -714,7 +782,13 @@ async def _start(
             log.close()
     daemon = _Daemon(process, log_file)
     try:
-        return await _open(ours, options, daemon, start_seconds, call_times)
+        try:
+            link = await socket_link(ours)
+        except Exception as error:
+            raise LaunchError(
+                f"{daemon.name} could not be opened: {error!r}" + daemon.note
+            ) from error
+        return await _open(link, options, daemon, start_seconds, call_times)
     except BaseException:
         ours.close()
         await daemon.stop(0)
@@ -722,42 +796,43 @@ async def _start(
 
 
 async def _open(
-    sock: socket.socket,
+    link: Link,
     options: WorkspaceOptions,
-    daemon: _Daemon,
+    daemon: ExecutorPeer,
     start_seconds: float,
     call_times: CallTimes,
+    connection_options: Mapping[str, Any] | None = None,
+    vouched: Vouched | None = None,
 ) -> _Incarnation:
     connection: Connection | None = None
     try:
         async with asyncio.timeout(start_seconds):
             connection, root = await connect(
-                await socket_link(sock),
+                link,
                 version=wire_version(),
                 want=DAEMON,
                 handshake_seconds=start_seconds,
                 call_times=call_times,
+                **(connection_options or {}),
             )
             host = await root.open(options)
-            remote = RemoteExecutor(await host.executor())
+            remote = RemoteExecutor(await host.executor(), vouched=vouched)
             stub: Any = await _workspace_stub(remote)
     except TimeoutError as error:
         if connection is not None:
             await connection.aclose()
         raise LaunchError(
-            f"the executor process ({daemon.pid}) did not answer within {start_seconds:g} seconds"
-            + _log_note(daemon)
+            f"{daemon.name} did not answer within {start_seconds:g} seconds" + daemon.note
         ) from error
     except RemoteError as error:
         if connection is not None:
             await connection.aclose()
         if error.code == "version_mismatch":
             raise LaunchError(
-                f"the executor process is another build: {error.message}" + _log_note(daemon)
+                f"{daemon.name} is another build: {error.message}" + daemon.note
             ) from error
         raise LaunchError(
-            f"the executor process could not open {options.root}: {error.message}"
-            + _log_note(daemon)
+            f"{daemon.name} could not open {options.root}: {error.message}" + daemon.note
         ) from error
     except WireError as error:
         if connection is not None:
@@ -768,10 +843,7 @@ async def _open(
         # Whatever else goes wrong in starting it, the caller falls back.
         if connection is not None:
             await connection.aclose()
-        raise LaunchError(
-            f"the executor process ({daemon.pid}) could not be opened: {error!r}"
-            + _log_note(daemon)
-        ) from error
+        raise LaunchError(f"{daemon.name} could not be opened: {error!r}" + daemon.note) from error
     return _Incarnation(daemon=daemon, connection=connection, host=host, remote=remote, stub=stub)
 
 
@@ -803,14 +875,62 @@ def _open_log(path: Path) -> IO[bytes]:
         raise
 
 
-def _log_note(daemon: _Daemon) -> str:
-    return "" if daemon.log_file is None else f"; its log is {daemon.log_file}"
+async def attach(
+    open_executor: Callable[[], Awaitable[tuple[Link, ExecutorPeer]]],
+    options: WorkspaceOptions,
+    *,
+    vouched: Vouched | None = None,
+    start_seconds: float = START_SECONDS,
+    restart_limit: int = RESTART_LIMIT,
+    restart_window: float = RESTART_WINDOW_SECONDS,
+    connection_options: Mapping[str, Any] | None = None,
+) -> LocalProcessWorkspace:
+    """Open the workspace `options` describe in an executor reached another way.
+
+    `open_executor` gives a link to a ``tau-exec`` serving the daemon
+    interface, and the peer that stands for it. It is called again, as a
+    dead daemon is started again, when the executor is found to have ended;
+    whatever it raises is a `LaunchError` to the caller, and counts against
+    the restart limit when it is starting another. `vouched` is what the
+    host knows of the workspace, which it reports in place of what the
+    executor says (`Vouched`). `connection_options` are passed to the
+    connection, for the caps an executor the host does not trust is held
+    to (``max_stream_bytes``, ``call_rate``, ``max_inbound_calls``).
+    """
+    call_times = CallTimes()
+
+    async def start() -> _Incarnation:
+        try:
+            link, peer = await open_executor()
+        except LaunchError:
+            raise
+        except Exception as error:
+            raise LaunchError(f"the executor could not be reached: {error!r}") from error
+        try:
+            return await _open(
+                link, options, peer, start_seconds, call_times, connection_options, vouched
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await link.close()
+            await _stop_quietly(peer, 0)
+            raise
+
+    return LocalProcessWorkspace(
+        await start(),
+        relaunch=start,
+        restart_limit=restart_limit,
+        restart_window=restart_window,
+        call_times=call_times,
+        vouched=vouched,
+    )
 
 
 __all__ = [
     "CLOSE_SECONDS",
     "DAEMON_COMMAND",
     "EXIT_SECONDS",
+    "ExecutorPeer",
     "LOG_BYTES",
     "RESTART_LIMIT",
     "RESTART_WINDOW_SECONDS",
@@ -822,5 +942,6 @@ __all__ = [
     "RemoteExtensions",
     "RestartListener",
     "WorkspaceRestart",
+    "attach",
     "launch_local_process",
 ]
