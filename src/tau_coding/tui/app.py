@@ -159,7 +159,7 @@ from tau_coding.tui.config import (
     TuiThemeName,
     save_tui_settings,
 )
-from tau_coding.tui.dialogs import ChoiceDialog
+from tau_coding.tui.dialogs import CONFIRM, ChoiceDialog, confirm_buttons
 from tau_coding.tui.file_drop import normalize_dropped_paths
 from tau_coding.tui.file_index import WorkspaceFileIndex
 from tau_coding.tui.git_branch import NO_GIT_BRANCH, WorkspaceGitBranch
@@ -342,11 +342,13 @@ class _TuiExtensionUiBridge:
         message: str,
         *,
         timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
     ) -> bool:
         """Show a modal confirmation; True only if confirmed."""
-        theme = self._app.tui_settings.resolved_theme
-        screen: ModalScreen[bool] = ExtensionConfirmScreen(title, message, theme=theme)
-        return await self._run_dialog(screen, default=False, timeout=timeout)
+        buttons = confirm_buttons(confirm_label or "OK", destructive=destructive)
+        screen = ChoiceDialog(title, message, buttons)
+        return await self._run_dialog(screen, default=None, timeout=timeout) == CONFIRM
 
     async def input(
         self,
@@ -1081,77 +1083,6 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
     def action_cancel(self) -> None:
         """Close without choosing an option."""
         self.dismiss(None)
-
-
-class ExtensionConfirmScreen(ModalScreen[bool]):
-    """Modal yes/no confirmation backing `context.ui.confirm`.
-
-    Binding/key wiring mirrors `SessionPickerScreen`; see
-    `ExtensionSelectScreen` for the app-level Up/Down allowlist requirement.
-    """
-
-    BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("up", "cursor_up", "Up", show=False),
-        Binding("down", "cursor_down", "Down", show=False),
-        Binding("enter", "select_cursor", "Select", show=False),
-    ]
-
-    def __init__(self, title: str, message: str, *, theme: TuiTheme) -> None:
-        super().__init__()
-        self.title_text = title
-        self.message = message
-        self.theme = theme
-
-    def compose(self) -> ComposeResult:
-        """Compose the confirmation dialog."""
-        with Vertical(id="extension-confirm"):
-            yield Static(self.title_text, id="extension-confirm-title", markup=False)
-            yield Static(self.message, id="extension-confirm-message", markup=False)
-            yield ListView(
-                ListItem(Label("Yes", markup=False)),
-                ListItem(Label("No", markup=False)),
-                id="extension-confirm-list",
-            )
-            yield Static("Enter selects - Escape cancels", id="extension-confirm-help")
-
-    def on_mount(self) -> None:
-        """Focus the choice list."""
-        choice_list = self.query_one("#extension-confirm-list", ListView)
-        choice_list.index = 0
-        choice_list.focus()
-
-    def on_key(self, event: Key) -> None:
-        """Route arrow and enter keys to the choice list."""
-        if event.key == "up":
-            event.stop()
-            self.action_cursor_up()
-        elif event.key == "down":
-            event.stop()
-            self.action_cursor_down()
-        elif event.key == "enter":
-            event.stop()
-            self.action_select_cursor()
-
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """Dismiss with the confirmation result (Yes is index 0)."""
-        self.dismiss(event.index == 0)
-
-    def action_cursor_up(self) -> None:
-        """Move to the previous choice."""
-        self.query_one("#extension-confirm-list", ListView).action_cursor_up()
-
-    def action_cursor_down(self) -> None:
-        """Move to the next choice."""
-        self.query_one("#extension-confirm-list", ListView).action_cursor_down()
-
-    def action_select_cursor(self) -> None:
-        """Select the highlighted choice."""
-        self.query_one("#extension-confirm-list", ListView).action_select_cursor()
-
-    def action_cancel(self) -> None:
-        """Close, declining the confirmation."""
-        self.dismiss(False)
 
 
 class ExtensionInputScreen(ModalScreen[str | None]):
@@ -4376,7 +4307,6 @@ class TauTuiApp(App[None]):
     }
 
     ExtensionSelectScreen,
-    ExtensionConfirmScreen,
     ExtensionInputScreen,
     ExtensionEditorScreen,
     LocalBackendPickerScreen,
@@ -4396,7 +4326,6 @@ class TauTuiApp(App[None]):
     }
 
     #extension-select,
-    #extension-confirm,
     #extension-input,
     #extension-editor {
         width: 76;
@@ -4409,7 +4338,6 @@ class TauTuiApp(App[None]):
     }
 
     #extension-select-title,
-    #extension-confirm-title,
     #extension-input-title,
     #extension-editor-title {
         height: auto;
@@ -4418,14 +4346,7 @@ class TauTuiApp(App[None]):
         margin-bottom: 1;
     }
 
-    #extension-confirm-message {
-        height: auto;
-        color: $tau-chrome-text;
-        margin-bottom: 1;
-    }
-
-    #extension-select-list,
-    #extension-confirm-list {
+    #extension-select-list {
         height: auto;
         max-height: 16;
         background: $tau-transcript-background;
@@ -4444,7 +4365,6 @@ class TauTuiApp(App[None]):
     }
 
     #extension-select-help,
-    #extension-confirm-help,
     #extension-input-help,
     #extension-editor-help {
         height: 1;
@@ -7200,7 +7120,6 @@ class TauTuiApp(App[None]):
             | LoginProviderPickerScreen
             | ThemePickerScreen
             | ExtensionSelectScreen
-            | ExtensionConfirmScreen
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen
@@ -7246,7 +7165,6 @@ class TauTuiApp(App[None]):
             | ToolsReferenceScreen
             | ChoiceDialog
             | ExtensionSelectScreen
-            | ExtensionConfirmScreen
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen
@@ -7289,7 +7207,6 @@ class TauTuiApp(App[None]):
             | ToolsReferenceScreen
             | ChoiceDialog
             | ExtensionSelectScreen
-            | ExtensionConfirmScreen
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen

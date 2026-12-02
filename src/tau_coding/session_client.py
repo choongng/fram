@@ -261,8 +261,21 @@ class Frontend(Protocol):
         """Have the person pick one option; None when they cancel."""
         ...
 
-    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
-        """Have the person confirm; True only when they do."""
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        """Have the person confirm; True only when they do.
+
+        ``confirm_label`` names the confirming button and ``destructive``
+        starts the dialog on Cancel. Each is passed only when set, so a
+        frontend may leave them out of its signature.
+        """
         ...
 
     async def input(

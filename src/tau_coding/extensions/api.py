@@ -7,7 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from tau_agent.messages import AgentMessage, ToolResultMessage
@@ -75,6 +75,29 @@ LIFECYCLE_EVENT_TYPES: frozenset[str] = frozenset(
 SessionLifecycleReason = Literal["startup", "reload", "new", "resume", "branch", "quit", "child"]
 DeliverAs = Literal["steer", "follow_up"]
 NotifyLevel = Literal["info", "warning", "error"]
+
+
+class ConfirmOptions(TypedDict, total=False):
+    """The keywords of a ``confirm`` beyond its title, message and timeout."""
+
+    confirm_label: str
+    destructive: bool
+
+
+def confirm_options(confirm_label: str | None, destructive: bool) -> ConfirmOptions:
+    """The keywords of a ``confirm`` that its caller set, to pass on as given.
+
+    ``confirm_label`` and ``destructive`` came after ``confirm`` itself, so a
+    bridge or frontend written before them does not take them. Passing on
+    only what was set keeps every ``confirm`` that leaves them out working
+    with such a bridge.
+    """
+    options: ConfirmOptions = {}
+    if confirm_label:
+        options["confirm_label"] = confirm_label
+    if destructive:
+        options["destructive"] = True
+    return options
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,8 +612,16 @@ class UiBridge(Protocol):
         message: str,
         *,
         timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
     ) -> bool:
-        """Show a confirmation; return True only if confirmed."""
+        """Show a confirmation; return True only if confirmed.
+
+        ``confirm_label`` names the confirming button (``OK`` when unset);
+        ``destructive`` says confirming removes or overwrites something, so
+        the safe answer is the default. Callers pass each only when set, so a
+        bridge may leave them out of its signature.
+        """
         ...
 
     async def input(
@@ -755,6 +786,8 @@ class NullUiBridge:
         message: str,
         *,
         timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
     ) -> bool:
         """Return False: no UI to confirm with (Pi no-op default)."""
         return False
@@ -937,10 +970,23 @@ class LoopUi:
         message: str,
         *,
         timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
     ) -> bool:
-        """Ask the user to confirm; True only if confirmed."""
+        """Ask the user to confirm; True only if confirmed.
+
+        ``confirm_label`` names the confirming button, which reads ``OK``
+        without it. ``destructive=True`` marks confirming as removing or
+        overwriting something: the dialog starts on Cancel. Frontends that
+        cannot show either still ask the question.
+        """
         self._generation.assert_active()
-        return await self._runtime.ui.confirm(title, message, timeout=timeout)
+        return await self._runtime.ui.confirm(
+            title,
+            message,
+            timeout=timeout,
+            **confirm_options(confirm_label, destructive),
+        )
 
     async def input(
         self,

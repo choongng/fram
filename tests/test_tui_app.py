@@ -132,7 +132,6 @@ from tau_coding.tui.app import (
     CommandOutputScreen,
     CustomProviderLoginResult,
     CustomProviderLoginScreen,
-    ExtensionConfirmScreen,
     ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
@@ -7497,14 +7496,14 @@ async def test_extension_confirm_dialog_yes_and_cancel() -> None:
 
         yes_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
-        assert isinstance(app.screen, ExtensionConfirmScreen)
-        await pilot.press("enter")  # "Yes" is highlighted first
+        assert isinstance(app.screen, ChoiceDialog)
+        await pilot.press("enter")  # "OK" is the default
         assert await yes_task is True
 
         no_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
-        assert isinstance(app.screen, ExtensionConfirmScreen)
-        await pilot.press("down")  # arrow highlight to "No"
+        assert isinstance(app.screen, ChoiceDialog)
+        await pilot.press("left")  # to "Cancel"
         await pilot.press("enter")
         assert await no_task is False
 
@@ -7512,6 +7511,28 @@ async def test_extension_confirm_dialog_yes_and_cancel() -> None:
         await pilot.pause()
         await pilot.press("escape")
         assert await cancel_task is False
+
+
+@pytest.mark.anyio
+async def test_extension_confirm_names_its_button_and_starts_on_cancel_when_destructive() -> None:
+    app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        bridge = _TuiExtensionUiBridge(app)
+
+        task = asyncio.ensure_future(
+            bridge.confirm("Delete branch?", "", confirm_label="Delete", destructive=True)
+        )
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ChoiceDialog)
+        assert [(b.label, b.role) for b in screen.buttons] == [
+            ("Cancel", "cancel"),
+            ("Delete", "destructive"),
+        ]
+        await pilot.press("enter")  # Cancel is where Enter starts
+        assert await task is False
 
 
 @pytest.mark.anyio
@@ -8001,6 +8022,20 @@ async def test_extension_select_dialog_timeout_returns_default() -> None:
         await pilot.pause()
 
     assert result is None
+
+
+@pytest.mark.anyio
+async def test_extension_confirm_dialog_timeout_declines() -> None:
+    app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        bridge = _TuiExtensionUiBridge(app)
+        result = await bridge.confirm("Ship?", "to prod", confirm_label="Ship", timeout=0.05)
+        await pilot.pause()
+        assert not isinstance(app.screen, ChoiceDialog)
+
+    assert result is False
 
 
 @pytest.mark.anyio
@@ -15540,7 +15575,7 @@ async def test_component_key_interceptor_skipped_while_modal_open() -> None:
 
         confirm_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
-        assert isinstance(app.screen, ExtensionConfirmScreen)
+        assert isinstance(app.screen, ChoiceDialog)
 
         # A key while the modal is on top must NOT reach the interceptor.
         await pilot.press("j")

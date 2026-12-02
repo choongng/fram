@@ -92,7 +92,7 @@ from tau_coding.command_args import args_from_json, args_to_json
 from tau_coding.commands import CommandContext, CommandRegistry, CommandResult, SlashCommand
 from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
-from tau_coding.extensions.api import NotifyLevel, Placement
+from tau_coding.extensions.api import NotifyLevel, Placement, confirm_options
 from tau_coding.project_trust import ProjectTrustResolution
 from tau_coding.provider_login import CustomProviderLogin, LogoutResult
 from tau_coding.reasoning_guard import ReasoningGuardSetting
@@ -430,7 +430,14 @@ class FrontendCalls(Protocol):
         self, title: str, options: Sequence[str], timeout: float | None
     ) -> str | None: ...
 
-    async def confirm(self, title: str, message: str, timeout: float | None) -> bool: ...
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        timeout: float | None,
+        confirm_label: str | None,
+        destructive: bool,
+    ) -> bool: ...
 
     async def input(self, title: str, placeholder: str, timeout: float | None) -> str | None: ...
 
@@ -880,8 +887,21 @@ class _RemoteFrontend:
     ) -> str | None:
         return cast("str | None", await self._ask(self.calls.select(title, list(options), timeout)))
 
-    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
-        return cast(bool, await self._ask(self.calls.confirm(title, message, timeout)))
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        return cast(
+            bool,
+            await self._ask(
+                self.calls.confirm(title, message, timeout, confirm_label, destructive)
+            ),
+        )
 
     async def input(
         self, title: str, placeholder: str = "", *, timeout: float | None = None
@@ -1374,9 +1394,18 @@ class _FrontendServer:
         with self._within():
             return await self._frontend.select(title, list(options), timeout=timeout)
 
-    async def confirm(self, title: str, message: str, timeout: float | None) -> bool:
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        timeout: float | None,
+        confirm_label: str | None,
+        destructive: bool,
+    ) -> bool:
         with self._within():
-            return await self._frontend.confirm(title, message, timeout=timeout)
+            return await self._frontend.confirm(
+                title, message, timeout=timeout, **confirm_options(confirm_label, destructive)
+            )
 
     async def input(self, title: str, placeholder: str, timeout: float | None) -> str | None:
         with self._within():

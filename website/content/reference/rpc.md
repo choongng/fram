@@ -80,7 +80,7 @@ are Pi's.
 
 ```json
 {"type":"extension_ui_request","id":"9f2c","method":"select","title":"Allow?","options":["Allow","Block"],"timeout":10000}
-{"type":"extension_ui_request","id":"41aa","method":"confirm","title":"Clear session?","message":"All messages will be lost."}
+{"type":"extension_ui_request","id":"41aa","method":"confirm","title":"Clear session?","message":"All messages will be lost.","confirmLabel":"Clear","destructive":true}
 {"type":"extension_ui_request","id":"c07e","method":"input","title":"Branch name","placeholder":"feature/..."}
 {"type":"extension_ui_request","id":"5d10","method":"editor","title":"Commit message","prefill":"fix: "}
 ```
@@ -94,6 +94,11 @@ are Pi's.
 - `select`, `input` and `editor` take a string `value`; `confirm` takes
   `confirmed`. Any of them may be answered with `"cancelled": true`, which the
   extension sees as `None` (`False` for `confirm`).
+- A `confirm` may carry `confirmLabel`, the name of its confirming button, and
+  `"destructive": true` when confirming removes or overwrites something. Both
+  are Tau's additions to Pi's record and are sent only when the extension set
+  them. A client that shows them should start on Cancel for a destructive
+  confirm; one that does not know them can ignore them.
 - `timeout`, when present, is in milliseconds. When it passes, Tau resolves the
   dialog as cancelled on its own; the client should close what it was showing.
   An answer that arrives later is ignored.

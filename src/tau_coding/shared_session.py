@@ -31,7 +31,7 @@ import contextlib
 from collections.abc import Sequence
 from typing import Any, cast
 
-from tau_coding.extensions.api import NotifyLevel, Placement
+from tau_coding.extensions.api import NotifyLevel, Placement, confirm_options
 from tau_coding.session_client import Frontend, SessionAttachment, SessionClient, SessionEvent
 from tau_exec import Sink
 
@@ -140,8 +140,17 @@ class SharedSession:
     ) -> str | None:
         return cast("str | None", await self._ask("select", None, timeout, title, options))
 
-    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
-        return cast(bool, await self._ask("confirm", False, timeout, title, message))
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        options = confirm_options(confirm_label, destructive)
+        return cast(bool, await self._ask("confirm", False, timeout, title, message, **options))
 
     async def input(
         self, title: str, placeholder: str = "", *, timeout: float | None = None
@@ -153,7 +162,9 @@ class SharedSession:
     ) -> str | None:
         return cast("str | None", await self._ask("editor", None, timeout, title, prefill))
 
-    async def _ask(self, dialog: str, unanswered: Any, timeout: float | None, *args: Any) -> Any:
+    async def _ask(
+        self, dialog: str, unanswered: Any, timeout: float | None, *args: Any, **options: Any
+    ) -> Any:
         """Ask the frontend attached last, and follow the question to whoever is next.
 
         A question outlives the frontend it was put to. When another attaches,
@@ -175,7 +186,9 @@ class SharedSession:
             left = None if deadline is None else deadline - loop.time()
             if left is not None and left <= 0:
                 return unanswered
-            asking = asyncio.ensure_future(getattr(frontend, dialog)(*args, timeout=left))
+            asking = asyncio.ensure_future(
+                getattr(frontend, dialog)(*args, timeout=left, **options)
+            )
             withdrawn = False
             try:
                 while not asking.done() and self._asked(failed) is frontend:

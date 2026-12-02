@@ -25,6 +25,27 @@ class _Client:
 
 
 @pytest.mark.anyio
+async def test_confirm_sends_its_label_and_destructive_only_when_set() -> None:
+    client = _Client()
+    bridge = RpcUiBridge(client.emit)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(
+            lambda: bridge.confirm("Delete?", "", confirm_label="Delete", destructive=True)
+        )
+        request = await client.next_request()
+        assert request["confirmLabel"] == "Delete"
+        assert request["destructive"] is True
+        bridge.resolve({"id": request["id"], "cancelled": True})
+
+        tasks.start_soon(lambda: bridge.confirm("Sure?", ""))
+        request = await client.next_request()
+        assert "confirmLabel" not in request
+        assert "destructive" not in request
+        bridge.resolve({"id": request["id"], "cancelled": True})
+
+
+@pytest.mark.anyio
 async def test_confirm_is_a_request_answered_by_a_response_with_the_same_id() -> None:
     client = _Client()
     bridge = RpcUiBridge(client.emit)

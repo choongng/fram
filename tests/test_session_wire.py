@@ -264,6 +264,40 @@ async def test_an_error_arrives_with_its_type_where_it_has_one_and_always_its_te
         assert str(raised) in str(caught.value)
 
 
+class _LabelledFrontend(_RecordingFrontend):
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        self.calls.append(("confirm", title, confirm_label, destructive))
+        return True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", LINKS)
+async def test_a_confirms_label_and_destructive_cross_the_wire(tmp_path: Path, kind: str) -> None:
+    from tau_coding.extensions.runtime import ExtensionRuntime
+
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    async with served(LocalSessionClient(session), kind) as remote:
+        frontend = _LabelledFrontend()
+        await remote.attach_frontend(frontend)
+        ui = runtime.ui
+        assert await ui.confirm("Delete?", "", confirm_label="Delete", destructive=True)
+        assert await ui.confirm("Sure?", "")
+        assert frontend.calls == [
+            ("confirm", "Delete?", "Delete", True),
+            ("confirm", "Sure?", None, False),
+        ]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", LINKS)
 async def test_a_remote_frontend_is_asked_what_the_sessions_extensions_ask(
