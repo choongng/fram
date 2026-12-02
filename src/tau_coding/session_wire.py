@@ -117,6 +117,7 @@ from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -535,6 +536,8 @@ class SessionCalls(Protocol):
 
     async def set_timed_compaction(self, enabled: bool) -> None: ...
 
+    async def clear_setting(self, setting: SessionSetting) -> None: ...
+
     async def export(self, destination: str | None, format: str | None) -> str:
         """Answers with the path written, on the session's machine."""
         ...
@@ -690,6 +693,7 @@ _SESSION_METHODS = (
     "set_reasoning_guard",
     "set_cache_keepalive",
     "set_timed_compaction",
+    "clear_setting",
     "export",
     "set_session_name",
     "select_model",
@@ -1096,6 +1100,9 @@ class SessionServer:
 
     async def set_timed_compaction(self, enabled: bool) -> None:
         await self._client.set_timed_compaction(enabled)
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        await self._client.clear_setting(setting)
 
     async def export(self, destination: str | None, format: str | None) -> str:
         written = await self._client.export(
@@ -1583,6 +1590,9 @@ class RemoteSessionClient:
 
     async def set_timed_compaction(self, enabled: bool) -> None:
         await self._calls.set_timed_compaction(enabled)
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        await self._calls.clear_setting(setting)
 
     async def export(self, destination: Path | None = None, *, format: str | None = None) -> Path:
         written = await self._calls.export(

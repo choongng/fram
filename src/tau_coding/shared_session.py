@@ -48,6 +48,7 @@ QUEUED_CALLS = frozenset(
         "set_reasoning_guard",
         "set_cache_keepalive",
         "set_timed_compaction",
+        "clear_setting",
         "export",
         "set_session_name",
         "select_model",

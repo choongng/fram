@@ -986,3 +986,66 @@ async def test_the_wire_carries_the_switches(tmp_path: Path) -> None:
     finally:
         await session.aclose()
 
+
+@pytest.mark.anyio
+async def test_clearing_a_setting_returns_it_to_the_value_the_session_started_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tau_coding.reasoning_guard import ReasoningGuardSetting
+
+    monkeypatch.setenv("TAU_CACHE_KEEPALIVE", "on")
+    monkeypatch.delenv("TAU_REASONING_GUARD", raising=False)
+    session = await _session(tmp_path, _reply(), auto_compact_token_threshold=50_000)
+    try:
+        assert session.changed_settings == ()
+        session.set_cache_keepalive(False)
+        session.set_timed_compaction(True)
+        session.set_auto_compaction_enabled(False)
+        session.set_reasoning_guard(ReasoningGuardSetting(enabled=False))
+        assert session.changed_settings == (
+            "auto-compact",
+            "timed-compaction",
+            "keepalive",
+            "reasoning-guard",
+        )
+
+        for setting in session.changed_settings:
+            session.clear_setting(setting)
+        assert session.changed_settings == ()
+        # The environment's keepalive, the launch threshold, the built-in rest.
+        assert session.cache_keepalive_enabled
+        assert not session.timed_compaction_enabled
+        assert session.auto_compaction_enabled
+        assert session.auto_compact_token_threshold == 50_000
+        assert session.reasoning_guard == ReasoningGuardSetting()
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_the_wire_clears_a_setting(tmp_path: Path) -> None:
+    from tau_coding.local_session_client import LocalSessionClient
+    from tau_coding.session_state import SessionState
+    from test_session_client import _Collector
+    from test_session_wire import served
+    from wire_support import eventually
+
+    session = await _session(tmp_path, _reply())
+    try:
+        async with served(LocalSessionClient(session)) as remote:
+            changes: _Collector[object] = _Collector()
+            state = SessionState(await remote.attach(changes))
+            await remote.set_cache_keepalive(True)
+            await eventually(lambda: len(changes.items) >= 1)
+            for change in changes.items:
+                state.apply(change)  # type: ignore[arg-type]
+            assert state.changed_settings == ("keepalive",)
+
+            await remote.clear_setting("keepalive")
+            await eventually(lambda: len(changes.items) >= 2)
+            state.apply(changes.items[-1])  # type: ignore[arg-type]
+            assert state.changed_settings == ()
+            assert not state.cache_keepalive_enabled
+            assert state.default_thinking_level == session.default_thinking_level
+    finally:
+        await session.aclose()

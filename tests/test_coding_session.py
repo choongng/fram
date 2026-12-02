@@ -10011,6 +10011,26 @@ async def test_a_switch_starts_at_the_models_default_over_the_current_level(
 
 
 @pytest.mark.anyio
+async def test_the_default_thinking_level_follows_the_models_saved_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, _ = await model_default_session(
+        tmp_path,
+        monkeypatch,
+        thinking_defaults={"reasoner": "high"},
+        persist_provider_settings=False,
+    )
+    assert session.default_thinking_level is None  # `plain` has no levels
+
+    session.preview_model_choice(ModelChoice("openai", "reasoner"))
+    session.preview_thinking_level("low")
+
+    assert session.thinking_level == "low"
+    assert session.default_thinking_level == "high"
+    await session.aclose()
+
+
+@pytest.mark.anyio
 async def test_a_thinking_default_is_saved_cleared_and_leaves_the_model_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

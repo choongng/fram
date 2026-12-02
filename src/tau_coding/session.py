@@ -244,10 +244,10 @@ from tau_coding.session_recall import (
     with_compaction_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
+from tau_coding.session_types import SESSION_SETTINGS, ExtensionChoice, SessionSetting
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE as TREE_RUNNING_MESSAGE,
 )
-from tau_coding.session_types import ExtensionChoice
 from tau_coding.session_types import (
     ManualCompactionResult as ManualCompactionResult,
 )
@@ -804,6 +804,10 @@ class CodingSession:
         self._resource_paths = resource_paths_with_cwd(config.resource_paths, config.cwd)
         self._auto_compact_token_threshold = config.auto_compact_token_threshold
         self._auto_compact_enabled = config.auto_compact_enabled
+        # The settings as the session started, which `clear_setting` returns
+        # to, and those changed since.
+        self._launch_config = config
+        self._changed_settings: set[SessionSetting] = set()
         self._idle_cache = IdleCacheTimer(self)
         self._idle_compaction_listeners: list[Callable[[], Awaitable[None]]] = []
         self._reasoning_guard = (
@@ -1854,6 +1858,27 @@ class CodingSession:
         return self._thinking_level
 
     @property
+    def default_thinking_level(self) -> ThinkingLevel | None:
+        """The level the active model starts at; None when it has no levels.
+
+        Its saved default, else the level the session started with, else the
+        provider's default for it: what clearing the thinking level returns to.
+        """
+        levels = self.available_thinking_levels
+        if not levels:
+            return None
+        fallback = self._launch_config.thinking_level
+        provider = self._selected_provider_config()
+        level = (
+            fallback
+            if provider is None
+            else _preferred_thinking_level_for_model(provider, model=self.model, fallback=fallback)
+        )
+        if level in levels:
+            return level
+        return next((choice for choice in levels if choice != UPSTREAM_THINKING_LEVEL), levels[0])
+
+    @property
     def available_thinking_levels(self) -> tuple[ThinkingLevel, ...]:
         """Return thinking modes supported by the active provider/model."""
         dynamic = self._active_dynamic_provider
@@ -2114,11 +2139,13 @@ class CodingSession:
         """Set the reasoning guard for this session, from its next request on."""
         self._reasoning_guard = setting
         self._config = replace(self._config, reasoning_guard=setting)
+        self._changed_settings.add("reasoning-guard")
 
     def set_auto_compaction_enabled(self, enabled: bool) -> None:
         """Enable or disable automatic compaction for future turns."""
         self._auto_compact_enabled = enabled
         self._config = replace(self._config, auto_compact_enabled=enabled)
+        self._changed_settings.add("auto-compact")
         self._rearm_idle_cache()  # timed compaction follows auto-compaction
 
     def set_auto_compact_token_threshold(self, threshold: int) -> None:
@@ -2133,7 +2160,44 @@ class CodingSession:
         self._config = replace(
             self._config, auto_compact_token_threshold=threshold, auto_compact_enabled=True
         )
+        self._changed_settings.add("auto-compact")
         self._rearm_idle_cache()  # the size timed compaction waits for
+
+    @property
+    def changed_settings(self) -> tuple[SessionSetting, ...]:
+        """The settings changed since the session started, which `clear_setting` undoes."""
+        return tuple(key for key in SESSION_SETTINGS if key in self._changed_settings)
+
+    def clear_setting(self, setting: SessionSetting) -> None:
+        """Return `setting` to the value the session started with.
+
+        That is a launch flag's or environment variable's value, else the
+        model's or Tau's default, read again from now on.
+        """
+        launch = self._launch_config
+        if setting == "auto-compact":
+            self._auto_compact_token_threshold = launch.auto_compact_token_threshold
+            self._auto_compact_enabled = launch.auto_compact_enabled
+            self._config = replace(
+                self._config,
+                auto_compact_token_threshold=launch.auto_compact_token_threshold,
+                auto_compact_enabled=launch.auto_compact_enabled,
+            )
+        elif setting == "timed-compaction":
+            self._config = replace(self._config, timed_compaction=launch.timed_compaction)
+        elif setting == "keepalive":
+            self._config = replace(self._config, cache_keepalive=launch.cache_keepalive)
+        elif setting == "reasoning-guard":
+            self._config = replace(self._config, reasoning_guard=launch.reasoning_guard)
+            self._reasoning_guard = (
+                launch.reasoning_guard
+                if launch.reasoning_guard is not None
+                else startup_reasoning_guard()
+            )
+        else:
+            raise ValueError(f"Unknown setting: {setting}")
+        self._changed_settings.discard(setting)
+        self._rearm_idle_cache()
 
     @property
     def auto_compaction_enabled(self) -> bool:
@@ -2449,11 +2513,13 @@ class CodingSession:
     def set_cache_keepalive(self, enabled: bool) -> None:
         """Turn keepalive on or off for this session, from this idle on."""
         self._config = replace(self._config, cache_keepalive=enabled)
+        self._changed_settings.add("keepalive")
         self._rearm_idle_cache()
 
     def set_timed_compaction(self, enabled: bool) -> None:
         """Turn timed compaction on or off for this session, from this idle on."""
         self._config = replace(self._config, timed_compaction=enabled)
+        self._changed_settings.add("timed-compaction")
         self._rearm_idle_cache()
 
     def _rearm_idle_cache(self) -> None:

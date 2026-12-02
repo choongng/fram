@@ -13,6 +13,19 @@ from typing import Literal
 from tau_agent.messages import AssistantMessage
 from tau_coding.branding import BRANDING
 
+#: A session setting that `clear_setting` can return to the value the session
+#: started with: a launch flag or environment variable, else the model's or
+#: Tau's default.
+SessionSetting = Literal["auto-compact", "timed-compaction", "keepalive", "reasoning-guard"]
+
+#: Every `SessionSetting`, in the order the settings list shows them.
+SESSION_SETTINGS: tuple[SessionSetting, ...] = (
+    "auto-compact",
+    "timed-compaction",
+    "keepalive",
+    "reasoning-guard",
+)
+
 TREE_RUNNING_MESSAGE = (
     f"{BRANDING.product_name} is still working. Press Escape to interrupt before using /tree."
 )

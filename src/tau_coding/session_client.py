@@ -45,6 +45,7 @@ from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -144,6 +145,8 @@ class SessionSnapshot:
     thinking_level: str | None = None
     #: `None` when the session does not say which levels its model has.
     available_thinking_levels: tuple[str, ...] | None = None
+    #: The level clearing the thinking level returns to, `None` without levels.
+    default_thinking_level: str | None = None
     available_models: tuple[str, ...] = ()
     available_providers: tuple[str, ...] = ()
     available_model_choices: tuple[ModelChoice, ...] = ()
@@ -173,6 +176,9 @@ class SessionSnapshot:
     cache_keepalive_enabled: bool = False
     #: Whether an idle session compacts before its prompt cache lapses.
     timed_compaction_enabled: bool = False
+    #: The settings changed since the session started; the rest have the value
+    #: the session started with.
+    changed_settings: tuple[SessionSetting, ...] = ()
     context_window_tokens: int = 0
     #: The model's window where something declares it, `None` when it is a guess.
     declared_context_window_tokens: int | None = None
@@ -484,6 +490,10 @@ class SessionClient(Protocol):
     async def set_cache_keepalive(self, enabled: bool) -> None: ...
 
     async def set_timed_compaction(self, enabled: bool) -> None: ...
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        """Return `setting` to the value the session started with."""
+        ...
 
     async def export(
         self, destination: Path | None = None, *, format: str | None = None

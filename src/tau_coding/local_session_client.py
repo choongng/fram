@@ -63,6 +63,7 @@ from tau_coding.session_types import (
     ModelChoice,
     ModelSettingsInfo,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -263,6 +264,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "model": lambda s: s.model,
     "thinking_level": _thinking_level,
     "available_thinking_levels": lambda s: _optional_tuple(s, "available_thinking_levels"),
+    "default_thinking_level": lambda s: getattr(s, "default_thinking_level", None),
     "available_models": lambda s: tuple(s.available_models),
     "available_providers": lambda s: tuple(s.available_providers),
     "available_model_choices": _model_choices,
@@ -286,6 +288,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "auto_compaction_enabled": lambda s: bool(getattr(s, "auto_compaction_enabled", True)),
     "cache_keepalive_enabled": lambda s: bool(getattr(s, "cache_keepalive_enabled", False)),
     "timed_compaction_enabled": lambda s: bool(getattr(s, "timed_compaction_enabled", False)),
+    "changed_settings": lambda s: tuple(getattr(s, "changed_settings", ())),
     "context_window_tokens": lambda s: s.context_window_tokens,
     "declared_context_window_tokens": lambda s: getattr(s, "declared_context_window_tokens", None),
     "reasoning_guard_enabled": lambda s: bool(
@@ -726,6 +729,10 @@ class LocalSessionClient:
 
     async def set_timed_compaction(self, enabled: bool) -> None:
         self._session.set_timed_compaction(enabled)
+        await self.publish()
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        self._session.clear_setting(setting)
         await self.publish()
 
     async def export(
