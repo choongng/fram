@@ -6,6 +6,9 @@ description: Every in-session slash command in the Tau TUI.
 Type these inside the interactive [TUI](/guides/tui/). Open the searchable
 command palette with **Ctrl+K**.
 
+A built-in command checks its arguments against the forms shown here and refuses
+any other, so a command shown without arguments refuses one.
+
 | Command | Description |
 | --- | --- |
 | `/quit` | Exit the session |
