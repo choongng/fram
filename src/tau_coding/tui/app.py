@@ -159,6 +159,7 @@ from tau_coding.tui.config import (
     TuiThemeName,
     save_tui_settings,
 )
+from tau_coding.tui.dialogs import ChoiceDialog
 from tau_coding.tui.file_drop import normalize_dropped_paths
 from tau_coding.tui.file_index import WorkspaceFileIndex
 from tau_coding.tui.git_branch import NO_GIT_BRANCH, WorkspaceGitBranch
@@ -166,7 +167,6 @@ from tau_coding.tui.local_backends import (
     LocalBackendPickerScreen,
     LocalBackendScreen,
     LocalChoiceConfirmScreen,
-    LocalConfirmScreen,
     LocalSearchResultsScreen,
 )
 from tau_coding.tui.project_trust import ProjectTrustScreen
@@ -4383,7 +4383,6 @@ class TauTuiApp(App[None]):
     LocalBackendScreen,
     LocalChoiceConfirmScreen,
     LocalConfigureScreen,
-    LocalConfirmScreen,
     LocalModelActionScreen,
     LocalSearchResultsScreen,
     ProjectTrustScreen {
@@ -4493,7 +4492,6 @@ class TauTuiApp(App[None]):
     #local-backend-progress,
     #local-model-list,
     #local-action-menu,
-    #local-confirm-list,
     #local-choice-list,
     #local-search-results-list,
     #local-configure-screen Input,
@@ -4507,7 +4505,6 @@ class TauTuiApp(App[None]):
     #local-backend-list,
     #local-model-list,
     #local-action-menu,
-    #local-confirm-list,
     #local-choice-list,
     #local-search-results-list {
         height: auto;
@@ -7189,6 +7186,10 @@ class TauTuiApp(App[None]):
             return
         if isinstance(self.screen, SettingsScreen):
             return
+        if isinstance(self.screen, ChoiceDialog):
+            # Tab moves between an alert's buttons; Enter chooses.
+            self.screen.action_cursor_down()
+            return
         if isinstance(
             self.screen,
             SessionPickerScreen
@@ -7203,7 +7204,6 @@ class TauTuiApp(App[None]):
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen
-            | LocalConfirmScreen
             | LocalSearchResultsScreen
             | ProjectTrustScreen,
         ):
@@ -7244,12 +7244,12 @@ class TauTuiApp(App[None]):
             | SettingsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
+            | ChoiceDialog
             | ExtensionSelectScreen
             | ExtensionConfirmScreen
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen
-            | LocalConfirmScreen
             | LocalSearchResultsScreen
             | ProjectTrustScreen,
         ):
@@ -7287,12 +7287,12 @@ class TauTuiApp(App[None]):
             | SettingsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
+            | ChoiceDialog
             | ExtensionSelectScreen
             | ExtensionConfirmScreen
             | LocalBackendPickerScreen
             | LocalBackendScreen
             | LocalChoiceConfirmScreen
-            | LocalConfirmScreen
             | LocalSearchResultsScreen
             | ProjectTrustScreen,
         ):

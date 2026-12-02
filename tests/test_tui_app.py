@@ -175,7 +175,8 @@ from tau_coding.tui.config import (
     load_tui_settings,
     tui_settings_path,
 )
-from tau_coding.tui.local_backends import LocalBackendScreen, LocalConfirmScreen
+from tau_coding.tui.dialogs import ChoiceDialog, confirm_buttons
+from tau_coding.tui.local_backends import LocalBackendScreen
 from tau_coding.tui.state import ChatItem, TuiState
 from tau_coding.tui.terminal_notification import TerminalNotificationController
 from tau_coding.tui.terminal_title import TerminalTitleController
@@ -7590,17 +7591,19 @@ async def test_local_modals_receive_app_level_arrow_navigation() -> None:
         await pilot.press("x")
         assert prompt.text == "x"
 
-        selected: list[bool | None] = []
+        selected: list[str | None] = []
         app.push_screen(
-            LocalConfirmScreen("Load model?", "This is expensive.", theme=TAU_DARK_THEME),
+            ChoiceDialog(
+                "Load model?", "This is expensive.", confirm_buttons("Load", destructive=True)
+            ),
             callback=selected.append,
         )
         await pilot.pause()
-        choices = app.screen.query_one("#local-confirm-list", ListView)
-        assert choices.index == 1  # No is the safe default.
-        await pilot.press("up")
+        assert isinstance(app.screen, ChoiceDialog)
+        assert app.screen.highlighted.label == "Cancel"  # the safe default
+        await pilot.press("right")
         await pilot.press("enter")
-        assert selected == [True]
+        assert selected == ["confirm"]
 
     await registry.aclose()
 

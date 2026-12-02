@@ -39,6 +39,15 @@ from tau_coding.local_backends import (
     ProgressCallback,
 )
 from tau_coding.tui.config import TuiTheme
+from tau_coding.tui.dialogs import (
+    CANCEL,
+    CONFIRM,
+    ButtonRole,
+    ChoiceDialog,
+    DialogButton,
+    confirm_buttons,
+    fits_alert,
+)
 
 LocalUseCallback = Callable[[str, str], Awaitable[None] | None]
 LocalNotifyCallback = Callable[[str, str], None]
@@ -456,17 +465,17 @@ class LocalBackendScreen(ModalScreen[None]):
             )
             return
         self.app.push_screen(
-            LocalConfirmScreen(
+            ChoiceDialog(
                 "Reset local backend?",
-                "Remove this backend's saved integration settings? Stored credentials "
-                "require a separate confirmation.",
-                theme=self.theme,
+                "This backend's saved integration settings are removed. Stored "
+                "credentials ask for a separate confirmation.",
+                confirm_buttons("Reset", destructive=True),
             ),
             callback=self._handle_reset_confirmation,
         )
 
-    def _handle_reset_confirmation(self, confirmed: bool | None) -> None:
-        if confirmed:
+    def _handle_reset_confirmation(self, choice: str | None) -> None:
+        if choice == CONFIRM:
             self._start_operation("reset")
 
     def _open_model_action(self, action: LocalAction) -> None:
@@ -533,7 +542,7 @@ class LocalBackendScreen(ModalScreen[None]):
             ),
         )
         self.app.push_screen(
-            LocalChoiceConfirmScreen(request, theme=self.theme),
+            confirmation_screen(request, theme=self.theme),
             callback=lambda choice: self._handle_loaded_model_action(model_id, choice),
         )
 
@@ -572,20 +581,20 @@ class LocalBackendScreen(ModalScreen[None]):
         )
 
     def _confirm_cancel_download(self) -> None:
-        request = LocalConfirmationRequest(
-            "Cancel the active server-side download? Already transferred data may be discarded.",
-            (
-                LocalConfirmationChoice("keep", "Keep downloading"),
-                LocalConfirmationChoice("cancel_download", "Cancel download"),
-            ),
-        )
         self.app.push_screen(
-            LocalChoiceConfirmScreen(request, theme=self.theme),
+            ChoiceDialog(
+                "Cancel the download?",
+                "The server stops the active download. Data already transferred may be discarded.",
+                (
+                    DialogButton("Keep downloading", CANCEL, "cancel"),
+                    DialogButton("Cancel download", CONFIRM, "destructive"),
+                ),
+            ),
             callback=self._cancel_download,
         )
 
     def _cancel_download(self, choice: str | None) -> None:
-        if choice != "cancel_download":
+        if choice != CONFIRM:
             return
         if self.registry.cancel(self.backend_id, "download_model"):
             self._show_message("Download cancellation requested.", "warning")
@@ -720,7 +729,7 @@ class LocalBackendScreen(ModalScreen[None]):
         model_id: str | None,
     ) -> None:
         self.app.push_screen(
-            LocalChoiceConfirmScreen(request, theme=self.theme),
+            confirmation_screen(request, theme=self.theme),
             callback=lambda choice: self._resume_confirmed_operation(
                 choice, action, values, model_id
             ),
@@ -992,72 +1001,6 @@ class LocalConfigureScreen(ModalScreen[LocalConfigValues | None]):
         self.dismiss(LocalConfigValues(values, secret_keys=frozenset(secret_keys)))
 
 
-class LocalConfirmScreen(ModalScreen[bool | None]):
-    """Small generic confirmation used for destructive backend actions."""
-
-    BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("up", "cursor_up", "Up", show=False),
-        Binding("down", "cursor_down", "Down", show=False),
-        Binding("enter", "select_cursor", "Select", show=False),
-    ]
-
-    def __init__(self, title: str, message: str, *, theme: TuiTheme) -> None:
-        super().__init__()
-        self.title_text = title
-        self.message = message
-        self.theme = theme
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="local-confirm-screen"):
-            yield Static(self.title_text, id="local-confirm-title", markup=False)
-            yield Static(self.message, id="local-confirm-message", markup=False)
-            yield ListView(
-                ListItem(Label("Yes", markup=False)),
-                ListItem(Label("No", markup=False)),
-                id="local-confirm-list",
-            )
-            yield Static(
-                "↑/↓ navigate - Enter selects - Escape cancels",
-                id="local-confirm-footer",
-            )
-
-    def on_mount(self) -> None:
-        choices = self.query_one("#local-confirm-list", ListView)
-        choices.index = 1
-        choices.focus()
-
-    def on_key(self, event: Key) -> None:
-        if event.key == "up":
-            event.stop()
-            self.action_cursor_up()
-        elif event.key == "down":
-            event.stop()
-            self.action_cursor_down()
-        elif event.key == "enter":
-            event.stop()
-            self.action_select_cursor()
-
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        event.stop()
-        self.dismiss(event.index == 0)
-
-    def action_cursor_up(self) -> None:
-        self.query_one("#local-confirm-list", ListView).action_cursor_up()
-
-    def action_cursor_down(self) -> None:
-        self.query_one("#local-confirm-list", ListView).action_cursor_down()
-
-    def action_select_cursor(self) -> None:
-        self.query_one("#local-confirm-list", ListView).action_select_cursor()
-
-    def action_confirm(self) -> None:
-        self.dismiss(True)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
 class LocalChoiceConfirmScreen(ModalScreen[str | None]):
     """Render an arbitrary backend confirmation without protocol knowledge."""
 
@@ -1265,6 +1208,36 @@ class LocalModelActionScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+def confirmation_screen(
+    request: LocalConfirmationRequest, *, theme: TuiTheme
+) -> ModalScreen[str | None]:
+    """The dialog that asks a backend's question.
+
+    Two or three short answers are an alert's buttons. The recommended one is
+    the default and sits rightmost, with a ``cancel`` answer to its left; with
+    no recommended answer, ``cancel`` comes first and Enter starts on it. Any
+    other set of answers, or answers too long to share a row, is a list.
+    """
+    if not fits_alert([choice.label for choice in request.choices]):
+        return LocalChoiceConfirmScreen(request, theme=theme)
+
+    def role(choice: LocalConfirmationChoice) -> ButtonRole:
+        if choice.recommended:
+            return "default"
+        return "cancel" if choice.value == CANCEL else "plain"
+
+    if any(choice.recommended for choice in request.choices):
+        rank = {"plain": 0, "cancel": 1, "default": 2}
+    else:
+        rank = {"cancel": 0, "plain": 1}
+    choices = sorted(request.choices, key=lambda choice: rank[role(choice)])
+    return ChoiceDialog(
+        "Confirm backend action",
+        request.message,
+        [DialogButton(choice.label, choice.value, role(choice)) for choice in choices],
+    )
+
+
 def _model_label(model: LocalModel, selected_model: str | None) -> str:
     label = model.display_name or model.id
     if label != model.id:
@@ -1310,7 +1283,7 @@ __all__ = [
     "LocalBackendScreen",
     "LocalConfigureScreen",
     "LocalChoiceConfirmScreen",
-    "LocalConfirmScreen",
     "LocalModelActionScreen",
     "LocalSearchResultsScreen",
+    "confirmation_screen",
 ]

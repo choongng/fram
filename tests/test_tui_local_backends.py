@@ -29,14 +29,16 @@ from tau_coding.extensions import (
     ProviderModel,
 )
 from tau_coding.tui.config import TAU_DARK_THEME
+from tau_coding.tui.dialogs import ChoiceDialog
 from tau_coding.tui.local_backends import (
     LocalBackendPickerScreen,
     LocalBackendScreen,
     LocalChoiceConfirmScreen,
     LocalConfigureScreen,
-    LocalConfirmScreen,
     LocalSearchResultsScreen,
+    confirmation_screen,
 )
+from tau_coding.tui.themes import textual_theme_for_tui_theme
 
 pytestmark = pytest.mark.anyio
 
@@ -47,6 +49,12 @@ def anyio_backend() -> str:
 
 
 class _Host(App[None]):
+    def on_mount(self) -> None:
+        # Shared dialogs draw with Tau's theme variables.
+        theme = textual_theme_for_tui_theme(TAU_DARK_THEME.name)
+        self.register_theme(theme)
+        self.theme = theme.name
+
     def compose(self):
         yield Static("host")
 
@@ -297,8 +305,8 @@ async def test_clicking_loaded_model_uses_exact_model_id() -> None:
         model_list.index = 1
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, LocalChoiceConfirmScreen)
-        assert app.screen.query_one("#local-choice-list", ListView).index == 0
+        assert isinstance(app.screen, ChoiceDialog)
+        assert app.screen.highlighted.value == "use"  # the recommended answer
         await pilot.press("enter")
         await pilot.pause()
 
@@ -312,6 +320,8 @@ async def test_confirmation_preselects_cancel_without_recommending_it() -> None:
         (
             LocalConfirmationChoice("download", "Start download"),
             LocalConfirmationChoice("cancel", "Cancel"),
+            LocalConfirmationChoice("small", "Download a smaller variant"),
+            LocalConfirmationChoice("later", "Remind me later"),
         ),
     )
     app = _Host()
@@ -325,6 +335,62 @@ async def test_confirmation_preselects_cancel_without_recommending_it() -> None:
         assert all(
             "recommended" not in item.query_one(Label).render().plain for item in choices.children
         )
+
+
+async def test_a_short_confirmation_is_an_alert_starting_on_cancel() -> None:
+    request = LocalConfirmationRequest(
+        "Download a large model?",
+        (
+            LocalConfirmationChoice("download", "Start download"),
+            LocalConfirmationChoice("cancel", "Cancel"),
+        ),
+    )
+    screen = confirmation_screen(request, theme=TAU_DARK_THEME)
+    assert isinstance(screen, ChoiceDialog)
+    assert [button.label for button in screen.buttons] == ["Cancel", "Start download"]
+    assert screen.highlighted.value == "cancel"
+
+
+async def test_a_recommended_answer_is_the_rightmost_default() -> None:
+    request = LocalConfirmationRequest(
+        "Choose an action.",
+        (
+            LocalConfirmationChoice("use", "Use model", True),
+            LocalConfirmationChoice("unload", "Unload model"),
+            LocalConfirmationChoice("cancel", "Cancel"),
+        ),
+    )
+    screen = confirmation_screen(request, theme=TAU_DARK_THEME)
+    assert isinstance(screen, ChoiceDialog)
+    assert [button.value for button in screen.buttons] == ["unload", "cancel", "use"]
+    assert screen.highlighted.value == "use"
+
+
+async def test_more_than_three_answers_are_a_list() -> None:
+    request = LocalConfirmationRequest(
+        "Pick one.",
+        tuple(LocalConfirmationChoice(str(n), f"Choice {n}") for n in range(4)),
+    )
+    assert isinstance(confirmation_screen(request, theme=TAU_DARK_THEME), LocalChoiceConfirmScreen)
+
+
+async def test_answers_too_long_for_one_row_are_a_list() -> None:
+    request = LocalConfirmationRequest(
+        "Another model is loaded.",
+        (
+            LocalConfirmationChoice("cancel", "Cancel"),
+            LocalConfirmationChoice("keep", "Load model and keep existing models"),
+            LocalConfirmationChoice("unload", "Unload existing models and load"),
+        ),
+    )
+    assert isinstance(confirmation_screen(request, theme=TAU_DARK_THEME), LocalChoiceConfirmScreen)
+
+
+async def test_a_single_answer_is_a_list() -> None:
+    request = LocalConfirmationRequest(
+        "Continue?", (LocalConfirmationChoice("continue", "Continue"),)
+    )
+    assert isinstance(confirmation_screen(request, theme=TAU_DARK_THEME), LocalChoiceConfirmScreen)
 
 
 async def test_search_results_preselect_recommended_download_variant() -> None:
@@ -443,7 +509,17 @@ async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel
         assert progress_bar.progress == 0.25
         assert progress_bar.query_one("#bar").size.width == progress_bar.content_size.width
 
-        reopened._cancel_download("cancel_download")
+        reopened._confirm_cancel_download()
+        await pilot.pause()
+        alert = app.screen
+        assert isinstance(alert, ChoiceDialog)
+        assert [button.label for button in alert.buttons] == [
+            "Keep downloading",
+            "Cancel download",
+        ]
+        assert alert.highlighted.label == "Keep downloading"
+        assert alert.buttons[1].role == "destructive"
+        await pilot.press("right", "enter")
         await worker
         assert cancelled.is_set()
         assert registry.operation_running("backend", "download_model") is False
@@ -596,7 +672,7 @@ async def test_reset_and_use_are_rechecked_after_the_host_becomes_idle() -> None
         await pilot.pause()
 
         screen._confirm_reset()
-        assert not isinstance(app.screen, LocalConfirmScreen)
+        assert not isinstance(app.screen, ChoiceDialog)
 
         screen.status = LocalBackendStatus(
             state="ready",
@@ -611,8 +687,8 @@ async def test_reset_and_use_are_rechecked_after_the_host_becomes_idle() -> None
         idle = True
         screen._confirm_reset()
         await pilot.pause()
-        assert isinstance(app.screen, LocalConfirmScreen)
-        assert app.screen.query_one("#local-confirm-list", ListView).index == 1
+        assert isinstance(app.screen, ChoiceDialog)
+        assert app.screen.highlighted.value == "cancel"  # Reset is destructive
         await pilot.press("enter")
         await pilot.pause()
 
