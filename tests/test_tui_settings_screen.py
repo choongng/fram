@@ -91,7 +91,7 @@ async def test_settings_lists_each_value_with_its_label() -> None:
         assert _value(screen, "keepalive") == "off"
         assert _value(screen, "thinking") == "medium"
         assert _value(screen, "reasoning-guard") == "on, 24000 characters"
-        assert _value(screen, "model") == "openai:fake-model"
+        assert _value(screen, "model") == "openai:fake-model"  # nothing starred
         assert screen.current_row.key == "model"
 
         await pilot.press("escape")

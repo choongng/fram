@@ -102,7 +102,7 @@ A key means the same thing in every dialog. These are reserved:
 | Enter     | Press the default button: commit, or open (rule 8)             |
 | Space     | Change the highlighted row in place: switch, tick or star      |
 | ←/→       | Choose among the highlighted row's values (rule 8)             |
-| Ctrl+S    | Save: an editor's default button, the Models dialog's `Done`   |
+| Ctrl+S    | Save: an editor's default button                               |
 | Ctrl+D    | Close the login flow from any step                             |
 | Tab       | Move to the next field, section or the button row              |
 | Ctrl+F    | Switch the session picker between active and archived          |
@@ -321,29 +321,33 @@ it added or removed a scoped model and stayed open. They are now one dialog,
 
 ```
 Models
-┌ Search models ─────────────────┐
-│ ★ ● anthropic:claude-opus-5-5  │  Claude Opus 5.5
-│ ★   anthropic:claude-sonnet-5-5│  anthropic
-│     anthropic:claude-haiku-5-5 │
-│     openai:gpt-5.4             │  [x] Starred
-│ ★   llama:qwen3-coder          │  Default thinking  ‹ medium ›
-│                                │
-│                                │  Context   1,000,000
-│                                │  Output    128,000
-│                                │  Input     text, image
-│                                │  Cost      $5 in · $25 out
-└────────────────────────────────┘
-                                 Cancel   Done   Use Model
-12 starred · Ctrl+S applies · Tab moves to details · F2 shows starred only
+┌ Search models ──────────────────────┐
+│ ▼ Starred · Ctrl+P cycles these     │  Claude Opus 5.5
+│ ├ ★ ● anthropic:claude-opus-5-5     │  anthropic
+│ └ ★   llama:qwen3-coder             │
+│ ▼ anthropic                         │  [x] Starred
+│ ├ ★ ● claude-opus-5-5               │  Default thinking  ‹ medium ›
+│ ├     claude-sonnet-5-5             │
+│ └     claude-haiku-5-5              │  Context   1,000,000
+│ ▶ llama                             │  Output    128,000
+│ ▶ openai                            │  Input     text, image
+│                                     │  Cost      $5 in · $25 out
+└─────────────────────────────────────┘
+                                          Close   Use Model
+12 starred · Tab moves to details
 ```
 
-- **The list** holds every model of every usable provider, as `/model` did. `★`
-  marks a starred model and `●` the active one. A starred model of a stable
-  dynamic provider that the provider no longer lists stays, marked unavailable;
-  the session already drops other unavailable starred models. F2 shows the
-  starred models only, and again all models, as it switches the session picker's
-  views. With nothing starred, the starred view says so in its status and lists
-  all models.
+- **The tree** holds every model of every usable provider, as `/model` did, in a
+  group for each provider, after a `Starred` group of the models Ctrl+P cycles
+  through. A starred model is in both, so the provider's group still lists all
+  its models. `★` marks a starred model and `●` the active one. A starred model
+  of a stable dynamic provider that the provider no longer lists stays, marked
+  unavailable; the session already drops other unavailable starred models. The
+  Starred group and the active model's provider start open. A search opens every
+  group with a match and leaves out the others; clearing it restores the groups
+  as the user left them. Enter on a group's header opens or closes it, and the
+  default button is dimmed there. With nothing starred there is no Starred
+  group.
 - **The detail pane** follows the highlighted model: its name, provider, whether
   it is starred, its default thinking level, its context window and output
   limit, what it takes as input, and its price per million tokens when the
@@ -354,24 +358,24 @@ Models
 - **Starring from the list.** The search field has the focus, and model names
   have spaces, so Space types a space there. Tab moves into the pane, where
   Space ticks `Starred`, and Shift+Tab comes back.
-- **Buttons.** `Use Model` switches to the highlighted model and applies what
-  was changed; it is dimmed on an unavailable model. `Done` (Ctrl+S) applies
-  what was changed and keeps the active model. `Cancel` (Escape) throws the
-  changes away. However the dialog was opened, `Use Model` is the default.
-- **Kind.** The dialog holds switches until a button applies them, so it is a
-  form (rule 8): Escape cancels.
+- **Buttons.** `Use Model` switches to the highlighted model and closes; it is
+  dimmed on an unavailable model and on a group. `Close` (Escape) keeps the
+  active model. However the dialog was opened, `Use Model` is the default.
+- **Kind.** The dialog saves each star and default as it is made, so it is a
+  panel (rule 8): Escape closes.
 - **Narrow terminals.** Under 90 columns the pane sits below the list.
 
-Stars and thinking defaults are held in the dialog and applied when it closes
-with `Done` or `Use Model`. Applying reads the session's starred models afresh
-and calls `toggle_scoped_model` only for a model whose star differs from what
-the dialog holds, so a list that changed while the dialog was open is not
-flipped the wrong way. A model the session cannot star (a dynamic provider that
-does not keep stable references, a session that saves no provider settings) has
-its `Starred` box dimmed, from a `can_star` field on `ModelInfo`, which is false
-also for a model the session cannot use, since `toggle_scoped_model` refuses
-those. If a change is still refused, the others are applied and an alert names
-the ones that were not.
+Stars and thinking defaults are saved as they are made, one at a time in the
+order made, by the app, so a save made just before the dialog closes still
+lands. Saving a star reads the session's starred models afresh and calls
+`toggle_scoped_model` only when the star differs from what the dialog asks, so a
+list that changed while the dialog was open is not flipped the wrong way. A
+model the session cannot star (a dynamic provider that does not keep stable
+references, a session that saves no provider settings) has its `Starred` box
+dimmed, from a `can_star` field on `ModelInfo`, which is false also for a model
+the session cannot use, since `toggle_scoped_model` refuses those. If a save is
+still refused, the dialog puts the control back and a notice names the refusal;
+if the dialog has closed meanwhile, an alert names it.
 
 **Default thinking** is the level a session uses for a model when it has no
 other level to keep: a session that starts on the model starts there. A switch
@@ -394,11 +398,12 @@ session's machine and the catalog has no description. They are left for later.
 
 ### Starred, not scoped
 
-The UI calls these models **starred**: the settings row, the list's marks, the
-F2 view and the help lines. Pi calls them scoped models, and Tau keeps Pi's name
-where it is stored or sent, so a configuration file and the session API stay as
-they are: the `scoped_models` key in `providers.json`, and `toggle_scoped_model`
-and `cycle_scoped_model` on the session and the session wire.
+The UI calls these models **starred**: the Model row's count, the tree's marks
+and group, and the help lines. Pi calls them scoped models, and Tau keeps Pi's
+name where it is stored or sent, so a configuration file and the session API
+stay as they are: the `scoped_models` key in `providers.json`, and
+`toggle_scoped_model` and `cycle_scoped_model` on the session and the session
+wire.
 
 Pi opens its scoped-models editor with `/scoped-models`. Tau drops that command,
 and its two-word form `/scoped models`, and edits stars in the Models dialog, a
@@ -406,8 +411,8 @@ deviation the TUI guide, the slash-command reference and the packaged docs under
 `src/tau_coding/data/docs/` note. The providers-and-models and local-inference
 guides, which tell the reader to press Space in the `/model` picker, and the
 `/help` text in `commands.py` change with them. The settings row
-`Ctrl+P rotation` becomes `Starred models` and opens the Models dialog with only
-starred models shown.
+`Ctrl+P rotation` goes: the Model row opens the one dialog and shows the starred
+count, `openai:gpt-5.4 · 3 starred`, so there is one way into the model list.
 
 ## Audit, second round
 
@@ -442,7 +447,7 @@ help line.
 | `OAuthLoginScreen`           | Step   | Back · Submit Code              | Dimmed while the code is empty           |
 | `ThemePickerScreen`          | Picker | Cancel · Use Theme              |                                          |
 | `ExtensionsScreen`           | Form   | Cancel · Apply                  | Space switches; Enter applies and closes |
-| `ModelsScreen`               | Form   | Cancel · Done · Use Model       | The Models dialog (above)                |
+| `ModelsScreen`               | Panel  | Close · Use Model               | The Models dialog (above)                |
 | `LocalBackendPickerScreen`   | Picker | Cancel · Open                   |                                          |
 | `LocalBackendScreen`         | Panel  | Close · Open                    | The default follows the row: `Open` on a |
 |                              |        |                                 | loaded model, `Load` on one that is not, |
@@ -556,21 +561,30 @@ Where the second round departed from the note above:
   the provider's default applies again.
 - **Space and ←/→ do one thing each.** In the Models dialog's pane Space acts
   only on `Starred` and ←/→ only on `Default thinking`, so no key changes the
-  other control. In the starred view an unstarred row stays until the view
-  changes, so starring again cannot reach a different model.
-- **`Done` is dimmed until something changes**, and Ctrl+S then does nothing,
-  rather than closing a dialog with nothing to apply.
-- **Changes apply after the dialog closes.** The note had the dialog apply them
-  as it closed; the app applies them once it has gone, against the session as it
-  is then. A refusal is named in an alert with `Open Models` and `Close` (an
-  alert needs two buttons), or in a notice when another dialog is on top. The
-  applied notice counts only stars that actually changed.
-- **`Use Model` applies every held change**, for any model, not only the
-  highlighted one, then switches.
+  other control. A model unstarred in the dialog keeps its row in the Starred
+  group until the dialog closes, so starring again cannot reach a different
+  model.
+- **A tree, not a list with a starred view.** The first build listed every model
+  flat, with F2 to show the starred ones only, and a `Starred models` settings
+  row that opened that view. Rule 3 drops F-keys, and two ways into one list
+  that showed it two ways were one too many, so the list became a Textual `Tree`
+  with the Starred group first. The search field keeps the focus and passes Up
+  and Down to the tree, as it did to the list.
+- **Changes are saved as they are made.** The first build held them in the
+  dialog, a form with `Cancel`, `Done` (Ctrl+S) and `Use Model`, and applied
+  them after it closed. That put a button for the pane's controls in the row of
+  buttons for the dialog, where a row's buttons should only close it, so the
+  dialog now saves each change at once, as a control panel does, and `Done`
+  goes. A refusal is named in a notice and undone, or, once the dialog has
+  closed, in an alert with `Open Models` and `Close` (an alert needs two
+  buttons).
+- **`Use Model` keeps its name.** On a group's header it read `Expand` or
+  `Collapse`; a button whose name follows the row confuses what the dialog's
+  buttons are for, so it is dimmed there and Enter opens the group.
 - **When the models' settings cannot be read**, the dialog still works: the
   catalog refresh runs anyway, starring follows the session's own permission,
-  and the default control is dimmed. A refresh re-reads every model, and changes
-  held for a model the refresh removed are dropped.
+  and the default control is dimmed. A refresh re-reads every model, and saves
+  pending for a model the refresh removed are dropped.
 - **The session picker restores before it resumes.** Only the active index
   resumes, so Enter in the archived view unarchives the session and then resumes
   it. If the picker closed or was covered meanwhile, the restore stands and

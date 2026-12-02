@@ -142,8 +142,8 @@ actions, such as archiving a session, are buttons, reached with **Tab**. In the
 session picker's archived view (**Ctrl+F**), **Enter** restores the highlighted
 session and resumes it; the **Unarchive** button only restores it.
 
-The extensions screen and the Models dialog are forms: they hold your changes
-until **Apply** or **Done**, and **Esc** throws them away.
+The extensions screen is a form: it holds your changes until **Apply**, and
+**Esc** throws them away. The Models dialog saves each change as you make it.
 
 The line at a dialog's foot names the keys its buttons do not show, such as
 `Ctrl+F shows archived`. A key whose help ends with `…`, such as `L labels…`,
@@ -164,11 +164,10 @@ or a choice's value changes it too:
   threshold takes a token count, a percentage (`80%`) or `off`; the reasoning
   guard takes `on`, `off` or a budget in characters. **Enter** applies it and
   **Escape** abandons it.
-- **A screen** (model, starred models, theme, extensions, local backends,
-  logging in, adding an API endpoint) opens on **Enter** (or **Open**) on top of
-  the list. When it closes, the list shows the new value of the model, starred
-  models, theme or extensions. **Starred models** opens the Models dialog
-  showing only the starred ones.
+- **A screen** (model, theme, extensions, local backends, logging in, adding an
+  API endpoint) opens on **Enter** (or **Open**) on top of the list. When it
+  closes, the list shows the new value of the model, theme or extensions. The
+  **Model** row also counts the starred models.
 
 A value that does not read, or that the session refuses, leaves the setting as
 it was, with the reason in red under the row. A row the session cannot change,
@@ -333,15 +332,17 @@ when you want to reduce what is sent to the model.
 
 ### Models and starring
 
-**`/model`** opens the Models dialog: every model of every usable provider on
-the left, and on the right a pane for the highlighted one. `★` marks a starred
-model and `●` the active one. Type to search the list.
+**`/model`** opens the Models dialog: a tree of models on the left, and on the
+right a pane for the highlighted one. The **Starred** group comes first, the
+models **Ctrl+P** cycles through; then a group for each usable provider. A
+starred model is listed in both. `★` marks a starred model and `●` the active
+one. The Starred group and the active model's provider start open. Type to
+search: the tree opens every group with a match and leaves out the rest.
 
+- **Up** and **Down** move through the tree while you type. On a group's header,
+  **Enter** opens or closes it, and **Use Model** is dimmed.
 - **Use Model** (**Enter**) switches to the highlighted model and closes.
-  **Done** (**Ctrl+S**) keeps the active model. Either applies the stars and
-  defaults you changed; **Cancel** (**Esc**) throws them away. Done and Ctrl+S
-  do nothing until something changes.
-- **F2** shows only the starred models, and all models again.
+  **Close** (**Esc**) keeps the active model.
 - **Tab** moves into the pane and back. There **Up** and **Down** move between
   its two controls: **Space** ticks `Starred`, and **Left** and **Right** choose
   the model's `Default thinking` level, the level a session uses when it starts
@@ -352,10 +353,9 @@ model and `●` the active one. Type to search the list.
 - **Ctrl+P** cycles forward through your starred models; **Shift+Ctrl+P** cycles
   backward. Neither opens the dialog.
 
-Changes are applied when the dialog closes, against the starred models as they
-are then, so a model starred elsewhere meanwhile is not unstarred. If the
-session refuses a change, the rest are applied and an alert names the refused
-ones. Under 90 columns the pane sits below the list.
+A star or a default is saved as soon as you change it, so there is nothing to
+apply when you close. If the session refuses a change, the dialog puts it back
+and a notice says why. Under 90 columns the pane sits below the list.
 
 The dialog opens from cached/bundled models immediately, then refreshes catalogs
 in the background, including the account-scoped Codex snapshot, and updates the

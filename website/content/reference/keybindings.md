@@ -58,21 +58,21 @@ the foot of a dialog names the keys its buttons do not show.
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Press the default (rightmost) button: commit, run the highlighted row's action, or open what it leads to. It never changes a value. In the settings list it also finishes an inline edit |
+| `Enter` | Press the default (rightmost) button: commit, run the highlighted row's action, or open what it leads to; on a group in the Models tree, open or close it. It never changes a value. In the settings list it also finishes an inline edit |
 | `Esc` | Press the cancel button: `Cancel`, so nothing changes; `Close`, keeping what you did; or `Back` one step in the login flow |
 | `Space` | Change the highlighted row in place: switch a setting or an extension, tick a model's `Starred` box |
 | `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; on the buttons, move between them |
-| `Ctrl+S` | Save or submit what you have written; apply the extensions screen; `Done` in the Models dialog |
+| `Ctrl+S` | Save or submit what you have written; apply the extensions screen |
 | `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
 | `Tab` | Move to the next field or section, and last to the buttons, where `▸` marks the button `Enter` or `Space` presses; `Shift+Tab` goes back. In an alert, the next button. Tab never chooses a row |
 | `Ctrl+F` (in the session picker) | Switch between active and archived sessions |
-| `F2` (in `/model`) | Show only the starred models, or all of them |
 | `Ctrl+O` | Show or hide tool calls in the session tree |
 
 In the session picker's archived view, `Enter` restores the session and resumes
-it; the `Unarchive` button only restores it. The extensions screen and the
-Models dialog hold your changes until `Apply` or `Done`, and `Esc` throws them
-away. In the settings list a click on a switch's or a choice's value changes it.
+it; the `Unarchive` button only restores it. The extensions screen holds your
+changes until `Apply`, and `Esc` throws them away; the Models dialog saves each
+change as you make it. In the settings list a click on a switch's or a choice's
+value changes it.
 
 The session tree follows a remapped `toggle_tool_results` key.
 

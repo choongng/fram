@@ -397,10 +397,10 @@ complete boundary.
   launch.
 - **Ctrl+P** / **Shift+Ctrl+P** — cycle your *starred* models forward / backward
   without opening the dialog. Star a model by ticking `Starred` in its pane in
-  the `/model` dialog; **F2** shows only the starred ones. Pi calls these scoped
-  models and edits them with `/scoped-models`, which Tau does not have. Tau's
-  own `scoped_models` key in `~/.tau/providers.json` keeps Pi's word; Pi stores
-  its list as `enabledModels` in its `settings.json`, so nothing is shared.
+  the `/model` dialog, which lists them first. Pi calls these scoped models and
+  edits them with `/scoped-models`, which Tau does not have. Tau's own
+  `scoped_models` key in `~/.tau/providers.json` keeps Pi's word; Pi stores its
+  list as `enabledModels` in its `settings.json`, so nothing is shared.
 
 The dialog opens from the current snapshot without waiting for provider settings
 to reload. A background refresh that omits the active model leaves its existing

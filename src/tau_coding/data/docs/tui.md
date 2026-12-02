@@ -32,15 +32,18 @@ without persisted timing still count toward token usage but not these metrics.
 
 ## `/model` and starred models
 
-`/model` opens the Models dialog: the model list, with a pane for the
-highlighted model beside it. F2 shows only the starred models, and Ctrl+P cycles
-through them. Tab moves into the pane, where Space ticks `Starred` and ←/→
-choose the model's default thinking level. Changes wait until Done (Ctrl+S) or
-Use Model (Enter) applies them; Escape discards them.
+`/model` opens the Models dialog: a tree of models, with a pane for the
+highlighted model beside it. The Starred group comes first, the models Ctrl+P
+cycles through, then a group for each provider; a starred model is in both.
+Search opens the groups with a match and hides the rest, and Enter on a group's
+header opens or closes it. Tab moves into the pane, where Space ticks `Starred`
+and ←/→ choose the model's default thinking level. Each change is saved as it is
+made. Use Model (Enter) switches to the highlighted model and closes; Close
+(Escape) keeps the active model.
 
 The dialog opens from cached/bundled choices immediately, then starts remote
 catalog refresh only after the first screen refresh and updates the open list.
-The virtualized model list renders only visible rows and does not mount the
+The virtualized model tree renders only visible rows and does not mount the
 entire catalog twice. Closing the dialog cancels its owned catalog refresh;
 closing it with nothing to apply avoids refreshing the sidebar. A model chosen
 in the dialog updates the session after the modal has closed. This includes the

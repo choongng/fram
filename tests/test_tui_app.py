@@ -27,6 +27,7 @@ from textual.errors import NoWidget
 from textual.geometry import Offset
 from textual.screen import Screen
 from textual.selection import SELECT_ALL, Selection
+from textual.widget import Widget
 from textual.widgets import (
     Collapsible,
     Input,
@@ -143,6 +144,7 @@ from tau_coding.tui.app import (
     LoginProviderPickerScreen,
     LoginScreen,
     ModelDetailPane,
+    ModelRow,
     ModelsList,
     ModelsScreen,
     OAuthLoginScreen,
@@ -13425,8 +13427,12 @@ async def test_tui_login_api_key_opens_api_provider_picker() -> None:
 
 
 def _model_rows(screen: ModelsScreen) -> list[str]:
+    """The tree's shown rows: a group's header as is, a model indented under it."""
     model_list = screen.query_one("#models-list", ModelsList)
-    return [str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)]
+    return [
+        f"  {node.label.plain}" if node.data and node.data.choice else node.label.plain
+        for node in model_list.rows()
+    ]
 
 
 def _models_help(screen: ModelsScreen) -> str:
@@ -13454,10 +13460,10 @@ async def test_tui_tab_reaches_a_dialogs_buttons_and_enter_presses_the_focused_o
         row = screen.query_one(ButtonRow)
         assert app.focused is row
         assert row.highlighted.label == "Use Model"
-        # ← moves the mark, passing over the dimmed Done, and not the list's
-        # cursor; Enter presses the marked button, not the default.
+        # ← moves the mark, and not the list's cursor; Enter presses the
+        # marked button, not the default.
         await pilot.press("left")
-        assert row.highlighted.label == "Cancel"
+        assert row.highlighted.label == "Close"
         await pilot.press("enter")
         await pilot.pause()
         assert app.screen is not screen
@@ -13496,6 +13502,7 @@ async def _star_by_keyboard(pilot: Any) -> None:
     assert screen.control == 0  # the Starred box
     await pilot.press("space", "shift+tab")
     await pilot.pause()
+    await pilot.pause()  # the star is saved by a worker on the app
     assert screen.focused is screen.query_one("#models-search", Input)
 
 
@@ -13514,14 +13521,14 @@ async def test_tui_model_opens_the_models_dialog() -> None:
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
         assert str(screen.query_one("#models-title", Static).render()) == "Models"
+        # Nothing is starred, so no Starred group; the active provider is open.
         assert _model_rows(screen) == [
-            "  ● openai:fake-model",
-            "    openai:other-model",
-            "    local:local-model",
+            "openai",
+            "    ● fake-model",
+            "      other-model",
+            "local",
         ]
-        assert _models_help(screen) == (
-            "0 starred · Ctrl+S applies · Tab moves to details · F2 shows starred only"
-        )
+        assert _models_help(screen) == "0 starred · Tab moves to details"
         name = screen.query_one("#models-detail-name", Static)
         assert str(name.render()) == "fake-model"
         star = screen.query_one("#models-star", Static)
@@ -13530,15 +13537,15 @@ async def test_tui_model_opens_the_models_dialog() -> None:
         thinking = screen.query_one("#models-thinking", Static)
         assert str(thinking.render()) == "‹ not set ›"
         buttons = screen.query_one("#models-buttons", ButtonRow)
-        assert [button.label for button in buttons.buttons] == ["Cancel", "Done", "Use Model"]
-        assert buttons.is_dimmed("done")
+        assert [button.label for button in buttons.buttons] == ["Close", "Use Model"]
         assert not buttons.is_dimmed("use_model")
 
         search = screen.query_one("#models-search", Input)
         assert search.has_focus
         search.value = "local"
         await pilot.pause()
-        assert _model_rows(screen) == ["    local:local-model"]
+        # A search opens the groups with a match and leaves out the others.
+        assert _model_rows(screen) == ["local", "      local-model"]
         await pilot.press("enter")
         await pilot.pause()
 
@@ -13615,8 +13622,8 @@ async def test_tui_models_dialog_virtualizes_large_cached_catalog() -> None:
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
         model_list = screen.query_one("#models-list", ModelsList)
-        assert model_list.option_count == 1200
-        assert not list(model_list.query(ListItem))
+        assert model_list.last_line == 1200  # the provider's header, then its models
+        assert not list(model_list.query(Widget))
 
 
 @pytest.mark.anyio
@@ -13640,26 +13647,27 @@ async def test_tui_models_dialog_shows_cached_choices_before_remote_refresh() ->
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
         model_list = screen.query_one("#models-list", ModelsList)
-        assert model_list.option_count == 3
+        assert len(screen.visible_choices) == 3
         assert screen.visible_choices[1] == ModelChoice("openai", "other-model")
         assert session.refresh_started.is_set()
 
         session.finish_refresh.set()
         await pilot.pause()
         await pilot.pause()
-        assert model_list.option_count == 2
+        assert len(screen.visible_choices) == 2
         assert screen.visible_choices[1] == ModelChoice("openai", "new-model")
         # The new model's settings are read too.
         assert ModelChoice("openai", "new-model") in screen.infos
-        first = model_list.get_option_at_index(0)
+        first = model_list.root.children[0]
         screen.update_choices(session.available_model_choices, ())
-        assert model_list.get_option_at_index(0) is first
+        assert model_list.root.children[0] is first
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_holds_stars_until_done() -> None:
+async def test_tui_models_dialog_saves_a_star_as_it_is_made() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
+    fake = ModelChoice("openai", "fake-model")
     notifications: list[str] = []
 
     def fake_notify(message: str, **kwargs: object) -> None:
@@ -13670,55 +13678,37 @@ async def test_tui_models_dialog_holds_stars_until_done() -> None:
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
         await _star_by_keyboard(pilot)
-        assert _model_rows(screen)[0] == "★ ● openai:fake-model"
-        assert _models_help(screen).startswith("1 starred · Ctrl+S applies")
+        # Starred, the model is listed in the Starred group too.
+        assert _model_rows(screen)[:2] == [
+            "Starred · Ctrl+P cycles these",
+            "  ★ ● openai:fake-model",
+        ]
+        assert screen.highlighted_row == ModelRow("openai", fake)
+        assert _models_help(screen).startswith("1 starred · Tab")
+        assert session.scoped_model_choices == (fake,)
+        assert screen.pending_stars == {}
+
+        # Unstarred again, it keeps its row in the Starred group until the dialog closes.
+        await _star_by_keyboard(pilot)
+        assert _model_rows(screen)[:2] == [
+            "Starred · Ctrl+P cycles these",
+            "    ● openai:fake-model",
+        ]
         assert session.scoped_model_choices == ()
-        assert not screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
 
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        await pilot.pause()
-        assert not isinstance(app.screen, ModelsScreen)
-
-    assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
-    assert (session.provider_name, session.model) == ("openai", "fake-model")
-    assert notifications == ["Models: starred 1 model."]
-
-
-@pytest.mark.anyio
-async def test_tui_models_dialog_star_key_pressed_twice_leaves_nothing_to_apply() -> None:
-    session = FakeSession()
-    app = TauTuiApp(session)
-    async with app.run_test() as pilot:
-        screen = await _open_models(pilot, app)
         await _star_by_keyboard(pilot)
-        await _star_by_keyboard(pilot)
-        assert _model_rows(screen)[0] == "  ● openai:fake-model"
-        assert screen.outcome().changes == 0
-        assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
-        # Done has nothing to apply, so Ctrl+S leaves the dialog open.
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        assert app.screen is screen
-
-
-@pytest.mark.anyio
-async def test_tui_models_dialog_cancel_throws_the_changes_away() -> None:
-    session = FakeSession()
-    app = TauTuiApp(session)
-    async with app.run_test() as pilot:
-        await _open_models(pilot, app)
-        await _star_by_keyboard(pilot)
+        # Close keeps what was saved.
         await pilot.press("escape")
         await pilot.pause()
-        await pilot.pause()
         assert not isinstance(app.screen, ModelsScreen)
 
-    assert session.scoped_model_choices == ()
+    assert session.scoped_model_choices == (fake,)
+    assert (session.provider_name, session.model) == ("openai", "fake-model")
+    assert notifications == []
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_applies_stars_against_the_current_list() -> None:
+async def test_tui_models_dialog_stars_against_the_current_list() -> None:
     session = FakeSession()
     toggled: list[ModelChoice] = []
     original_toggle = session.toggle_scoped_model
@@ -13730,47 +13720,30 @@ async def test_tui_models_dialog_applies_stars_against_the_current_list() -> Non
     session.toggle_scoped_model = track_toggle  # type: ignore[method-assign]
     app = TauTuiApp(session)
     fake = ModelChoice("openai", "fake-model")
-    other = ModelChoice("openai", "other-model")
-    notifications: list[str] = []
-
-    def fake_notify(message: str, **kwargs: object) -> None:
-        del kwargs
-        notifications.append(message)
-
-    app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
         await _open_models(pilot, app)
-        await _star_by_keyboard(pilot)
-        await pilot.press("down")
-        await _star_by_keyboard(pilot)
-        # Starred elsewhere while the dialog was open: Done must not unstar it.
+        # Starred elsewhere while the dialog was open: starring it here must
+        # not toggle it back off.
         session.scoped_model_choices = (fake,)
-        await pilot.press("ctrl+s", "ctrl+s")
-        await pilot.pause()
-        await pilot.pause()
-        assert not any(isinstance(screen, ModelsScreen) for screen in app.screen_stack)
+        await _star_by_keyboard(pilot)
 
-    assert toggled == [other]
-    assert session.scoped_model_choices == (fake, other)
-    # Only the star that changed is counted.
-    assert notifications == ["Models: starred 1 model."]
+    assert toggled == []
+    assert session.scoped_model_choices == (fake,)
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_drops_changes_held_for_models_a_refresh_removed() -> None:
+async def test_tui_models_dialog_drops_saves_pending_for_models_a_refresh_removed() -> None:
     app = TauTuiApp(FakeSession())
     fake = ModelChoice("openai", "fake-model")
     other = ModelChoice("openai", "other-model")
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("down")
-        await _star_by_keyboard(pilot)
-        screen.held_defaults[other] = "off"
-        assert screen.outcome().changes == 2
+        screen.pending_stars[other] = True
+        screen.pending_defaults[other] = "off"
         screen.update_choices((fake,), ())
         await pilot.pause()
-        assert screen.outcome().changes == 0
-        assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
+        assert screen.pending_stars == {}
+        assert screen.pending_defaults == {}
 
 
 @pytest.mark.anyio
@@ -13784,10 +13757,7 @@ async def test_tui_models_dialog_pane_stars_and_sets_the_default_then_uses_the_m
         await pilot.pause()
         pane = screen.query_one("#models-detail", ModelDetailPane)
         assert pane.has_focus
-        assert _models_help(screen) == (
-            "0 starred · Space stars · Ctrl+S applies · Tab moves to the buttons"
-            " · F2 shows starred only"
-        )
+        assert _models_help(screen) == "0 starred · Space stars · Tab moves to the buttons"
         star = screen.query_one("#models-star", Static)
         assert star.has_class("-selected")
         # ←/→ do nothing while Starred is selected; Space types nothing.
@@ -13816,7 +13786,7 @@ async def test_tui_models_dialog_pane_stars_and_sets_the_default_then_uses_the_m
         await pilot.pause()
         assert not isinstance(app.screen, ModelsScreen)
 
-    # Use Model switches and applies the changes held for another model.
+    # The star and default were saved as made; Use Model switches.
     assert (session.provider_name, session.model) == ("openai", "other-model")
     assert session.scoped_model_choices == (fake,)
     assert session.thinking_defaults == {fake: "minimal"}
@@ -13841,16 +13811,15 @@ async def test_tui_models_dialog_not_set_clears_the_default() -> None:
         await pilot.press("tab", "down", "left", "left")
         await pilot.pause()
         assert str(screen.query_one("#models-thinking", Static).render()) == "‹ not set ›"
-        await pilot.press("ctrl+s")
-        await pilot.pause()
         await pilot.pause()
 
-    assert saved == [None]
+    # Each choice is saved as it is made: ← goes back to off, then to not set.
+    assert saved == ["off", None]
     assert session.thinking_defaults == {}
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_alerts_naming_a_refused_default() -> None:
+async def test_tui_models_dialog_undoes_and_names_a_refused_default() -> None:
     session = FakeSession()
 
     def refuse(choice: ModelChoice, level: str | None) -> None:
@@ -13859,14 +13828,24 @@ async def test_tui_models_dialog_alerts_naming_a_refused_default() -> None:
 
     session.set_thinking_default = refuse  # type: ignore[method-assign]
     app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
-        await _open_models(pilot, app)
-        await pilot.press("tab", "down", "right", "ctrl+s")
+        screen = await _open_models(pilot, app)
+        await pilot.press("tab", "down", "right")
         await pilot.pause()
         await pilot.pause()
-        alert = app.screen
-        assert isinstance(alert, ChoiceDialog)
-        assert alert.message == "Default thinking off for openai:fake-model: read-only settings"
+        assert app.screen is screen
+        assert str(screen.query_one("#models-thinking", Static).render()) == "‹ not set ›"
+
+    assert notifications == [
+        "Not saved: Default thinking off for openai:fake-model: read-only settings"
+    ]
 
 
 @pytest.mark.anyio
@@ -13902,10 +13881,11 @@ async def test_tui_models_dialog_works_when_the_settings_cannot_be_read() -> Non
         assert not screen.query_one("#models-star", Static).has_class("-dimmed")
         # Starring follows the session's own say.
         await _star_by_keyboard(pilot)
-        assert screen.outcome().changes == 1
+        assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
         await pilot.press("tab", "down", "right")
         await pilot.pause()
-        assert screen.outcome().changes == 1
+        assert screen.pending_defaults == {}
+        assert session.thinking_defaults == {}
 
     assert "Could not read the models' settings: settings offline" in notifications
     assert "Still reading the models' settings." not in notifications
@@ -13922,7 +13902,7 @@ async def test_tui_models_dialog_arrow_keys_in_the_search_move_the_caret() -> No
         await pilot.press("a", "b", "left", "x", "right", "y")
         await pilot.pause()
         assert screen.query_one("#models-search", Input).value == "axby"
-        assert screen.outcome().changes == 0
+        assert screen.pending_defaults == {}
 
 
 @pytest.mark.anyio
@@ -13970,7 +13950,7 @@ async def test_tui_models_dialog_clicks_change_the_pane_controls() -> None:
         await pilot.pause()
         assert str(screen.query_one("#models-star", Static).render()) == "[x] Starred"
         assert str(screen.query_one("#models-thinking", Static).render()) == "‹ off ›"
-        await pilot.click(screen.query_one("#models-buttons", ButtonRow).query(RowButton)[1])
+        await pilot.click(screen.query_one("#models-buttons", ButtonRow).query(RowButton)[0])
         await pilot.pause()
         await pilot.pause()
         assert not isinstance(app.screen, ModelsScreen)
@@ -13988,53 +13968,64 @@ async def test_tui_models_dialog_space_in_the_search_types_a_space() -> None:
         await pilot.press("space")
         await pilot.pause()
         assert screen.query_one("#models-search", Input).value == " "
-        assert screen.outcome().changes == 0
+        assert screen.pending_stars == {}
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_f2_shows_starred_models_only() -> None:
+async def test_tui_models_dialog_lists_starred_models_first_and_in_their_provider() -> None:
     session = FakeSession()
     session.scoped_model_choices = (ModelChoice("openai", "other-model"),)
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("f2")
-        await pilot.pause()
-        assert _model_rows(screen) == ["★   openai:other-model"]
-        assert _models_help(screen).endswith("F2 shows all models")
-        # Unstarred in the starred view, the row stays until the view changes.
-        await _star_by_keyboard(pilot)
-        assert _model_rows(screen) == ["    openai:other-model"]
-        await pilot.press("f2")
-        await pilot.pause()
-        assert len(_model_rows(screen)) == 3
+        assert _model_rows(screen) == [
+            "Starred · Ctrl+P cycles these",
+            "  ★   openai:other-model",
+            "openai",
+            "    ● fake-model",
+            "  ★   other-model",
+            "local",
+        ]
+        assert screen.highlighted_choice == ModelChoice("openai", "fake-model")
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_starred_view_with_nothing_starred_shows_all() -> None:
+async def test_tui_models_dialog_enter_on_a_group_opens_and_closes_it() -> None:
     app = TauTuiApp(FakeSession())
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("f2")
+        buttons = screen.query_one("#models-buttons", ButtonRow)
+        await pilot.press("up")
         await pilot.pause()
-        assert len(_model_rows(screen)) == 3
-        assert _models_help(screen).startswith(
-            "0 starred · Nothing starred, so all models are shown"
-        )
+        assert screen.highlighted_row == ModelRow("openai")
+        assert screen.highlighted_choice is None
+        assert str(screen.query_one("#models-detail-name", Static).render()) == "openai"
+        assert str(screen.query_one("#models-detail-provider", Static).render()) == "2 models"
+        # The default keeps its name; on a group it is dimmed, and Enter opens
+        # or closes the group as a tree's Enter does.
+        assert [button.label for button in buttons.buttons][-1] == "Use Model"
+        assert buttons.is_dimmed("use_model")
 
-
-@pytest.mark.anyio
-async def test_tui_starred_models_setting_opens_the_starred_view() -> None:
-    session = FakeSession()
-    session.scoped_model_choices = (ModelChoice("openai", "other-model"),)
-    app = TauTuiApp(session)
-    async with app.run_test() as pilot:
-        app._open_setting_screen("starred-models")
+        await pilot.press("enter")
         await pilot.pause()
-        screen = app.screen
-        assert isinstance(screen, ModelsScreen)
-        assert screen.starred_only
-        assert _model_rows(screen) == ["★   openai:other-model"]
+        assert app.screen is screen
+        assert _model_rows(screen) == ["openai", "local"]
+
+        # A search opens every group with a match; clearing it restores the user's.
+        search = screen.query_one("#models-search", Input)
+        search.value = "model"
+        await pilot.pause()
+        assert len(_model_rows(screen)) == 5
+        search.value = ""
+        await pilot.pause()
+        assert _model_rows(screen) == ["openai", "local"]
+
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert _model_rows(screen) == ["openai", "local", "      local-model"]
+        await pilot.press("down")
+        await pilot.pause()
+        assert not buttons.is_dimmed("use_model")
 
 
 @pytest.mark.anyio
@@ -14054,7 +14045,7 @@ async def test_tui_models_dialog_dims_what_the_session_cannot_save() -> None:
         screen = await _open_models(pilot, app)
         assert screen.query_one("#models-star", Static).has_class("-dimmed")
         await _star_by_keyboard(pilot)
-        assert screen.outcome().changes == 0
+        assert session.scoped_model_choices == ()
         await pilot.press("down")
         await pilot.pause()
         assert not screen.query_one("#models-star", Static).has_class("-dimmed")
@@ -14070,8 +14061,12 @@ async def test_tui_models_dialog_marks_an_unavailable_starred_model() -> None:
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        assert _model_rows(screen)[-1] == "★   dynamic:gone-model  (unavailable)"
-        await pilot.press("down", "down", "down")
+        assert _model_rows(screen)[:2] == [
+            "Starred · Ctrl+P cycles these",
+            "  ★   dynamic:gone-model  (unavailable)",
+        ]
+        assert _model_rows(screen)[-1] == "dynamic"
+        await pilot.press("up", "up")
         await pilot.pause()
         assert screen.highlighted_choice == gone
         assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("use_model")
@@ -14084,7 +14079,7 @@ async def test_tui_models_dialog_marks_an_unavailable_starred_model() -> None:
 
 
 @pytest.mark.anyio
-async def test_tui_models_dialog_alerts_naming_refused_changes() -> None:
+async def test_tui_models_dialog_undoes_and_names_a_refused_star() -> None:
     session = FakeSession()
     original_toggle = session.toggle_scoped_model
 
@@ -14095,26 +14090,50 @@ async def test_tui_models_dialog_alerts_naming_refused_changes() -> None:
 
     session.toggle_scoped_model = refuse_other  # type: ignore[method-assign]
     app = TauTuiApp(session)
+    other = ModelChoice("openai", "other-model")
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
-        await _open_models(pilot, app)
+        screen = await _open_models(pilot, app)
         await _star_by_keyboard(pilot)
         await pilot.press("down")
         await _star_by_keyboard(pilot)
-        await pilot.press("ctrl+s")
+        assert app.screen is screen
+        assert not screen.is_starred(other)
+
+    assert notifications == ["Not saved: Star openai:other-model: not today"]
+    assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
+
+
+@pytest.mark.anyio
+async def test_tui_models_refusal_after_the_dialog_closed_alerts_and_offers_models() -> None:
+    session = FakeSession()
+
+    def refuse(choice: ModelChoice) -> tuple[ModelChoice, ...]:
+        del choice
+        raise ValueError("not today")
+
+    session.toggle_scoped_model = refuse  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        refusal = await app._save_star(ModelChoice("openai", "other-model"), True)
         await pilot.pause()
-        await pilot.pause()
+        assert refusal == "Star openai:other-model: not today"
         alert = app.screen
         assert isinstance(alert, ChoiceDialog)
         assert alert.title_text == "Some changes were not applied"
-        assert alert.message == "Star openai:other-model: not today"
+        assert alert.message == refusal
         assert [button.label for button in alert.buttons] == ["Open Models", "Close"]
         await pilot.press("left", "enter")
         await pilot.pause()
         await pilot.pause()
         assert isinstance(app.screen, ModelsScreen)
         assert sum(isinstance(screen, ModelsScreen) for screen in app.screen_stack) == 1
-
-    assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
 
 
 @pytest.mark.anyio

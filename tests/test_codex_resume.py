@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import pytest
-from textual.widgets import OptionList
 
 from pi_event_helpers import assistant_done, assistant_start
 from tau_agent import AssistantMessage
@@ -354,9 +353,9 @@ async def test_codex_resume_restores_astra_through_real_frontend(
             await pilot.pause()
             picker = app.screen
             assert isinstance(picker, tui_app.ModelsScreen)
-            index = picker.query_one("#models-list", OptionList).highlighted
-            assert index is not None
-            assert picker.visible_choices[index].model == "gpt-6-astra"
+            choice = picker.highlighted_choice
+            assert choice is not None
+            assert choice.model == "gpt-6-astra"
 
     if flow == "startup":
 

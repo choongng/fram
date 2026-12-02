@@ -189,8 +189,14 @@ def _models() -> ModelsScreen:
         starred=choices[:12],
         current=choices[0],
         theme=TAU_DARK_THEME,
+        save_star=_save_nothing,
+        save_thinking_default=_save_nothing,
         infos=infos,
     )
+
+
+async def _save_nothing(*args: object) -> None:
+    del args
 
 
 def _provider(name: str) -> Any:

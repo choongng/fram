@@ -46,7 +46,9 @@ from textual.widgets import (
     OptionList,
     Static,
     TextArea,
+    Tree,
 )
+from textual.widgets.tree import TreeNode
 from textual.worker import Worker
 
 from tau_agent.events import (
@@ -3663,28 +3665,47 @@ class ExtensionsScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         self.dismiss(None)
 
 
-@dataclass(frozen=True, slots=True)
-class ModelsOutcome:
-    """What the Models dialog closes with: the changes it held, and the model to use.
+#: Save a model's star (True stars it); return why it was refused, or None.
+SaveStar = Callable[[ModelChoice, bool], Awaitable[str | None]]
+#: Save a model's default thinking level (None clears it); return why it was refused, or None.
+SaveThinkingDefault = Callable[[ModelChoice, str | None], Awaitable[str | None]]
 
-    `stars` says, for each model whose star was changed, whether it is to be
-    starred; `thinking_defaults` the default thinking level saved for each
-    model whose default was changed (None clears it). `use` is the model to
-    switch to, or None to keep the active one.
+
+#: The Models tree's group of starred models, ahead of one group per provider.
+_STARRED_GROUP = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRow:
+    """A row of the Models tree: a group's header, or a model in a group.
+
+    `group` is a provider's name, or `_STARRED_GROUP` for the starred models;
+    `choice` is None on a group's header.
     """
 
-    stars: Mapping[ModelChoice, bool]
-    thinking_defaults: Mapping[ModelChoice, str | None]
-    use: ModelChoice | None = None
-
-    @property
-    def changes(self) -> int:
-        """How many stars and defaults the dialog changed."""
-        return len(self.stars) + len(self.thinking_defaults)
+    group: str
+    choice: ModelChoice | None = None
 
 
-class ModelsList(OptionList, can_focus=False):
-    """The Models dialog's list. The search field keeps the focus."""
+class ModelsList(Tree[ModelRow], can_focus=False):
+    """The Models dialog's tree: starred models, then each provider's models.
+
+    The search field keeps the focus; the dialog moves the cursor. A click on
+    a group's header opens or closes it; a click on a model highlights it.
+    """
+
+    def __init__(self, *, id: str | None = None) -> None:
+        super().__init__("Models", id=id)
+        self.show_root = False
+        self.guide_depth = 2
+
+    def rows(self) -> list[TreeNode[ModelRow]]:
+        """The nodes shown, top to bottom."""
+        return [
+            node
+            for line in range(self.last_line + 1)
+            if (node := self.get_node_at_line(line)) is not None
+        ]
 
 
 class ModelDetailPane(VerticalScroll, can_focus=True):
@@ -3751,15 +3772,17 @@ class ModelThinkingValue(Static):
 _MODEL_CONTROLS: tuple[str, ...] = ("star", "thinking")
 
 
-class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None]):
+class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelChoice | None]):
     """Choose the active model, star models and set their default thinking.
 
-    A form: stars and defaults are held in the dialog until `Done` (Ctrl+S)
-    or `Use Model` (Enter) closes it with them, and `Cancel` (Escape) throws
-    them away. The app applies them against the session's state as it is
-    then. The list shows every model of every usable provider, with starred
-    models marked; F2 shows only the starred ones. The pane beside the list
-    (below it on a narrow terminal) shows the highlighted model.
+    A star or a default is saved as it is made, as a control panel saves its
+    settings, so the buttons are only for the dialog: `Use Model` (Enter)
+    closes it with the highlighted model to switch to, and `Close` (Escape)
+    closes it keeping the active one. A refused save is undone in the dialog
+    and named in a notice. The tree shows the starred models, then every usable
+    provider's models, a starred model in both places. Enter on a group's
+    header opens or closes it. The pane beside the tree (below it on a narrow
+    terminal) shows the highlighted model.
     """
 
     #: Under this many columns the pane sits below the list.
@@ -3770,10 +3793,8 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
     FIT_LEAST: ClassVar[int] = 1
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", priority=True),
+        Binding("escape", "cancel", "Close", priority=True),
         Binding("enter", "use_model", "Use Model", show=False, priority=True),
-        Binding("ctrl+s", "done", "Done", show=False, priority=True),
-        Binding("f2", "toggle_starred_view", "Starred", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
     ]
@@ -3785,22 +3806,32 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         starred: Sequence[ModelChoice],
         current: ModelChoice,
         theme: TuiTheme,
+        save_star: SaveStar,
+        save_thinking_default: SaveThinkingDefault,
         infos: Sequence[ModelInfo] = (),
-        starred_only: bool = False,
     ) -> None:
         super().__init__()
+        self.save_star = save_star
+        self.save_thinking_default = save_thinking_default
+        # The saves go one at a time, in the order they were made.
+        self._saving = asyncio.Lock()
         self.on_first_refresh: Callable[[], None] | None = None
         self.refresh_worker: Worker[None] | None = None
         self.current = current
         self.theme = theme
-        self.starred_only = starred_only
         self.search_value = ""
         self.visible_choices: tuple[ModelChoice, ...] = ()
+        # The groups open while nothing is searched: the starred models and the
+        # active model's provider at first, then as the user opens and closes them.
+        self.open_groups: set[str] = {_STARRED_GROUP, current.provider_name}
+        # Models starred while the dialog is open, which the Starred group lists
+        # until it closes, starred or not.
+        self.starred_here: set[ModelChoice] = set()
         self.infos: dict[ModelChoice, ModelInfo] = {}
-        # The session's stars as last read, and the changes held against them.
+        # The session's stars as last read, and the changes still being saved.
         self.applied_stars: tuple[ModelChoice, ...] = ()
-        self.held_stars: dict[ModelChoice, bool] = {}
-        self.held_defaults: dict[ModelChoice, str | None] = {}
+        self.pending_stars: dict[ModelChoice, bool] = {}
+        self.pending_defaults: dict[ModelChoice, str | None] = {}
         # Set when the session could not say what the models' settings are.
         self.settings_failed = False
         self.can_star_without_settings = False
@@ -3827,47 +3858,47 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         self.applied_stars = stars
         self.choices = updated
         self.unavailable_choices = unavailable
-        # A held star the session now has is no longer a change, and a model
-        # the catalog no longer lists (and is not starred) takes its changes with it.
-        for choice, star in list(self.held_stars.items()):
+        # A star being saved that the session now has is no longer pending, and
+        # a model the catalog no longer lists (and is not starred) takes its saves along.
+        for choice, star in list(self.pending_stars.items()):
             if star == (choice in self.applied_stars) or choice not in self.choices:
-                del self.held_stars[choice]
-        for choice in list(self.held_defaults):
+                del self.pending_stars[choice]
+        for choice in list(self.pending_defaults):
             if choice not in self.choices:
-                del self.held_defaults[choice]
+                del self.pending_defaults[choice]
         return True
 
     def _take_infos(self, infos: Sequence[ModelInfo]) -> None:
         for info in infos:
             choice = ModelChoice(provider_name=info.provider_name, model=info.model)
             self.infos[choice] = info
-            if self.held_defaults.get(choice, info.thinking_default) == info.thinking_default:
-                self.held_defaults.pop(choice, None)
+            if self.pending_defaults.get(choice, info.thinking_default) == info.thinking_default:
+                self.pending_defaults.pop(choice, None)
 
     def is_starred(self, choice: ModelChoice) -> bool:
-        """Whether the model is starred in the dialog, held changes included."""
-        return self.held_stars.get(choice, choice in self.applied_stars)
+        """Whether the model is starred in the dialog, saves under way included."""
+        return self.pending_stars.get(choice, choice in self.applied_stars)
 
     def thinking_default(self, choice: ModelChoice) -> str | None:
-        """The model's default thinking level in the dialog, held changes included."""
+        """The model's default thinking level in the dialog, saves under way included."""
         info = self.infos.get(choice)
         saved = info.thinking_default if info is not None else None
-        return self.held_defaults.get(choice, saved)
+        return self.pending_defaults.get(choice, saved)
 
-    def outcome(self, use: ModelChoice | None = None) -> ModelsOutcome:
-        """The held changes, and the model to switch to."""
-        return ModelsOutcome(
-            stars=dict(self.held_stars), thinking_defaults=dict(self.held_defaults), use=use
-        )
+    @property
+    def highlighted_row(self) -> ModelRow | None:
+        """The highlighted row, a model or a group's header; None with no rows."""
+        with suppress(NoMatches):
+            node = self.query_one("#models-list", ModelsList).cursor_node
+            if node is not None:
+                return node.data
+        return None
 
     @property
     def highlighted_choice(self) -> ModelChoice | None:
-        """The highlighted model, or None when the list shows none."""
-        with suppress(NoMatches):
-            index = self.query_one("#models-list", ModelsList).highlighted
-            if index is not None and 0 <= index < len(self.visible_choices):
-                return self.visible_choices[index]
-        return None
+        """The highlighted model, or None on a group's header or with no rows."""
+        row = self.highlighted_row
+        return row.choice if row is not None else None
 
     def _can_star(self, choice: ModelChoice) -> bool:
         info = self.infos.get(choice)
@@ -3894,7 +3925,7 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
             yield Static("Models", id="models-title")
             yield Input(placeholder="Search models", id="models-search")
             with Container(id="models-body"):
-                yield ModelsList(id="models-list", markup=False, compact=True)
+                yield ModelsList(id="models-list")
                 with ModelDetailPane(id="models-detail"):
                     yield Static("", id="models-detail-name", markup=False)
                     yield Static("", id="models-detail-provider", markup=False)
@@ -3908,8 +3939,7 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
             yield Static("", id="models-help")
             yield ButtonRow(
                 (
-                    _CANCEL_BUTTON,
-                    DialogButton("Done", "done"),
+                    DialogButton("Close", CANCEL, "cancel"),
                     DialogButton("Use Model", "use_model", "default"),
                 ),
                 id="models-buttons",
@@ -3933,35 +3963,96 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
             dialog = self.query_one("#models-dialog", Vertical)
             dialog.set_class(width < self.NARROW_COLUMNS, "-stacked")
 
-    def _label(self, choice: ModelChoice) -> str:
+    def _label(self, row: ModelRow) -> Text:
+        choice = row.choice
+        if choice is None:
+            if row.group == _STARRED_GROUP:
+                return Text("Starred · Ctrl+P cycles these", style="bold")
+            return Text(row.group, style="bold")
         star = "★" if self.is_starred(choice) else " "
         active = "●" if choice == self.current else " "
+        name = choice.model if row.group else f"{choice.provider_name}:{choice.model}"
         suffix = "  (unavailable)" if choice in self.unavailable_choices else ""
-        return f"{star} {active} {choice.provider_name}:{choice.model}{suffix}"
+        return Text(f"{star} {active} {name}{suffix}")
 
-    def _refresh_list(self, *, keep: ModelChoice | None = None) -> None:
-        """Rebuild the rows for the view and search, highlighting `keep` if shown."""
-        base = self.choices
-        if self.starred_only and any(self.is_starred(choice) for choice in self.choices):
-            base = tuple(choice for choice in self.choices if self.is_starred(choice))
-        self.visible_choices = _filter_model_choices(base, self.search_value)
-        model_list = self.query_one("#models-list", ModelsList)
-        model_list.clear_options()
-        model_list.add_options(self._label(choice) for choice in self.visible_choices)
-        target = keep if keep in self.visible_choices else self.current
-        if not self.visible_choices:
-            model_list.highlighted = None
-        elif target in self.visible_choices:
-            model_list.highlighted = self.visible_choices.index(target)
-        else:
-            model_list.highlighted = 0
+    def _starred_rows(self) -> tuple[ModelChoice, ...]:
+        """The models the Starred group lists.
+
+        Starred when the dialog opened or since, in the order Ctrl+P cycles
+        them: a model unstarred here keeps its row until the dialog closes, so
+        the rows below it stay put.
+        """
+        listed = set(self.choices)
+        rows = [choice for choice in self.applied_stars if choice in listed]
+        rows += [
+            choice
+            for choice in self.choices
+            if choice in self.starred_here and choice not in self.applied_stars
+        ]
+        return tuple(rows)
+
+    def _groups(self) -> list[tuple[str, tuple[ModelChoice, ...]]]:
+        """Each group shown, with its models that match the search."""
+        groups: dict[str, list[ModelChoice]] = {}
+        for choice in self.choices:
+            groups.setdefault(choice.provider_name, []).append(choice)
+        listed = [(_STARRED_GROUP, self._starred_rows())]
+        listed += [(provider, tuple(models)) for provider, models in groups.items()]
+        shown = [
+            (group, _filter_model_choices(models, self.search_value)) for group, models in listed
+        ]
+        return [(group, models) for group, models in shown if models]
+
+    def _refresh_list(self, *, keep: ModelRow | None = None) -> None:
+        """Rebuild the tree for the search, highlighting `keep` if it is shown.
+
+        A search opens every group with a match and leaves out the others;
+        with no search the groups are open as the user left them.
+        """
+        tree = self.query_one("#models-list", ModelsList)
+        tree.clear()
+        searching = bool(self.search_value.strip())
+        visible: list[ModelChoice] = []
+        for group, models in self._groups():
+            header = ModelRow(group)
+            branch = tree.root.add(
+                self._label(header),
+                header,
+                expand=searching or group in self.open_groups,
+            )
+            for choice in models:
+                branch.add_leaf(self._label(ModelRow(group, choice)), ModelRow(group, choice))
+            visible.extend(models)
+        self.visible_choices = tuple(dict.fromkeys(visible))
+        nodes = tree.rows()
+        tree.move_cursor(self._row_to_highlight(nodes, keep))
         self.show_details()
 
+    def _row_to_highlight(
+        self, nodes: Sequence[TreeNode[ModelRow]], keep: ModelRow | None
+    ) -> TreeNode[ModelRow] | None:
+        """`keep` if shown; else its model, or the active model, wherever shown first."""
+        rows = [node.data for node in nodes]
+        wanted: list[Callable[[ModelRow | None], bool]] = []
+        if keep is not None:
+            wanted.append(lambda row: row == keep)
+            if keep.choice is not None:
+                wanted.append(lambda row: row is not None and row.choice == keep.choice)
+        wanted.append(lambda row: row is not None and row.choice == self.current)
+        wanted.append(lambda row: row is not None and row.choice is not None)
+        for test in wanted:
+            for node, row in zip(nodes, rows, strict=True):
+                if test(row):
+                    return node
+        return nodes[0] if nodes else None
+
     def _relabel_rows(self) -> None:
-        """Redraw each shown row's marks in place; the rows stay where they are."""
-        model_list = self.query_one("#models-list", ModelsList)
-        for index, choice in enumerate(self.visible_choices):
-            model_list.replace_option_prompt_at_index(index, self._label(choice))
+        """Redraw each row's marks in place; the rows stay where they are."""
+        tree = self.query_one("#models-list", ModelsList)
+        for group in tree.root.children:
+            for node in (group, *group.children):
+                if node.data is not None:
+                    node.set_label(self._label(node.data))
 
     def _pane_focused(self) -> bool:
         return isinstance(self.focused, ModelDetailPane)
@@ -3997,9 +4088,20 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         facts = self.query_one("#models-detail-facts", Static)
         star.display = thinking_line.display = choice is not None
         if choice is None:
-            name.update("No model")
-            provider.update("")
-            facts.update("")
+            row = self.highlighted_row
+            if row is None:
+                name.update("No model")
+                provider.update("")
+                facts.update("")
+            elif row.group == _STARRED_GROUP:
+                name.update("Starred")
+                provider.update(_count_models(len(self._starred_rows())))
+                facts.update("Ctrl+P cycles through the starred models.")
+            else:
+                name.update(row.group)
+                count = sum(1 for model in self.choices if model.provider_name == row.group)
+                provider.update(_count_models(count))
+                facts.update("")
             return
         info = self.infos.get(choice)
         name.update(info.name if info is not None and info.name else choice.model)
@@ -4048,8 +4150,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         choice = self.highlighted_choice
         count = sum(1 for model in self.choices if self.is_starred(model))
         statuses = [f"{count} starred"]
-        if self.starred_only and not count:
-            statuses.append("Nothing starred, so all models are shown")
         if not self.visible_choices:
             statuses.append("No matching models")
         starred = choice is not None and self.is_starred(choice)
@@ -4060,17 +4160,18 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
                 entries.append(("Space", star_verb))
             else:
                 entries.append(("←/→", "chooses the default"))
-        entries.append(("Ctrl+S", "applies"))
         entries.append(("Tab", self._tab_hint()))
-        entries.append(("F2", "shows all models" if self.starred_only else "shows starred only"))
         self.query_one("#models-help", Static).update(key_help(*entries, status=statuses))
 
     def _update_buttons(self) -> None:
-        """Dim Use Model with no usable model highlighted, and Done with nothing to apply."""
+        """Dim `Use Model` while no usable model is highlighted.
+
+        Its label never changes: on a group's header it is dimmed, and Enter
+        opens or closes the group as a tree's Enter does.
+        """
         choice = self.highlighted_choice
         row = self.query_one("#models-buttons", ButtonRow)
         row.set_dimmed("use_model", choice is None or choice in self.unavailable_choices)
-        row.set_dimmed("done", not self.outcome().changes)
 
     # -- updates from the app --------------------------------------------------
 
@@ -4078,7 +4179,7 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         self, choices: Sequence[ModelChoice], starred: Sequence[ModelChoice]
     ) -> None:
         """Publish a refreshed catalog without replacing the open dialog."""
-        keep = self.highlighted_choice
+        keep = self.highlighted_row
         if self._take_choices(choices, starred) and self.is_mounted:
             self._refresh_list(keep=keep)
 
@@ -4119,20 +4220,35 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         if self.search_value == event.value:
             return
         self.search_value = event.value
-        self._refresh_list(keep=self.highlighted_choice)
+        self._refresh_list(keep=self.highlighted_row)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Enter is the Use Model binding's; the field submits nothing."""
         event.stop()
 
-    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted[ModelRow]) -> None:
         """Follow the highlight with the pane."""
         event.stop()
         self.show_details()
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """A click on a row only highlights it; Enter uses the model, through its binding."""
+    def on_tree_node_selected(self, event: Tree.NodeSelected[ModelRow]) -> None:
+        """A click on a model only highlights it; Enter uses it, through its binding."""
         event.stop()
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded[ModelRow]) -> None:
+        self._group_toggled(event.node, opened=True)
+
+    def on_tree_node_collapsed(self, event: Tree.NodeCollapsed[ModelRow]) -> None:
+        self._group_toggled(event.node, opened=False)
+
+    def _group_toggled(self, node: TreeNode[ModelRow], *, opened: bool) -> None:
+        """Remember a group the user opened or closed, for when the search clears."""
+        if node.data is not None and not self.search_value.strip():
+            if opened:
+                self.open_groups.add(node.data.group)
+            else:
+                self.open_groups.discard(node.data.group)
+        self.show_details()
 
     def _on_top(self) -> bool:
         return self.is_attached and self.app.screen is self
@@ -4167,13 +4283,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
     def _select_control(self, index: int) -> None:
         self.control = index
         self.show_details()
-
-    def action_toggle_starred_view(self) -> None:
-        """Show only the starred models, or all models again."""
-        if not self._on_top():
-            return
-        self.starred_only = not self.starred_only
-        self._refresh_list(keep=self.highlighted_choice)
 
     def action_tick_control(self) -> None:
         """Tick or untick `Starred`, when the pane has it selected."""
@@ -4212,11 +4321,14 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
             )
             return
         star = not self.is_starred(choice)
-        if star == (choice in self.applied_stars):
-            self.held_stars.pop(choice, None)
+        self.pending_stars[choice] = star
+        self._save(self._save_star(choice, star))
+        if star and choice not in self._starred_rows():
+            # Starred here for the first time: the Starred group lists it now.
+            self.starred_here.add(choice)
+            self._refresh_list(keep=self.highlighted_row)
         else:
-            self.held_stars[choice] = star
-        self._relabel_rows()
+            self._relabel_rows()
         self.show_details()
 
     def _choose_level(self, choice: ModelChoice, step: int) -> None:
@@ -4243,34 +4355,67 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         current = self.thinking_default(choice)
         index = levels.index(current) if current in levels else 0
         level = levels[(index + step) % len(levels)]
-        if level == info.thinking_default:
-            self.held_defaults.pop(choice, None)
-        else:
-            self.held_defaults[choice] = level
+        self.pending_defaults[choice] = level
+        self._save(self._save_default(choice, level))
+        self.show_details()
+
+    # -- saving ------------------------------------------------------------------
+
+    def _save(self, save: Coroutine[Any, Any, None]) -> None:
+        """Save on the app, so a save made just before the dialog closes still lands."""
+        self.app.run_worker(save, exclusive=False)
+
+    async def _save_star(self, choice: ModelChoice, star: bool) -> None:
+        async with self._saving:
+            refusal = await self.save_star(choice, star)
+        if refusal is None and star != (choice in self.applied_stars):
+            stars = [model for model in self.applied_stars if model != choice]
+            self.applied_stars = (*stars, choice) if star else tuple(stars)
+        if self.pending_stars.get(choice) == star:
+            # The last change made to this star: the dialog now shows the saved one.
+            del self.pending_stars[choice]
+        self._saved(refusal)
+
+    async def _save_default(self, choice: ModelChoice, level: str | None) -> None:
+        async with self._saving:
+            refusal = await self.save_thinking_default(choice, level)
+        info = self.infos.get(choice)
+        if refusal is None and info is not None:
+            self.infos[choice] = replace(info, thinking_default=level)
+        if self.pending_defaults.get(choice, level) == level:
+            self.pending_defaults.pop(choice, None)
+        self._saved(refusal)
+
+    def _saved(self, refusal: str | None) -> None:
+        """Show the saved state; name a refusal, whose change is now undone."""
+        if not self.is_mounted:
+            # Closed meanwhile: the app names a refusal in an alert of its own.
+            return
+        if refusal is not None:
+            self._notify(f"Not saved: {refusal}", severity="warning")
+        self._relabel_rows()
         self.show_details()
 
     def action_use_model(self) -> None:
-        """Switch to the highlighted model and apply the held changes."""
+        """Close with the highlighted model, to switch to it.
+
+        On a group's header, where `Use Model` is dimmed, open or close the
+        group instead.
+        """
         if not self._on_top():
+            return
+        node = self.query_one("#models-list", ModelsList).cursor_node
+        if node is not None and node.data is not None and node.data.choice is None:
+            node.toggle()
             return
         choice = self.highlighted_choice
         if choice is None or choice in self.unavailable_choices:
             return
         self.cancel_refresh()
-        self.dismiss(self.outcome(use=choice))
-
-    def action_done(self) -> None:
-        """Apply the held changes and keep the active model."""
-        if not self._on_top():
-            return
-        outcome = self.outcome()
-        if not outcome.changes:
-            return
-        self.cancel_refresh()
-        self.dismiss(outcome)
+        self.dismiss(choice)
 
     def action_cancel(self) -> None:
-        """Close, throwing the held changes away."""
+        """Close, keeping the active model; the stars and defaults are saved."""
         if not self._on_top():
             return
         self.cancel_refresh()
@@ -5483,9 +5628,20 @@ class TauTuiApp(RowKeys, App[None]):
         color: $tau-highlight-text;
     }
 
-    #models-list > .option-list--option-highlighted {
+    #models-list {
+        background: $tau-transcript-background;
+    }
+
+    #models-list > .tree--cursor {
         background: $tau-highlight-background;
         color: $tau-highlight-text;
+        text-style: none;
+    }
+
+    #models-list > .tree--guides,
+    #models-list > .tree--guides-hover,
+    #models-list > .tree--guides-selected {
+        color: $tau-border;
     }
 
     #login-method-intro {
@@ -9169,8 +9325,8 @@ class TauTuiApp(RowKeys, App[None]):
         except Exception:  # noqa: BLE001 - a state read must not lose the outcome
             return ()
 
-    def _open_models_dialog(self, *, starred_only: bool = False) -> None:
-        """Open the Models dialog, showing only starred models with `starred_only`."""
+    def _open_models_dialog(self) -> None:
+        """Open the Models dialog."""
         choices = self._available_model_choices()
         starred = self.session_state.scoped_model_choices
         if not choices and not starred and not self.session_state.has_stale_active_model:
@@ -9186,12 +9342,11 @@ class TauTuiApp(RowKeys, App[None]):
                 provider_name=self.session_state.provider_name, model=self.session_state.model
             ),
             theme=self.tui_settings.resolved_theme,
-            starred_only=starred_only,
+            save_star=self._save_star,
+            save_thinking_default=self._save_thinking_default,
         )
         dialog.on_first_refresh = lambda: self._start_models_dialog_refresh(dialog)
-        self.push_screen(
-            dialog, callback=lambda outcome: self._handle_models_result(dialog, outcome)
-        )
+        self.push_screen(dialog, callback=lambda choice: self._handle_models_result(dialog, choice))
 
     def _start_models_dialog_refresh(self, dialog: ModelsScreen) -> None:
         if dialog in self.screen_stack:
@@ -9232,30 +9387,13 @@ class TauTuiApp(RowKeys, App[None]):
         if dialog in self.screen_stack and dialog.is_mounted:
             dialog.update_infos(infos)
 
-    def _handle_models_result(self, dialog: ModelsScreen, outcome: ModelsOutcome | None) -> None:
+    def _handle_models_result(self, dialog: ModelsScreen, choice: ModelChoice | None) -> None:
         dialog.cancel_refresh()
-        if outcome is not None:
-            self.call_after_refresh(self._start_models_apply, outcome)
-
-    def _start_models_apply(self, outcome: ModelsOutcome) -> None:
-        self.run_worker(self._apply_models(outcome), exclusive=False)
-
-    async def _apply_models(self, outcome: ModelsOutcome) -> None:
-        """Apply the Models dialog's changes against the session as it is now."""
-        starred, unstarred, star_refusals = await self._apply_stars(outcome.stars)
-        saved, default_refusals = await self._apply_thinking_defaults(outcome.thinking_defaults)
-        refused = [*star_refusals, *default_refusals]
-        switched = outcome.use is not None and await self._select_model(outcome.use)
-        if switched or starred or unstarred or saved:
-            # A star or default can change the thinking level the chrome shows.
-            self._refresh_chrome()
-        if refused:
-            self._show_models_refusals(refused)
-        elif outcome.changes:
-            self._notify(_models_applied_notice(starred, unstarred, saved))
+        if choice is not None:
+            self.run_worker(self._switch_model(choice), exclusive=False)
 
     def _show_models_refusals(self, refused: Sequence[str]) -> None:
-        """Name the refused changes: in an alert, or a notice if a dialog is open."""
+        """Name refused saves: a notice if a dialog is open, else an alert offering Models."""
         if isinstance(self.screen, ModalScreen):
             self._notify(
                 "Some changes were not applied:\n" + "\n".join(refused), severity="warning"
@@ -9281,58 +9419,43 @@ class TauTuiApp(RowKeys, App[None]):
             return
         self._open_models_dialog()
 
-    async def _apply_stars(self, stars: Mapping[ModelChoice, bool]) -> tuple[int, int, list[str]]:
-        """Star and unstar against the session's stars as read now.
+    async def _save_star(self, choice: ModelChoice, star: bool) -> str | None:
+        """Star or unstar a model, against the session's stars as read now.
 
-        Return how many models were starred and unstarred, and what was refused.
+        Return why it was refused, or None. A refusal with the Models dialog
+        closed meanwhile is named in an alert.
         """
-        if not stars:
-            return 0, 0, []
+        what = f"{'Star' if star else 'Unstar'} {_model_name(choice)}"
+        if (choice in self.session_state.scoped_model_choices) == star:
+            return None
         if not self.session_state.can("toggle_scoped_model"):
-            return (
-                0,
-                0,
-                [
-                    f"{'Star' if star else 'Unstar'} {_model_name(choice)}: "
-                    "this session cannot star models"
-                    for choice, star in stars.items()
-                ],
-            )
-        starred = unstarred = 0
-        refused: list[str] = []
-        current = set(self.session_state.scoped_model_choices)
-        for choice, star in stars.items():
-            if (choice in current) == star:
-                continue
-            try:
-                current = set(await self.client.toggle_scoped_model(choice))
-            except Exception as exc:  # noqa: BLE001 - the other changes still apply
-                refused.append(f"{'Star' if star else 'Unstar'} {_model_name(choice)}: {exc}")
-                continue
-            if star:
-                starred += 1
-            else:
-                unstarred += 1
-        return starred, unstarred, refused
+            return self._models_refusal(f"{what}: this session cannot star models")
+        try:
+            await self.client.toggle_scoped_model(choice)
+        except Exception as exc:  # noqa: BLE001 - the dialog undoes the change
+            return self._models_refusal(f"{what}: {exc}")
+        # The starred models are what Ctrl+P cycles, and the chrome can show them.
+        self._refresh_chrome()
+        return None
 
-    async def _apply_thinking_defaults(
-        self, defaults: Mapping[ModelChoice, str | None]
-    ) -> tuple[int, list[str]]:
-        """Save each changed default thinking level; say how many saved, and what was refused."""
-        saved = 0
-        refused: list[str] = []
-        for choice, level in defaults.items():
-            what = f"Default thinking {level or 'not set'} for {_model_name(choice)}"
-            if not self.session_state.can("set_thinking_default"):
-                refused.append(f"{what}: this session cannot save thinking defaults")
-                continue
-            try:
-                await self.client.set_thinking_default(choice, level)
-            except Exception as exc:  # noqa: BLE001 - the other changes still apply
-                refused.append(f"{what}: {exc}")
-                continue
-            saved += 1
-        return saved, refused
+    async def _save_thinking_default(self, choice: ModelChoice, level: str | None) -> str | None:
+        """Save a model's default thinking level; return why it was refused, or None."""
+        what = f"Default thinking {level or 'not set'} for {_model_name(choice)}"
+        if not self.session_state.can("set_thinking_default"):
+            return self._models_refusal(f"{what}: this session cannot save thinking defaults")
+        try:
+            await self.client.set_thinking_default(choice, level)
+        except Exception as exc:  # noqa: BLE001 - the dialog undoes the change
+            return self._models_refusal(f"{what}: {exc}")
+        # The default can change the thinking level the chrome shows.
+        self._refresh_chrome()
+        return None
+
+    def _models_refusal(self, refusal: str) -> str:
+        """Hand a refusal back to the Models dialog, or, once it is closed, alert."""
+        if not any(isinstance(screen, ModelsScreen) for screen in self.screen_stack):
+            self._show_models_refusals([refusal])
+        return refusal
 
     async def _switch_model(self, choice: ModelChoice) -> None:
         if await self._select_model(choice):
@@ -9365,7 +9488,6 @@ class TauTuiApp(RowKeys, App[None]):
         """Open the screen a settings row needs, on top of the list."""
         openers: dict[str, Callable[[], object]] = {
             "model": self._open_models_dialog,
-            "starred-models": partial(self._open_models_dialog, starred_only=True),
             "theme": self._open_theme_picker,
             "extensions": self._open_extensions_screen,
             "local": self._open_local_backend_picker,
@@ -10303,20 +10425,6 @@ def _model_name(choice: ModelChoice) -> str:
     return f"{choice.provider_name}:{choice.model}"
 
 
-def _models_applied_notice(starred: int, unstarred: int, saved: int) -> str:
-    """Say what the Models dialog's changes did, as one sentence."""
-    parts = []
-    if starred:
-        parts.append(f"starred {starred} model{'s' if starred != 1 else ''}")
-    if unstarred:
-        parts.append(f"unstarred {unstarred} model{'s' if unstarred != 1 else ''}")
-    if saved:
-        parts.append(f"saved {saved} default thinking level{'s' if saved != 1 else ''}")
-    if not parts:
-        return "Models: the stars were already as chosen."
-    return "Models: " + ", ".join(parts) + "."
-
-
 def _filter_login_providers(
     providers: Sequence[ProviderCatalogEntry],
     query: str,
@@ -10329,6 +10437,10 @@ def _filter_login_providers(
         for provider in providers
         if normalized in provider.name.casefold() or normalized in provider.display_name.casefold()
     )
+
+
+def _count_models(count: int) -> str:
+    return "1 model" if count == 1 else f"{count} models"
 
 
 def _filter_model_choices(choices: Sequence[ModelChoice], query: str) -> tuple[ModelChoice, ...]:
