@@ -15,6 +15,8 @@ command palette with **Ctrl+K**.
 | `/system` | Show the active system prompt grouped by source without adding it to context or session history |
 | `/compact [instructions]` | Summarize and compact the active context |
 | `/autocompact [tokens\|percent%\|off]` | Show or set the automatic compaction threshold for this session |
+| `/autocompact timed [on\|off]` | Show or set timed compaction: compact before an idle session's prompt cache lapses |
+| `/keepalive [on\|off]` | Show or set prompt-cache keepalive for this session, and what will happen while it waits |
 | `/export [--format html\|jsonl] [dest]` | Export the current session |
 | `/resume [session-id]` | Resume a previous session, or open the picker |
 | `/tree` | Branch from an earlier point in the session tree |

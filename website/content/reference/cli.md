@@ -77,6 +77,8 @@ features and fixes.
 | `--system-prompt TEXT_OR_PATH` | Replace Tau's default system-prompt base with literal text or an existing UTF-8 file |
 | `--append-system-prompt TEXT_OR_PATH` | Append literal text or an existing UTF-8 file (repeatable) |
 | `--auto-compact-threshold INT` | Auto-compact above this rough token estimate |
+| `--cache-keepalive / --no-cache-keepalive` | Keep an idle session's 1-hour prompt cache warm. Default: the model's catalog setting. Not in print mode. Same as `TAU_CACHE_KEEPALIVE=on\|off`. |
+| `--timed-compact / --no-timed-compact` | Compact an idle session before its prompt cache lapses. Default: the model's catalog setting. Not in print mode. Same as `TAU_TIMED_COMPACT=on\|off`. |
 | `-e, --extension PATH` | Load an [extension](/guides/extensions/) file or directory (repeatable) |
 | `--no-extensions` | Disable extension directory and installed package discovery (explicit `-e` paths still load) |
 | `--project-extensions` | Also load trusted `<project>/.tau/extensions`; project trust and this code opt-in are both required |

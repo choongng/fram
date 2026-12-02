@@ -112,6 +112,43 @@ Unless you set one, the threshold is at most 150,000 tokens, so a very large
 window still compacts before each call gets expensive. A value you set is capped
 at the selected model's own limit while that model is active.
 
+## Keeping the prompt cache over an idle
+
+A session that waits for you loses its Anthropic prompt cache an hour after the
+last request, and your next message pays to write the whole context back. Two
+opt-in features act just before that expiry:
+
+- **Keepalive** resends the last request, which reads the cache and so keeps it
+  for another hour. It stops as soon as the reply starts, so each one costs a
+  cache read and a token or two of output. A session sends at most
+  `cacheWrite1h / cacheRead` of them in a row, 20 on Anthropic's prices: by then
+  they have cost what one rewrite would have, so an idle never costs more than
+  twice the cheapest choice in hindsight.
+- **Timed compaction** compacts the session while the cache is still warm, at
+  the last expiry the session lets happen, if the context is at least 60% of the
+  auto-compact threshold. The summary reads the cache, and your next message
+  writes only the much smaller compacted context. It does nothing while
+  automatic compaction is off.
+
+Both are off by default, and apply only to a conversation whose last reply was
+written to the 1-hour cache, in a process that stays up while you are away: the
+TUI, `--mode rpc` or `serve`. A print run exits when its run ends.
+
+Turn them on per model in the
+[catalog](/reference/configuration/#idle-prompt-cache), for one run with
+`--cache-keepalive` and `--timed-compact`, or for the current session:
+
+```text
+/keepalive               # show the setting and what will happen
+/keepalive on            # keep the cache warm while the session waits
+/autocompact timed on    # compact before the cache lapses
+/autocompact timed off
+```
+
+`/session` says what the session will do, for example *Prompt cache: warm until
+14:05 (8 of 20 keepalives left); compacts at 14:00.* A keepalive's cost is
+counted in the session's totals.
+
 ## Large tool results
 
 A tool result larger than the inline limit does not go into context whole. Tau

@@ -1,12 +1,12 @@
 # Keeping the prompt cache over an idle
 
-Status: being built, in four phases (below).
+Status: built, in four phases (below).
 
-A long-lived session (the TUI, `fram serve`, a bot's shared instance) often sits
-idle between runs. While it waits, its prompt cache expires: on Anthropic, an
-hour after the last request touched it. The next message then pays to write the
-whole context back, at twice the input price for a 1-hour entry. Two opt-in
-features act just before that expiry:
+A long-lived session (the TUI, `fram serve`, an RPC host) often sits idle
+between runs. While it waits, its prompt cache expires: on Anthropic, an hour
+after the last request touched it. The next message then pays to write the whole
+context back, at twice the input price for a 1-hour entry. Two opt-in features
+act just before that expiry:
 
 - **Keepalive** resends the last request, which reads the cached prefix and so
   starts its lifetime again. It stops the moment the reply begins, so it costs a
@@ -17,7 +17,7 @@ features act just before that expiry:
   smaller compacted context.
 
 Both are off by default, enabled per model in the catalog, and overridable per
-session from the CLI, the TUI, RPC and launch configs.
+session from the CLI, the TUI and RPC.
 
 ## Fixed rules, no estimates
 
@@ -44,8 +44,8 @@ the total is at most twice what perfect hindsight would have paid. A lower count
 (a bot that is quiet overnight) keeps the bound.
 
 The default count comes from the cost tier that fits the last request's prompt
-size, `cacheWrite1h / cacheRead`. A catalog entry can set its own count.
-Keepalive is unavailable for a model with neither: it is refused with a message,
+size, `cacheWrite1h / cacheRead`. A catalog entry can set its own count. For a
+model with neither, keepalive does nothing and `/session` says why: the count is
 not guessed.
 
 ### Timed compaction: one threshold, checked at one moment
@@ -77,9 +77,8 @@ request after an idle anyway, so keeping its 5-minute entry alive would buy
 nothing.
 
 It also needs a process that stays up while the session is idle. The TUI,
-`--mode rpc`, `serve` and an adapter's shared instance do. A print run exits
-when its run ends, so the flags are refused with `-p`. An adapter's per-scope
-session closes at the end of each wake, so these features do nothing there.
+`--mode rpc` and `serve` do. A print run exits when its run ends, so the flags
+are refused with `-p`.
 
 Other providers record no cache lifetime, so nothing happens for them.
 
@@ -143,9 +142,8 @@ which the session statistics count, so the cost of keepalives shows up in
   leaves the timer alone.
 - A timed compaction happens outside any run, so no run's events carry it.
   Extensions get the usual compaction start and end events; a host hears of it
-  through `add_idle_compaction_listener`: a local client sends the new
-  transcript, and a shared adapter instance lists its open handles in the next
-  message, as after any compaction.
+  through `add_idle_compaction_listener`, and a local client sends the new
+  transcript, as after any compaction.
 - Before acting, the timer checks that nothing has run since it was set: no run,
   compaction or new message.
 - Timed compaction is the one exception to "a session never compacts after a run
@@ -166,26 +164,42 @@ idle_cache = { keepalive = true, timed_compact = true }
 
 Overrides, most specific first:
 
-1. The session: `/keepalive on|off` and `/autocompact timed on|off` in the TUI,
-   and RPC's `set_cache_keepalive` and `set_timed_compaction`.
+1. The session's own setting: `/keepalive on|off` and
+   `/autocompact timed on|off` in the TUI, RPC's `set_cache_keepalive` and
+   `set_timed_compaction`.
 2. The command line: `--cache-keepalive/--no-cache-keepalive` and
-   `--timed-compact/--no-timed-compact`.
-3. A launch config: `keepalive` and `timed` in a session's `[compaction]` table.
-4. The model catalog.
-5. Built in: off.
+   `--timed-compact/--no-timed-compact`, which set `TAU_CACHE_KEEPALIVE` and
+   `TAU_TIMED_COMPACT` for the sessions the process builds.
+3. The model catalog.
+4. Built in: off.
+
+The variables are inherited, like `TAU_REASONING_GUARD`: a `fram` started from a
+shell inside a `--cache-keepalive` session has keepalive on wherever its own
+settings say nothing.
+
+A child session is always off: it waits on its parent, which may never come back
+to it.
+
+A setting changed while the session waits takes effect at once: a waiting timer
+reads the settings when its next action is due, and a switch turned on where no
+timer runs starts one. A timer stopped on purpose since the last run settled (by
+a thinking-level or model change, a compaction or a move in the tree) stays
+stopped until the next run settles.
 
 The switches are the only overrides outside the catalog; the count and fraction
 are set per model.
 
-`/session` states what will happen, for example: *cache kept warm until 14:05 (8
-of 20 keepalives left), then compacts: context is 112K of a 150K threshold.*
+`/session` and `/keepalive` state what will happen, for example: *Prompt cache:
+warm until 14:05 (8 of 20 keepalives left); compacts at 14:00.* Where nothing
+can happen they say why: no 1-hour cache entry, or no keepalive count for the
+model.
 
 ## Phases
 
 1. Settings: catalog fields, session resolution, the statement in `/session`.
 2. Keepalive: the provider capability and the session timer.
 3. Timed compaction.
-4. Controls (CLI, TUI, RPC, launch config) and the website docs.
+4. Controls (CLI, TUI, RPC) and the website docs.
 
 ## How it maps to Pi
 
