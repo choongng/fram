@@ -35,6 +35,7 @@ from tau_coding.commands import (
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.idle_cache import CACHE_KEEPALIVE_ENV, TIMED_COMPACT_ENV
 from tau_coding.model_probe import run_probe
 from tau_coding.model_profiles import format_profile, profiles_json, read_model_profiles
 from tau_coding.models_dev_store import (
@@ -438,6 +439,27 @@ def main(
             ),
         ),
     ] = None,
+    cache_keepalive: Annotated[
+        bool | None,
+        typer.Option(
+            "--cache-keepalive/--no-cache-keepalive",
+            help=(
+                "Keep an idle session's 1-hour prompt cache warm by resending its last "
+                "request before it expires. Default: the model's catalog setting."
+            ),
+        ),
+    ] = None,
+    timed_compact: Annotated[
+        bool | None,
+        typer.Option(
+            "--timed-compact/--no-timed-compact",
+            help=(
+                "Compact an idle session while its prompt cache is still warm, when the "
+                "context is near the auto-compact threshold. Default: the model's catalog "
+                "setting."
+            ),
+        ),
+    ] = None,
     extension: Annotated[
         list[Path] | None,
         typer.Option(
@@ -572,6 +594,16 @@ def main(
         # Print, RPC and the TUI each build their session; all read this at startup.
         environ[REASONING_GUARD_ENV] = reasoning_guard
     print_requested = print_mode or (mode is not None and not rpc_requested)
+    for flag, value, env in (
+        ("--cache-keepalive/--no-cache-keepalive", cache_keepalive, CACHE_KEEPALIVE_ENV),
+        ("--timed-compact/--no-timed-compact", timed_compact, TIMED_COMPACT_ENV),
+    ):
+        if value is None:
+            continue
+        if print_requested:
+            # A print run exits when its run ends: there is no idle to act on.
+            raise typer.BadParameter(f"{flag} is not supported in print mode")
+        environ[env] = "on" if value else "off"
     effective_output = mode or PrintOutputMode.text
     if max_turns is not None and not print_requested:
         raise typer.BadParameter("--max-turns is only supported in print mode")
