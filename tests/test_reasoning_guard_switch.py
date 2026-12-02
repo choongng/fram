@@ -17,7 +17,7 @@ from tau_agent.provider_events import AssistantDoneEvent
 from tau_ai import FakeProvider, OpenAICompatibleConfig, OpenAICompatibleProvider
 from tau_ai.loop_cuts import looping_tool_arguments_cut
 from tau_coding import CodingSession
-from tau_coding.commands import CommandContext, create_default_command_registry
+from tau_coding.commands import create_default_command_registry
 from tau_coding.reasoning_guard import (
     REASONING_GUARD_ENV,
     TURN_REASONING_CHARS_ENV,
@@ -176,23 +176,13 @@ async def test_slash_command_shows_and_sets_the_guard(tmp_path: Path) -> None:
     registry = create_default_command_registry()
 
     async def run(args: str) -> str | None:
-        command = registry.get("reasoning-guard")
-        assert command is not None
-        result = command.handler(
-            CommandContext(
-                session=session,  # type: ignore[arg-type]
-                registry=registry,
-                text=f"/reasoning-guard {args}".strip(),
-                name="reasoning-guard",
-                args=args,
-            )
-        )
-        return result.message
+        text = f"/reasoning-guard {args}".strip()
+        return registry.execute(session, text).message  # type: ignore[arg-type]
 
     assert await run("") == "Reasoning guard: on, no thinking budget"
     assert await run("20000") == "Reasoning guard: on, 20000 characters of thinking per turn"
     assert await run("off") == "Reasoning guard: off"
-    assert (await run("banana") or "").endswith("Setting unchanged. Reasoning guard: off")
+    assert (await run("banana") or "").endswith("Usage: /reasoning-guard [on|off|chars]")
     assert await run("on") == "Reasoning guard: on, no thinking budget"
 
 
@@ -348,17 +338,7 @@ async def test_the_slash_command_reaches_a_real_providers_parse(
     async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
         session = await _session(tmp_path, _shared_provider(client))
         registry = create_default_command_registry()
-        guard_command = registry.get("reasoning-guard")
-        assert guard_command is not None
-        guard_command.handler(
-            CommandContext(
-                session=session,  # type: ignore[arg-type]
-                registry=registry,
-                text=f"/reasoning-guard {command}",
-                name="reasoning-guard",
-                args=command,
-            )
-        )
+        registry.execute(session, f"/reasoning-guard {command}")  # type: ignore[arg-type]
         await _run(session)
     call = session.messages[1]
     assert isinstance(call, AssistantMessage)

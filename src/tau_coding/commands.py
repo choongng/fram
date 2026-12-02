@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
 from tau_agent.tools import AgentTool
+from tau_agent.types import JSONValue
 from tau_coding.branding import BRANDING
+from tau_coding.command_args import (
+    ON_OFF,
+    CommandArgs,
+    CommandArgsError,
+    CommandParam,
+    format_usage,
+    parse_args,
+    usage_lines,
+)
 from tau_coding.context_window import parse_auto_compaction_threshold
-from tau_coding.idle_cache import parse_switch
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_catalog import BUILTIN_PROVIDER_CATALOG, builtin_provider_entry
 from tau_coding.reasoning_guard import ReasoningGuardSetting, parse_reasoning_guard
@@ -192,6 +201,16 @@ class CommandContext:
     text: str
     name: str
     args: str
+    #: The arguments, parsed by the command's declaration and keyed by
+    #: parameter name. Empty for a command that declares none.
+    values: Mapping[str, JSONValue] = field(default_factory=dict)
+    #: The subcommand the first word selected, if any.
+    subcommand: str | None = None
+
+    def text_value(self, name: str) -> str | None:
+        """The parsed value of parameter `name` as text, or None when not given."""
+        value = self.values.get(name)
+        return None if value is None else str(value)
 
 
 CommandHandler = Callable[[CommandContext], CommandResult]
@@ -208,16 +227,32 @@ async def resolve_command_message(result: CommandResult) -> CommandResult:
     return replace(result, message=await result.pending_message, pending_message=None)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SlashCommand:
-    """A registered slash command and its user-facing metadata."""
+    """A registered slash command and its user-facing metadata.
+
+    A command that declares `args` has them parsed and checked before its
+    handler runs, and its `usage` derived from them, one line per subcommand.
+    One without keeps the `usage` it was given and parses its own text.
+    """
 
     name: str
     description: str
-    usage: str
     handler: CommandHandler
+    usage: str = ""
+    args: CommandArgs | None = None
     aliases: tuple[str, ...] = ()
     search_terms: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.usage:
+            object.__setattr__(self, "usage", "\n".join(self.usage_lines()))
+
+    def usage_lines(self) -> tuple[str, ...]:
+        """How the command is written: one line, or one per subcommand."""
+        if self.args is not None:
+            return usage_lines(self.name, self.args)
+        return tuple(self.usage.splitlines()) or (f"/{self.name}",)
 
 
 class CommandRegistry:
@@ -270,9 +305,77 @@ class CommandRegistry:
         if command is None:
             return CommandResult(handled=False)
 
+        values: Mapping[str, JSONValue] = {}
+        subcommand: str | None = None
+        if command.args is not None:
+            try:
+                parsed = parse_args(command.args, args)
+            except CommandArgsError as exc:
+                return CommandResult(
+                    handled=True, message=f"{exc}\n{format_usage(command.usage_lines())}"
+                )
+            values, subcommand = parsed.values, parsed.subcommand
         return command.handler(
-            CommandContext(session=session, registry=self, text=stripped, name=name, args=args)
+            CommandContext(
+                session=session,
+                registry=self,
+                text=stripped,
+                name=name,
+                args=args,
+                values=values,
+                subcommand=subcommand,
+            )
         )
+
+
+AUTOCOMPACT_ARGS = CommandArgs(
+    params=(
+        CommandParam(
+            "threshold",
+            {
+                "anyOf": [
+                    {"type": "integer", "minimum": 1, "title": "tokens"},
+                    {"type": "string", "pattern": "^[0-9]+%$", "title": "percent%"},
+                    {"enum": ["off"]},
+                ]
+            },
+            description="Compact when the context reaches this size.",
+        ),
+    ),
+    subcommands={
+        "timed": CommandArgs(
+            params=(
+                CommandParam(
+                    "state",
+                    ON_OFF,
+                    description="Compact before an idle session's prompt cache lapses.",
+                ),
+            )
+        )
+    },
+)
+REASONING_GUARD_ARGS = CommandArgs(
+    params=(
+        CommandParam(
+            "setting",
+            {
+                "anyOf": [
+                    {"enum": ["on", "off"]},
+                    {"type": "integer", "minimum": 1, "title": "chars"},
+                ]
+            },
+            description="Switch the guard, or set its budget in characters.",
+        ),
+    )
+)
+EXPORT_ARGS = CommandArgs(
+    params=(CommandParam("destination"),),
+    options=(CommandParam("format", {"enum": ["html", "jsonl"]}),),
+)
+_EXTENSION_NAMES = CommandArgs(
+    params=(CommandParam("name", required=True, many=True, choices="extensions"),)
+)
+EXTENSIONS_ARGS = CommandArgs(subcommands={"on": _EXTENSION_NAMES, "off": _EXTENSION_NAMES})
 
 
 def create_default_command_registry() -> CommandRegistry:
@@ -281,7 +384,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="quit",
-            usage="/quit",
+            args=CommandArgs(),
             description="Exit the current session.",
             handler=_exit_command,
             aliases=("exit",),
@@ -290,7 +393,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="new",
-            usage="/new",
+            args=CommandArgs(),
             description="Start a new session.",
             handler=_new_command,
             search_terms=("clear", "reset"),
@@ -299,7 +402,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="compact",
-            usage="/compact [instructions]",
+            args=CommandArgs(params=(CommandParam("instructions", rest=True),)),
             description="Summarize and compact active context.",
             handler=_compact_command,
         )
@@ -307,7 +410,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="autocompact",
-            usage="/autocompact [tokens|percent%|off|timed on|timed off]",
+            args=AUTOCOMPACT_ARGS,
             description="Show or set the automatic compaction threshold, or timed compaction.",
             handler=_autocompact_command,
             search_terms=("compact", "threshold", "context"),
@@ -316,7 +419,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="keepalive",
-            usage="/keepalive [on|off]",
+            args=CommandArgs(params=(CommandParam("state", ON_OFF),)),
             description="Show or set whether an idle session keeps its prompt cache warm.",
             handler=_keepalive_command,
             search_terms=("cache", "prompt cache", "idle"),
@@ -325,7 +428,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="reasoning-guard",
-            usage="/reasoning-guard [on|off|chars]",
+            args=REASONING_GUARD_ARGS,
             description="Show or set the reasoning loop cut and budget.",
             handler=_reasoning_guard_command,
             search_terms=("budget", "loop"),
@@ -334,7 +437,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="export",
-            usage="/export [--format html|jsonl] [destination]",
+            args=EXPORT_ARGS,
             description="Export the current session.",
             handler=_export_command,
         )
@@ -342,7 +445,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="session",
-            usage="/session",
+            args=CommandArgs(),
             description="Show session info and stats.",
             handler=_status_command,
             search_terms=("info",),
@@ -351,7 +454,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="system",
-            usage="/system",
+            args=CommandArgs(),
             description="Show the active system prompt without saving it.",
             handler=_system_command,
             search_terms=("prompt", "instructions"),
@@ -369,7 +472,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="skills",
-            usage="/skills",
+            args=CommandArgs(),
             description="Browse and insert a loaded skill.",
             handler=_skills_command,
             search_terms=("skill", "picker", "search"),
@@ -378,7 +481,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="hotkeys",
-            usage="/hotkeys",
+            args=CommandArgs(),
             description="Show common keyboard shortcuts.",
             handler=_hotkeys_command,
             search_terms=("keys", "shortcuts", "bindings"),
@@ -387,7 +490,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="prompts",
-            usage="/prompts",
+            args=CommandArgs(),
             description="Choose a loaded prompt template.",
             handler=_prompts_command,
             search_terms=("templates", "picker"),
@@ -396,7 +499,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="reload",
-            usage="/reload",
+            args=CommandArgs(),
             description="Reload local resources and project context.",
             handler=_reload_command,
         )
@@ -404,7 +507,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="resume",
-            usage="/resume [session-id]",
+            args=CommandArgs(params=(CommandParam("session-id", choices="sessions"),)),
             description="Resume a previous session.",
             handler=_resume_command,
             search_terms=("history", "previous"),
@@ -413,7 +516,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="tree",
-            usage="/tree",
+            args=CommandArgs(),
             description="Branch from a previous session entry.",
             handler=_tree_command,
             search_terms=("branch", "history", "fork"),
@@ -422,7 +525,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="name",
-            usage="/name <new name>",
+            args=CommandArgs(params=(CommandParam("new name", rest=True),)),
             description="Rename the current session.",
             handler=_name_command,
             search_terms=("rename", "title"),
@@ -431,7 +534,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="model",
-            usage="/model",
+            args=CommandArgs(params=(CommandParam("model", rest=True, choices="models"),)),
             description="Choose the active model.",
             handler=_model_command,
         )
@@ -439,7 +542,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="extensions",
-            usage="/extensions [on|off <name>...]",
+            args=EXTENSIONS_ARGS,
             description="Switch your extensions off or on.",
             handler=_extensions_command,
             search_terms=("plugins", "disable", "enable"),
@@ -448,7 +551,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="tools",
-            usage="/tools",
+            args=CommandArgs(),
             description="Browse tools available to the active session.",
             handler=_tools_command,
             search_terms=("capabilities", "reference"),
@@ -457,7 +560,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="scoped-models",
-            usage="/scoped-models",
+            args=CommandArgs(),
             description="Choose models available to quick-cycle with Ctrl+P.",
             handler=_scoped_models_command,
             search_terms=("scope", "quick", "cycle", "ctrl+p"),
@@ -466,7 +569,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="theme",
-            usage="/theme [name]",
+            args=CommandArgs(params=(CommandParam("name", choices="themes"),)),
             description="Show or set the TUI theme.",
             handler=_theme_command,
             search_terms=("light", "dark", "contrast"),
@@ -475,7 +578,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="local",
-            usage="/local",
+            args=CommandArgs(),
             description="Configure and manage local backends.",
             handler=_local_command,
             search_terms=("backends", "inference"),
@@ -484,7 +587,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="sidebar",
-            usage="/sidebar",
+            args=CommandArgs(),
             description="Show or hide the TUI sidebar for this session.",
             handler=_sidebar_command,
             search_terms=("toggle", "visibility", "panel"),
@@ -493,7 +596,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="login",
-            usage="/login [provider]",
+            args=CommandArgs(params=(CommandParam("provider", choices="providers"),)),
             description="Connect a provider with OAuth or an API key.",
             handler=_login_command,
         )
@@ -501,7 +604,7 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="logout",
-            usage="/logout [provider]",
+            args=CommandArgs(params=(CommandParam("provider", choices="providers"),)),
             description="Remove saved credentials for a built-in provider.",
             handler=_logout_command,
         )
@@ -527,31 +630,23 @@ def _new_command(context: CommandContext) -> CommandResult:
 def _compact_command(context: CommandContext) -> CommandResult:
     return CommandResult(
         handled=True,
-        compact_summary=context.args.strip(),
+        compact_summary=context.text_value("instructions") or "",
     )
 
 
 def _autocompact_command(context: CommandContext) -> CommandResult:
     session = context.session
-    if not context.args.strip():
-        return CommandResult(handled=True, message=_autocompact_status(session))
-    words = context.args.split()
-    if words[0].lower() == "timed":
-        if len(words) == 2:
-            try:
-                session.set_timed_compaction(parse_switch(words[1]))
-            except ValueError as exc:
-                return CommandResult(
-                    handled=True,
-                    message=f"{exc}\nSetting unchanged. {_timed_compaction_status(session)}",
-                )
-        elif len(words) > 2:
-            return CommandResult(handled=True, message="Usage: /autocompact timed [on|off]")
+    if context.subcommand == "timed":
+        state = context.text_value("state")
+        if state is not None:
+            session.set_timed_compaction(state == "on")
         return CommandResult(handled=True, message=_timed_compaction_status(session))
+    value = context.text_value("threshold")
+    if value is None:
+        return CommandResult(handled=True, message=_autocompact_status(session))
     try:
-        threshold = parse_auto_compaction_threshold(
-            context.args, session.declared_context_window_tokens
-        )
+        # The declaration checked the form; this checks it against the window.
+        threshold = parse_auto_compaction_threshold(value, session.declared_context_window_tokens)
     except ValueError as exc:
         return CommandResult(
             handled=True,
@@ -583,14 +678,9 @@ def _timed_compaction_status(session: CommandSession) -> str:
 
 def _keepalive_command(context: CommandContext) -> CommandResult:
     session = context.session
-    args = context.args.strip()
-    if args:
-        try:
-            session.set_cache_keepalive(parse_switch(args))
-        except ValueError as exc:
-            return CommandResult(
-                handled=True, message=f"{exc}\nSetting unchanged. {_keepalive_status(session)}"
-            )
+    state = context.text_value("state")
+    if state is not None:
+        session.set_cache_keepalive(state == "on")
     return CommandResult(handled=True, message=_keepalive_status(session))
 
 
@@ -606,14 +696,9 @@ def _idle_plan_suffix(session: CommandSession) -> str:
 
 def _reasoning_guard_command(context: CommandContext) -> CommandResult:
     session = context.session
-    if context.args.strip():
-        try:
-            session.set_reasoning_guard(parse_reasoning_guard(context.args))
-        except ValueError as exc:
-            return CommandResult(
-                handled=True,
-                message=f"{exc}\nSetting unchanged. {_reasoning_guard_status(session)}",
-            )
+    setting = context.text_value("setting")
+    if setting is not None:
+        session.set_reasoning_guard(parse_reasoning_guard(setting))
     return CommandResult(handled=True, message=_reasoning_guard_status(session))
 
 
@@ -626,15 +711,12 @@ def _reasoning_guard_status(session: CommandSession) -> str:
 
 
 def _export_command(context: CommandContext) -> CommandResult:
-    try:
-        export_format, destination = _parse_export_args(context.args)
-    except ValueError as exc:
-        return CommandResult(handled=True, message=str(exc))
+    destination = context.text_value("destination")
     return CommandResult(
         handled=True,
         export_requested=True,
-        export_destination=destination,
-        export_format=export_format,
+        export_destination=None if destination is None else Path(destination).expanduser(),
+        export_format=context.text_value("format"),
     )
 
 
@@ -696,8 +778,6 @@ def _status_command(context: CommandContext) -> CommandResult:
 
 
 def _system_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /system")
     inspection = getattr(context.session, "system_prompt_inspection", None)
     if inspection is None:
         inspection = SystemPromptInspection(
@@ -742,8 +822,6 @@ def _hotkeys_command(context: CommandContext) -> CommandResult:
 
 
 def _skills_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /skills")
     return CommandResult(handled=True, skills_picker_requested=True)
 
 
@@ -793,18 +871,16 @@ def _skill_command(context: CommandContext) -> CommandResult:
 
 
 def _prompts_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /prompts")
     return CommandResult(handled=True, prompts_picker_requested=True)
 
 
 def _resume_command(context: CommandContext) -> CommandResult:
-    if not context.args:
+    session_id = context.text_value("session-id")
+    if session_id is None:
         return CommandResult(handled=True, resume_picker_requested=True)
     manager = context.session.session_manager
     if manager is None:
         return CommandResult(handled=True, message="Session manager is not available.")
-    session_id = context.args.strip()
     if manager.get_session(session_id) is None:
         return CommandResult(handled=True, message=f"Unknown session: {session_id}")
     return CommandResult(
@@ -814,8 +890,6 @@ def _resume_command(context: CommandContext) -> CommandResult:
 
 
 def _tree_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /tree")
     return CommandResult(handled=True, tree_picker_requested=True)
 
 
@@ -825,7 +899,8 @@ def _name_command(context: CommandContext) -> CommandResult:
     if manager is None or session_id is None:
         return CommandResult(handled=True, message="Session manager is not available.")
 
-    if not context.args:
+    new_name = context.text_value("new name")
+    if new_name is None:
         record = manager.get_session(session_id)
         title = (
             record.title if record is not None else context.session.session_title
@@ -836,7 +911,7 @@ def _name_command(context: CommandContext) -> CommandResult:
         )
 
     try:
-        name = _validated_session_name(context.args)
+        name = _validated_session_name(new_name)
     except ValueError as exc:
         return CommandResult(handled=True, message=str(exc))
 
@@ -862,26 +937,23 @@ def _format_sessions(context: CommandContext) -> str:
     return "\n".join(lines)
 
 
-EXTENSIONS_USAGE = "Usage: /extensions [on|off <name>...]"
-
-
 def _extensions_command(context: CommandContext) -> CommandResult:
-    words = context.args.split()
-    if not words:
+    if context.subcommand is None:
         return CommandResult(handled=True, extensions_picker_requested=True)
+    names = context.values.get("name")
+    words = [context.subcommand, *(names if isinstance(names, list) else [])]
     # `on` and `off` set the state of the names after them, so one command,
     # and one reload, can switch some extensions off and others on.
     changes: dict[str, bool] = {}
-    enabled: bool | None = None
-    for word in words:
+    enabled = True
+    for word in map(str, words):
         if word.lower() in ("on", "off"):
             enabled = word.lower() == "on"
-        elif enabled is None:
-            return CommandResult(handled=True, message=EXTENSIONS_USAGE)
         else:
             changes[word] = enabled
     if not changes:
-        return CommandResult(handled=True, message=EXTENSIONS_USAGE)
+        usage = format_usage(usage_lines("extensions", EXTENSIONS_ARGS))
+        return CommandResult(handled=True, message=f"Name the extensions to switch.\n{usage}")
     try:
         changed = context.session.set_extensions_enabled(changes)
     except RuntimeError:
@@ -918,8 +990,8 @@ def _tools_command(context: CommandContext) -> CommandResult:
 def _model_command(context: CommandContext) -> CommandResult:
     # The picker uses the current snapshot and refreshes catalogs after opening.
     # Rebuilding the active provider here can prevent the picker from opening.
-    if context.args:
-        model = context.args.strip()
+    model = context.text_value("model")
+    if model is not None:
         available_models = set(context.session.available_models)
         if available_models and model not in available_models:
             models = ", ".join(sorted(available_models))
@@ -941,8 +1013,6 @@ def _model_command(context: CommandContext) -> CommandResult:
 
 
 def _scoped_models_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /scoped-models")
     return CommandResult(handled=True, scoped_models_picker_requested=True)
 
 
@@ -1003,14 +1073,14 @@ def _thinking_unavailable_reason(session: CommandSession) -> str | None:
 
 
 def _theme_command(context: CommandContext) -> CommandResult:
-    if not context.args:
+    theme_name = context.text_value("name")
+    if theme_name is None:
         return CommandResult(handled=True, theme_picker_requested=True)
 
     # Imported lazily so importing this module never pulls in `tau_coding.tui`
     # (whose package __init__ imports Textual) until /theme actually executes.
     from tau_coding.tui.themes import available_tui_theme_names
 
-    theme_name = context.args.strip()
     available = available_tui_theme_names()
     if theme_name not in available:
         themes = ", ".join(available)
@@ -1022,19 +1092,15 @@ def _theme_command(context: CommandContext) -> CommandResult:
 
 
 def _local_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /local")
     return CommandResult(handled=True, local_requested=True)
 
 
 def _sidebar_command(context: CommandContext) -> CommandResult:
-    if context.args:
-        return CommandResult(handled=True, message="Usage: /sidebar")
     return CommandResult(handled=True, sidebar_toggle_requested=True)
 
 
 def _login_command(context: CommandContext) -> CommandResult:
-    provider_name = context.args.strip()
+    provider_name = context.text_value("provider") or ""
     if provider_name in {"custom", "new", "add"}:
         return CommandResult(handled=True, custom_provider_login_requested=True)
     if provider_name:
@@ -1067,7 +1133,7 @@ def _login_command(context: CommandContext) -> CommandResult:
 
 
 def _logout_command(context: CommandContext) -> CommandResult:
-    provider_name = context.args.strip()
+    provider_name = context.text_value("provider") or ""
     if provider_name:
         # A name no built-in provider has may be a custom provider's, which
         # the session's home defines; the session says if it is not.
@@ -1132,30 +1198,6 @@ def _format_count_delta(delta: int) -> str | None:
 def _parse_command(text: str) -> tuple[str, str]:
     command, separator, args = text[1:].partition(" ")
     return _normalize_name(command), args.strip() if separator else ""
-
-
-def _parse_export_args(args: str) -> tuple[str | None, Path | None]:
-    parts = args.split()
-    export_format: str | None = None
-    destination: Path | None = None
-    index = 0
-    while index < len(parts):
-        part = parts[index]
-        if part == "--format":
-            index += 1
-            if index >= len(parts):
-                raise ValueError("Usage: /export [--format html|jsonl] [destination]")
-            export_format = parts[index]
-        elif part.startswith("--format="):
-            export_format = part.partition("=")[2]
-        elif part.startswith("-"):
-            raise ValueError(f"Unknown export option: {part}")
-        elif destination is None:
-            destination = Path(part).expanduser()
-        else:
-            raise ValueError("Usage: /export [--format html|jsonl] [destination]")
-        index += 1
-    return export_format, destination
 
 
 def _validated_session_name(value: str) -> str:

@@ -88,6 +88,7 @@ from tau_agent.messages import AgentMessage, AssistantMessage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
+from tau_coding.command_args import args_from_json, args_to_json
 from tau_coding.commands import CommandContext, CommandRegistry, CommandResult, SlashCommand
 from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
@@ -176,6 +177,9 @@ class CommandInfo:
     usage: str
     aliases: tuple[str, ...] = ()
     search_terms: tuple[str, ...] = ()
+    #: The declared arguments, as `args_to_json` writes them; None for a
+    #: command that parses its own.
+    args: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,11 +277,12 @@ def snapshot_to_json(snapshot: SessionSnapshot) -> Json:
                 if value is None
                 else tuple(
                     CommandInfo(
-                        command.name,
-                        command.description,
-                        command.usage,
-                        tuple(command.aliases),
-                        tuple(command.search_terms),
+                        name=command.name,
+                        description=command.description,
+                        usage=command.usage,
+                        aliases=tuple(command.aliases),
+                        search_terms=tuple(command.search_terms),
+                        args=None if command.args is None else args_to_json(command.args),
                     )
                     for command in value.list_commands()
                 )
@@ -348,6 +353,7 @@ def _registry(commands: Sequence[CommandInfo]) -> CommandRegistry:
                 name=command.name,
                 description=command.description,
                 usage=command.usage,
+                args=None if command.args is None else args_from_json(command.args),
                 handler=_handled_by_the_session,
                 aliases=tuple(command.aliases),
                 search_terms=tuple(command.search_terms),

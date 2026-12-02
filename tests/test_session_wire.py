@@ -22,6 +22,7 @@ from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding.catalog_loader import save_user_catalog_entries, user_catalog_path
+from tau_coding.command_args import CommandArgs
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.local_session_client import LocalSessionClient
@@ -120,9 +121,11 @@ async def test_a_snapshot_travels_with_its_tools_and_commands_as_data(
     assert [tool.parameters for tool in received.tools] == [
         dict(tool.parameters) for tool in sent.tools
     ]
-    assert [(c.name, c.aliases, c.usage) for c in received.command_registry.list_commands()] == [
-        (c.name, c.aliases, c.usage) for c in sent.command_registry.list_commands()
-    ]
+    assert [
+        (c.name, c.aliases, c.usage, c.args) for c in received.command_registry.list_commands()
+    ] == [(c.name, c.aliases, c.usage, c.args) for c in sent.command_registry.list_commands()]
+    autocompact = received.command_registry.get("autocompact")
+    assert autocompact is not None and "timed" in (autocompact.args or CommandArgs()).subcommands
     assert received.cwd == sent.cwd
     assert isinstance(received.cwd, Path)
     assert received.capabilities == sent.capabilities

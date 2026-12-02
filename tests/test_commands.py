@@ -5,7 +5,6 @@ import pytest
 
 from coding_tool_helpers import local_coding_tools
 from tau_coding.commands import (
-    EXTENSIONS_USAGE,
     CommandRegistry,
     SlashCommand,
     create_default_command_registry,
@@ -185,7 +184,10 @@ def test_local_command_requests_host_action(tmp_path: Path) -> None:
     session = FakeSession(tmp_path)
 
     assert registry.execute(session, "/local").local_requested is True
-    assert registry.execute(session, "/local extra").message == "Usage: /local"
+    assert (
+        registry.execute(session, "/local extra").message
+        == "Unexpected argument 'extra'.\nUsage: /local"
+    )
 
 
 def test_sidebar_command_requests_host_action(tmp_path: Path) -> None:
@@ -196,7 +198,10 @@ def test_sidebar_command_requests_host_action(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.sidebar_toggle_requested is True
-    assert registry.execute(session, "/sidebar extra").message == "Usage: /sidebar"
+    assert (
+        registry.execute(session, "/sidebar extra").message
+        == "Unexpected argument 'extra'.\nUsage: /sidebar"
+    )
 
 
 def test_prompts_command_requests_picker(tmp_path: Path) -> None:
@@ -204,7 +209,10 @@ def test_prompts_command_requests_picker(tmp_path: Path) -> None:
     session = FakeSession(tmp_path)
 
     assert registry.execute(session, "/prompts").prompts_picker_requested is True
-    assert registry.execute(session, "/prompts extra").message == "Usage: /prompts"
+    assert (
+        registry.execute(session, "/prompts extra").message
+        == "Unexpected argument 'extra'.\nUsage: /prompts"
+    )
 
 
 def test_system_command_returns_active_prompt(tmp_path: Path) -> None:
@@ -219,7 +227,10 @@ def test_system_command_returns_active_prompt(tmp_path: Path) -> None:
         "**Source:** `active Tau session`\n\n"
         "You are Tau.\nFollow project instructions."
     )
-    assert registry.execute(session, "/system extra").message == "Usage: /system"
+    assert (
+        registry.execute(session, "/system extra").message
+        == "Unexpected argument 'extra'.\nUsage: /system"
+    )
 
 
 def test_quit_and_new_return_control_flags(tmp_path: Path) -> None:
@@ -252,7 +263,10 @@ def test_skills_command_requests_picker(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.skills_picker_requested is True
-    assert registry.execute(session, "/skills extra").message == "Usage: /skills"
+    assert (
+        registry.execute(session, "/skills extra").message
+        == "Unexpected argument 'extra'.\nUsage: /skills"
+    )
 
 
 def test_tree_command_requests_picker(tmp_path: Path) -> None:
@@ -264,7 +278,7 @@ def test_tree_command_requests_picker(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.tree_picker_requested is True
-    assert with_args.message == "Usage: /tree"
+    assert with_args.message == "Unexpected argument 'root'.\nUsage: /tree"
 
 
 def test_export_command_requests_default_export(tmp_path: Path) -> None:
@@ -693,7 +707,10 @@ def test_extensions_switches_some_off_and_others_on_in_one_reload(tmp_path: Path
 def test_extensions_needs_a_state_before_each_name(tmp_path: Path, text: str) -> None:
     session = _extension_session(tmp_path)
     result = create_default_command_registry().execute(session, text)
-    assert result.message == EXTENSIONS_USAGE
+    assert result.message is not None
+    assert result.message.endswith(
+        "Usage: /extensions\n       /extensions on <name...>\n       /extensions off <name...>"
+    )
     assert session.extension_switches is None
 
 
@@ -749,7 +766,9 @@ def test_keepalive_shows_and_sets_the_switch(tmp_path: Path) -> None:
     assert turned_on.message is not None and turned_on.message.startswith(
         "Prompt-cache keepalive: on"
     )
-    assert refused.message is not None and "Setting unchanged" in refused.message
+    assert refused.message == (
+        '"state" must be one of "on", "off", got "maybe".\nUsage: /keepalive [on|off]'
+    )
     assert session.cache_keepalive_enabled is True
 
 
