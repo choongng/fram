@@ -2324,10 +2324,6 @@ class SkillPickerSearchInput(Input):
             event.stop()
             event.prevent_default()
             self.action_cancel()
-        elif event.key == "f1":
-            event.stop()
-            event.prevent_default()
-            self.action_show_description()
 
     def action_cursor_up(self) -> None:
         self._picker().action_cursor_up()
@@ -2337,9 +2333,6 @@ class SkillPickerSearchInput(Input):
 
     def action_cancel(self) -> None:
         self._picker().action_cancel()
-
-    def action_show_description(self) -> None:
-        self._picker().action_show_description()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2355,14 +2348,15 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
 
     FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
         "#skill-picker-list": 16,
+        "#skill-picker-detail": 8,
     }
+    FIT_LEAST_OF: ClassVar[Mapping[str, int]] = {"#skill-picker-detail": 1}
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel", priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
         Binding("enter", "select_cursor", "Insert", show=False, priority=True),
-        Binding("f1", "show_description", "Description", show=False, priority=True),
     ]
 
     def __init__(self, skills: Sequence[Skill], *, theme: TuiTheme) -> None:
@@ -2376,6 +2370,10 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
             yield Static("Skills", id="skill-picker-title")
             yield SkillPickerSearchInput(placeholder="Search skills", id="skill-picker-search")
             yield ListView(id="skill-picker-list")
+            # The highlighted skill's whole description; the row cuts it short.
+            # The mouse scrolls a long one, and Show Full shows the whole file.
+            with VerticalScroll(id="skill-picker-detail", can_focus=False):
+                yield Static("", id="skill-picker-detail-text", markup=False)
             yield ButtonRow(
                 (
                     _CANCEL_BUTTON,
@@ -2404,6 +2402,19 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
         event.stop()
         self._select_visible_skill()
 
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        event.stop()
+        self._show_detail()
+
+    def _show_detail(self) -> None:
+        skill = self._selected_skill()
+        detail = self.query_one("#skill-picker-detail", VerticalScroll)
+        detail.display = skill is not None
+        if skill is not None:
+            text = skill.description or "No description"
+            self.query_one("#skill-picker-detail-text", Static).update(text)
+            detail.scroll_home(animate=False)
+
     def action_cursor_up(self) -> None:
         skill_list = self.query_one("#skill-picker-list", ListView)
         if skill_list.index is not None:
@@ -2418,17 +2429,6 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
         skill = self._selected_skill()
         if skill is not None:
             self.dismiss(SkillPickerResult(skill, "insert"))
-
-    def action_show_description(self) -> None:
-        skill = self._selected_skill()
-        if skill is not None:
-            self.app.push_screen(
-                CommandOutputScreen(
-                    f"Skill description: {skill.name}",
-                    skill.description or "No description",
-                    theme=self.theme,
-                )
-            )
 
     def action_show_in_transcript(self) -> None:
         skill = self._selected_skill()
@@ -2473,6 +2473,7 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
             for skill in self.visible_skills
         )
         skill_list.index = 0 if self.visible_skills else None
+        self._show_detail()
         row = self.query_one(ButtonRow)
         for value in ("show_in_transcript", "select_cursor"):
             row.set_dimmed(value, not self.visible_skills)
@@ -2481,7 +2482,8 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
         elif not self.visible_skills:
             help_text = key_help(status="No matching skills")
         else:
-            help_text = key_help(("F1", "describes"))
+            count = len(self.visible_skills)
+            help_text = key_help(status=f"{count} skill{'' if count == 1 else 's'}")
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
@@ -5105,6 +5107,16 @@ class TauTuiApp(RowKeys, App[None]):
 
     #skill-picker-list ListItem.-highlight .skill-picker-description {
         color: $tau-highlight-text;
+    }
+
+    #skill-picker-detail {
+        height: auto;
+        max-height: 8;
+        color: $tau-chrome-text;
+    }
+
+    #skill-picker-detail-text {
+        height: auto;
     }
 
     #session-picker-help,

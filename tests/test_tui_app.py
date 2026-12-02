@@ -7720,7 +7720,7 @@ async def test_tui_app_skills_picker_filters_and_inserts_without_submitting() ->
 
 
 @pytest.mark.anyio
-async def test_tui_app_skills_picker_previews_description_and_shows_content_in_transcript() -> None:
+async def test_tui_app_skills_picker_describes_the_highlighted_skill_and_shows_it_in_full() -> None:
     session = FakeSession()
     session.skills = (
         Skill(
@@ -7729,6 +7729,7 @@ async def test_tui_app_skills_picker_previews_description_and_shows_content_in_t
             "# Review\n\nInspect every changed file.",
             "Review changes carefully across the whole repository.",
         ),
+        Skill("tidy", Path("/skills/tidy/SKILL.md"), "# Tidy"),
     )
     app = TauTuiApp(session)
 
@@ -7740,17 +7741,22 @@ async def test_tui_app_skills_picker_previews_description_and_shows_content_in_t
 
         picker = app.screen
         assert isinstance(picker, SkillPickerScreen)
-        await pilot.press("f1")
+        detail = picker.query_one("#skill-picker-detail-text", Static)
+        assert detail.render().plain == "Review changes carefully across the whole repository."
+        assert picker.query_one("#skill-picker-help", Static).render().plain == "2 skills"
+        await pilot.press("down")
+        await pilot.pause()
+        assert detail.render().plain == "No description"
+        await pilot.press("up")
         await pilot.pause()
 
-        description = app.screen
-        assert isinstance(description, CommandOutputScreen)
-        assert description.query_one("#command-output-body", Static).render().plain == (
-            "Review changes carefully across the whole repository."
-        )
-        await pilot.press("escape")
+        search = picker.query_one("#skill-picker-search", Input)
+        search.value = "nothing like it"
         await pilot.pause()
-        assert app.screen is picker
+        assert not picker.query_one("#skill-picker-detail").display
+        search.value = ""
+        await pilot.pause()
+        assert detail.render().plain == "Review changes carefully across the whole repository."
 
         await _press_by_keyboard(pilot, "show_in_transcript")
 

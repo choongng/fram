@@ -67,7 +67,6 @@ the foot of a dialog names the keys its buttons do not show.
 | `Tab` | Move to the next field or section, and last to the buttons, where `▸` marks the button `Enter` or `Space` presses; `Shift+Tab` goes back. In an alert, the next button. Tab never chooses a row |
 | `Ctrl+F` (in the session picker) | Switch between active and archived sessions |
 | `F2` (in `/model`) | Show only the starred models, or all of them |
-| `F1` (in `/skills`) | Show the highlighted skill's description |
 | `Ctrl+O` | Show or hide tool calls in the session tree |
 
 In the session picker's archived view, `Enter` restores the session and resumes

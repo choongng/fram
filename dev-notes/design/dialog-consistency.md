@@ -429,7 +429,8 @@ help line.
 |                              |        |                                 | there, unarchives. On a                  |
 |                              |        |                                 | project row the default reads `Open`     |
 |                              |        |                                 | and moves to its sessions                |
-| `SkillPickerScreen`          | Picker | Cancel · Show Full · Insert     |                                          |
+| `SkillPickerScreen`          | Picker | Cancel · Show Full · Insert     | The highlighted skill's description      |
+|                              |        |                                 | shows under the list; F1 opened it       |
 | `TreePickerScreen`           | Panel  | Close · Label… · Branch with    |                                          |
 |                              |        | Summary · Branch                |                                          |
 | `BranchSummaryInstructions…` | Step   | Back · Branch                   |                                          |
