@@ -70,7 +70,9 @@ Each button has a role:
 - The **cancel** button is what Escape does. It has no effect.
 - A **destructive** button, one that removes or overwrites something, is never
   the default and is drawn in the error colour. When the confirmed action is
-  destructive, the highlight starts on Cancel.
+  destructive, the highlight starts on Cancel. "Don't Save" is the exception, as
+  on the Macintosh: it loses only edits the alert has just named, and colouring
+  it would make the everyday save-on-close look like a warning.
 
 The buttons sit in one row at the bottom right: the confirming button rightmost
 and Cancel to its left. The positions stay fixed and only the starting highlight
@@ -198,7 +200,8 @@ What each dialog does now, and what changes. "Esc" is the binding's description;
 The sidebar file editor saves in place with Ctrl+S and stays open, so once it
 has saved, Escape no longer undoes anything: it is a panel and Escape closes it,
 by the Cancel-becomes-Done rule. With unsaved edits, though, closing throws them
-away, so Escape over a changed buffer has to ask first.
+away, so Escape over a changed buffer first asks "Save changes to AGENTS.md?"
+with Don't Save, Cancel and Save, Save being the default.
 
 The model picker is two dialogs in one. Choosing the active model is a picker
 (`Esc cancels`). Editing the scoped models toggles rows in place and stays open,

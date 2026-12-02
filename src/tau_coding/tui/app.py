@@ -159,7 +159,13 @@ from tau_coding.tui.config import (
     TuiThemeName,
     save_tui_settings,
 )
-from tau_coding.tui.dialogs import CONFIRM, ChoiceDialog, confirm_buttons
+from tau_coding.tui.dialogs import (
+    CANCEL,
+    CONFIRM,
+    ChoiceDialog,
+    DialogButton,
+    confirm_buttons,
+)
 from tau_coding.tui.file_drop import normalize_dropped_paths
 from tau_coding.tui.file_index import WorkspaceFileIndex
 from tau_coding.tui.git_branch import NO_GIT_BRANCH, WorkspaceGitBranch
@@ -1592,6 +1598,7 @@ class SidebarFileEditor(Vertical):
         # The exact bytes read, which a save must still find in the file.
         self._content = content
         self._saving = False
+        self._close_alert: ChoiceDialog | None = None
 
     def compose(self) -> ComposeResult:
         yield Static(f"Edit {self.kind}: {self.label}", id="sidebar-file-editor-title")
@@ -1619,33 +1626,88 @@ class SidebarFileEditor(Vertical):
         """Write the current editor contents without closing the editor."""
         if self._saving:
             return
-        self._saving = True
-        self.query_one("#sidebar-file-editor-status", Static).update("Saving…")
-        self.app.run_worker(self._save(), exclusive=False)
+        self.app.run_worker(self._save(self._begin_save()), exclusive=False)
 
-    async def _save(self) -> None:
-        source = self.query_one("#sidebar-file-editor-input", TextArea).text
+    def _set_status(self, message: str) -> None:
+        # A save can finish after the editor was torn down; drop the status then.
+        with suppress(NoMatches):
+            self.query_one("#sidebar-file-editor-status", Static).update(message)
+
+    def _begin_save(self) -> str:
+        """Mark a save as running and return the text it writes."""
+        # Set before the worker starts, so a second Ctrl+S finds it saving.
+        self._saving = True
+        self._set_status("Saving…")
+        return self.query_one("#sidebar-file-editor-input", TextArea).text
+
+    async def _save(self, source: str) -> bool:
+        """Write `source`; return whether the file was saved."""
         replacement = source.encode("utf-8")
+        app = cast(TauTuiApp, self.app)
         try:
-            await cast(TauTuiApp, self.app).client.save_resource_file(
-                str(self.path), replacement, expected=self._content
-            )
+            await app.client.save_resource_file(str(self.path), replacement, expected=self._content)
         except Exception as exc:  # noqa: BLE001 - filesystem worker boundary
             message = f"Could not save {self.path}: {exc}"
-            self.query_one("#sidebar-file-editor-status", Static).update(message)
-            cast(TauTuiApp, self.app)._notify(message, severity="error")
+            self._set_status(message)
+            app._notify(message, severity="error")
+            return False
         else:
             self._content = replacement
             self._saved_source = source
             message = f"Saved {self.path}"
-            self.query_one("#sidebar-file-editor-status", Static).update(message)
-            cast(TauTuiApp, self.app)._notify(message)
+            self._set_status(message)
+            app._notify(message)
+            return True
         finally:
             self._saving = False
+            with suppress(NoMatches):
+                self.query_one("#sidebar-file-editor-input", TextArea).read_only = False
 
     def action_close(self) -> None:
-        """Close the editor and restore the transcript."""
-        self.handle.close()
+        """Close the editor, asking first when it holds unsaved edits."""
+        if self._saving:
+            return
+        if not self.is_dirty:
+            self.handle.close()
+            return
+        self._close_alert = ChoiceDialog(
+            f"Save changes to {self.label}?",
+            "Your changes are lost if you don't save them.",
+            (
+                DialogButton("Don't Save", "discard", "plain"),
+                DialogButton("Cancel", CANCEL, "cancel"),
+                DialogButton("Save", "save", "default"),
+            ),
+        )
+        self.app.push_screen(self._close_alert, self._close_after)
+
+    def on_unmount(self) -> None:
+        # Torn down under its alert (a reload, a session switch, another main
+        # view): the question no longer has anything to answer for.
+        # Only from the top: `dismiss` pops whatever screen is on top. An alert
+        # left under another modal is answered later, and harmlessly.
+        alert, self._close_alert = self._close_alert, None
+        if alert is not None and self.app.screen is alert:
+            alert.dismiss(None)
+
+    def _close_after(self, choice: str | None) -> None:
+        self._close_alert = None
+        if not self.is_attached:
+            # Something else closed the editor while the alert was up.
+            return
+        if choice == "discard":
+            self.handle.close()
+        elif choice == "save":
+            # Read-only until the save ends, so nothing typed meanwhile is
+            # lost when the editor closes behind it.
+            self.query_one("#sidebar-file-editor-input", TextArea).read_only = True
+            self.app.run_worker(self._save_and_close(self._begin_save()), exclusive=False)
+        else:
+            self.query_one("#sidebar-file-editor-input", TextArea).focus()
+
+    async def _save_and_close(self, source: str) -> None:
+        if await self._save(source) and not self.is_dirty:
+            self.handle.close()
 
 
 class SessionPickerScreen(ModalScreen[str | None]):

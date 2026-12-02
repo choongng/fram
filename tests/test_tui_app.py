@@ -5919,6 +5919,218 @@ async def test_tui_sidebar_editor_keeps_contents_open_after_save_failure(tmp_pat
         assert not context_path.exists()
 
 
+async def _open_dirty_sidebar_editor(
+    app: TauTuiApp, pilot: Any
+) -> tuple[SidebarFileEditor, TextArea]:
+    await pilot.click("#sidebar-context-content .sidebar-file-item")
+    await pilot.pause()
+    editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
+    editor_input = editor.query_one("#sidebar-file-editor-input", TextArea)
+    editor_input.text = "Unsaved.\n"
+    await pilot.press("escape")
+    await pilot.pause()
+    assert isinstance(app.screen, ChoiceDialog)
+    title = app.screen.query_one("#choice-dialog-title", Static).render().plain
+    assert title == "Save changes to AGENTS.md?"
+    return editor, editor_input
+
+
+def _sidebar_editor_app(tmp_path: Path) -> tuple[TauTuiApp, Path]:
+    context_path = tmp_path / "AGENTS.md"
+    context_path.write_text("Rules.\n", encoding="utf-8")
+    session = FakeSession()
+    session.cwd = tmp_path
+    session.context_files = (ProjectContextFile(path=str(context_path), content="Rules."),)
+    return TauTuiApp(session, tui_settings=TuiSettings(sidebar_visible=True)), context_path
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("keys", [("escape",), ("left", "enter")])
+async def test_tui_sidebar_editor_escape_with_unsaved_edits_can_be_cancelled(
+    tmp_path: Path, keys: tuple[str, ...]
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor, editor_input = await _open_dirty_sidebar_editor(app, pilot)
+        await pilot.press(*keys)
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ChoiceDialog)
+        assert editor.is_attached
+        assert editor_input.text == "Unsaved.\n"
+        assert editor_input.has_focus
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_dont_save_closes_without_writing(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_dirty_sidebar_editor(app, pilot)
+        await pilot.press("left", "left", "enter")
+        await pilot.pause()
+
+        assert app._extension_main_view is None
+        assert app.query_one("#transcript", TranscriptView).display
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_save_writes_then_closes(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_dirty_sidebar_editor(app, pilot)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert context_path.read_text(encoding="utf-8") == "Unsaved.\n"
+        assert app._extension_main_view is None
+        assert app.query_one("#transcript", TranscriptView).display
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_save_that_fails_stays_open(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor, editor_input = await _open_dirty_sidebar_editor(app, pilot)
+        context_path.unlink()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app._extension_main_view is not None
+        assert editor.is_attached
+        assert editor_input.text == "Unsaved.\n"
+        status = editor.query_one("#sidebar-file-editor-status", Static).render().plain
+        assert "Could not save" in status
+
+
+class _GatedSave:
+    """Hold `save_resource_file` until the test opens the gate."""
+
+    def __init__(self, app: TauTuiApp, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.gate = asyncio.Event()
+        self._real = app.client.save_resource_file
+        monkeypatch.setattr(app.client, "save_resource_file", self)
+
+    async def __call__(self, path: str, data: bytes, *, expected: bytes) -> None:
+        await self.gate.wait()
+        await self._real(path, data, expected=expected)
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_is_read_only_while_save_and_close_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        _, editor_input = await _open_dirty_sidebar_editor(app, pilot)
+        save = _GatedSave(app, monkeypatch)
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("x", "y", "z")
+        await pilot.pause()
+        assert editor_input.text == "Unsaved.\n"
+
+        save.gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert context_path.read_text(encoding="utf-8") == "Unsaved.\n"
+        assert app._extension_main_view is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("keys", [("enter",), ("escape",), ("left", "left", "enter")])
+async def test_tui_sidebar_editor_torn_down_under_its_alert_dismisses_it(
+    tmp_path: Path, keys: tuple[str, ...]
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_dirty_sidebar_editor(app, pilot)
+        app._clear_extension_components()
+        await pilot.pause()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ChoiceDialog)
+        await pilot.press(*keys)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.return_code is None
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_torn_down_leaves_a_modal_above_its_alert(
+    tmp_path: Path,
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_dirty_sidebar_editor(app, pilot)
+        answers: list[str | None] = []
+        above = ChoiceDialog("Run tool?", "A tool wants to run.", confirm_buttons("Run"))
+        app.push_screen(above, answers.append)
+        await pilot.pause()
+        app._clear_extension_components()
+        await pilot.pause()
+        await pilot.pause()
+
+        # The dialog above is still waiting for its own answer.
+        assert app.screen is above
+        await pilot.press("enter")
+        await pilot.pause()
+        assert answers == ["confirm"]
+        # The editor's alert, now orphaned, answers harmlessly.
+        assert isinstance(app.screen, ChoiceDialog)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.return_code is None
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_ctrl_s_keeps_typing_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.click("#sidebar-context-content .sidebar-file-item")
+        await pilot.pause()
+        editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
+        editor_input = editor.query_one("#sidebar-file-editor-input", TextArea)
+        save = _GatedSave(app, monkeypatch)
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not editor_input.read_only
+
+        save.gate.set()
+        await app.workers.wait_for_complete()
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_torn_down_mid_save_still_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_dirty_sidebar_editor(app, pilot)
+        save = _GatedSave(app, monkeypatch)
+        await pilot.press("enter")
+        await pilot.pause()
+        app._clear_extension_components()
+        await pilot.pause()
+        save.gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.return_code is None
+        assert context_path.read_text(encoding="utf-8") == "Unsaved.\n"
+
+
 @pytest.mark.anyio
 async def test_tui_sidebar_editor_reports_unexpected_save_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

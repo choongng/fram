@@ -345,7 +345,10 @@ cursor. **Ctrl+S** writes the edited contents to disk and reports success or
 failure without closing the editor. Tau refuses to overwrite a file changed on
 disk after it was opened, and blocks switching to another sidebar file while
 the current editor has unsaved changes. Save or close that file first.
-**Escape** closes the editor and restores the transcript. Run **`/reload`**
+**Escape** closes the editor and restores the transcript. If there are unsaved
+changes, Tau first asks whether to save them: **Save** writes the file and
+closes, **Don't Save** closes without writing, and **Cancel** (or Escape)
+goes back to editing. Run **`/reload`**
 after saving when you want the active session to use the changed resource.
 Skill rows open only that skill's
 main `SKILL.md`; supporting files in the skill directory are not exposed in the
