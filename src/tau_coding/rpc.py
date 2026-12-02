@@ -579,6 +579,8 @@ class RpcCore:
             "autoCompactionThreshold": self._session.auto_compact_token_threshold,
             "reasoningGuardEnabled": self._session.reasoning_guard_enabled,
             "reasoningBudgetChars": self._session.reasoning_budget_chars,
+            "cacheKeepaliveEnabled": self._session.cache_keepalive_enabled,
+            "timedCompactionEnabled": self._session.timed_compaction_enabled,
             "messageCount": len(self._session.messages),
             "pendingMessageCount": self._session.queued_message_count,
         }
@@ -837,6 +839,22 @@ class RpcCore:
                         "reasoningGuardEnabled": self._session.reasoning_guard_enabled,
                         "reasoningBudgetChars": self._session.reasoning_budget_chars,
                     },
+                )
+                return
+            if command_type == "set_cache_keepalive":
+                await self._client.set_cache_keepalive(_required_bool(command, "enabled"))
+                client.respond(
+                    request_id,
+                    command_type,
+                    {"cacheKeepaliveEnabled": self._session.cache_keepalive_enabled},
+                )
+                return
+            if command_type == "set_timed_compaction":
+                await self._client.set_timed_compaction(_required_bool(command, "enabled"))
+                client.respond(
+                    request_id,
+                    command_type,
+                    {"timedCompactionEnabled": self._session.timed_compaction_enabled},
                 )
                 return
             if command_type == "bash":

@@ -525,6 +525,10 @@ class SessionCalls(Protocol):
 
     async def set_reasoning_guard(self, enabled: bool, chars: int | None) -> None: ...
 
+    async def set_cache_keepalive(self, enabled: bool) -> None: ...
+
+    async def set_timed_compaction(self, enabled: bool) -> None: ...
+
     async def export(self, destination: str | None, format: str | None) -> str:
         """Answers with the path written, on the session's machine."""
         ...
@@ -676,6 +680,8 @@ _SESSION_METHODS = (
     "set_auto_compaction_enabled",
     "set_auto_compact_token_threshold",
     "set_reasoning_guard",
+    "set_cache_keepalive",
+    "set_timed_compaction",
     "export",
     "set_session_name",
     "select_model",
@@ -1075,6 +1081,12 @@ class SessionServer:
 
     async def set_reasoning_guard(self, enabled: bool, chars: int | None) -> None:
         await self._client.set_reasoning_guard(ReasoningGuardSetting(enabled=enabled, chars=chars))
+
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        await self._client.set_cache_keepalive(enabled)
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        await self._client.set_timed_compaction(enabled)
 
     async def export(self, destination: str | None, format: str | None) -> str:
         written = await self._client.export(
@@ -1553,6 +1565,12 @@ class RemoteSessionClient:
 
     async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None:
         await self._calls.set_reasoning_guard(setting.enabled, setting.chars)
+
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        await self._calls.set_cache_keepalive(enabled)
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        await self._calls.set_timed_compaction(enabled)
 
     async def export(self, destination: Path | None = None, *, format: str | None = None) -> Path:
         written = await self._calls.export(

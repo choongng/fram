@@ -941,3 +941,48 @@ async def test_the_plan_says_why_nothing_happens(
     finally:
         await unpriced.aclose()
 
+
+@pytest.mark.anyio
+async def test_rpc_sets_the_switches(tmp_path: Path) -> None:
+    from test_runtime_autocompact import _rpc
+
+    session = await _session(tmp_path, _reply())
+    try:
+        keepalive, timed, state = await _rpc(
+            session,
+            {"id": "k", "type": "set_cache_keepalive", "enabled": True},
+            {"id": "t", "type": "set_timed_compaction", "enabled": True},
+            {"id": "state", "type": "get_state"},
+        )
+        assert keepalive["data"] == {"cacheKeepaliveEnabled": True}
+        assert timed["data"] == {"timedCompactionEnabled": True}
+        assert state["data"]["cacheKeepaliveEnabled"] is True  # type: ignore[index]
+        assert state["data"]["timedCompactionEnabled"] is True  # type: ignore[index]
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_the_wire_carries_the_switches(tmp_path: Path) -> None:
+    from tau_coding.local_session_client import LocalSessionClient
+    from tau_coding.session_state import SessionState
+    from test_session_client import _Collector
+    from test_session_wire import served
+    from wire_support import eventually
+
+    session = await _session(tmp_path, _reply())
+    try:
+        async with served(LocalSessionClient(session)) as remote:
+            changes: _Collector[object] = _Collector()
+            state = SessionState(await remote.attach(changes))
+            await remote.set_cache_keepalive(True)
+            await remote.set_timed_compaction(True)
+            await eventually(lambda: len(changes.items) >= 2)
+            for change in changes.items:
+                state.apply(change)  # type: ignore[arg-type]
+
+            assert session.cache_keepalive_enabled and session.timed_compaction_enabled
+            assert state.cache_keepalive_enabled and state.timed_compaction_enabled
+    finally:
+        await session.aclose()
+

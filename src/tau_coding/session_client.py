@@ -155,6 +155,10 @@ class SessionSnapshot:
     has_provider_context_usage: bool = False
     auto_compact_token_threshold: int | None = None
     auto_compaction_enabled: bool = True
+    #: Whether an idle session keeps its 1-hour prompt cache warm.
+    cache_keepalive_enabled: bool = False
+    #: Whether an idle session compacts before its prompt cache lapses.
+    timed_compaction_enabled: bool = False
     context_window_tokens: int = 0
     #: The model's window where something declares it, `None` when it is a guess.
     declared_context_window_tokens: int | None = None
@@ -462,6 +466,10 @@ class SessionClient(Protocol):
     async def set_auto_compact_token_threshold(self, threshold: int) -> None: ...
 
     async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None: ...
+
+    async def set_cache_keepalive(self, enabled: bool) -> None: ...
+
+    async def set_timed_compaction(self, enabled: bool) -> None: ...
 
     async def export(
         self, destination: Path | None = None, *, format: str | None = None

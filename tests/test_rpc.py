@@ -191,6 +191,9 @@ async def test_rpc_state_matches_pi_frontend_contract(tmp_path: Path) -> None:
         # Tau's own too; set_reasoning_guard sets them.
         "reasoningGuardEnabled",
         "reasoningBudgetChars",
+        # And set_cache_keepalive / set_timed_compaction set these.
+        "cacheKeepaliveEnabled",
+        "timedCompactionEnabled",
         "messageCount",
         "pendingMessageCount",
     }

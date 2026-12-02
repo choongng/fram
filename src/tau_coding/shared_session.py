@@ -46,6 +46,8 @@ QUEUED_CALLS = frozenset(
         "set_auto_compaction_enabled",
         "set_auto_compact_token_threshold",
         "set_reasoning_guard",
+        "set_cache_keepalive",
+        "set_timed_compaction",
         "export",
         "set_session_name",
         "select_model",

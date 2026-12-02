@@ -221,6 +221,14 @@ class SessionState:
         return cast("bool", self._read("auto_compaction_enabled"))
 
     @property
+    def cache_keepalive_enabled(self) -> bool:
+        return cast("bool", self._read("cache_keepalive_enabled"))
+
+    @property
+    def timed_compaction_enabled(self) -> bool:
+        return cast("bool", self._read("timed_compaction_enabled"))
+
+    @property
     def context_window_tokens(self) -> int:
         return cast("int", self._read("context_window_tokens"))
 

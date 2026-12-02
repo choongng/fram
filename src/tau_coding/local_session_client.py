@@ -263,6 +263,8 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "has_provider_context_usage": lambda s: s.has_provider_context_usage,
     "auto_compact_token_threshold": lambda s: s.auto_compact_token_threshold,
     "auto_compaction_enabled": lambda s: bool(getattr(s, "auto_compaction_enabled", True)),
+    "cache_keepalive_enabled": lambda s: bool(getattr(s, "cache_keepalive_enabled", False)),
+    "timed_compaction_enabled": lambda s: bool(getattr(s, "timed_compaction_enabled", False)),
     "context_window_tokens": lambda s: s.context_window_tokens,
     "declared_context_window_tokens": lambda s: getattr(s, "declared_context_window_tokens", None),
     "reasoning_guard_enabled": lambda s: bool(
@@ -695,6 +697,14 @@ class LocalSessionClient:
 
     async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None:
         self._session.set_reasoning_guard(setting)
+        await self.publish()
+
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        self._session.set_cache_keepalive(enabled)
+        await self.publish()
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        self._session.set_timed_compaction(enabled)
         await self.publish()
 
     async def export(
