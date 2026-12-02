@@ -9,15 +9,16 @@ OpenAI-compatible endpoints (including local models).
 
 ## The fastest setup: `/login`
 
-Start Tau and use `/login` to connect a provider. The provider picker includes
-a search field, which is especially useful for the longer API-key provider list:
+Start Tau and use `/login` to connect a provider. It opens one list, with a row
+for each way into each provider (its API key, or signing in with your account)
+and **Other (OpenAI-compatible)…** last. Type to search it:
 
 ```bash
 tau
 ```
 
 ```text
-/login              # choose a login method
+/login              # choose from the provider list
 /login openai       # save an OpenAI API key
 /login openai-codex # authenticate a Codex/ChatGPT subscription via OAuth
 /login anthropic-subscription # authenticate Claude Pro/Max via OAuth
@@ -35,7 +36,7 @@ and **NVIDIA NIM**.
 
 ### OAuth subscriptions
 
-Choose **Subscription / OAuth** in `/login` for:
+Choose a provider's **sign in with your account** row in `/login` for:
 
 | Tau provider | Login flow | Prerequisite |
 | --- | --- | --- |
@@ -49,12 +50,11 @@ shown verification URL on any device and enter the displayed code.
 
 Anthropic uses distinct direct-login aliases so the authentication method is
 unambiguous: `/login anthropic-subscription` starts OAuth, while
-`/login anthropic-api` saves an API key. The top-level `/login` picker still
-lists Anthropic under both **Subscription / OAuth** and **API key**. OAuth
-subscription requests use Anthropic's required
-Claude Code identity and may be billed as extra usage rather than consuming
-ordinary Claude plan limits. Check Anthropic's current account terms before
-using it.
+`/login anthropic-api` saves an API key. The `/login` list has a row for each:
+**Anthropic — API key** and **Anthropic — sign in with your account**. OAuth
+subscription requests use Anthropic's required Claude Code identity and may be
+billed as extra usage rather than consuming ordinary Claude plan limits. Check
+Anthropic's current account terms before using it.
 
 OAuth tokens refresh automatically. `/logout` removes Tau's local credential,
 but does not revoke the grant remotely; use the provider's account settings for
@@ -481,8 +481,14 @@ Ollama. The easiest interactive path is:
 /login custom
 ```
 
-Tau prompts for the provider details, saves the API key, writes the provider
-metadata to `~/.tau/catalog.toml`, and makes the provider available immediately.
+It is also the **Other (OpenAI-compatible)…** row at the end of the `/login`
+list. Tau asks for a name, the server's URL, its model ids (separated by commas)
+and an API key; ←/→ choose the default model among those listed. The name you
+type is shown in the UI, and the id used in commands is derived from it (shown
+under the field). The key is also read from an environment variable, derived
+from the id unless you fill in **Key variable**. Tau saves the API key, writes
+the provider metadata to `~/.tau/catalog.toml`, and makes the provider available
+immediately.
 
 ### Built-in llama.cpp backend
 

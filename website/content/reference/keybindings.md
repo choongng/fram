@@ -59,12 +59,11 @@ the foot of a dialog names the keys its buttons do not show.
 | Key | Action |
 | --- | --- |
 | `Enter` | Press the default (rightmost) button: commit, run the highlighted row's action, or open what it leads to; on a group in the Models tree, open or close it. It never changes a value. In the settings list, where each row is its own control, it opens or edits the highlighted row, and finishes an inline edit |
-| `Esc` | Press the cancel button: `Cancel`, so nothing changes; `Close`, keeping what you did; or `Back` one step in the login flow |
+| `Esc` | Press the cancel button: `Cancel`, so nothing changes; or `Close`, keeping what you did. In the login flow it cancels the whole flow; `Back` is a button |
 | `Space` | Change the highlighted row in place: switch a setting or an extension, tick a model's `Starred` box. In the settings list it opens or edits any other row, as `Enter` does |
 | `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; on the buttons, move between them |
 | `Delete` | In the settings list, return the highlighted setting to its default; `Backspace` does the same |
 | `Ctrl+S` | Save or submit what you have written; apply the extensions screen |
-| `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
 | `Tab` | Move to the next field or section, and last to the buttons, where `▸` marks the button `Enter` or `Space` presses; `Shift+Tab` goes back. In an alert, the next button. Tab never chooses a row |
 | `Ctrl+F` (in the session picker) | Switch between active and archived sessions |
 | `Ctrl+O` | Show or hide tool calls in the session tree |

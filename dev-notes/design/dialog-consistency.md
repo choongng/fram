@@ -42,11 +42,14 @@ Each dialog is one of these kinds, and the kind decides what Escape does.
 | Editor | Multi-line text, saved with Ctrl+S                 | Cancels   |
 | Panel  | Changes apply as you make them, or on closing      | Closes    |
 | Viewer | Text to read; nothing to change                    | Closes    |
-| Step   | One screen of a multi-screen flow, like login      | Goes back |
+| Step   | One screen of a multi-screen flow, like login      | Cancels   |
 
 **Cancel** means nothing happened: the dialog leaves no trace. **Close** means
-the dialog is done and what you changed stays. **Back** returns to the previous
-step of the flow; in the login flow Ctrl+D closes the whole flow from any step.
+the dialog is done and what you changed stays. On a step Escape cancels the
+whole flow, as in a CUA wizard or a Mac sheet. **Back** is a button beside
+Cancel, shown only when the step has a step before it, and returns there; a step
+opened on its own, such as `/login custom`, has none. (The branch summary's
+instructions, reached from the session tree, still go back with Escape.)
 
 The HIG's rule is that Cancel becomes Done once something has been committed. So
 a list that changes anything in place, as the session picker archives and the
@@ -103,7 +106,6 @@ A key means the same thing in every dialog. These are reserved:
 | Space     | Change the highlighted row in place: switch, tick or star      |
 | ←/→       | Choose among the highlighted row's values (rule 8)             |
 | Ctrl+S    | Save: an editor's default button                               |
-| Ctrl+D    | Close the login flow from any step                             |
 | Tab       | Move to the next field, section or the button row              |
 | Ctrl+F    | Switch the session picker between active and archived          |
 | Ctrl+O    | Show or hide tool calls (as in the transcript)                 |
@@ -125,10 +127,9 @@ key for it. Ctrl+Q was considered and refused, since in many programs it quits.
 
 Ctrl+O and Ctrl+T are the defaults of the configurable `toggle_tool_results` and
 `toggle_thinking` keybindings; dialogs read the configured key, not the default.
-Ctrl+D is the default `quit` key: on the main screen it quits, and in the login
-flow it closes the flow, the nearest thing to quitting a dialog. The login flow
-still binds Ctrl+D itself rather than the configured `quit` key; following a
-remapped `quit` there is left for later.
+Ctrl+D is the default `quit` key, and on the main screen it quits. A dialog
+gives it no meaning; in a text field it deletes the character after the cursor.
+The login flow used to take it to close the flow, which Escape now does.
 
 The session tree's tool-call switch moves from Ctrl+T, which means thinking
 everywhere else, to the configured tool-output key. Ctrl+T keeps working there
@@ -453,11 +454,16 @@ help line.
 |                              |        | Branch                          | the tree open                            |
 | `BranchSummaryInstructions…` | Step   | Back · Branch                   |                                          |
 | `CommandOutputScreen`        | Viewer | Close                           |                                          |
-| `LoginMethodPickerScreen`    | Step   | Cancel · Continue               |                                          |
-| `LoginProviderPickerScreen`  | Step   | Back (or Cancel) · Continue     |                                          |
-| `CustomProviderLoginScreen`  | Step   | Back · Save                     | Saves from any field, not advances       |
-| `LoginScreen`                | Step   | Back · Save                     | Dimmed while the key is empty            |
-| `OAuthLoginScreen`           | Step   | Back · Submit Code              | Dimmed while the code is empty           |
+| `LoginProviderPickerScreen`  | Step   | Cancel · Continue               | The flow's first step: one list, a row   |
+|                              |        |                                 | per way in, Other last; the method       |
+|                              |        |                                 | picker before it is gone                 |
+| `CustomProviderLoginScreen`  | Step   | Cancel · Back · Add             | Add dimmed until the form can be saved;  |
+|                              |        |                                 | Enter adds, or goes to the field that    |
+|                              |        |                                 | needs something; Back only after a step  |
+| `LoginScreen`                | Step   | Cancel · Back · Save            | Dimmed while the key is empty; Back only |
+|                              |        |                                 | after a step                             |
+| `OAuthLoginScreen`           | Step   | Cancel · Back · Submit Code     | Dimmed while the code is empty; Back     |
+|                              |        |                                 | only after a step                        |
 | `ThemePickerScreen`          | Picker | Cancel · Use Theme              |                                          |
 | `ExtensionsScreen`           | Form   | Cancel · Apply                  | Space switches; Enter applies and closes |
 | `ModelsScreen`               | Panel  | Close · Use Model               | The Models dialog (above)                |
@@ -475,6 +481,39 @@ help line.
 |                              |        |                                 | its own Cancel · Apply beside the input  |
 
 Alerts (`ChoiceDialog`, `ProjectTrustScreen`) keep their rows.
+
+## The login flow
+
+`/login` used to ask for a method (Subscription / OAuth, API key, or custom)
+before it showed a provider, so finding a provider meant knowing first how it
+signs in, and Back walked through a screen the user had chosen nothing on. It
+now opens one list, `Add provider`, with a row for each way into each provider,
+such as `Anthropic — API key` and `Anthropic — sign in with your account`, and
+with `Other (OpenAI-compatible)…` last. Every row leads to exactly one step, and
+Back from that step returns to the list with its row highlighted. Other stays in
+the list whatever the search, since an unlisted name is what it is for.
+
+The OAuth step shows its code field only while the flow asks for one, as
+Anthropic's and OpenAI's pasted-code fallback does. GitHub Copilot's device
+login has nothing to type once the domain is answered, so it shows no field.
+
+The custom provider form, titled `Add an API endpoint` as its Settings row is,
+puts a label beside each field and asks only for what it cannot work out:
+
+- **Name**, as it is shown. The id used in commands and config is derived from
+  it (`Nebius AI Studio` is `nebius-ai-studio`) and shown under the field; the
+  separate id and display-name fields are gone.
+- **URL**, **Models** (separated by commas) and **API key**.
+- **Default**, a choice among the models listed, changed with ←/→. It starts on
+  the first, where it used to be typed again and checked against the list.
+- **Key variable**, optional. Left empty it is derived from the id
+  (`NEBIUS_AI_STUDIO_API_KEY`), which its placeholder shows.
+
+Add is dimmed until the form can be saved. A field not yet filled in is not
+named as a problem; a value the check refuses, such as a built-in provider's
+name, is named under the fields as it is typed, and its field is marked. The
+help line keeps its instruction. Enter adds from any field once Add is enabled,
+and otherwise moves to the field the check is waiting on.
 
 ## Confirmations from extensions
 
@@ -613,5 +652,4 @@ Left for later:
   the box. The fit tests cover 80x20 and up.
 - Pressing Enter quickly on a settings list's text row can reopen the edit just
   finished.
-- The login flow still binds Ctrl+D itself rather than a remapped `quit` (rule
-  3), and the Models dialog's pane has no speed or description yet.
+- The Models dialog's pane has no speed or description yet.

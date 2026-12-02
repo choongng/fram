@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import re
 import signal
 import sys
 import threading
@@ -127,6 +128,7 @@ from tau_coding.provider_catalog import (
 from tau_coding.provider_login import (
     CustomProviderField,
     CustomProviderLogin,
+    CustomProviderProblem,
     custom_provider_problem,
 )
 from tau_coding.session_client import FrontendHost, ModelInfo, SessionClient
@@ -318,8 +320,9 @@ _EXTENSION_STATUS_SLOT = "\x00tau-status"
 
 #: The cancel button of a form, editor or picker; Escape presses it.
 _CANCEL_BUTTON = DialogButton("Cancel", CANCEL, "cancel")
-#: The cancel button of a step in a flow: Escape goes back a step.
-_BACK_BUTTON = DialogButton("Back", "back", "cancel")
+#: A step's way back to the step before it, beside Cancel. Only a button:
+#: Escape cancels the whole flow.
+_BACK_BUTTON = DialogButton("Back", "back")
 #: A form's default button, running its ``action_save``.
 _SAVE_BUTTON = DialogButton("Save", "save", "default")
 
@@ -3079,18 +3082,42 @@ class _LoginFlowAction(Enum):
     BACK = auto()
 
 
-class LoginProviderPickerScreen(
-    FitsTerminal, ButtonActions, ModalScreen[str | _LoginFlowAction | None]
-):
-    """Searchable provider picker for the TUI login flow."""
+def _step_buttons(default: DialogButton, can_go_back: bool) -> tuple[DialogButton, ...]:
+    """A login step's buttons: Cancel, Back when there is a step to go back to, the default."""
+    return (_CANCEL_BUTTON, *((_BACK_BUTTON,) if can_go_back else ()), default)
+
+
+@dataclass(frozen=True, slots=True)
+class LoginChoice:
+    """One row of the login provider picker: a provider, and how to sign in to it.
+
+    `method` is ``"api-key"``, ``"subscription"`` or ``"custom"``, or None in
+    Logout's picker, which only names a provider. A `pinned` row stays in the
+    list whatever the search, as "Other" does.
+    """
+
+    label: str
+    provider_name: str
+    display_name: str
+    method: str | None = None
+    pinned: bool = False
+
+
+#: The last row of the login provider picker, for a provider Tau does not know.
+OTHER_PROVIDER_CHOICE = LoginChoice(
+    "Other (OpenAI-compatible)…", "", "Other", method="custom", pinned=True
+)
+
+
+class LoginProviderPickerScreen(FitsTerminal, ButtonActions, ModalScreen[LoginChoice | None]):
+    """Searchable provider picker: the login flow's first step, and Logout's picker."""
 
     FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
         "#login-provider-list": 12,
     }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Back"),
-        Binding("ctrl+d", "close", "Close", priority=True),
+        Binding("escape", "cancel", "Cancel"),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
         Binding("enter", "select_cursor", "Select", show=False),
@@ -3098,18 +3125,18 @@ class LoginProviderPickerScreen(
 
     def __init__(
         self,
-        providers: Sequence[ProviderCatalogEntry],
+        choices: Sequence[LoginChoice],
         *,
         theme: TuiTheme,
-        title: str = "Login",
-        back_on_cancel: bool = False,
+        title: str = "Add provider",
+        highlight: LoginChoice | None = None,
     ) -> None:
         super().__init__()
-        self.providers = tuple(providers)
-        self.back_on_cancel = back_on_cancel
-        self.visible_providers = self.providers
+        self.choices = tuple(choices)
+        self.visible_choices = self.choices
         self.theme = theme
         self.title_text = title
+        self._highlight = highlight
 
     def compose(self) -> ComposeResult:
         """Compose the provider picker."""
@@ -3119,20 +3146,9 @@ class LoginProviderPickerScreen(
                 placeholder="Search providers",
                 id="login-provider-search",
             )
-            yield ListView(
-                *[
-                    ListItem(Label(_login_provider_label(provider), markup=False))
-                    for provider in self.providers
-                ],
-                id="login-provider-list",
-            )
+            yield ListView(id="login-provider-list")
             yield ButtonRow(
-                (
-                    # Escape goes back a step in the login flow, and cancels
-                    # a picker opened on its own.
-                    DialogButton("Back" if self.back_on_cancel else "Cancel", CANCEL, "cancel"),
-                    DialogButton("Continue", "select_cursor", "default"),
-                ),
+                (_CANCEL_BUTTON, DialogButton("Continue", "select_cursor", "default")),
                 id="login-provider-buttons",
             )
             yield Static("", id="login-provider-help")
@@ -3147,7 +3163,7 @@ class LoginProviderPickerScreen(
         if event.input.id != "login-provider-search":
             return
         event.stop()
-        self.visible_providers = _filter_login_providers(self.providers, event.value)
+        self.visible_choices = _filter_login_providers(self.choices, event.value)
         await self._refresh_provider_list()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -3186,30 +3202,18 @@ class LoginProviderPickerScreen(
         """Select the highlighted provider."""
         self._select_visible_provider()
 
-    @property
-    def _closing_keys(self) -> tuple[tuple[str, str], ...]:
-        # In the login flow Escape steps back and Ctrl+D ends the flow, as on
-        # the later login screens; standalone, both just cancel.
-        if self.back_on_cancel:
-            return (("Ctrl+D", "closes"),)
-        return ()
-
     def action_cancel(self) -> None:
-        """Go back in a login flow, or close a standalone provider picker."""
-        self.dismiss(_LoginFlowAction.BACK if self.back_on_cancel else None)
-
-    def action_close(self) -> None:
-        """Close the entire login flow."""
+        """Close the picker, and the login flow it begins."""
         self.dismiss(None)
 
     def _select_visible_provider(self) -> None:
-        if not self.visible_providers:
+        if not self.visible_choices:
             return
         provider_list = self.query_one("#login-provider-list", ListView)
         # Fall back to the first match: submitting from the search field can
         # land here before the refreshed list has applied its highlight.
         index = provider_list.index
-        self.dismiss(self.visible_providers[0 if index is None else index].name)
+        self.dismiss(self.visible_choices[0 if index is None else index])
 
     async def _refresh_provider_list(self) -> None:
         provider_list = self.query_one("#login-provider-list", ListView)
@@ -3218,17 +3222,17 @@ class LoginProviderPickerScreen(
         # with the down key (issue #494).
         await provider_list.clear()
         await provider_list.extend(
-            [
-                ListItem(Label(_login_provider_label(provider), markup=False))
-                for provider in self.visible_providers
-            ]
+            [ListItem(Label(choice.label, markup=False)) for choice in self.visible_choices]
         )
-        provider_list.index = 0 if self.visible_providers else None
-        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.visible_providers)
-        help_text = key_help(
-            *self._closing_keys,
-            status=None if self.visible_providers else "No matching providers",
-        )
+        index: int | None = 0 if self.visible_choices else None
+        if self._highlight in self.visible_choices:
+            # Back from a provider returns to the row it was opened from.
+            index = self.visible_choices.index(self._highlight)
+            self._highlight = None
+        provider_list.index = index
+        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.visible_choices)
+        matched = any(not choice.pinned for choice in self.visible_choices)
+        help_text = key_help(status=None if matched else "No matching providers")
         help_line = self.query_one("#login-provider-help", Static)
         help_line.update(help_text)
         help_line.display = bool(help_text)
@@ -3245,128 +3249,6 @@ class CustomProviderLoginResult:
     models: tuple[str, ...]
     default_model: str
     api_key: str
-
-
-class LoginMethodPickerScreen(ButtonActions, ModalScreen[str | None]):
-    """Login method picker for the TUI login flow."""
-
-    BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", priority=True),
-        Binding("ctrl+d", "cancel", "Close", priority=True),
-        Binding("up", "cursor_up", "Up", show=False, priority=True),
-        Binding("down", "cursor_down", "Down", show=False, priority=True),
-        Binding("enter", "select_cursor", "Select", show=False, priority=True),
-    ]
-
-    def __init__(self, *, theme: TuiTheme) -> None:
-        super().__init__()
-        self.theme = theme
-
-    def compose(self) -> ComposeResult:
-        """Compose the login method picker."""
-        with Vertical(id="login-method-picker"):
-            yield Static("Login", id="login-method-title")
-            yield Static("Choose how to authenticate.", id="login-method-intro")
-            yield LoginMethodListView(
-                ListItem(
-                    Label("Subscription — OAuth account", markup=False),
-                    id="login-method-subscription",
-                ),
-                ListItem(
-                    Label("API key — built-in provider", markup=False),
-                    id="login-method-api-key",
-                ),
-                ListItem(
-                    Label("Custom provider — OpenAI-compatible", markup=False),
-                    id="login-method-custom",
-                ),
-                id="login-method-list",
-            )
-            yield ButtonRow(
-                (_CANCEL_BUTTON, DialogButton("Continue", "select_cursor", "default")),
-                id="login-method-buttons",
-            )
-
-    def on_mount(self) -> None:
-        """Focus the default subscription method."""
-        method_list = self.query_one("#login-method-list", ListView)
-        method_list.index = 0
-        method_list.focus()
-
-    def on_key(self, event: Key) -> None:
-        """Route arrow keys between login method buttons."""
-        if event.key == "up":
-            event.stop()
-            self.action_cursor_up()
-        elif event.key == "down":
-            event.stop()
-            self.action_cursor_down()
-        elif event.key == "enter":
-            event.stop()
-            self.action_select_cursor()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Dismiss with the selected login method."""
-        if event.button.id == "login-method-subscription":
-            self.dismiss("subscription")
-        elif event.button.id == "login-method-api-key":
-            self.dismiss("api-key")
-        elif event.button.id == "login-method-custom":
-            self.dismiss("custom")
-
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """Dismiss with the selected login method."""
-        if event.item.id == "login-method-subscription":
-            self.dismiss("subscription")
-        elif event.item.id == "login-method-api-key":
-            self.dismiss("api-key")
-        elif event.item.id == "login-method-custom":
-            self.dismiss("custom")
-
-    def action_cancel(self) -> None:
-        """Close without selecting a login method."""
-        self.dismiss(None)
-
-    def action_cursor_up(self) -> None:
-        """Focus the previous login method."""
-        self._move_method_cursor(offset=-1)
-
-    def action_cursor_down(self) -> None:
-        """Focus the next login method."""
-        self._move_method_cursor(offset=1)
-
-    def action_select_cursor(self) -> None:
-        """Select the currently focused login method."""
-        self.query_one("#login-method-list", ListView).action_select_cursor()
-
-    def _move_method_cursor(self, *, offset: int) -> None:
-        method_list = self.query_one("#login-method-list", ListView)
-        item_count = len(method_list.children)
-        if item_count == 0:
-            method_list.index = None
-            return
-        current_index = method_list.index if method_list.index is not None else 0
-        method_list.index = (current_index + offset) % item_count
-
-
-class LoginMethodListView(ListView):
-    """List view with wrapping arrow navigation for the login method picker."""
-
-    def action_cursor_up(self) -> None:
-        """Move to the previous login method."""
-        self._move_cursor(offset=-1)
-
-    def action_cursor_down(self) -> None:
-        """Move to the next login method."""
-        self._move_cursor(offset=1)
-
-    def _move_cursor(self, *, offset: int) -> None:
-        item_count = len(self.children)
-        if item_count == 0:
-            self.index = None
-            return
-        current_index = self.index if self.index is not None else 0
-        self.index = (current_index + offset) % item_count
 
 
 class ThemePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TuiThemeName | None]):
@@ -4461,7 +4343,7 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelChoice | None])
         self.dismiss(None)
 
 
-#: The dialog's input for each field a custom provider's check can fault.
+#: The dialog's control for each field a custom provider's check can fault.
 _CUSTOM_PROVIDER_INPUTS: dict[CustomProviderField, str] = {
     "provider_name": "custom-provider-name",
     "base_url": "custom-provider-base-url",
@@ -4472,121 +4354,228 @@ _CUSTOM_PROVIDER_INPUTS: dict[CustomProviderField, str] = {
 }
 
 
+def custom_provider_id(name: str) -> str:
+    """The id a custom provider named `name` is used by in commands and config.
+
+    ``Nebius AI Studio`` becomes ``nebius-ai-studio``; a name that is already
+    an id, such as ``nebius``, is kept.
+    """
+    return re.sub(r"[^a-z0-9_-]+", "-", name.strip().casefold()).strip("-")
+
+
+def custom_provider_key_env(provider_id: str) -> str:
+    """The environment variable a custom provider's key is also read from."""
+    return re.sub(r"[^A-Z0-9]+", "_", provider_id.upper()).strip("_") + "_API_KEY"
+
+
+class DefaultModelChoice(Static, can_focus=True):
+    """A choice among the models the form lists: ←/→ change it, Enter submits the form."""
+
+    BINDINGS: ClassVar[list[BindingEntry]] = [
+        Binding("left", "step(-1)", "Previous", show=False),
+        Binding("right", "step(1)", "Next", show=False),
+        Binding("enter", "screen.submit", "Add", show=False),
+    ]
+
+    def __init__(self, *, id: str) -> None:
+        super().__init__("", id=id, markup=False)
+        self.models: tuple[str, ...] = ()
+        self.index = 0
+
+    @property
+    def value(self) -> str:
+        """The chosen model, or "" while no model is listed."""
+        return self.models[self.index] if self.models else ""
+
+    def set_models(self, models: tuple[str, ...]) -> None:
+        """Offer `models`, keeping the chosen one while it is still listed."""
+        current = self.value
+        self.models = models
+        self.index = models.index(current) if current in models else 0
+        self._show()
+
+    def action_step(self, offset: int) -> None:
+        """Choose the previous or next model, stopping at either end."""
+        if self.models:
+            self.index = max(0, min(len(self.models) - 1, self.index + offset))
+            self._show()
+
+    def on_mount(self) -> None:
+        """Show the empty choice."""
+        self._show()
+
+    def _show(self) -> None:
+        if not self.models:
+            self.update("  The first model listed")
+            self.add_class("-empty")
+            return
+        self.remove_class("-empty")
+        before = "‹ " if self.index > 0 else "  "
+        after = " ›" if self.index < len(self.models) - 1 else ""
+        self.update(f"{before}{self.value}{after}")
+
+
 class CustomProviderLoginScreen(
     FitsTerminal, ButtonActions, ModalScreen[CustomProviderLoginResult | _LoginFlowAction | None]
 ):
-    """Prompt for adding an OpenAI-compatible custom provider.
+    """Form for adding an OpenAI-compatible provider: Settings' "Add an API endpoint".
 
-    Enter saves from any field; Tab moves to the next one.
+    Add is dimmed until the form can be saved. Enter adds from any field once
+    it can, and otherwise moves to the field that still needs something; Tab
+    moves to the next field.
     """
 
     FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
-        "#custom-provider-fields": 21,
+        "#custom-provider-fields": 20,
     }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "back", "Back"),
-        Binding("ctrl+d", "close", "Close", priority=True),
+        Binding("escape", "cancel", "Cancel"),
     ]
 
-    _INPUT_ORDER: ClassVar[tuple[str, ...]] = (
+    _INPUT_IDS: ClassVar[tuple[str, ...]] = (
         "custom-provider-name",
-        "custom-provider-display-name",
         "custom-provider-base-url",
-        "custom-provider-api-key-env",
         "custom-provider-models",
-        "custom-provider-default-model",
         "custom-provider-api-key",
+        "custom-provider-api-key-env",
     )
 
-    def __init__(self, *, theme: TuiTheme) -> None:
+    def __init__(self, *, theme: TuiTheme, can_go_back: bool = False) -> None:
         super().__init__()
         self.theme = theme
+        self.can_go_back = can_go_back
 
     def compose(self) -> ComposeResult:
-        """Compose the custom provider prompt."""
-        with Vertical(id="login-screen"):
-            yield Static("Add custom provider", id="login-title")
-            yield Static(
-                "Short provider name is used in commands/config.",
-                id="custom-provider-help",
+        """Compose the form: a label beside each field."""
+
+        def row(label: str, field: Widget) -> Horizontal:
+            return Horizontal(
+                Label(label, classes="custom-provider-label"), field, classes="custom-provider-row"
             )
+
+        with Vertical(id="login-screen"):
+            yield Static("Add an API endpoint", id="login-title")
+            yield Static("Any OpenAI-compatible server, by its URL.", id="custom-provider-help")
             with VerticalScroll(id="custom-provider-fields", can_focus=False):
-                yield Input(placeholder="Provider name/id, e.g. nebius", id="custom-provider-name")
-                yield Input(
-                    placeholder="Display name shown in UI, e.g. Nebius AI Studio",
-                    id="custom-provider-display-name",
+                yield row(
+                    "Name", Input(placeholder="e.g. Nebius AI Studio", id="custom-provider-name")
                 )
-                yield Input(
-                    placeholder="OpenAI-compatible base URL, e.g. https://api.studio.nebius.ai/v1",
-                    id="custom-provider-base-url",
+                yield Static("", id="custom-provider-id", classes="custom-provider-note")
+                yield row(
+                    "URL",
+                    Input(
+                        placeholder="e.g. https://api.studio.nebius.ai/v1",
+                        id="custom-provider-base-url",
+                    ),
                 )
-                yield Input(
-                    placeholder="API key environment variable fallback, e.g. NEBIUS_API_KEY",
-                    id="custom-provider-api-key-env",
+                yield row(
+                    "Models",
+                    Input(
+                        placeholder="Model ids, separated by commas",
+                        id="custom-provider-models",
+                    ),
                 )
-                yield Input(
-                    placeholder="Model ids, comma-separated, e.g. model-a, model-b",
-                    id="custom-provider-models",
+                yield row("Default", DefaultModelChoice(id="custom-provider-default-model"))
+                yield row(
+                    "API key",
+                    Input(placeholder="Paste API key", password=True, id="custom-provider-api-key"),
                 )
-                yield Input(
-                    placeholder="Default model id, must be listed above",
-                    id="custom-provider-default-model",
-                )
-                yield Input(
-                    placeholder="Paste API key to save for this provider",
-                    password=True,
-                    id="custom-provider-api-key",
-                )
-            yield ButtonRow((_BACK_BUTTON, _SAVE_BUTTON), id="login-buttons")
+                yield row("Key variable", Input(id="custom-provider-api-key-env"))
+                yield Static("", id="custom-provider-problem", classes="custom-provider-note")
+            yield ButtonRow(
+                _step_buttons(DialogButton("Add", "save", "default"), self.can_go_back),
+                id="login-buttons",
+            )
             yield Static(
-                key_help(("Tab", "moves to the next field"), ("Ctrl+D", "closes")),
+                key_help(("Tab", "moves to the next field"), ("←/→", "choose the default")),
                 id="login-footer",
             )
 
     def on_mount(self) -> None:
-        """Focus the first provider-detail field."""
+        """Focus the first field, with Add dimmed until there is something to add."""
+        self._revalidate()
         self.query_one("#custom-provider-name", Input).focus()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Recheck the form as it is typed."""
+        if event.input.id in self._INPUT_IDS:
+            event.stop()
+            self._revalidate()
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Save from whichever field Enter was pressed in."""
-        if event.input.id not in self._INPUT_ORDER:
+        """Enter in any field: add, or go to the field that needs something."""
+        if event.input.id in self._INPUT_IDS:
+            event.stop()
+            self.action_submit()
+
+    def action_submit(self) -> None:
+        """Add when the form can be saved, else focus the field at fault."""
+        login, problem = self._check()
+        if problem is None:
+            self.dismiss(self._result(login))
             return
-        event.stop()
-        self.action_save()
+        self.query_one(f"#{_CUSTOM_PROVIDER_INPUTS[problem.field]}").focus()
 
     def action_save(self) -> None:
-        """Dismiss with the provider details, or mark the field that is wrong."""
-        result = self._collect_result()
-        if result is not None:
-            self.dismiss(result)
+        """The Add button: dimmed, it is not pressed while there is a problem."""
+        login, problem = self._check()
+        if problem is None:
+            self.dismiss(self._result(login))
 
-    def _collect_result(self) -> CustomProviderLoginResult | None:
+    def _login(self) -> CustomProviderLogin:
         def value(input_id: str) -> str:
             return self.query_one(f"#{input_id}", Input).value.strip()
 
-        provider_name = value("custom-provider-name")
-        login = CustomProviderLogin(
-            provider_name=provider_name,
-            display_name=value("custom-provider-display-name") or provider_name,
+        name = value("custom-provider-name")
+        provider_id = custom_provider_id(name)
+        models = tuple(
+            dict.fromkeys(
+                item.strip() for item in value("custom-provider-models").split(",") if item.strip()
+            )
+        )
+        return CustomProviderLogin(
+            provider_name=provider_id,
+            display_name=name,
             base_url=value("custom-provider-base-url"),
-            api_key_env=value("custom-provider-api-key-env"),
-            models=tuple(
-                dict.fromkeys(
-                    item.strip()
-                    for item in value("custom-provider-models").split(",")
-                    if item.strip()
-                )
-            ),
-            default_model=value("custom-provider-default-model"),
+            api_key_env=value("custom-provider-api-key-env")
+            or (custom_provider_key_env(provider_id) if provider_id else ""),
+            models=models,
+            default_model=self.query_one(DefaultModelChoice).value,
             api_key=value("custom-provider-api-key"),
         )
+
+    def _check(self) -> tuple[CustomProviderLogin, CustomProviderProblem | None]:
         # The session refuses the same, so the dialog and it cannot disagree.
-        problem = custom_provider_problem(login)
+        login = self._login()
+        return login, custom_provider_problem(login)
+
+    def _revalidate(self) -> None:
+        """Dim Add while the form cannot be saved; name a problem in what was typed."""
+        name = self.query_one("#custom-provider-name", Input).value.strip()
+        provider_id = custom_provider_id(name)
+        self.query_one("#custom-provider-id", Static).update(
+            f"Used in commands as {provider_id}" if provider_id else ""
+        )
+        self.query_one("#custom-provider-api-key-env", Input).placeholder = (
+            f"{custom_provider_key_env(provider_id)} (optional)" if provider_id else "Optional"
+        )
+        self.query_one(DefaultModelChoice).set_models(self._login().models)
+        _, problem = self._check()
+        self.query_one(ButtonRow).set_dimmed("save", problem is not None)
+        for widget_id in _CUSTOM_PROVIDER_INPUTS.values():
+            self.query_one(f"#{widget_id}").remove_class("-invalid")
+        message = ""
         if problem is not None:
-            self.query_one("#custom-provider-help", Static).update(problem.message)
-            self.query_one(f"#{_CUSTOM_PROVIDER_INPUTS[problem.field]}", Input).focus()
-            return None
+            # A field not yet filled in is not a problem to name: Add is dimmed.
+            field = self.query_one(f"#{_CUSTOM_PROVIDER_INPUTS[problem.field]}")
+            if not isinstance(field, Input) or field.value.strip():
+                message = problem.message
+                field.add_class("-invalid")
+        self.query_one("#custom-provider-problem", Static).update(message)
+
+    @staticmethod
+    def _result(login: CustomProviderLogin) -> CustomProviderLoginResult:
         return CustomProviderLoginResult(
             provider_name=login.provider_name,
             display_name=login.display_name,
@@ -4598,11 +4587,11 @@ class CustomProviderLoginScreen(
         )
 
     def action_back(self) -> None:
-        """Return to the login method picker."""
+        """Return to the step before this one."""
         self.dismiss(_LoginFlowAction.BACK)
 
-    def action_close(self) -> None:
-        """Close the entire login flow."""
+    def action_cancel(self) -> None:
+        """Close the login flow without saving."""
         self.dismiss(None)
 
 
@@ -4610,23 +4599,24 @@ class LoginScreen(ButtonActions, ModalScreen[str | _LoginFlowAction | None]):
     """Password prompt for saving a provider API key."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "back", "Back"),
-        Binding("ctrl+d", "close", "Close", priority=True),
+        Binding("escape", "cancel", "Cancel"),
     ]
 
-    def __init__(self, provider: ProviderCatalogEntry, *, theme: TuiTheme) -> None:
+    def __init__(
+        self, provider: ProviderCatalogEntry, *, theme: TuiTheme, can_go_back: bool = False
+    ) -> None:
         super().__init__()
         self.provider = provider
         self.theme = theme
+        self.can_go_back = can_go_back
 
     def compose(self) -> ComposeResult:
         """Compose the provider login prompt."""
         with Vertical(id="login-screen"):
-            yield Static(f"Login: {self.provider.display_name}", id="login-title")
+            yield Static(f"Sign in to {self.provider.display_name}", id="login-title")
             yield Static("Paste this provider's API key.", id="login-help")
             yield Input(placeholder="Paste API key", password=True, id="login-api-key")
-            yield ButtonRow((_BACK_BUTTON, _SAVE_BUTTON), id="login-buttons")
-            yield Static(key_help(("Ctrl+D", "closes")), id="login-footer")
+            yield ButtonRow(_step_buttons(_SAVE_BUTTON, self.can_go_back), id="login-buttons")
 
     def on_mount(self) -> None:
         """Focus the API key field; Save waits for a key."""
@@ -4652,20 +4642,23 @@ class LoginScreen(ButtonActions, ModalScreen[str | _LoginFlowAction | None]):
             self.dismiss(key)
 
     def action_back(self) -> None:
-        """Return to the login method picker without saving."""
+        """Return to the step before this one without saving."""
         self.dismiss(_LoginFlowAction.BACK)
 
-    def action_close(self) -> None:
-        """Close the entire login flow."""
+    def action_cancel(self) -> None:
+        """Close the login flow without saving."""
         self.dismiss(None)
+
+
+#: What the OAuth code field asks for, unless the provider's prompt says otherwise.
+_OAUTH_CODE_PLACEHOLDER = "Paste redirect URL or authorization code"
 
 
 class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAction | None]):
     """OAuth login flow for providers backed by subscription auth."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "back", "Back"),
-        Binding("ctrl+d", "close", "Close", priority=True),
+        Binding("escape", "cancel", "Cancel"),
     ]
 
     def __init__(
@@ -4674,10 +4667,12 @@ class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAc
         *,
         theme: TuiTheme,
         login: Callable[[OAuthLoginCallbacks], Awaitable[OAuthCredential]] | None = None,
+        can_go_back: bool = False,
     ) -> None:
         super().__init__()
         self.provider = provider
         self.theme = theme
+        self.can_go_back = can_go_back
         self._login = login
         self._manual_code_future: asyncio.Future[str] | None = None
         self._manual_code_value: str | None = None
@@ -4686,29 +4681,45 @@ class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAc
     def compose(self) -> ComposeResult:
         """Compose the OAuth login prompt."""
         with Vertical(id="login-screen"):
-            yield Static(f"Login: {self.provider.display_name}", id="login-title")
+            yield Static(f"Sign in to {self.provider.display_name}", id="login-title")
             yield Static("Follow the provider instructions to complete login.", id="login-help")
             yield Static("", id="login-oauth-url")
-            yield Input(
-                placeholder="Paste redirect URL or authorization code",
-                id="login-oauth-code",
-            )
+            # Shown only while the flow waits for something typed: a device
+            # flow's code goes into the browser, not here.
+            yield Input(placeholder=_OAUTH_CODE_PLACEHOLDER, id="login-oauth-code")
             yield ButtonRow(
-                (_BACK_BUTTON, DialogButton("Submit Code", "submit_code", "default")),
+                _step_buttons(
+                    DialogButton("Submit Code", "submit_code", "default"), self.can_go_back
+                ),
                 id="login-buttons",
             )
-            yield Static(key_help(("Ctrl+D", "closes")), id="login-footer")
 
     def on_mount(self) -> None:
-        """Focus the manual-code field and start OAuth."""
-        self.query_one("#login-oauth-code", Input).focus()
+        """Start OAuth, with the code field hidden until the flow asks for one."""
+        self.query_one("#login-oauth-code", Input).display = False
         self._dim_submit()
         self.run_worker(self._run_login(), exclusive=True)
 
     def _dim_submit(self) -> None:
-        """Dim Submit Code while there is no code and the prompt needs one."""
-        empty = not self.query_one("#login-oauth-code", Input).value.strip()
-        self.query_one(ButtonRow).set_dimmed("submit_code", empty and not self._prompt_allows_empty)
+        """Dim Submit Code while nothing is asked, or the field is empty and must not be."""
+        code = self.query_one("#login-oauth-code", Input)
+        empty = not code.value.strip()
+        self.query_one(ButtonRow).set_dimmed(
+            "submit_code", not code.display or (empty and not self._prompt_allows_empty)
+        )
+
+    def _show_code_field(self, placeholder: str | None = None) -> None:
+        code = self.query_one("#login-oauth-code", Input)
+        code.placeholder = placeholder or _OAUTH_CODE_PLACEHOLDER
+        code.display = True
+        code.focus()
+        self._dim_submit()
+
+    def _hide_code_field(self) -> None:
+        code = self.query_one("#login-oauth-code", Input)
+        code.value = ""
+        code.display = False
+        self._dim_submit()
 
     async def _run_login(self) -> None:
         try:
@@ -4767,21 +4778,22 @@ class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAc
     async def _prompt_for_code(self, prompt: OAuthPrompt) -> str:
         self.query_one("#login-help", Static).update(prompt.message)
         self._prompt_allows_empty = prompt.allow_empty
-        self._dim_submit()
         try:
-            return await self._manual_code_input()
+            return await self._manual_code_input(prompt.placeholder)
         finally:
             self._prompt_allows_empty = False
             if self.is_attached:
-                self._dim_submit()
+                # Answered: what the flow does next needs nothing typed here.
+                self._hide_code_field()
 
     async def _select_option(self, prompt: OAuthSelectPrompt) -> str | None:
         self.query_one("#login-help", Static).update(prompt.message)
         return prompt.options[0].id if prompt.options else None
 
-    async def _manual_code_input(self) -> str:
+    async def _manual_code_input(self, placeholder: str | None = None) -> str:
         if self._manual_code_value is not None:
             return self._manual_code_value
+        self._show_code_field(placeholder)
         loop = asyncio.get_running_loop()
         self._manual_code_future = loop.create_future()
         try:
@@ -4811,12 +4823,12 @@ class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAc
             self._manual_code_future.set_result(value)
 
     def action_back(self) -> None:
-        """Return to the login method picker without saving credentials."""
+        """Return to the step before this one without saving credentials."""
         self._cancel_manual_code_input()
         self.dismiss(_LoginFlowAction.BACK)
 
-    def action_close(self) -> None:
-        """Close the entire login flow without saving credentials."""
+    def action_cancel(self) -> None:
+        """Close the login flow without saving credentials."""
         self._cancel_manual_code_input()
         self.dismiss(None)
 
@@ -5598,7 +5610,6 @@ class TauTuiApp(RowKeys, App[None]):
         color: $tau-muted-text;
     }
 
-    LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     ThemePickerScreen,
     ExtensionsScreen,
@@ -5606,7 +5617,6 @@ class TauTuiApp(RowKeys, App[None]):
         align: center middle;
     }
 
-    #login-method-picker,
     #login-provider-picker,
     #theme-picker,
     #extensions-screen {
@@ -5620,7 +5630,6 @@ class TauTuiApp(RowKeys, App[None]):
         border: solid $tau-border;
     }
 
-    #login-method-title,
     #login-provider-title,
     #theme-picker-title,
     #extensions-title,
@@ -5631,7 +5640,6 @@ class TauTuiApp(RowKeys, App[None]):
         margin-bottom: 1;
     }
 
-    #login-method-list,
     #login-provider-list,
     #theme-picker-list,
     #extensions-list,
@@ -5651,7 +5659,6 @@ class TauTuiApp(RowKeys, App[None]):
         width: auto;
     }
 
-    #login-method-list ListItem Label,
     #login-provider-list ListItem Label,
     #theme-picker-list ListItem Label,
     #extensions-list ListItem Label,
@@ -5659,7 +5666,6 @@ class TauTuiApp(RowKeys, App[None]):
         color: $tau-screen-text;
     }
 
-    #login-method-list ListItem.-highlight Label,
     #login-provider-list ListItem.-highlight Label,
     #theme-picker-list ListItem.-highlight Label,
     #extensions-list ListItem.-highlight Label {
@@ -5681,17 +5687,6 @@ class TauTuiApp(RowKeys, App[None]):
     #models-list > .tree--guides-hover,
     #models-list > .tree--guides-selected {
         color: $tau-border;
-    }
-
-    #login-method-intro {
-        height: 1;
-        color: $tau-muted-text;
-        margin-bottom: 1;
-    }
-
-    #login-method-list {
-        height: auto;
-        max-height: 10;
     }
 
     #login-provider-search,
@@ -5837,18 +5832,59 @@ class TauTuiApp(RowKeys, App[None]):
     }
 
     #login-api-key,
-    #login-oauth-code,
-    #custom-provider-name,
-    #custom-provider-display-name,
-    #custom-provider-base-url,
-    #custom-provider-api-key-env,
-    #custom-provider-models,
-    #custom-provider-default-model,
-    #custom-provider-api-key {
+    #login-oauth-code {
         background: $tau-prompt-background;
         color: $tau-prompt-text;
         border: solid $tau-prompt-border;
         margin-bottom: 1;
+    }
+
+    .custom-provider-row {
+        height: 3;
+    }
+
+    .custom-provider-label {
+        width: 13;
+        padding-top: 1;
+        color: $tau-chrome-text;
+    }
+
+    .custom-provider-row Input,
+    #custom-provider-default-model {
+        width: 1fr;
+        background: $tau-prompt-background;
+        color: $tau-prompt-text;
+        border: solid $tau-prompt-border;
+    }
+
+    .custom-provider-row Input.-invalid,
+    #custom-provider-default-model.-invalid {
+        border: solid $error;
+    }
+
+    #custom-provider-default-model {
+        height: 3;
+        /* With its two-character "‹ " marker, the model's name lines up
+           with the text typed above and below it. */
+        padding: 0 1;
+    }
+
+    #custom-provider-default-model:focus {
+        border: solid $tau-accent;
+    }
+
+    #custom-provider-default-model.-empty {
+        color: $tau-muted-text;
+    }
+
+    .custom-provider-note {
+        height: 1;
+        margin-left: 13;
+        color: $tau-muted-text;
+    }
+
+    #custom-provider-problem {
+        color: $error;
     }
 
     #login-oauth-url {
@@ -8271,7 +8307,6 @@ class TauTuiApp(RowKeys, App[None]):
             | PromptTemplatePickerScreen
             | SkillPickerScreen
             | TreePickerScreen
-            | LoginMethodPickerScreen
             | LoginProviderPickerScreen
             | ThemePickerScreen
             | ExtensionsScreen
@@ -8313,7 +8348,6 @@ class TauTuiApp(RowKeys, App[None]):
             | PromptTemplatePickerScreen
             | SkillPickerScreen
             | TreePickerScreen
-            | LoginMethodPickerScreen
             | LoginProviderPickerScreen
             | ThemePickerScreen
             | ExtensionsScreen
@@ -8935,67 +8969,51 @@ class TauTuiApp(RowKeys, App[None]):
         self._notify(LOGIN_REFUSED_MESSAGE, severity="error")
         return True
 
-    def _open_login_picker(self) -> None:
+    def _open_login_picker(self, *, highlight: LoginChoice | None = None) -> None:
+        """Open the login flow's provider list, on `highlight` when going back to it."""
         if self._refuses_login():
-            return
-        self.push_screen(
-            LoginMethodPickerScreen(theme=self.tui_settings.resolved_theme),
-            callback=self._handle_login_method_result,
-        )
-
-    def _handle_login_method_result(self, method: str | None) -> None:
-        if method is None:
-            return
-        if method == "subscription":
-            providers = _subscription_login_providers(BUILTIN_PROVIDER_CATALOG)
-        elif method == "api-key":
-            providers = _api_key_login_providers(BUILTIN_PROVIDER_CATALOG)
-        elif method == "custom":
-            self._open_custom_provider_login()
-            return
-        else:
-            self._notify(f"Unknown login method: {method}", severity="error")
-            return
-        if not providers:
-            self._notify("No login providers are available for that method.", severity="warning")
             return
         self.push_screen(
             LoginProviderPickerScreen(
-                providers,
+                _login_choices(BUILTIN_PROVIDER_CATALOG),
                 theme=self.tui_settings.resolved_theme,
-                back_on_cancel=True,
+                highlight=highlight,
             ),
-            callback=lambda provider_name: self._handle_login_provider_result(
-                provider_name,
-                method=method,
-            ),
+            callback=self._handle_login_provider_result,
         )
 
-    def _handle_login_provider_result(
-        self,
-        provider_name: str | _LoginFlowAction | None,
-        *,
-        method: str | None = None,
-    ) -> None:
-        if provider_name is _LoginFlowAction.BACK:
-            self._open_login_picker()
-        elif provider_name is not None:
-            self._open_login(provider_name, method=method)
+    def _handle_login_provider_result(self, choice: LoginChoice | None) -> None:
+        if choice is None:
+            return
 
-    def _open_custom_provider_login(self) -> None:
+        def back() -> None:
+            self._open_login_picker(highlight=choice)
+
+        if choice.method == "custom":
+            self._open_custom_provider_login(back=back)
+        else:
+            self._open_login(choice.provider_name, method=choice.method, back=back)
+
+    def _open_custom_provider_login(self, *, back: Callable[[], None] | None = None) -> None:
+        """Open the custom provider form; `back` reopens the step it came from."""
         if self._refuses_login():
             return
         self.push_screen(
-            CustomProviderLoginScreen(theme=self.tui_settings.resolved_theme),
-            callback=self._handle_custom_provider_login_result,
+            CustomProviderLoginScreen(
+                theme=self.tui_settings.resolved_theme, can_go_back=back is not None
+            ),
+            callback=lambda result: self._handle_custom_provider_login_result(result, back=back),
         )
 
     async def _handle_custom_provider_login_result(
         self,
         result: CustomProviderLoginResult | _LoginFlowAction | None,
+        *,
+        back: Callable[[], None] | None = None,
     ) -> None:
         if result is _LoginFlowAction.BACK:
-            self._open_login_picker()
+            if back is not None:
+                back()
             return
         if result is None:
             return
@@ -9020,7 +9038,14 @@ class TauTuiApp(RowKeys, App[None]):
         self._notify(f"Saved custom provider {result.display_name}.")
         self._refresh()
 
-    def _open_login(self, provider_name: str, *, method: str | None = None) -> None:
+    def _open_login(
+        self,
+        provider_name: str,
+        *,
+        method: str | None = None,
+        back: Callable[[], None] | None = None,
+    ) -> None:
+        """Open the sign-in step for a provider; `back` reopens the step it came from."""
         if self._refuses_login():
             return
         entry = builtin_provider_entry(provider_name)
@@ -9047,24 +9072,32 @@ class TauTuiApp(RowKeys, App[None]):
                     entry,
                     theme=self.tui_settings.resolved_theme,
                     login=login,
+                    can_go_back=back is not None,
                 ),
                 callback=lambda credential: self._handle_oauth_login_navigation_result(
-                    entry, credential
+                    entry, credential, back=back
                 ),
             )
             return
         self.push_screen(
-            LoginScreen(entry, theme=self.tui_settings.resolved_theme),
-            callback=lambda api_key: self._handle_api_key_login_navigation_result(entry, api_key),
+            LoginScreen(
+                entry, theme=self.tui_settings.resolved_theme, can_go_back=back is not None
+            ),
+            callback=lambda api_key: self._handle_api_key_login_navigation_result(
+                entry, api_key, back=back
+            ),
         )
 
     async def _handle_api_key_login_navigation_result(
         self,
         entry: ProviderCatalogEntry,
         result: str | _LoginFlowAction | None,
+        *,
+        back: Callable[[], None] | None = None,
     ) -> None:
         if result is _LoginFlowAction.BACK:
-            self._open_login_picker()
+            if back is not None:
+                back()
         else:
             await self._handle_login_result(entry, result)
 
@@ -9098,9 +9131,12 @@ class TauTuiApp(RowKeys, App[None]):
         self,
         entry: ProviderCatalogEntry,
         result: OAuthCredential | _LoginFlowAction | None,
+        *,
+        back: Callable[[], None] | None = None,
     ) -> None:
         if result is _LoginFlowAction.BACK:
-            self._open_login_picker()
+            if back is not None:
+                back()
         else:
             await self._handle_oauth_login_result(entry, result)
 
@@ -9149,18 +9185,21 @@ class TauTuiApp(RowKeys, App[None]):
             return
         self.push_screen(
             LoginProviderPickerScreen(
-                providers,
+                [
+                    LoginChoice(
+                        _login_provider_label(provider), provider.name, provider.display_name
+                    )
+                    for provider in providers
+                ],
                 theme=self.tui_settings.resolved_theme,
-                title="Logout",
+                title="Log out",
             ),
             callback=self._handle_logout_provider_result,
         )
 
-    async def _handle_logout_provider_result(
-        self, provider_name: str | _LoginFlowAction | None
-    ) -> None:
-        if isinstance(provider_name, str):
-            await self._logout(provider_name)
+    async def _handle_logout_provider_result(self, choice: LoginChoice | None) -> None:
+        if choice is not None:
+            await self._logout(choice.provider_name)
 
     async def _logout(self, provider_name: str) -> None:
         # A name that is no built-in provider's may be a custom provider the
@@ -10400,17 +10439,34 @@ def _login_provider_label(provider: ProviderCatalogEntry) -> str:
     return f"{provider.display_name} — {provider.name}"
 
 
-def _subscription_login_providers(
-    providers: Sequence[ProviderCatalogEntry],
-) -> tuple[ProviderCatalogEntry, ...]:
-    provider_ids = oauth_provider_ids()
-    return tuple(provider for provider in providers if provider.name in provider_ids)
+def _login_choices(providers: Sequence[ProviderCatalogEntry]) -> tuple[LoginChoice, ...]:
+    """The login provider list: a row for each way into each provider, then Other.
 
-
-def _api_key_login_providers(
-    providers: Sequence[ProviderCatalogEntry],
-) -> tuple[ProviderCatalogEntry, ...]:
-    return tuple(provider for provider in providers if "api_key" in provider.auth_methods)
+    A provider with both an API key and an account sign-in, as Anthropic has,
+    gets a row for each, so every row leads to one step.
+    """
+    oauth_ids = oauth_provider_ids()
+    choices: list[LoginChoice] = []
+    for provider in providers:
+        if "api_key" in provider.auth_methods:
+            choices.append(
+                LoginChoice(
+                    f"{provider.display_name} — API key",
+                    provider.name,
+                    provider.display_name,
+                    method="api-key",
+                )
+            )
+        if provider.name in oauth_ids:
+            choices.append(
+                LoginChoice(
+                    f"{provider.display_name} — sign in with your account",
+                    provider.name,
+                    provider.display_name,
+                    method="subscription",
+                )
+            )
+    return (*choices, OTHER_PROVIDER_CHOICE)
 
 
 def _stored_credential_providers(
@@ -10465,16 +10521,19 @@ def _model_name(choice: ModelChoice) -> str:
 
 
 def _filter_login_providers(
-    providers: Sequence[ProviderCatalogEntry],
+    choices: Sequence[LoginChoice],
     query: str,
-) -> tuple[ProviderCatalogEntry, ...]:
+) -> tuple[LoginChoice, ...]:
+    """The rows whose provider's name or display name holds `query`, and the pinned rows."""
     normalized = query.strip().casefold()
     if not normalized:
-        return tuple(providers)
+        return tuple(choices)
     return tuple(
-        provider
-        for provider in providers
-        if normalized in provider.name.casefold() or normalized in provider.display_name.casefold()
+        choice
+        for choice in choices
+        if choice.pinned
+        or normalized in choice.provider_name.casefold()
+        or normalized in choice.display_name.casefold()
     )
 
 

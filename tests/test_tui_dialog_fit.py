@@ -44,7 +44,6 @@ from tau_coding.tui.app import (
     ExtensionInputScreen,
     ExtensionSelectScreen,
     ExtensionsScreen,
-    LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
     ModelsScreen,
@@ -57,6 +56,7 @@ from tau_coding.tui.app import (
     ThemePickerScreen,
     ToolsReferenceScreen,
     TreePickerScreen,
+    _login_choices,
     _textual_theme_for_tau_theme,
 )
 from tau_coding.tui.config import TAU_DARK_THEME
@@ -234,9 +234,8 @@ _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
     "command-output-copy": lambda: CommandOutputScreen(
         "Output", _LONG_TEXT, theme=TAU_DARK_THEME, auto_copy_selection=True
     ),
-    "login-method": lambda: LoginMethodPickerScreen(theme=TAU_DARK_THEME),
     "login-provider": lambda: LoginProviderPickerScreen(
-        [_provider("openai")] * _MANY, theme=TAU_DARK_THEME, back_on_cancel=True
+        _login_choices([_provider("openai")] * _MANY), theme=TAU_DARK_THEME
     ),
     "theme-picker": lambda: ThemePickerScreen(
         current_theme="tau-dark", theme=TAU_DARK_THEME, theme_names=("tau-dark",) * _MANY

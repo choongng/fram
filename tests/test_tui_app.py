@@ -135,12 +135,12 @@ from tau_coding.tui.app import (
     CommandOutputScreen,
     CustomProviderLoginResult,
     CustomProviderLoginScreen,
+    DefaultModelChoice,
     ExtensionCheck,
     ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
     ExtensionsScreen,
-    LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
     ModelDetailPane,
@@ -170,6 +170,8 @@ from tau_coding.tui.app import (
     _theme_css_variables,
     _TuiExtensionUiBridge,
     _visible_completion_state,
+    custom_provider_id,
+    custom_provider_key_env,
 )
 from tau_coding.tui.autocomplete import CompletionItem, CompletionKind, CompletionState
 from tau_coding.tui.config import (
@@ -12792,6 +12794,15 @@ async def test_tui_login_whose_switch_fails_says_the_login_was_saved(
     assert (tmp_path / ".tau" / "credentials.json").exists()
 
 
+def _fill_custom_provider(screen: CustomProviderLoginScreen, **values: str) -> None:
+    for field, value in values.items():
+        screen.query_one(f"#custom-provider-{field.replace('_', '-')}", Input).value = value
+
+
+def _custom_provider_problem(screen: CustomProviderLoginScreen) -> str:
+    return str(screen.query_one("#custom-provider-problem", Static).render())
+
+
 @pytest.mark.anyio
 async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session_does() -> None:
     app = TauTuiApp(FakeSession())
@@ -12801,25 +12812,33 @@ async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session
         await pilot.pause()
         screen = app.screen
         assert isinstance(screen, CustomProviderLoginScreen)
-        for input_id, value in (
-            ("custom-provider-name", "openai"),
-            ("custom-provider-base-url", "https://api.example.test/v1"),
-            ("custom-provider-api-key-env", "OPENAI_API_KEY"),
-            ("custom-provider-models", "m1"),
-            ("custom-provider-default-model", "m1"),
-            ("custom-provider-api-key", "sk-key"),
-        ):
-            screen.query_one(f"#{input_id}", Input).value = value
-
-        assert screen._collect_result() is None
+        _fill_custom_provider(
+            screen,
+            name="OpenAI",
+            base_url="https://api.example.test/v1",
+            models="m1",
+            api_key="sk-key",
+        )
         await pilot.pause()
+
+        # Named beside the form as it is typed, with Add dimmed.
+        assert "openai is a built-in provider" in _custom_provider_problem(screen)
+        name = screen.query_one("#custom-provider-name", Input)
+        assert name.has_class("-invalid")
+        assert screen.query_one(ButtonRow).is_dimmed("save")
+        # The help line keeps its instruction.
         help_text = str(screen.query_one("#custom-provider-help", Static).render())
-        assert "openai is a built-in provider" in help_text
-        assert screen.query_one("#custom-provider-name", Input).has_focus
+        assert help_text == "Any OpenAI-compatible server, by its URL."
+
+        screen.query_one("#custom-provider-api-key", Input).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+        assert name.has_focus
 
 
 @pytest.mark.anyio
-async def test_tui_custom_provider_dialog_saves_from_any_field() -> None:
+async def test_tui_custom_provider_dialog_adds_from_any_field_once_it_can() -> None:
     app = TauTuiApp(FakeSession())
     results: list[object] = []
 
@@ -12827,26 +12846,28 @@ async def test_tui_custom_provider_dialog_saves_from_any_field() -> None:
         screen = CustomProviderLoginScreen(theme=TAU_DARK_THEME)
         app.push_screen(screen, results.append)
         await pilot.pause()
-        for input_id, value in (
-            ("custom-provider-name", "nebius"),
-            ("custom-provider-base-url", "https://api.example.test/v1"),
-            ("custom-provider-api-key-env", "NEBIUS_API_KEY"),
-            ("custom-provider-models", "m1"),
-            ("custom-provider-default-model", "m1"),
-        ):
-            screen.query_one(f"#{input_id}", Input).value = value
+        row = screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Add"]
+        assert row.is_dimmed("save")
+
+        _fill_custom_provider(
+            screen, name="nebius", base_url="https://api.example.test/v1", models="m1"
+        )
+        await pilot.pause()
         assert screen.query_one("#custom-provider-name", Input).has_focus
+        # A field not yet filled in is not named: Add is dimmed, and Enter
+        # goes to the field.
+        assert _custom_provider_problem(screen) == ""
+        assert row.is_dimmed("save")
         await pilot.press("enter")
         await pilot.pause()
-
-        # The key is required: the save is refused and the key's field marked.
         assert results == []
         key = screen.query_one("#custom-provider-api-key", Input)
         assert key.has_focus
-        help_text = str(screen.query_one("#custom-provider-help", Static).render())
-        assert "API key is required" in help_text
 
         key.value = "sk-key"
+        await pilot.pause()
+        assert not row.is_dimmed("save")
         screen.query_one("#custom-provider-name", Input).focus()
         await pilot.press("enter")
         await pilot.pause()
@@ -12855,6 +12876,66 @@ async def test_tui_custom_provider_dialog_saves_from_any_field() -> None:
     result = results[0]
     assert isinstance(result, CustomProviderLoginResult)
     assert result.provider_name == "nebius"
+    assert result.display_name == "nebius"
+    assert result.api_key_env == "NEBIUS_API_KEY"
+    assert result.models == ("m1",)
+    assert result.default_model == "m1"
+
+
+@pytest.mark.anyio
+async def test_tui_custom_provider_dialog_derives_the_id_and_chooses_the_default() -> None:
+    app = TauTuiApp(FakeSession())
+    results: list[object] = []
+
+    async with app.run_test() as pilot:
+        screen = CustomProviderLoginScreen(theme=TAU_DARK_THEME)
+        app.push_screen(screen, results.append)
+        await pilot.pause()
+        _fill_custom_provider(
+            screen,
+            name="Nebius AI Studio",
+            base_url="https://api.example.test/v1",
+            models="model-a, model-b, model-a",
+            api_key="sk-key",
+        )
+        await pilot.pause()
+        note = str(screen.query_one("#custom-provider-id", Static).render())
+        assert note == "Used in commands as nebius-ai-studio"
+        env = screen.query_one("#custom-provider-api-key-env", Input)
+        assert env.placeholder == "NEBIUS_AI_STUDIO_API_KEY (optional)"
+
+        default = screen.query_one("#custom-provider-default-model", DefaultModelChoice)
+        assert default.value == "model-a"
+        default.focus()
+        await pilot.press("right", "right")
+        assert default.value == "model-b"
+        assert "‹ model-b" in str(default.render())
+
+        # Still listed, the chosen default stays as the list is edited.
+        _fill_custom_provider(screen, models="model-c, model-b")
+        await pilot.pause()
+        assert default.value == "model-b"
+
+        env.value = "STUDIO_KEY"
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert len(results) == 1
+    result = results[0]
+    assert isinstance(result, CustomProviderLoginResult)
+    assert result.provider_name == "nebius-ai-studio"
+    assert result.display_name == "Nebius AI Studio"
+    assert result.models == ("model-c", "model-b")
+    assert result.default_model == "model-b"
+    assert result.api_key_env == "STUDIO_KEY"
+
+
+def test_custom_provider_id_and_key_env() -> None:
+    assert custom_provider_id("  Nebius AI Studio ") == "nebius-ai-studio"
+    assert custom_provider_id("my_provider") == "my_provider"
+    assert custom_provider_id("Ollama (local)") == "ollama-local"
+    assert custom_provider_key_env("nebius-ai-studio") == "NEBIUS_AI_STUDIO_API_KEY"
+    assert custom_provider_key_env("my_provider") == "MY_PROVIDER_API_KEY"
 
 
 @pytest.mark.anyio
@@ -13037,7 +13118,7 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
 
         assert isinstance(app.screen, LoginProviderPickerScreen)
         title = app.screen.query_one("#login-provider-title", Static)
-        assert str(title.render()) == "Logout"
+        assert str(title.render()) == "Log out"
         provider_list = app.screen.query_one("#login-provider-list", ListView)
         labels = [str(item.query_one(Label).render()) for item in provider_list.children]
         assert labels == ["Anthropic — anthropic"]
@@ -13088,7 +13169,7 @@ async def test_tui_logout_offers_and_removes_a_custom_providers_key(
         provider_list = app.screen.query_one("#login-provider-list", ListView)
         labels = [str(item.query_one(Label).render()) for item in provider_list.children]
         assert labels == ["Anthropic — anthropic", "nebius"]
-        app.screen.dismiss("nebius")
+        app.screen.dismiss(app.screen.choices[1])
         await pilot.pause()
 
     assert store.get("nebius") is None
@@ -13167,122 +13248,42 @@ async def test_tui_login_in_a_session_that_saves_no_settings_is_refused_before_a
     assert not (tmp_path / ".tau" / "credentials.json").exists()
 
 
+async def _open_login_list(pilot: Any, app: TauTuiApp) -> LoginProviderPickerScreen:
+    prompt = app.query_one("#prompt")
+    prompt.value = "/login"
+    await pilot.press("enter")
+    await pilot.wait_for_scheduled_animations()
+    screen = app.screen
+    assert isinstance(screen, LoginProviderPickerScreen)
+    return screen
+
+
+def _login_labels(screen: LoginProviderPickerScreen) -> list[str]:
+    provider_list = screen.query_one("#login-provider-list", ListView)
+    return [str(item.query_one(Label).render()) for item in provider_list.children]
+
+
 @pytest.mark.anyio
-async def test_tui_login_opens_method_picker() -> None:
+async def test_tui_login_opens_one_provider_list() -> None:
     app = TauTuiApp(FakeSession())
 
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
+        screen = await _open_login_list(pilot, app)
 
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        method_list = app.screen.query_one("#login-method-list", ListView)
-        labels = [str(item.query_one(Label).render()) for item in method_list.children]
-        assert labels == [
-            "Subscription — OAuth account",
-            "API key — built-in provider",
-            "Custom provider — OpenAI-compatible",
+        assert str(screen.query_one("#login-provider-title", Static).render()) == "Add provider"
+        labels = _login_labels(screen)
+        assert labels[:4] == [
+            "OpenAI — API key",
+            "OpenAI Codex subscription — sign in with your account",
+            "Anthropic — API key",
+            "Anthropic — sign in with your account",
         ]
-        assert app.screen.focused is method_list
-        assert method_list.index == 0
-
-
-@pytest.mark.anyio
-async def test_tui_login_method_picker_supports_arrow_keys() -> None:
-    app = TauTuiApp(FakeSession())
-
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        method_list = app.screen.query_one("#login-method-list", ListView)
-        assert app.screen.focused is method_list
-        assert method_list.index == 0
-
-        await pilot.press("down")
-        await pilot.pause()
-        assert method_list.index == 1
-
-        await pilot.press("up")
-        await pilot.pause()
-        assert method_list.index == 0
-
-        await pilot.press("down")
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        provider_list = app.screen.query_one("#login-provider-list", ListView)
-        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
-        assert labels[0] == "OpenAI — openai"
-
-
-@pytest.mark.anyio
-async def test_tui_login_escape_returns_from_provider_picker_to_method_picker() -> None:
-    app = TauTuiApp(FakeSession())
-
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-
-        await pilot.press("escape")
-        await pilot.pause()
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-
-
-@pytest.mark.anyio
-async def test_tui_login_ctrl_d_closes_modal_without_closing_app() -> None:
-    app = TauTuiApp(FakeSession())
-
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-
-        await pilot.press("ctrl+d")
-        await pilot.pause()
-        assert app.is_running
-        assert not isinstance(app.screen, LoginProviderPickerScreen)
-        assert not isinstance(app.screen, LoginMethodPickerScreen)
-
-
-@pytest.mark.anyio
-async def test_tui_login_subscription_opens_oauth_provider_picker() -> None:
-    app = TauTuiApp(FakeSession())
-
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        provider_list = app.screen.query_one("#login-provider-list", ListView)
-        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
-        assert labels == [
-            "OpenAI Codex subscription — openai-codex",
-            "Anthropic — anthropic",
-            "GitHub Copilot — github-copilot",
-        ]
+        assert "GitHub Copilot — sign in with your account" in labels
+        assert labels[-1] == "Other (OpenAI-compatible)…"
         assert "gpt-5.5" not in "\n".join(labels)
+        assert screen.query_one("#login-provider-list", ListView).index == 0
+        row = screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Continue"]
 
 
 @pytest.mark.anyio
@@ -13294,18 +13295,7 @@ async def test_tui_login_api_provider_picker_highlights_first_provider() -> None
     app = TauTuiApp(FakeSession())
 
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        app.screen.action_cursor_down()
-        app.screen.action_select_cursor()
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        screen = app.screen
+        screen = await _open_login_list(pilot, app)
         provider_list = screen.query_one("#login-provider-list", ListView)
 
         # The initial refresh must highlight the first provider before the
@@ -13319,7 +13309,7 @@ async def test_tui_login_api_provider_picker_highlights_first_provider() -> None
         search.value = "moonshot"
         await pilot.wait_for_scheduled_animations()
         assert provider_list.index == 0
-        assert screen.visible_providers[0].name.startswith("moonshot")
+        assert screen.visible_choices[0].provider_name.startswith("moonshot")
 
         await pilot.press("down")
         await pilot.press("enter")
@@ -13333,37 +13323,23 @@ async def test_tui_login_api_provider_picker_filters_by_name_and_display_name() 
     app = TauTuiApp(FakeSession())
 
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        app.screen.action_cursor_down()
-        app.screen.action_select_cursor()
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        search = app.screen.query_one("#login-provider-search", Input)
+        screen = await _open_login_list(pilot, app)
+        search = screen.query_one("#login-provider-search", Input)
         search.value = "kimi"
-
-        # Flush the asynchronous filter events completely
         await pilot.wait_for_scheduled_animations()
 
-        provider_list = app.screen.query_one("#login-provider-list", ListView)
-        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
-        assert "Moonshot AI (Kimi) — moonshotai" in labels
-        assert "Kimi Code subscription — kimi-code" in labels
+        labels = _login_labels(screen)
+        assert "Moonshot AI (Kimi) — API key" in labels
+        assert "Kimi Code subscription — API key" in labels
 
         search.value = "moonshotai"
-
-        # Flush the second async filter event
         await pilot.wait_for_scheduled_animations()
 
-        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
-        assert labels == [
-            "Moonshot AI (Kimi) — moonshotai",
-            "Moonshot AI (China) — moonshotai-cn",
+        # Other stays, whatever the search: it is where an unknown name goes.
+        assert _login_labels(screen) == [
+            "Moonshot AI (Kimi) — API key",
+            "Moonshot AI (China) — API key",
+            "Other (OpenAI-compatible)…",
         ]
 
         await pilot.press("enter")
@@ -13373,66 +13349,106 @@ async def test_tui_login_api_provider_picker_filters_by_name_and_display_name() 
 
 
 @pytest.mark.anyio
-async def test_tui_login_api_provider_picker_handles_no_matches() -> None:
+async def test_tui_login_with_no_matching_provider_offers_other() -> None:
     app = TauTuiApp(FakeSession())
 
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/login"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        app.screen.action_cursor_down()
-        app.screen.action_select_cursor()
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        search = app.screen.query_one("#login-provider-search", Input)
+        screen = await _open_login_list(pilot, app)
+        search = screen.query_one("#login-provider-search", Input)
         search.value = "no-such-provider"
         # Refreshing the list awaits its mounts, so flush them before asserting.
         await pilot.wait_for_scheduled_animations()
 
-        provider_list = app.screen.query_one("#login-provider-list", ListView)
-        assert len(provider_list.children) == 0
-        assert provider_list.index is None
-        help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()) == "No matching providers · Ctrl+D closes"
-        row = app.screen.query_one(ButtonRow)
-        assert [b.label for b in row.buttons] == ["Back", "Continue"]
-        assert row.is_dimmed("select_cursor")
+        assert _login_labels(screen) == ["Other (OpenAI-compatible)…"]
+        assert screen.query_one("#login-provider-list", ListView).index == 0
+        help_text = screen.query_one("#login-provider-help", Static)
+        assert str(help_text.render()) == "No matching providers"
+        assert not screen.query_one(ButtonRow).is_dimmed("select_cursor")
 
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, LoginProviderPickerScreen)
+        assert isinstance(app.screen, CustomProviderLoginScreen)
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Back", "Add"]
 
 
 @pytest.mark.anyio
-async def test_tui_login_api_key_opens_api_provider_picker() -> None:
+async def test_tui_login_account_row_opens_the_account_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeOAuthProvider:
+        async def login(self, _callbacks: object) -> OAuthCredential:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(tui_app, "get_oauth_provider", lambda _name: FakeOAuthProvider())
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        screen = await _open_login_list(pilot, app)
+        await pilot.press("down", "down", "down", "enter")
+        await pilot.pause()
+
+        assert isinstance(app.screen, OAuthLoginScreen)
+        assert app.screen.provider.name == "anthropic"
+        title = app.screen.query_one("#login-title", Static)
+        assert str(title.render()) == "Sign in to Anthropic"
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Back", "Submit Code"]
+        del screen
+
+
+@pytest.mark.anyio
+async def test_tui_login_escape_cancels_the_whole_flow_from_a_later_step() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        await _open_login_list(pilot, app)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, LoginScreen)
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.is_running
+        assert not isinstance(app.screen, LoginScreen | LoginProviderPickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_login_back_from_a_provider_returns_to_its_row() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        await _open_login_list(pilot, app)
+        await pilot.press("down", "down", "enter")
+        await pilot.pause()
+        assert isinstance(app.screen, LoginScreen)
+        assert app.screen.provider.name == "anthropic"
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Back", "Save"]
+
+        row.press_value("back")
+        await pilot.wait_for_scheduled_animations()
+        assert isinstance(app.screen, LoginProviderPickerScreen)
+        assert app.screen.query_one("#login-provider-list", ListView).index == 2
+
+
+@pytest.mark.anyio
+async def test_tui_login_opened_directly_has_no_back() -> None:
     app = TauTuiApp(FakeSession())
 
     async with app.run_test() as pilot:
         prompt = app.query_one("#prompt")
-        prompt.value = "/login"
+        prompt.value = "/login custom"
         await pilot.press("enter")
         await pilot.pause()
+        assert isinstance(app.screen, CustomProviderLoginScreen)
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Add"]
 
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        app.screen.action_cursor_down()
-        app.screen.action_select_cursor()
+        await pilot.press("escape")
         await pilot.pause()
-
-        assert isinstance(app.screen, LoginProviderPickerScreen)
-        provider_list = app.screen.query_one("#login-provider-list", ListView)
-        labels = [str(item.query_one(Label).render()) for item in provider_list.children]
-        assert labels[0] == "OpenAI — openai"
-        assert "OpenAI Codex subscription — openai-codex" not in labels
-
-        await pilot.press("down")
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, LoginScreen)
-        assert app.screen.provider.name == "anthropic"
+        assert not isinstance(app.screen, CustomProviderLoginScreen | LoginProviderPickerScreen)
 
 
 def _model_rows(screen: ModelsScreen) -> list[str]:
@@ -17366,12 +17382,9 @@ async def test_tui_login_provider_search_autofocus() -> None:
         await pilot.press("enter")
         await pilot.pause()
 
-        assert isinstance(app.screen, LoginMethodPickerScreen)
-        app.screen.action_cursor_down()
-        app.screen.action_select_cursor()
-
         await pilot.wait_for_scheduled_animations()
 
+        assert isinstance(app.screen, LoginProviderPickerScreen)
         search = app.screen.query_one("#login-provider-search", Input)
         assert search.has_focus, "Search input failed to automatically gain focus on screen mount."
 

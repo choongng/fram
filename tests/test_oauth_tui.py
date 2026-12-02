@@ -9,17 +9,20 @@ from tau_coding.oauth_types import OAuthAuthInfo, OAuthDeviceCodeInfo, OAuthProm
 from tau_coding.provider_catalog import builtin_provider_entry
 from tau_coding.tui.app import OAuthLoginScreen, TauTuiApp
 from tau_coding.tui.config import TAU_DARK_THEME
+from tau_coding.tui.dialogs import ButtonRow
 
 LONG_URL = "https://claude.ai/oauth/authorize?" + "&".join(f"p{index}=value" for index in range(40))
 
 
 def _login_screen(url: str = LONG_URL) -> OAuthLoginScreen:
-    """Build an Anthropic login screen whose flow stops after showing `url`."""
+    """Build an Anthropic login screen whose flow shows `url` and waits for a pasted code."""
     provider = builtin_provider_entry("anthropic")
     assert provider is not None
 
     async def fake_login(callbacks):
         callbacks.on_auth(OAuthAuthInfo(url=url, instructions="Complete login in your browser."))
+        # As the real flows do: a pasted code races the browser's redirect.
+        await callbacks.on_manual_code_input()
         await asyncio.Event().wait()
 
     return OAuthLoginScreen(provider, theme=TAU_DARK_THEME, login=fake_login)
@@ -96,9 +99,14 @@ async def test_oauth_device_code_screen_leaves_the_clipboard_alone() -> None:
         await pilot.pause()
         await pilot.pause()
         help_text = str(screen.query_one("#login-help", Static).render())
+        code_shown = screen.query_one("#login-oauth-code", Input).display
+        submit_dimmed = screen.query_one(ButtonRow).is_dimmed("submit_code")
 
     assert copied == []
     assert "ABCD-1234" in help_text
+    # The code goes into the browser: nothing is typed here, so there is no field.
+    assert not code_shown
+    assert submit_dimmed
 
 
 @pytest.mark.anyio
@@ -144,12 +152,12 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
 
         assert await prompt_task == ""
         assert str(screen.query_one("#login-help", Static).render()) == "Enterprise domain"
+        # Answered, the field goes until the flow asks for something else.
+        assert not screen.query_one("#login-oauth-code", Input).display
 
 
 @pytest.mark.anyio
 async def test_oauth_submit_code_is_dimmed_until_there_is_a_code() -> None:
-    from tau_coding.tui.dialogs import ButtonRow
-
     screen = _login_screen()
     app = _themed_app(screen)
     app.copy_to_clipboard = lambda text: None  # type: ignore[method-assign]

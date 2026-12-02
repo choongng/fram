@@ -122,10 +122,10 @@ Every dialog the commands open works the same way. It ends in a row of buttons
 named for what they do, such as `Close · Archive · Resume`, and any of them can
 be clicked. The rightmost is the default, and **Enter** presses it from anywhere
 in the dialog; it is dimmed, and Enter does nothing, when there is nothing to
-do. **Esc** presses **Cancel**, **Close** or **Back**: Cancel in a dialog that
-asks you for something, so nothing changes; Close in a panel or viewer, keeping
-what you did there; and Back in the login flow, which goes back one step, while
-**Ctrl+D** closes the flow.
+do. **Esc** presses **Cancel** or **Close**: Cancel in a dialog that asks you
+for something, so nothing changes; Close in a panel or viewer, keeping what you
+did there. In the login flow Esc cancels the whole flow, and a **Back** button
+returns to the step before, when there is one.
 
 **Tab** moves through a dialog's fields and sections and then onto its buttons,
 and **Shift+Tab** goes back. On the buttons a pointer marks one, `▸Cancel`, and
