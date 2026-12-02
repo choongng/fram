@@ -66,14 +66,21 @@ def confirm_buttons(
     )
 
 
-def key_help(*entries: tuple[str, str], status: str | None = None) -> str:
-    """Write a help line: an optional status, then each key and its verb.
+def key_help(*entries: tuple[str, str], status: str | Sequence[str] | None = None) -> str:
+    """Write a help line: any statuses, then each key and its verb.
 
     ``key_help(("Enter", "selects"), ("Esc", "cancels"))`` reads
     ``Enter selects · Esc cancels``. Esc is written last by convention, so
-    callers list it last.
+    callers list it last. `status` is one status or several, in order.
     """
-    parts = [status] if status else []
+    if status is None:
+        parts: list[str] = []
+    elif isinstance(status, str):
+        parts = [status]
+    else:
+        parts = list(status)
+    # An empty status is no status, not a leading separator.
+    parts = [part for part in parts if part]
     parts.extend(f"{key} {verb}" for key, verb in entries)
     return HELP_SEPARATOR.join(parts)
 

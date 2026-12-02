@@ -29,6 +29,7 @@ from textual.widgets import Input, Label, Static
 
 from tau_coding.context_window import parse_auto_compaction_threshold
 from tau_coding.reasoning_guard import parse_reasoning_guard
+from tau_coding.tui.dialogs import key_help
 
 if TYPE_CHECKING:
     from tau_coding.session_client import SessionClient
@@ -481,7 +482,12 @@ class SettingsScreen(ModalScreen[None]):
         with Vertical(id="settings-screen"):
             yield Static("Settings", id="settings-title")
             yield Static(
-                "Enter changes - Space switches - Left/Right choose - Escape closes",
+                key_help(
+                    ("Enter", "changes"),
+                    ("Space", "switches"),
+                    ("←/→", "chooses"),
+                    ("Esc", "closes"),
+                ),
                 id="settings-help",
             )
             if self.note:

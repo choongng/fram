@@ -1,6 +1,6 @@
 # Dialog consistency
 
-Status: proposed.
+Status: built.
 
 The TUI has 29 modal screens and a sidebar editor. They were written one at a
 time, and each made its own choices about what Escape is called, which choice
@@ -113,10 +113,12 @@ Ctrl+Enter stays as an alias where the terminal tells them apart. Over a dialog
 with no second action Alt+Enter does nothing: it never sends the prompt hidden
 behind the dialog, as it used to.
 
-Ctrl+O, Ctrl+T and Ctrl+D are the defaults of the configurable
-`toggle_tool_results`, `toggle_thinking` and `quit` keybindings; dialogs read
-the configured key, not the default. On the main screen the `quit` key quits; in
-the login flow it closes the flow, the nearest thing to quitting a dialog.
+Ctrl+O and Ctrl+T are the defaults of the configurable `toggle_tool_results` and
+`toggle_thinking` keybindings; dialogs read the configured key, not the default.
+Ctrl+D is the default `quit` key: on the main screen it quits, and in the login
+flow it closes the flow, the nearest thing to quitting a dialog. The login flow
+still binds Ctrl+D itself rather than the configured `quit` key; following a
+remapped `quit` there is left for later.
 
 The session tree's tool-call switch moves from Ctrl+T, which means thinking
 everywhere else, to the configured tool-output key. Ctrl+T keeps working there
@@ -141,13 +143,18 @@ Every dialog has one help line, written the same way:
   entry, in sentence case.
 
 `key_help()` in `tau_coding.tui.dialogs` builds every help line from
-`(key, verb)` pairs and an optional status, so the format lives in one place.
+`(key, verb)` pairs and any statuses, so the format lives in one place. Tests
+hold the TUI to it: no string joins keys with ` - ` or spells out Escape, every
+help Static takes its text from code, and Esc is the last key in each call.
 
 ### 5. Ellipsis
 
 An action that needs more information from the user before it acts ends with
-`…`, as the HIG's `Save As…` does: `C custom summary…`, `L label…`. An action
-that only opens another screen, or acts at once, has none.
+`…`, as the HIG's `Save As…` does: `C branches with instructions…`, `L labels…`.
+An action that only opens another screen, or acts at once, has none.
+
+A key that toggles names what pressing it does next, as a `Show`/`Hide` menu
+item does: `Ctrl+L shows times`, then `Ctrl+L hides times`.
 
 ### 6. Titles and colour
 

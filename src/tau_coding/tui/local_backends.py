@@ -47,6 +47,7 @@ from tau_coding.tui.dialogs import (
     DialogButton,
     confirm_buttons,
     fits_alert,
+    key_help,
 )
 
 LocalUseCallback = Callable[[str, str], Awaitable[None] | None]
@@ -125,7 +126,7 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
                     id="local-backend-list",
                 )
                 yield Static(
-                    "↑/↓ navigate - Enter selects - Escape cancels",
+                    key_help(("Enter", "selects"), ("Esc", "cancels")),
                     id="local-backend-picker-footer",
                 )
 
@@ -254,7 +255,7 @@ class LocalBackendScreen(ModalScreen[None]):
             progress_bar.styles.width = "100%"
             yield progress_bar
             yield Static(
-                "↑/↓ navigate - Tab switches section - Enter selects - Escape closes",
+                key_help(("Tab", "switches section"), ("Enter", "selects"), ("Esc", "closes")),
                 id="local-backend-footer",
             )
 
@@ -963,7 +964,7 @@ class LocalConfigureScreen(ModalScreen[LocalConfigValues | None]):
                         id=field_id,
                     )
             yield Static(
-                "Enter advances/saves - Ctrl+S saves - Escape cancels",
+                key_help(("Enter", "advances/saves"), ("Ctrl+S", "saves"), ("Esc", "cancels")),
                 id="local-configure-footer",
             )
 
@@ -1033,7 +1034,7 @@ class LocalChoiceConfirmScreen(ModalScreen[str | None]):
                 id="local-choice-list",
             )
             yield Static(
-                "↑/↓ navigate - Enter selects - Escape cancels",
+                key_help(("Enter", "selects"), ("Esc", "cancels")),
                 id="local-confirm-footer",
             )
 
@@ -1114,7 +1115,7 @@ class LocalSearchResultsScreen(ModalScreen[str | None]):
                 id="local-search-results-list",
             )
             yield Static(
-                "↑/↓ navigate - Enter continues - Escape cancels",
+                key_help(("Enter", "continues"), ("Esc", "cancels")),
                 id="local-search-results-footer",
             )
 
@@ -1188,7 +1189,7 @@ class LocalModelActionScreen(ModalScreen[str | None]):
             yield Static(self.title_text, id="local-model-action-title", markup=False)
             yield Input(placeholder=self.placeholder, id="local-model-action-input")
             yield Static(
-                "Enter continues - Escape cancels",
+                key_help(("Enter", "continues"), ("Esc", "cancels")),
                 id="local-model-action-footer",
             )
 

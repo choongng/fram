@@ -1,8 +1,11 @@
 """The shared alert and help line every dialog is built from."""
 
+import ast
 import importlib
 import inspect
 import pkgutil
+import re
+from pathlib import Path
 
 import pytest
 from textual.binding import Binding
@@ -41,6 +44,12 @@ def test_key_help_joins_keys_with_a_middle_dot() -> None:
 def test_key_help_puts_a_status_first() -> None:
     assert key_help(("Esc", "cancels"), status="No matching skills") == (
         "No matching skills · Esc cancels"
+    )
+
+
+def test_key_help_puts_several_statuses_first_in_order() -> None:
+    assert key_help(("Esc", "closes"), status=("All models", "3 scoped")) == (
+        "All models · 3 scoped · Esc closes"
     )
 
 
@@ -168,3 +177,109 @@ def test_every_escape_binding_says_cancel_close_or_back() -> None:
     assert wrong == []
     # The template picker borrows the session picker's input, but cancels.
     assert ("PromptTemplateSearchInput", "Cancel") in found
+
+
+#: A key as help lines name it, old spelling or new.
+_KEY = r"(Enter|Esc|Escape|Tab|Space|Ctrl\+\w+|Alt\+\w+|F\d+|Left|Right|Up|Down|[←→↑↓])"
+#: Text in the old ``Enter selects - Escape cancels`` format: a key on either
+#: side of a `` - `` joiner.
+_OLD_HELP = re.compile(rf"\b{_KEY}\b[^\n]* - | - [^\n]*\b{_KEY}\b")
+#: Escape spelled out where a help line would write Esc.
+_SPELLED_ESCAPE = re.compile(r"\bEscape\b(?! to )")
+#: Statics with these ids hold an instruction, not key help.
+_INSTRUCTION_IDS = frozenset(
+    {
+        "custom-provider-help",
+        "local-backend-help",
+        "local-backend-picker-help",
+        "local-search-results-help",
+        "login-help",
+    }
+)
+
+
+def _tui_modules() -> list[tuple[str, ast.Module]]:
+    root = Path(tui.__file__).parent
+    return [
+        (str(path.relative_to(root)), ast.parse(path.read_text(encoding="utf-8")))
+        for path in sorted(root.rglob("*.py"))
+    ]
+
+
+def _docstrings(tree: ast.Module) -> set[int]:
+    """The ids of the docstring constants in a module, which are not UI text."""
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                found.add(id(body[0].value))
+    return found
+
+
+def _calls(tree: ast.Module, name: str) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (getattr(node.func, "id", None) == name or getattr(node.func, "attr", None) == name)
+    ]
+
+
+def test_no_tui_string_uses_the_old_help_line_format() -> None:
+    """No string in the TUI joins keys with `` - `` or writes Escape for Esc."""
+    offenders: list[str] = []
+    for name, tree in _tui_modules():
+        docstrings = _docstrings(tree)
+        for node in ast.walk(tree):
+            # The joiner alone between two placeholders, as in an old
+            # ``f"{help_text} - {escape}"``.
+            if isinstance(node, ast.JoinedStr) and any(
+                isinstance(part, ast.Constant) and part.value == " - " for part in node.values
+            ):
+                offenders.append(f"{name}:{node.lineno}: f-string joined with ' - '")
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstrings
+                and (_OLD_HELP.search(node.value) or _SPELLED_ESCAPE.search(node.value))
+            ):
+                offenders.append(f"{name}:{node.lineno}: {node.value!r}")
+    assert offenders == []
+
+
+def test_every_help_static_is_built_by_key_help() -> None:
+    """A help or footer Static starts empty, or takes its text from code, never a literal."""
+    offenders: list[str] = []
+    for name, tree in _tui_modules():
+        for call in _calls(tree, "Static"):
+            ids = [kw.value for kw in call.keywords if kw.arg == "id"]
+            if not ids or not isinstance(ids[0], ast.Constant):
+                continue
+            widget_id = str(ids[0].value)
+            if not widget_id.endswith(("-help", "-footer")) or widget_id in _INSTRUCTION_IDS:
+                continue
+            text = call.args[0] if call.args else None
+            literal = isinstance(text, ast.Constant | ast.JoinedStr)
+            if literal and not (isinstance(text, ast.Constant) and text.value == ""):
+                offenders.append(f"{name}:{call.lineno}: {widget_id}")
+    assert offenders == []
+
+
+def test_every_key_help_call_puts_esc_last() -> None:
+    offenders: list[str] = []
+    for name, tree in _tui_modules():
+        for call in _calls(tree, "key_help"):
+            keys = [
+                arg.elts[0].value
+                for arg in call.args
+                if isinstance(arg, ast.Tuple) and isinstance(arg.elts[0], ast.Constant)
+            ]
+            if "Esc" in keys[:-1]:
+                offenders.append(f"{name}:{call.lineno}: {keys}")
+    assert offenders == []

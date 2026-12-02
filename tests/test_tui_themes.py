@@ -1,3 +1,4 @@
+import ast
 import re
 from collections.abc import Iterator
 from json import dumps
@@ -6,9 +7,9 @@ from typing import Any
 
 import pytest
 
+from tau_coding import tui
 from tau_coding.resources import TauResourcePaths
 from tau_coding.tui.config import TuiSettings
-from tau_coding.tui.project_trust import ProjectTrustScreen
 from tau_coding.tui.themes import (
     BUILTIN_TUI_THEME_NAMES,
     TAU_DARK_THEME,
@@ -460,9 +461,22 @@ def test_dark_theme_borders_stand_out_from_its_background() -> None:
     assert _contrast_ratio(TAU_DARK_THEME.border, TAU_DARK_THEME.screen_background) >= 2.0
 
 
-def test_project_trust_dialog_borders_match_the_dark_theme() -> None:
-    """The trust dialog runs before settings load, so it spells its colors out;
-    its frames should still match the dark theme's border."""
-    borders = re.findall(r"border: solid (#[0-9a-fA-F]{6})", ProjectTrustScreen.DEFAULT_CSS)
-    assert borders
-    assert set(borders) == {TAU_DARK_THEME.border}
+def test_no_tui_css_spells_out_a_color() -> None:
+    """Dialogs paint with the theme's variables, so they follow the user's theme."""
+    root = Path(tui.__file__).parent
+    offenders: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Assign | ast.AnnAssign):
+                continue
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if getattr(target, "id", None) not in {"CSS", "DEFAULT_CSS"}:
+                continue
+            if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                continue
+            css = re.sub(r"/\*.*?\*/", "", node.value.value, flags=re.DOTALL)
+            # A colour is a value after a property's colon; ``#name`` before
+            # a brace is an id selector.
+            for color in re.findall(r":[^;{}]*?(#[0-9a-fA-F]{3,8})\b", css):
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}: {color}")
+    assert offenders == []

@@ -50,6 +50,25 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 | `Ctrl+Z` | Suspend to the shell; `fg` resumes (not supported on Windows) |
 | `Ctrl+_` or `Ctrl+/` | Undo in the prompt and text editors (`Ctrl+Y` redoes) |
 
+## Dialogs
+
+These keys mean the same thing in every dialog. The help line at the foot of a
+dialog names the ones it takes.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | The highlighted row, or the highlighted button in an alert |
+| `Esc` | What the help line says: cancel, so nothing changes; close, keeping what you did; or go back one step in the login flow |
+| `Alt+Enter` | The highlighted row's second action: archive a session, show a skill in full (`Ctrl+Enter` too, in terminals that tell it apart from Enter) |
+| `Ctrl+S` | Save or submit what you have written |
+| `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
+| `Tab` | Move to the next section or button, or switch the model picker's tab |
+| `←` / `→` | Move between an alert's buttons (as do `Tab` and `Shift+Tab`) |
+| `F2` | Switch a list between its active and archived views |
+| `Ctrl+O` | Show or hide tool calls in the session tree |
+
+The session tree follows a remapped `toggle_tool_results` key.
+
 > [!NOTE] Remapping
 > Keys use Textual's syntax (`ctrl+k`, `shift+tab`, `down`, `f2`, …). Tau rejects
 > unknown names, empty keys, and duplicate assignments so mistakes fail early. A

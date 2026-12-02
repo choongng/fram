@@ -165,6 +165,7 @@ from tau_coding.tui.dialogs import (
     ChoiceDialog,
     DialogButton,
     confirm_buttons,
+    key_help,
 )
 from tau_coding.tui.file_drop import normalize_dropped_paths
 from tau_coding.tui.file_index import WorkspaceFileIndex
@@ -1053,7 +1054,9 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
                 *[ListItem(Label(option, markup=False)) for option in self.options],
                 id="extension-select-list",
             )
-            yield Static("Enter selects - Escape cancels", id="extension-select-help")
+            yield Static(
+                key_help(("Enter", "selects"), ("Esc", "cancels")), id="extension-select-help"
+            )
 
     def on_mount(self) -> None:
         """Focus the option list for keyboard navigation."""
@@ -1122,7 +1125,9 @@ class ExtensionInputScreen(ModalScreen[str | None]):
                 placeholder=self.placeholder,
                 id="extension-input-field",
             )
-            yield Static("Enter submits - Escape cancels", id="extension-input-help")
+            yield Static(
+                key_help(("Enter", "submits"), ("Esc", "cancels")), id="extension-input-help"
+            )
 
     def on_mount(self) -> None:
         """Focus the text field."""
@@ -1159,7 +1164,9 @@ class ExtensionEditorScreen(ModalScreen[str | None]):
         with Vertical(id="extension-editor"):
             yield Static(self.title_text, id="extension-editor-title", markup=False)
             yield EditorTextArea(self.prefill, id="extension-editor-field")
-            yield Static("Ctrl+S submits - Escape cancels", id="extension-editor-help")
+            yield Static(
+                key_help(("Ctrl+S", "submits"), ("Esc", "cancels")), id="extension-editor-help"
+            )
 
     def on_mount(self) -> None:
         """Focus the text."""
@@ -1243,7 +1250,10 @@ class ToolsReferenceScreen(ModalScreen[None]):
                 id="tools-reference-header",
             )
             yield ListView(id="tools-reference-list")
-            yield Static("Enter opens description - Escape closes", id="tools-reference-help")
+            yield Static(
+                key_help(("Enter", "opens description"), ("Esc", "closes")),
+                id="tools-reference-help",
+            )
 
     def on_mount(self) -> None:
         """Populate the list and focus search on open."""
@@ -1528,11 +1538,11 @@ class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None])
         )
         picker_list.index = 0 if self.visible_templates else None
         if self.visible_templates:
-            help_text = "Enter inserts - Ctrl+E edits - Escape cancels"
+            help_text = key_help(("Enter", "inserts"), ("Ctrl+E", "edits"), ("Esc", "cancels"))
         elif self.templates:
-            help_text = "No matching prompt templates - Escape cancels"
+            help_text = key_help(("Esc", "cancels"), status="No matching prompt templates")
         else:
-            help_text = "No prompt templates loaded - Escape cancels"
+            help_text = key_help(("Esc", "cancels"), status="No prompt templates loaded")
         self.query_one("#prompt-template-picker-help", Static).update(help_text)
 
 
@@ -1555,7 +1565,7 @@ class PromptTemplateEditorScreen(ModalScreen[str | None]):
             yield Static(str(self.template.path), id="prompt-template-editor-path")
             yield EditorTextArea(self.source, id="prompt-template-editor-input")
             yield Static(
-                "Ctrl+S saves - Escape cancels",
+                key_help(("Ctrl+S", "saves"), ("Esc", "cancels")),
                 id="prompt-template-editor-help",
             )
 
@@ -1605,7 +1615,7 @@ class SidebarFileEditor(Vertical):
         yield Static(str(self.path), id="sidebar-file-editor-path")
         yield EditorTextArea(self.source, id="sidebar-file-editor-input")
         yield Static(
-            "Ctrl+S saves - Escape closes",
+            key_help(("Ctrl+S", "saves"), ("Esc", "closes")),
             id="sidebar-file-editor-help",
         )
         yield Static("", id="sidebar-file-editor-status")
@@ -2165,26 +2175,51 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     def _update_help(self) -> None:
         if self.loading_other_projects and not self.current_project_loaded:
-            text = "Loading sessions… - Escape closes"
+            text = key_help(("Esc", "closes"), status="Loading sessions…")
         elif self.loading_other_projects:
-            text = "Loading other projects… - Current sessions are ready - Escape closes"
+            text = key_help(
+                ("Esc", "closes"),
+                status=("Loading other projects…", "Current sessions are ready"),
+            )
         elif not self.project_cwds:
-            text = "No active sessions or projects - Escape closes"
+            text = key_help(("Esc", "closes"), status="No active sessions or projects")
         elif not self.visible_records and self.active_column == "sessions":
-            text = "No matching sessions - Left selects a project - Escape closes"
+            text = key_help(
+                ("←", "selects project"),
+                ("F2", "shows active" if self.showing_archived else "shows archived"),
+                ("Esc", "closes"),
+                status="No matching sessions",
+            )
         elif self.showing_archived and self.active_column == "projects":
-            text = "Up/Down selects project - Enter unarchives - F2 shows active - Escape closes"
+            text = key_help(
+                ("↑/↓", "selects project"),
+                ("→", "opens sessions"),
+                ("Enter", "unarchives"),
+                ("F2", "shows active"),
+                ("Esc", "closes"),
+            )
         elif self.showing_archived:
-            text = "Left selects project - Enter unarchives - F2 shows active - Escape closes"
+            text = key_help(
+                ("←", "selects project"),
+                ("Enter", "unarchives"),
+                ("F2", "shows active"),
+                ("Esc", "closes"),
+            )
         elif self.active_column == "projects":
-            text = (
-                "Up/Down selects project - Right opens sessions - "
-                "Alt+Enter archives - F2 shows archived - Escape closes"
+            text = key_help(
+                ("↑/↓", "selects project"),
+                ("→", "opens sessions"),
+                ("Alt+Enter", "archives"),
+                ("F2", "shows archived"),
+                ("Esc", "closes"),
             )
         else:
-            text = (
-                "Left selects project - Up/Down navigates - Enter resumes - "
-                "Alt+Enter archives - F2 shows archived - Escape closes"
+            text = key_help(
+                ("←", "selects project"),
+                ("Enter", "resumes"),
+                ("Alt+Enter", "archives"),
+                ("F2", "shows archived"),
+                ("Esc", "closes"),
             )
         self.query_one("#session-picker-help", Static).update(text)
 
@@ -2363,11 +2398,16 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
         )
         skill_list.index = 0 if self.visible_skills else None
         if not self.skills:
-            help_text = "No skills loaded - Escape cancels"
+            help_text = key_help(("Esc", "cancels"), status="No skills loaded")
         elif not self.visible_skills:
-            help_text = "No matching skills - Escape cancels"
+            help_text = key_help(("Esc", "cancels"), status="No matching skills")
         else:
-            help_text = "Enter inserts - F1 describes - Alt+Enter shows full skill - Escape cancels"
+            help_text = key_help(
+                ("Enter", "inserts"),
+                ("F1", "describes"),
+                ("Alt+Enter", "shows full skill"),
+                ("Esc", "cancels"),
+            )
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
@@ -2466,7 +2506,7 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
     def compose(self) -> ComposeResult:
         """Compose the tree picker."""
         with Vertical(id="tree-picker"):
-            yield Static("Session Tree", id="tree-picker-title")
+            yield Static("Session tree", id="tree-picker-title")
             yield ListView(
                 *self._list_items(),
                 id="tree-picker-list",
@@ -2664,14 +2704,17 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         ]
 
     def _help_text(self) -> str:
-        tool_call_state = "shown" if self.show_tool_calls else "hidden"
-        labeled_state = "only" if self.labeled_only else "all"
-        time_state = "shown" if self.show_label_timestamps else "hidden"
-        return (
-            "Enter branch · L label/clear · S summary · C custom · "
-            f"{self.tool_calls_hint} tool calls {tool_call_state} · "
-            f"Ctrl+F labels {labeled_state} · "
-            f"Ctrl+L times {time_state} · Esc closes"
+        # A toggle names what pressing it does next, as a Show/Hide menu item does.
+        tool_calls = "hides tool calls" if self.show_tool_calls else "shows tool calls"
+        return key_help(
+            ("Enter", "branches"),
+            ("S", "branches with summary"),
+            ("C", "branches with instructions…"),
+            ("L", "labels…"),
+            (self.tool_calls_hint, tool_calls),
+            ("Ctrl+F", "shows all entries" if self.labeled_only else "shows labeled only"),
+            ("Ctrl+L", "hides times" if self.show_label_timestamps else "shows times"),
+            ("Esc", "closes"),
         )
 
     def action_cancel(self) -> None:
@@ -2697,7 +2740,7 @@ class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
             )
             yield EditorTextArea(id="branch-summary-instructions-input")
             yield Static(
-                "Ctrl+S submits - Escape goes back",
+                key_help(("Ctrl+S", "submits"), ("Esc", "goes back")),
                 id="branch-summary-instructions-help",
             )
 
@@ -2794,8 +2837,8 @@ class CommandOutputScreen(ModalScreen[None]):
 
     def _help_text(self) -> str:
         if self.auto_copy_selection:
-            return "Select text to copy - Enter or Escape closes"
-        return "Enter or Escape closes"
+            return key_help(("Enter or Esc", "closes"), status="Select text to copy")
+        return key_help(("Enter or Esc", "closes"))
 
     def action_scroll_up(self) -> None:
         """Scroll command output up."""
@@ -2893,7 +2936,10 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
                 ],
                 id="login-provider-list",
             )
-            yield Static(f"Enter selects - {self._escape_help}", id="login-provider-help")
+            yield Static(
+                key_help(("Enter", "selects"), *self._closing_keys),
+                id="login-provider-help",
+            )
 
     async def on_mount(self) -> None:
         """Focus the provider search field."""
@@ -2945,8 +2991,12 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
         self._select_visible_provider()
 
     @property
-    def _escape_help(self) -> str:
-        return "Escape goes back" if self.back_on_cancel else "Escape cancels"
+    def _closing_keys(self) -> tuple[tuple[str, str], ...]:
+        # In the login flow Escape steps back and Ctrl+D ends the flow, as on
+        # the later login screens; standalone, both just cancel.
+        if self.back_on_cancel:
+            return (("Ctrl+D", "closes"), ("Esc", "goes back"))
+        return (("Esc", "cancels"),)
 
     def action_cancel(self) -> None:
         """Go back in a login flow, or close a standalone provider picker."""
@@ -2979,9 +3029,9 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
         )
         provider_list.index = 0 if self.visible_providers else None
         help_text = (
-            f"Enter selects - {self._escape_help}"
+            key_help(("Enter", "selects"), *self._closing_keys)
             if self.visible_providers
-            else f"No matching providers - {self._escape_help}"
+            else key_help(*self._closing_keys, status="No matching providers")
         )
         self.query_one("#login-provider-help", Static).update(help_text)
 
@@ -3034,7 +3084,7 @@ class LoginMethodPickerScreen(ModalScreen[str | None]):
                 ),
                 id="login-method-list",
             )
-            yield Static("Enter selects - Escape cancels", id="login-method-help")
+            yield Static(key_help(("Enter", "selects"), ("Esc", "cancels")), id="login-method-help")
 
     def on_mount(self) -> None:
         """Focus the default subscription method."""
@@ -3156,7 +3206,7 @@ class ThemePickerScreen(ModalScreen[TuiThemeName | None]):
                 ],
                 id="theme-picker-list",
             )
-            yield Static("Enter selects - Escape cancels", id="theme-picker-help")
+            yield Static(key_help(("Enter", "selects"), ("Esc", "cancels")), id="theme-picker-help")
 
     def on_mount(self) -> None:
         """Select the current theme."""
@@ -3234,7 +3284,7 @@ class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
                     ],
                     id="extensions-list",
                 )
-                help_text = "Enter or Space switches - Escape applies and closes"
+                help_text = key_help(("Enter or Space", "switches"), ("Esc", "applies and closes"))
             else:
                 yield Static(
                     "No extensions to switch. None were found in your extensions"
@@ -3242,7 +3292,7 @@ class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
                     " (--no-extensions).",
                     id="extensions-empty",
                 )
-                help_text = "Escape closes"
+                help_text = key_help(("Esc", "closes"))
             yield Static(help_text, id="extensions-help")
 
     def on_mount(self) -> None:
@@ -3560,43 +3610,77 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
         self._reset_model_list_index()
         scope_count = len(self.scoped_choices)
         tabs = self.query_one("#model-picker-tabs", Static)
+        escape = ("Esc", self._escape_verb)
         if self.picker_kind == "scoped":
             if self.mode == "all":
                 tabs.update("Tabs: ● All models  ○ Scoped models")
                 help_text = (
-                    "all models: no matching models - Tab switches to scoped models"
+                    key_help(
+                        ("Tab", "switches to scoped models"),
+                        escape,
+                        status="All models: no matching models",
+                    )
                     if not self.visible_choices
-                    else (
-                        "All models - Enter toggles scoped model - Tab switches tabs - "
-                        f"{scope_count} scoped - active model is unchanged"
+                    else key_help(
+                        ("Enter", "adds or removes scoped model"),
+                        ("Tab", "switches tabs"),
+                        escape,
+                        status=("All models", f"{scope_count} scoped", "Active model is unchanged"),
                     )
                 )
             else:
                 tabs.update("Tabs: ○ All models  ● Scoped models")
                 help_text = (
-                    "scoped models: no scoped models - Tab switches to all models"
+                    key_help(
+                        ("Tab", "switches to all models"),
+                        escape,
+                        status="Scoped models: no scoped models",
+                    )
                     if not self.visible_choices
-                    else "Scoped models - Enter removes scoped model - Tab switches tabs"
+                    else key_help(
+                        ("Enter", "removes scoped model"),
+                        ("Tab", "switches tabs"),
+                        escape,
+                        status="Scoped models",
+                    )
                 )
         elif self.mode == "all":
             tabs.update("Tabs: ● All models  ○ Scoped models")
             help_text = (
-                "all models: no matching models - Tab switches to scoped models"
+                key_help(
+                    ("Tab", "switches to scoped models"),
+                    escape,
+                    status="All models: no matching models",
+                )
                 if not self.visible_choices
-                else (
-                    "All models - Enter selects active model - Tab switches tabs - "
-                    f"{scope_count} scoped"
+                else key_help(
+                    ("Enter", "selects active model"),
+                    ("Tab", "switches tabs"),
+                    escape,
+                    status=("All models", f"{scope_count} scoped"),
                 )
             )
         else:
             tabs.update("Tabs: ○ All models  ● Scoped models")
             help_text = (
-                "scoped models: no matching models - Tab switches to all models"
+                key_help(
+                    ("Tab", "switches to all models"),
+                    escape,
+                    status="Scoped models: no matching models",
+                )
                 if not self.visible_choices
-                else "Scoped models - Enter selects active model - Tab switches tabs"
+                else key_help(
+                    ("Enter", "selects active model"),
+                    ("Tab", "switches tabs"),
+                    escape,
+                    status="Scoped models",
+                )
             )
-        escape = "Escape closes" if self.picker_kind == "scoped" else "Escape cancels"
-        self.query_one("#model-picker-help", Static).update(f"{help_text} - {escape}")
+        self.query_one("#model-picker-help", Static).update(help_text)
+
+    @property
+    def _escape_verb(self) -> str:
+        return "closes" if self.picker_kind == "scoped" else "cancels"
 
 
 #: The dialog's input for each field a custom provider's check can fault.
@@ -3667,7 +3751,7 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
                 id="custom-provider-api-key",
             )
             yield Static(
-                "Enter advances/saves - Escape goes back - Ctrl+D closes",
+                key_help(("Enter", "advances/saves"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
                 id="login-footer",
             )
 
@@ -3756,7 +3840,10 @@ class LoginScreen(ModalScreen[str | _LoginFlowAction | None]):
             yield Static(f"Login: {self.provider.display_name}", id="login-title")
             yield Static("Paste this provider's API key.", id="login-help")
             yield Input(placeholder="Paste API key", password=True, id="login-api-key")
-            yield Static("Enter saves - Escape goes back - Ctrl+D closes", id="login-footer")
+            yield Static(
+                key_help(("Enter", "saves"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
+                id="login-footer",
+            )
 
     def on_mount(self) -> None:
         """Focus the API key field."""
@@ -3811,7 +3898,10 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
                 placeholder="Paste redirect URL or authorization code",
                 id="login-oauth-code",
             )
-            yield Static("Enter submits - Escape goes back - Ctrl+D closes", id="login-footer")
+            yield Static(
+                key_help(("Enter", "submits"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
+                id="login-footer",
+            )
 
     def on_mount(self) -> None:
         """Focus the manual-code field and start OAuth."""

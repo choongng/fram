@@ -113,6 +113,19 @@ you choose a value with the arrow keys, or type part of one (`/keepalive o`),
 command. A command given a value it cannot read answers with what it expected
 and its usage.
 
+### Dialogs
+
+Every dialog the commands open works the same way. The line at its foot names
+the keys it takes, such as `Enter selects · Esc cancels`. **Enter** does the
+highlighted thing. **Esc** cancels a dialog that asks you for something, so
+nothing changes; it closes a panel or viewer, keeping what you did there; and in
+the login flow it goes back one step, while **Ctrl+D** closes the flow. The help
+line always says which. **Alt+Enter** is a row's second action, such as
+archiving a session. A key whose help ends with `…`, such as `L labels…`, asks
+for more before it acts. When Tau asks before deleting something, the highlight
+starts on **Cancel**. The full list is under [Keyboard
+shortcuts](/reference/keybindings/#dialogs).
+
 ### The settings list
 
 `/settings` opens every session setting in one list: each row has the setting's
@@ -306,7 +319,7 @@ when you want to reduce what is sent to the model.
   public-catalog refresh or `TAU_OFFLINE=1` to disable catalog network access.
 - **Ctrl+P** quickly cycles forward through your *scoped* (favorite) models;
   **Shift+Ctrl+P** cycles backward. Neither opens the picker. Manage that list
-  with `/scoped-models` or by pressing `Space` on a model in the `/model` picker.
+  with `/scoped-models`.
 - Model and thinking selections update the status display immediately. Tau records
   only the final selections when you send the next message, before that message
   enters session history. It then remembers the selected model and any explicitly

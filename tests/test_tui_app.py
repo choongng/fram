@@ -10467,7 +10467,7 @@ async def test_tui_app_session_picker_search_with_no_matches_shows_help_text() -
         assert session_list.option_count == 0
         help_text = app.screen.query_one("#session-picker-help", Static)
         assert str(help_text.render()) == (
-            "No matching sessions - Left selects a project - Escape closes"
+            "No matching sessions · ← selects project · F2 shows archived · Esc closes"
         )
 
 
@@ -10659,6 +10659,38 @@ async def test_tui_app_tree_summary_clears_transcript_while_summarizing() -> Non
 
 
 @pytest.mark.anyio
+async def test_tui_app_tree_picker_help_names_what_each_key_does_next() -> None:
+    settings = TuiSettings(keybindings=TuiKeybindings(toggle_tool_results="ctrl+y"))
+    app = TauTuiApp(FakeSession(), tui_settings=settings)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, TreePickerScreen)
+        title = app.screen.query_one("#tree-picker-title", Static)
+        help_line = app.screen.query_one("#tree-picker-help", Static)
+
+        assert str(title.render()) == "Session tree"
+        assert str(help_line.render()) == (
+            "Enter branches · S branches with summary · C branches with instructions… · "
+            "L labels… · Ctrl+Y hides tool calls · Ctrl+F shows labeled only · "
+            "Ctrl+L shows times · Esc closes"
+        )
+
+        for key in ("ctrl+y", "ctrl+f", "ctrl+l"):
+            await pilot.press(key)
+        await pilot.pause()
+
+        assert str(help_line.render()) == (
+            "Enter branches · S branches with summary · C branches with instructions… · "
+            "L labels… · Ctrl+Y shows tool calls · Ctrl+F shows all entries · "
+            "Ctrl+L hides times · Esc closes"
+        )
+
+
+@pytest.mark.anyio
 async def test_tui_app_tree_picker_toggles_tool_calls_on_the_configured_key() -> None:
     settings = TuiSettings(keybindings=TuiKeybindings(toggle_tool_results="ctrl+y"))
     app = TauTuiApp(FakeSession(), tui_settings=settings)
@@ -10673,7 +10705,7 @@ async def test_tui_app_tree_picker_toggles_tool_calls_on_the_configured_key() ->
         await pilot.pause()
 
         assert not app.screen.show_tool_calls
-        assert "Ctrl+Y tool calls hidden" in str(
+        assert "Ctrl+Y shows tool calls" in str(
             app.screen.query_one("#tree-picker-help", Static).render()
         )
 
@@ -10722,7 +10754,7 @@ async def test_tui_app_tree_picker_tool_calls_key_from_config(
         await pilot.pause()
 
         assert not app.screen.show_tool_calls
-        assert f"{hint} tool calls hidden" in str(
+        assert f"{hint} shows tool calls" in str(
             app.screen.query_one("#tree-picker-help", Static).render()
         )
 
@@ -10797,7 +10829,7 @@ async def test_tui_app_tree_picker_toggles_tool_calls() -> None:
             "* assistant: Right",
         ]
         assert tree_list.index == 2
-        assert "Ctrl+O tool calls hidden" in str(
+        assert "Ctrl+O shows tool calls" in str(
             app.screen.query_one("#tree-picker-help", Static).render()
         )
 
@@ -12275,7 +12307,7 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
         assert labels == ["Anthropic — anthropic"]
         # Logout's picker is not a step of a flow: Escape cancels it.
         help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()).endswith("Escape cancels")
+        assert str(help_text.render()) == "Enter selects · Esc cancels"
 
 
 @pytest.mark.anyio
@@ -12627,7 +12659,7 @@ async def test_tui_login_api_provider_picker_handles_no_matches() -> None:
         assert len(provider_list.children) == 0
         assert provider_list.index is None
         help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()) == "No matching providers - Escape goes back"
+        assert str(help_text.render()) == "No matching providers · Ctrl+D closes · Esc goes back"
 
         await pilot.press("enter")
         await pilot.pause()
@@ -12765,6 +12797,21 @@ async def test_tui_closing_model_picker_cancels_its_refresh_without_chrome_rebui
 
 
 @pytest.mark.anyio
+async def test_tui_scoped_picker_help_names_both_outcomes_of_enter() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/scoped-models"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelPickerScreen)
+        help_line = str(app.screen.query_one("#model-picker-help", Static).render())
+
+        # Enter scopes an unscoped model and unscopes a scoped one.
+        assert "Enter adds or removes scoped model" in help_line
+
+
+@pytest.mark.anyio
 async def test_tui_scoped_picker_refreshes_chrome_when_thinking_changes() -> None:
     session = FakeSession()
     original_toggle = session.toggle_scoped_model
@@ -12896,7 +12943,7 @@ async def test_tui_scoped_models_picker_toggles_scoped_models_without_switching_
         assert str(tabs.render()) == "Tabs: ● All models  ○ Scoped models"
         # Rows switch in place, so this mode is a panel: Escape closes it.
         help_text = app.screen.query_one("#model-picker-help", Static)
-        assert str(help_text.render()).endswith("Escape closes")
+        assert str(help_text.render()).endswith("Esc closes")
         await pilot.press("enter")
         await pilot.pause()
 
