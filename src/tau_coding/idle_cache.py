@@ -200,6 +200,8 @@ class IdleCacheTimer:
         cache to lapse.
         """
         if self._task is not None and not self._task.done():
+            if self._committing:
+                return  # a compaction being written: it ends the idle anyway
             self._task.cancel()
         self._task = None
         if self._closed:
@@ -233,10 +235,28 @@ class IdleCacheTimer:
             # From inside the task (its compaction going through a path that
             # disarms): the task ends on its own.
             return
-        self._task = None
         if not self._committing:
             task.cancel()
+        # The task stays `_task` until it has ended, so a second disarm made
+        # meanwhile waits for it too instead of going ahead of a commit.
         await asyncio.wait({task})
+        if self._task is task:
+            self._task = None
+
+    async def wait_for_commit(self) -> None:
+        """Wait for a compaction being written, without stopping anything else.
+
+        For a write to the session that leaves the timer running: made during
+        the commit it would share the compaction's parent entry.
+        """
+        task = self._task
+        while (
+            self._committing
+            and task is not None
+            and not task.done()
+            and task is not asyncio.current_task()
+        ):
+            await asyncio.wait({task})
 
     def describe(self) -> str | None:
         """What the session will do over this idle, or None when nothing."""
@@ -261,6 +281,11 @@ class IdleCacheTimer:
         """
         if self._task is not None and asyncio.current_task() is self._task:
             self._committing = True
+
+    def committed(self) -> None:
+        """The compaction is written: what the task does after it may be cancelled."""
+        if self._task is not None and asyncio.current_task() is self._task:
+            self._committing = False
 
     async def _run(self) -> None:
         try:

@@ -136,8 +136,16 @@ which the session statistics count, so the cost of keepalives shows up in
   thinking level or the provider changes, and for good when the session closes.
   A run that starts while a keepalive or timed compaction is in flight cancels
   it and waits for it to stop. A cancelled compaction leaves the session as it
-  was. A prompt an input hook handles is not a run, so it leaves the timer
-  alone.
+  was; one already writing its summary is waited for instead, by every caller.
+  Writes that leave the timer running (a label, an extension's custom entry, a
+  `!command` added to the context) wait for such a commit too, so they never
+  share its parent entry. A prompt an input hook handles is not a run, so it
+  leaves the timer alone.
+- A timed compaction happens outside any run, so no run's events carry it.
+  Extensions get the usual compaction start and end events; a host hears of it
+  through `add_idle_compaction_listener`: a local client sends the new
+  transcript, and a shared adapter instance lists its open handles in the next
+  message, as after any compaction.
 - Before acting, the timer checks that nothing has run since it was set: no run,
   compaction or new message.
 - Timed compaction is the one exception to "a session never compacts after a run

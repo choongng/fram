@@ -359,6 +359,10 @@ class LocalSessionClient:
         self._session = session
         self._attached: list[_Attached] = []
         self._name_publisher: asyncio.Task[None] | None = None
+        self._stop_idle_listener: Callable[[], None] | None = None
+
+    async def _after_idle_compaction(self) -> None:
+        await self.publish(transcript=True)
 
     @property
     def session(self) -> Any:
@@ -392,6 +396,12 @@ class LocalSessionClient:
     async def attach(self, events: Sink[SessionEvent]) -> SessionAttachment:
         snapshot = self.snapshot()
         self._attached.append(_Attached(events, snapshot))
+        # A timed compaction replaces the transcript while no run is going on.
+        # Listened for from the first attach: a client made only to read
+        # something is never closed.
+        listen = getattr(self._session, "add_idle_compaction_listener", None)
+        if self._stop_idle_listener is None and callable(listen):
+            self._stop_idle_listener = listen(self._after_idle_compaction)
         return SessionAttachment(snapshot=snapshot, messages=tuple(self._session.messages))
 
     async def detach(self, events: Sink[SessionEvent]) -> None:
@@ -910,6 +920,9 @@ class LocalSessionClient:
         return bool(await asyncio.to_thread(method, argument))
 
     async def aclose(self) -> None:
+        if self._stop_idle_listener is not None:
+            self._stop_idle_listener()
+            self._stop_idle_listener = None
         if self._name_publisher is not None:
             self._name_publisher.cancel()
             await asyncio.wait({self._name_publisher})

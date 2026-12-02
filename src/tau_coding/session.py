@@ -132,6 +132,7 @@ from tau_coding.history_index import (
     uncaptioned,
 )
 from tau_coding.idle_cache import (
+    DEFAULT_TIMED_COMPACT_FRACTION,
     KEEPALIVE_NAMESPACE,
     IdleCacheAnchor,
     IdleCachePolicy,
@@ -617,6 +618,7 @@ class CodingSessionConfig:
     #: Whether an idle session keeps its 1-hour prompt cache warm. None takes
     #: the model's `idle_cache` setting. See `tau_coding.idle_cache`.
     cache_keepalive: bool | None = None
+    timed_compaction: bool | None = None
     #: None reads the setting from the environment.
     reasoning_guard: ReasoningGuardSetting | None = None
     #: Seconds a model's `bash` call gets when it names no timeout. None leaves
@@ -797,6 +799,7 @@ class CodingSession:
         self._auto_compact_token_threshold = config.auto_compact_token_threshold
         self._auto_compact_enabled = config.auto_compact_enabled
         self._idle_cache = IdleCacheTimer(self)
+        self._idle_compaction_listeners: list[Callable[[], Awaitable[None]]] = []
         self._reasoning_guard = (
             config.reasoning_guard
             if config.reasoning_guard is not None
@@ -1740,6 +1743,7 @@ class CodingSession:
         """Set or clear the bookmark on an existing session entry."""
         if self._harness.is_running:
             raise RuntimeError(TREE_RUNNING_MESSAGE)
+        await self._idle_cache.wait_for_commit()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         entries = await self._read_session_entries()
         if target_id not in {entry.id for entry in entries}:
@@ -2426,6 +2430,18 @@ class CodingSession:
         settings = self._idle_cache_settings()
         return settings is not None and settings.keepalive is True
 
+    @property
+    def timed_compaction_enabled(self) -> bool:
+        """Whether the session compacts before its prompt cache lapses while it waits.
+
+        A form of auto-compaction: with that off, timed compaction does nothing
+        whatever this says.
+        """
+        if self._config.timed_compaction is not None:
+            return self._config.timed_compaction
+        settings = self._idle_cache_settings()
+        return settings is not None and settings.timed_compact is True
+
     def _last_cached_reply(self) -> tuple[int, AssistantMessage] | None:
         """The last reply and its index, when its request wrote the 1-hour cache.
 
@@ -2457,21 +2473,27 @@ class CodingSession:
         cacheRead)` of the cost tier that fits the last request; with neither,
         keepalive is unavailable.
         """
-        if not self.cache_keepalive_enabled:
-            return IdleCachePolicy()
         settings = self._idle_cache_settings()
+        fraction: float | None = None
+        if self.timed_compaction_enabled and self.auto_compact_token_threshold is not None:
+            fraction = (
+                settings.timed_compact_fraction
+                if settings is not None and settings.timed_compact_fraction is not None
+                else DEFAULT_TIMED_COMPACT_FRACTION
+            )
+        if not self.cache_keepalive_enabled:
+            return IdleCachePolicy(timed_compact_fraction=fraction)
         count = settings.keepalive_count if settings is not None else None
         if count is None:
             last = self._last_cached_reply()
-            if last is None:
-                return IdleCachePolicy()
-            message = last[1]
-            count = keepalive_count_for_rates(
-                self._pricing_for_response(
-                    message.provider, message.model, request_prompt_tokens(message.usage)
+            if last is not None:
+                message = last[1]
+                count = keepalive_count_for_rates(
+                    self._pricing_for_response(
+                        message.provider, message.model, request_prompt_tokens(message.usage)
+                    )
                 )
-            )
-        return IdleCachePolicy(keepalive_count=count or 0)
+        return IdleCachePolicy(keepalive_count=count or 0, timed_compact_fraction=fraction)
 
     def idle_cache_anchor(self) -> IdleCacheAnchor | None:
         """The last request that touched the cache, if an idle action can act on it."""
@@ -2483,12 +2505,80 @@ class CodingSession:
         return IdleCacheAnchor(key=message, touched_ms=message.timestamp - duration)
 
     def idle_compaction_due(self) -> bool:
-        """Whether timed compaction would compact now. Not yet built."""
-        return False
+        """Whether the context is big enough for timed compaction to compact it.
+
+        At least the policy's fraction of the auto-compact threshold, and with
+        something before the recent entries a compaction keeps.
+        """
+        fraction = self.idle_cache_policy().timed_compact_fraction
+        threshold = self.auto_compact_token_threshold
+        if fraction is None or threshold is None or len(self._state.context_entry_ids) < 2:
+            return False
+        return self.context_token_estimate >= fraction * threshold
+
+    def add_idle_compaction_listener(
+        self, listener: Callable[[], Awaitable[None]]
+    ) -> Callable[[], None]:
+        """Call `listener` after a timed compaction; returns a function to remove it.
+
+        A timed compaction happens while no run is going on, so it reaches no
+        run's events: a host that shows the transcript, or must follow a
+        compaction with something, hears of it here.
+        """
+        self._idle_compaction_listeners.append(listener)
+
+        def remove() -> None:
+            with suppress(ValueError):
+                self._idle_compaction_listeners.remove(listener)
+
+        return remove
 
     async def compact_idle(self) -> bool:
-        """Timed compaction. Not yet built."""
-        return False
+        """Compact while the prompt cache is warm, before the session lets it lapse.
+
+        The same compaction a prompt would start once the context is over the
+        threshold, done sooner, while its summary request still reads the
+        cache. True if it compacted.
+        """
+        if self._harness.is_running or not self.idle_compaction_due():
+            return False
+        plan = self._recent_preserving_compaction_plan()
+        if plan is None:
+            return False
+        start = CompactionStartEvent(reason="threshold")
+        await self._extension_runtime.emit_event(start)
+        try:
+            try:
+                await self._compact_with_plan(plan, on_commit=self._idle_cache.committing)
+            finally:
+                self._idle_cache.committed()
+        except asyncio.CancelledError:
+            await self._extension_runtime.emit_event(
+                CompactionEndEvent(
+                    reason="threshold",
+                    aborted=True,
+                    will_retry=False,
+                    error_message="Timed compaction was cancelled",
+                )
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - nothing awaits the timer
+            _logger.exception("timed compaction failed")
+            await self._extension_runtime.emit_event(
+                CompactionEndEvent(
+                    reason="threshold", aborted=True, will_retry=False, error_message=str(exc)
+                )
+            )
+            return False
+        await self._extension_runtime.emit_event(
+            CompactionEndEvent(reason="threshold", will_retry=False, error_message=None)
+        )
+        for listener in tuple(self._idle_compaction_listeners):
+            try:
+                await listener()
+            except Exception:  # noqa: BLE001 - one listener must not stop the rest
+                _logger.exception("idle compaction listener failed")
+        return True
 
     async def refresh_idle_cache(self, anchor: IdleCacheAnchor) -> Usage | None:
         """Resend the request that produced the anchor's reply, to read its cache.
@@ -2613,6 +2703,7 @@ class CodingSession:
         replayed root-to-leaf path (off-path custom entries would be invisible
         to `SessionState` after resume).
         """
+        await self._idle_cache.wait_for_commit()
         entry = CustomEntry(parent_id=self._last_parent_id, namespace=namespace, data=data)
         await self._append_session_entry(entry)
         self._last_parent_id = entry.id
@@ -4456,6 +4547,7 @@ class CodingSession:
                 auto_compact_token_threshold=self._auto_compact_token_threshold,
                 auto_compact_enabled=self._auto_compact_enabled,
                 cache_keepalive=self._config.cache_keepalive,
+                timed_compaction=self._config.timed_compaction,
                 reasoning_guard=self._reasoning_guard,
                 thinking_level=self._thinking_level,
                 thinking_level_override=self._config.thinking_level_override,
@@ -5119,6 +5211,7 @@ class CodingSession:
             exit_code = raw_exit_code if isinstance(raw_exit_code, int) else None
 
         if add_to_context:
+            await self._idle_cache.wait_for_commit()
             await self._flush_pending_message_writes(context=self._diagnostic_context())
             context_message = UserMessage(
                 content=_terminal_command_context_message(
@@ -6161,8 +6254,17 @@ class CodingSession:
         plan = self._recent_preserving_compaction_plan()
         if plan is None:
             return False
+        await self._compact_with_plan(plan)
+        return True
+
+    async def _compact_with_plan(
+        self, plan: CompactionPlan, *, on_commit: Callable[[], None] | None = None
+    ) -> None:
+        """Summarize `plan`'s range and commit it; `on_commit` runs between the two."""
         tokens_before = self.context_token_estimate
         generated = await self._generate_compaction_summary(plan)
+        if on_commit is not None:
+            on_commit()
         await self._append_compaction(
             generated.text,
             first_kept_entry_id=plan.first_kept_entry_id,
@@ -6173,7 +6275,7 @@ class CodingSession:
             response_provider=generated.response_provider,
             index=generated.index,
         )
-        return True
+        return None
 
     async def _generate_compaction_summary(
         self,

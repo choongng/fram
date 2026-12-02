@@ -16,10 +16,11 @@ import pytest
 
 from pi_event_helpers import assistant_done, assistant_start, text_delta
 from tau_agent import AssistantMessage
-from tau_agent.messages import Usage
-from tau_agent.session import CustomEntry, JsonlSessionStorage
+from tau_agent.messages import Usage, UserMessage
+from tau_agent.session import CustomEntry, JsonlSessionStorage, MessageEntry
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig
+from tau_coding.events import CompactionEndEvent
 from tau_coding.idle_cache import (
     CACHE_LIFETIME_MS,
     IDLE_CACHE_LEAD_MS,
@@ -31,6 +32,8 @@ from tau_coding.idle_cache import (
     keepalive_count_for_rates,
     next_idle_step,
 )
+from tau_coding.local_session_client import LocalSessionClient
+from tau_coding.session_client import SessionEvent, TranscriptReplaced
 
 HOUR = CACHE_LIFETIME_MS
 LEAD = IDLE_CACHE_LEAD_MS
@@ -108,7 +111,8 @@ class _Host:
         self.anchor: IdleCacheAnchor | None = IdleCacheAnchor(key=object(), touched_ms=0)
         self.sent: list[int] = []
         self.replies: list[Usage | None] = []
-        self.compacted = False
+        self.compacted_at: int | None = None
+        self.due = False
 
     def idle_cache_policy(self) -> IdleCachePolicy:
         return self.policy
@@ -117,7 +121,7 @@ class _Host:
         return self.anchor
 
     def idle_compaction_due(self) -> bool:
-        return False
+        return self.due
 
     async def refresh_idle_cache(self, anchor: IdleCacheAnchor) -> Usage | None:
         self.sent.append(self.clock.now)
@@ -126,7 +130,7 @@ class _Host:
         return Usage(cache_read=1000)
 
     async def compact_idle(self) -> bool:
-        self.compacted = True
+        self.compacted_at = self.clock.now
         return True
 
 
@@ -496,3 +500,246 @@ async def test_close_stops_the_timer_for_good(tmp_path: Path) -> None:
     session._idle_cache.arm()
 
     assert session._idle_cache._task is None
+
+
+# Timed compaction
+
+
+@pytest.mark.anyio
+async def test_compaction_comes_at_the_expiry_after_the_last_keepalive() -> None:
+    clock = _Clock()
+    host = _Host(clock, count=1)
+    host.policy = IdleCachePolicy(keepalive_count=1, timed_compact_fraction=0.6)
+    host.due = True
+    timer = IdleCacheTimer(host, now_ms=clock, sleep=clock.sleep)
+
+    timer.arm()
+    await _idle(timer)
+
+    assert host.sent == [HOUR - LEAD]
+    assert host.compacted_at == (HOUR - LEAD) + HOUR - LEAD
+
+
+async def _long_session(tmp_path: Path, *replies: AssistantMessage, **config: Any) -> CodingSession:
+    """Three turns on record, the last written to the hour cache."""
+    storage = JsonlSessionStorage(tmp_path / "s.jsonl")
+    parent = None
+    for n in range(3):
+        reply = AssistantMessage(content=f"answer {n}", model="fake")
+        if n == 2:
+            # Usage the size of the text, which is what the estimate reads.
+            reply = AssistantMessage(
+                content="answer 2",
+                model="fake",
+                provider="fake",
+                usage=Usage(input=10, cache_read=12_000, cache_ttl="1h"),
+            )
+        for message in (UserMessage(content=f"task {n} " + "context " * 2_000), reply):
+            entry = MessageEntry(parent_id=parent, message=message)
+            await storage.append(entry)
+            parent = entry.id
+    provider = _RefreshingProvider(
+        [[assistant_start(model="fake"), assistant_done(message=reply)] for reply in replies]
+    )
+    return await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=storage,
+            cwd=tmp_path,
+            tools=[],
+            **config,
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_timed_compaction_is_off_unless_enabled(tmp_path: Path) -> None:
+    off = await _long_session(tmp_path / "off")
+    on = await _long_session(tmp_path / "on", timed_compaction=True)
+    manual = await _long_session(
+        tmp_path / "manual", timed_compaction=True, auto_compact_enabled=False
+    )
+    try:
+        assert off.idle_cache_policy().timed_compact_fraction is None
+        assert on.idle_cache_policy().timed_compact_fraction == 0.6
+        # A form of auto-compaction: off with it.
+        assert manual.idle_cache_policy().timed_compact_fraction is None
+        assert not manual.idle_compaction_due()
+    finally:
+        for session in (off, on, manual):
+            await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_it_is_due_from_the_fraction_of_the_threshold(tmp_path: Path) -> None:
+    session = await _long_session(tmp_path, timed_compaction=True)
+    try:
+        tokens = session.context_token_estimate
+        session.set_auto_compact_token_threshold(int(tokens / 0.6) + 100)
+        assert not session.idle_compaction_due()
+        session.set_auto_compact_token_threshold(tokens + 1)
+        assert session.idle_compaction_due()
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_timed_compaction_compacts_and_tells_the_listeners(tmp_path: Path) -> None:
+    summary = AssistantMessage(content="```captions\n#1-#2: Did task 0.\n```\n## Goal\nShip it")
+    session = await _long_session(tmp_path, summary, timed_compaction=True)
+    heard: list[int] = []
+
+    async def listener() -> None:
+        heard.append(len(session.messages))
+
+    remove = session.add_idle_compaction_listener(listener)
+    try:
+        session.set_auto_compact_token_threshold(session.context_token_estimate + 1)
+        before = len(session.messages)
+
+        assert await session.compact_idle() is True
+
+        assert len(session.messages) < before
+        assert session.messages[0].text.startswith("Previous conversation summary:")
+        assert heard == [len(session.messages)]
+        remove()
+        assert session._idle_compaction_listeners == []
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_small_context_is_not_compacted(tmp_path: Path) -> None:
+    session = await _long_session(tmp_path, timed_compaction=True)
+    try:
+        session.set_auto_compact_token_threshold(session.context_token_estimate * 10)
+        before = list(session.messages)
+
+        assert await session.compact_idle() is False
+
+        assert list(session.messages) == before
+    finally:
+        await session.aclose()
+
+
+class _Received:
+    def __init__(self) -> None:
+        self.events: list[SessionEvent] = []
+
+    async def put(self, item: SessionEvent) -> None:
+        self.events.append(item)
+
+    async def end(self, error: str | None = None) -> None:
+        pass
+
+
+@pytest.mark.anyio
+async def test_a_local_client_sends_the_compacted_transcript(tmp_path: Path) -> None:
+    summary = AssistantMessage(content="## Goal\nShip it")
+    session = await _long_session(tmp_path, summary, timed_compaction=True)
+    client = LocalSessionClient(session)
+    received = _Received()
+    await client.attach(received)
+    session.set_auto_compact_token_threshold(session.context_token_estimate + 1)
+    try:
+        assert await session.compact_idle() is True
+
+        [replaced] = [e for e in received.events if isinstance(e, TranscriptReplaced)]
+        assert replaced.messages == tuple(session.messages)
+    finally:
+        await client.aclose()
+    assert session._idle_compaction_listeners == []
+
+
+def _timer_now_due(session: CodingSession) -> IdleCacheTimer:
+    """A timer on `session` whose clock reads the moment its compaction is due."""
+    anchor = session.idle_cache_anchor()
+    assert anchor is not None
+    now = anchor.touched_ms + HOUR - LEAD
+
+    async def no_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    timer = IdleCacheTimer(session, now_ms=lambda: now, sleep=no_sleep)
+    session._idle_cache = timer
+    return timer
+
+
+def _record_events(session: CodingSession, monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    events: list[object] = []
+    emit = session._extension_runtime.emit_event
+
+    async def recording(event: Any) -> Any:
+        events.append(event)
+        return await emit(event)
+
+    monkeypatch.setattr(session._extension_runtime, "emit_event", recording)
+    return events
+
+
+@pytest.mark.anyio
+async def test_a_prompt_during_the_summary_cancels_a_timed_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await _long_session(tmp_path, timed_compaction=True)
+    session.set_auto_compact_token_threshold(session.context_token_estimate + 1)
+    events = _record_events(session, monkeypatch)
+    started = asyncio.Event()
+
+    async def slow_summary(*_a: Any, **_k: Any) -> Any:
+        started.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(session, "_generate_compaction_summary", slow_summary)
+    timer = _timer_now_due(session)
+    before = list(session.messages)
+    try:
+        timer.arm()
+        await asyncio.wait_for(started.wait(), 5)
+
+        await session._stop_background_requests()
+
+        assert list(session.messages) == before
+        end = events[-1]
+        assert isinstance(end, CompactionEndEvent) and end.aborted
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_compaction_being_written_is_waited_for_by_every_disarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary = AssistantMessage(content="## Goal\nShip it")
+    session = await _long_session(tmp_path, summary, timed_compaction=True)
+    session.set_auto_compact_token_threshold(session.context_token_estimate + 1)
+    writing, release = asyncio.Event(), asyncio.Event()
+    append = session._append_compaction
+
+    async def slow_append(*args: Any, **kwargs: Any) -> Any:
+        writing.set()
+        await release.wait()
+        return await append(*args, **kwargs)
+
+    monkeypatch.setattr(session, "_append_compaction", slow_append)
+    timer = _timer_now_due(session)
+    try:
+        timer.arm()
+        await asyncio.wait_for(writing.wait(), 5)
+        first = asyncio.create_task(timer.disarm())
+        second = asyncio.create_task(timer.disarm())
+        waiting_label = asyncio.create_task(session.append_custom_entry("test", {"n": 1}))
+        timer.arm()  # a re-arm meanwhile does not cancel the commit
+        await asyncio.sleep(0.01)
+        assert not first.done() and not second.done() and not waiting_label.done()
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second, waiting_label), 5)
+
+        assert session.messages[0].text.startswith("Previous conversation summary:")
+        # Written after the compaction, so it is on the compacted branch.
+        assert session._state.entries[-1].type == "custom"
+    finally:
+        await session.aclose()
