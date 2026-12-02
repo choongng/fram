@@ -144,6 +144,7 @@ from tau_coding.tui.app import (
     OAuthLoginScreen,
     PromptInput,
     PromptTemplateEditorScreen,
+    PromptTemplatePickerResult,
     PromptTemplatePickerScreen,
     SessionPickerScreen,
     SidebarFileEditor,
@@ -175,7 +176,13 @@ from tau_coding.tui.config import (
     load_tui_settings,
     tui_settings_path,
 )
-from tau_coding.tui.dialogs import ChoiceDialog, confirm_buttons
+from tau_coding.tui.dialogs import (
+    ButtonRow,
+    ChoiceDialog,
+    DialogButton,
+    RowButton,
+    confirm_buttons,
+)
 from tau_coding.tui.local_backends import LocalBackendScreen
 from tau_coding.tui.state import ChatItem, TuiState
 from tau_coding.tui.terminal_notification import TerminalNotificationController
@@ -6111,6 +6118,164 @@ async def test_tui_sidebar_editor_ctrl_s_keeps_typing_open(
         await app.workers.wait_for_complete()
 
 
+async def _open_sidebar_editor(app: TauTuiApp, pilot: Any) -> SidebarFileEditor:
+    await pilot.click("#sidebar-context-content .sidebar-file-item")
+    await pilot.pause()
+    return app.query_one("#sidebar-file-editor", SidebarFileEditor)
+
+
+def _record_editor_notices(app: TauTuiApp) -> list[tuple[str, str | None]]:
+    notices: list[tuple[str, str | None]] = []
+
+    def notify(message: str, **kwargs: object) -> None:
+        severity = kwargs.get("severity")
+        notices.append((message, severity if isinstance(severity, str) else None))
+
+    app._notify = notify  # type: ignore[method-assign]
+    return notices
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_buttons_save_in_place_and_close(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor = await _open_sidebar_editor(app, pilot)
+        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
+        assert [button.label for button in row.buttons] == ["Close", "Save"]
+        assert row.highlighted.label == "Save"
+        editor.query_one("#sidebar-file-editor-input", TextArea).text = "Clicked.\n"
+
+        await pilot.click("#sidebar-file-editor-buttons .row-button.-default")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert context_path.read_text(encoding="utf-8") == "Clicked.\n"
+        assert editor.is_attached
+
+        await pilot.click("#sidebar-file-editor-buttons .row-button.-cancel")
+        await pilot.pause()
+        assert app._extension_main_view is None
+        assert app.query_one("#transcript", TranscriptView).display
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_close_button_asks_about_unsaved_edits(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor = await _open_sidebar_editor(app, pilot)
+        editor.query_one("#sidebar-file-editor-input", TextArea).text = "Unsaved.\n"
+        await pilot.click("#sidebar-file-editor-buttons .row-button.-cancel")
+        await pilot.pause()
+
+        assert isinstance(app.screen, ChoiceDialog)
+        assert editor.is_attached
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_saves_once_while_a_save_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    notices = _record_editor_notices(app)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor = await _open_sidebar_editor(app, pilot)
+        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
+        editor.query_one("#sidebar-file-editor-input", TextArea).text = "Once.\n"
+        save = _GatedSave(app, monkeypatch)
+        calls: list[bytes] = []
+        gated = save.__call__
+
+        async def counted(path: str, data: bytes, *, expected: bytes) -> None:
+            calls.append(data)
+            await gated(path, data, expected=expected)
+
+        monkeypatch.setattr(app.client, "save_resource_file", counted)
+        await pilot.press("ctrl+s", "ctrl+s", "escape")
+        await pilot.pause()
+
+        assert row.is_dimmed("save") and row.is_dimmed("close")
+        assert not row.press_value("save")
+        assert notices == [
+            ("Still saving AGENTS.md.", "warning"),
+            ("Still saving AGENTS.md.", "warning"),
+        ]
+        save.gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert calls == [b"Once.\n"]
+        assert not row.is_dimmed("save") and not row.is_dimmed("close")
+        assert notices[-1] == (f"Saved {context_path}", None)
+        assert editor.is_attached
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_buttons_wait_while_a_dialog_covers_it(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor = await _open_sidebar_editor(app, pilot)
+        editor.query_one("#sidebar-file-editor-input", TextArea).text = "Covered.\n"
+        above = ChoiceDialog("Run tool?", "A tool wants to run.", confirm_buttons("Run"))
+        app.push_screen(above)
+        await pilot.pause()
+
+        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
+        row.press_value("save")
+        row.press_value("close")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is above
+        assert editor.is_attached
+        assert context_path.read_text(encoding="utf-8") == "Rules.\n"
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_editor_ignores_a_press_on_a_renamed_button(tmp_path: Path) -> None:
+    app, context_path = _sidebar_editor_app(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        editor = await _open_sidebar_editor(app, pilot)
+        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
+        stale = row.buttons[0]
+        row.set_label("close", "Done")
+        row.post_message(ButtonRow.Pressed(row, stale))
+        await pilot.pause()
+
+        assert editor.is_attached
+        assert app._extension_main_view is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [(80, 24), (80, 20), (120, 50)])
+async def test_tui_sidebar_editor_buttons_stay_on_screen(
+    tmp_path: Path, size: tuple[int, int]
+) -> None:
+    context_path = tmp_path / "AGENTS.md"
+    context_path.write_text("".join(f"Rule {n}.\n" for n in range(300)), encoding="utf-8")
+    session = FakeSession()
+    session.cwd = tmp_path
+    session.context_files = (ProjectContextFile(path=str(context_path), content="Rules."),)
+    app = TauTuiApp(session, tui_settings=TuiSettings(sidebar_visible=True))
+    async with app.run_test(size=(120, 40)) as pilot:
+        item = _sidebar_file_items(app, "context")["AGENTS.md"]
+        item.post_message(SidebarFileItem.OpenRequested(item))
+        await pilot.pause()
+        await pilot.resize_terminal(*size)
+        await pilot.pause()
+        await pilot.pause()
+
+        editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
+        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
+        assert row.region.height == 1
+        assert editor.content_region.contains_region(row.region), (row.region, editor.region)
+        assert app.screen.region.contains_region(editor.region)
+        text_area = editor.query_one("#sidebar-file-editor-input", TextArea)
+        assert text_area.region.height >= 3
+        assert text_area.document.line_count >= 300
+        status = editor.query_one("#sidebar-file-editor-status", Static)
+        assert editor.content_region.contains_region(status.region)
+
+
 @pytest.mark.anyio
 async def test_tui_sidebar_editor_torn_down_mid_save_still_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -7817,6 +7982,12 @@ async def test_local_modals_receive_app_level_arrow_navigation() -> None:
         await pilot.press("up")
         assert model_list.has_focus
         assert model_list.index == 1
+        # Tab switches section; it does not run the highlighted row.
+        await pilot.press("tab")
+        assert action_menu.has_focus
+        assert isinstance(app.screen, LocalBackendScreen)
+        await pilot.press("tab")
+        assert model_list.has_focus
 
         await pilot.press("escape")
         await pilot.pause()
@@ -10224,6 +10395,120 @@ async def test_tui_app_session_picker_archives_selected_project() -> None:
 
 @pytest.mark.anyio
 async def test_tui_app_session_picker_archived_tab_restores_session_and_project() -> None:
+    session, manager, archived_project = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert isinstance(app.screen, SessionPickerScreen)
+        await pilot.press("f2")
+        assert app.screen.showing_archived is True
+        assert app.screen.query_one("#session-picker-list", OptionList).option_count == 1
+        row = app.screen.query_one(ButtonRow)
+        assert [button.label for button in row.buttons] == ["Close", "Unarchive", "Resume"]
+        help_text = str(app.screen.query_one("#session-picker-help", Static).render())
+        assert help_text == "← selects project · Alt+Enter unarchives · F2 shows active"
+
+        await pilot.press("alt+enter")
+        await pilot.pause()
+        assert manager.restored_session_ids == ["archived-session"]
+
+        await pilot.press("left", "down", "alt+enter")
+        await pilot.pause()
+        assert manager.restored_project_cwds == [archived_project.cwd]
+        assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
+        assert session.resumed_session_ids == []
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_archived_tab_enter_resumes() -> None:
+    session, manager, _ = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.press("f2")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # Only the active index resumes, so the session is restored first.
+        assert manager.restored_session_ids == ["archived-session"]
+        assert session.resumed_session_ids == ["archived-session"]
+        assert not isinstance(app.screen, SessionPickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_unarchive_button_unarchives() -> None:
+    session, manager, _ = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.press("f2")
+        row = app.screen.query_one(ButtonRow)
+        await pilot.click(row.query(RowButton)[1])
+        await pilot.pause()
+
+        assert manager.restored_session_ids == ["archived-session"]
+        assert session.resumed_session_ids == []
+        assert isinstance(app.screen, SessionPickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_default_button_follows_the_row() -> None:
+    session, manager, archived_project = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SessionPickerScreen)
+        row = screen.query_one(ButtonRow)
+        assert row.highlighted.label == "Resume"
+        assert [button.label for button in row.buttons] == ["Close", "Archive", "Resume"]
+        help_text = str(screen.query_one("#session-picker-help", Static).render())
+        assert help_text == "← selects project · Alt+Enter archives · F2 shows archived"
+
+        await pilot.press("left")
+        assert row.highlighted.label == "Open"
+        help_text = str(screen.query_one("#session-picker-help", Static).render())
+        assert help_text == (
+            "↑/↓ selects project · → opens sessions · Alt+Enter archives · F2 shows archived"
+        )
+
+        # Open, like Enter and →, moves to the highlighted project's sessions.
+        await pilot.press("f2", "down")
+        assert screen.project_cwds[screen.selected_project_index] == archived_project.cwd
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+        assert screen.active_column == "sessions"
+        assert row.highlighted.label == "Resume"
+        assert session.resumed_session_ids == []
+        assert manager.restored_project_cwds == []
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_resume_button_resumes() -> None:
+    session = FakeSession()
+    session.session_manager = _FakeSessionManager(_two_session_records())
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.press("down")
+        row = app.screen.query_one(ButtonRow)
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+
+        assert session.resumed_session_ids == ["session-2"]
+
+
+def _archived_tab_session() -> tuple[FakeSession, "_FakeSessionManager", CodingSessionRecord]:
     session = FakeSession()
     active = CodingSessionRecord(
         id="active",
@@ -10254,24 +10539,7 @@ async def test_tui_app_session_picker_archived_tab_restores_session_and_project(
     )
     manager = _FakeSessionManager([active], [archived_session, archived_project])
     session.session_manager = manager
-    app = TauTuiApp(session)
-
-    async with app.run_test() as pilot:
-        await pilot.press("ctrl+r")
-        await pilot.pause()
-        assert isinstance(app.screen, SessionPickerScreen)
-        await pilot.press("f2")
-        assert app.screen.showing_archived is True
-        assert app.screen.query_one("#session-picker-list", OptionList).option_count == 1
-
-        await pilot.press("enter")
-        await pilot.pause()
-        assert manager.restored_session_ids == ["archived-session"]
-
-        await pilot.press("left", "down", "enter")
-        await pilot.pause()
-        assert manager.restored_project_cwds == [archived_project.cwd]
-        assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
+    return session, manager, archived_project
 
 
 @pytest.mark.anyio
@@ -10467,8 +10735,15 @@ async def test_tui_app_session_picker_search_with_no_matches_shows_help_text() -
         assert session_list.option_count == 0
         help_text = app.screen.query_one("#session-picker-help", Static)
         assert str(help_text.render()) == (
-            "No matching sessions · ← selects project · F2 shows archived · Esc closes"
+            "No matching sessions · ← selects project · F2 shows archived"
         )
+        row = app.screen.query_one(ButtonRow)
+        assert row.is_dimmed("select_cursor")
+        assert row.is_dimmed("archive_cursor")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert session.resumed_session_ids == []
+        assert isinstance(app.screen, SessionPickerScreen)
 
 
 @pytest.mark.anyio
@@ -10674,9 +10949,9 @@ async def test_tui_app_tree_picker_help_names_what_each_key_does_next() -> None:
 
         assert str(title.render()) == "Session tree"
         assert str(help_line.render()) == (
-            "Enter branches · S branches with summary · C branches with instructions… · "
+            "S branches with summary · C branches with instructions… · "
             "L labels… · Ctrl+Y hides tool calls · Ctrl+F shows labeled only · "
-            "Ctrl+L shows times · Esc closes"
+            "Ctrl+L shows times"
         )
 
         for key in ("ctrl+y", "ctrl+f", "ctrl+l"):
@@ -10684,10 +10959,292 @@ async def test_tui_app_tree_picker_help_names_what_each_key_does_next() -> None:
         await pilot.pause()
 
         assert str(help_line.render()) == (
-            "Enter branches · S branches with summary · C branches with instructions… · "
+            "S branches with summary · C branches with instructions… · "
             "L labels… · Ctrl+Y shows tool calls · Ctrl+F shows all entries · "
-            "Ctrl+L hides times · Esc closes"
+            "Ctrl+L hides times"
         )
+
+
+async def _open_tree(app: TauTuiApp, pilot: Any) -> TreePickerScreen:
+    prompt = app.query_one("#prompt")
+    prompt.value = "/tree"
+    await pilot.press("enter")
+    await pilot.pause()
+    assert isinstance(app.screen, TreePickerScreen)
+    return app.screen
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_buttons_name_its_actions() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        row = screen.query_one(ButtonRow)
+        assert [button.label for button in row.buttons] == [
+            "Close",
+            "Label…",
+            "Branch with Summary",
+            "Branch",
+        ]
+        assert row.highlighted.label == "Branch"
+        assert not any(row.is_dimmed(button.value) for button in row.buttons)
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_branch_button_branches() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        await pilot.press("up")
+        row = screen.query_one(ButtonRow)
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("left", False, None)]
+        assert not isinstance(app.screen, TreePickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_enter_branches_once() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await _open_tree(app, pilot)
+        await pilot.press("up", "enter")
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("left", False, None)]
+        assert not isinstance(app.screen, TreePickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_summary_button_branches_with_summary() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        await pilot.press("up")
+        row = screen.query_one(ButtonRow)
+        await pilot.click(row.query(RowButton)[2])
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("left", True, None)]
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_dims_its_buttons_with_no_entry() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        # Nothing is labeled, so the labeled-only view is empty.
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        for value in ("edit_label", "select_with_summary", "select_cursor"):
+            assert row.is_dimmed(value)
+        assert not row.is_dimmed("cancel")
+
+        await pilot.press("enter")
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+        assert session.tree_branch_requests == []
+        assert app.screen is screen
+
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        assert not row.is_dimmed("select_cursor")
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_two_enters_branch_once() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await _open_tree(app, pilot)
+        # Back to back, so the second arrives before the tree has closed.
+        app.post_message(events.Key("enter", None))
+        app.post_message(events.Key("enter", None))
+        app.post_message(events.Key("s", None))
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("right", False, None)]
+        assert not isinstance(app.screen, TreePickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_branch_clicked_twice_branches_once() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        row = screen.query_one(ButtonRow)
+        row.press_value("select_cursor")
+        row.press_value("select_cursor")
+        row.press_value("select_with_summary")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("right", False, None)]
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_filter_then_enter_does_not_branch_a_hidden_entry() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        # Nothing is labeled: the labeled-only view, rebuilt later, is empty.
+        app.post_message(events.Key("ctrl+f", None))
+        app.post_message(events.Key("enter", None))
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.tree_branch_requests == []
+        assert app.screen is screen
+        assert screen.query_one(ButtonRow).is_dimmed("select_cursor")
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_hiding_tool_calls_keeps_the_highlighted_entry() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        await _open_tree(app, pilot)
+        await pilot.press("up")
+        app.post_message(events.Key("ctrl+o", None))
+        app.post_message(events.Key("s", None))
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("left", True, None)]
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_label_button_labels_the_entry() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        await pilot.press("up")
+        await pilot.click(screen.query_one(ButtonRow).query(RowButton)[1])
+        await pilot.pause()
+        assert isinstance(app.screen, ExtensionInputScreen)
+        await pilot.press("x", "enter")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.tree_label_requests == [("left", "x")]
+        assert app.screen is screen
+        assert screen.choices[2].bookmark_label == "x"
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_waits_for_a_label_being_saved() -> None:
+    session = FakeSession()
+    saved = asyncio.Event()
+    set_label = session.set_label
+
+    async def slow_set_label(entry_id: str, label: str | None) -> SimpleNamespace:
+        await saved.wait()
+        return await set_label(entry_id, label)
+
+    session.set_label = slow_set_label  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        screen = await _open_tree(app, pilot)
+        row = screen.query_one(ButtonRow)
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("x", "enter")
+        await pilot.pause()
+        assert screen.saving_label
+        assert row.is_dimmed("edit_label")
+
+        await pilot.press("l")
+        await pilot.pause()
+        assert app.screen is screen
+
+        # Saved while another dialog covers the tree: it still refreshes.
+        await pilot.press("c")
+        await pilot.pause()
+        assert isinstance(app.screen, BranchSummaryInstructionsScreen)
+        saved.set()
+        await pilot.pause()
+        await pilot.pause()
+        assert not screen.saving_label
+        assert not row.is_dimmed("edit_label")
+        assert screen.choices[3].bookmark_label == "x"
+        rows = screen.query_one("#tree-picker-list", ListView).children
+        assert "[x]" in str(rows[3].query_one(Label).render())
+        assert session.tree_label_requests == [("right", "x")]
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_label_failure_lets_label_again() -> None:
+    session = FakeSession()
+
+    async def failing_set_label(entry_id: str, label: str | None) -> SimpleNamespace:
+        raise RuntimeError("disk full")
+
+    session.set_label = failing_set_label  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    notices: list[str] = []
+
+    async with app.run_test() as pilot:
+        app.notify = lambda message, **_: notices.append(message)  # type: ignore[method-assign,assignment,misc]
+        screen = await _open_tree(app, pilot)
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("x", "enter")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert not screen.saving_label
+        assert not screen.query_one(ButtonRow).is_dimmed("edit_label")
+        assert notices == ["Error: disk full"]
+
+
+@pytest.mark.anyio
+async def test_tui_app_tree_picker_label_button_dims_without_labels() -> None:
+    screen = TreePickerScreen(
+        (SessionTreeChoice(entry_id="root", label="user: Root"),), theme=TAU_DARK_THEME
+    )
+    app = TauTuiApp(FakeSession())
+    notices: list[str] = []
+
+    async with app.run_test() as pilot:
+        app.notify = lambda message, **_: notices.append(message)  # type: ignore[method-assign,assignment,misc]
+        app.push_screen(screen)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert row.is_dimmed("edit_label")
+        assert not row.is_dimmed("select_cursor")
+
+        await pilot.press("l")
+        await pilot.pause()
+        assert app.screen is screen
+        assert notices == ["Session labels are not available."]
+
+        # In an empty view too: the reason is the same.
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        await pilot.press("l")
+        await pilot.pause()
+        assert notices == ["Session labels are not available."] * 2
 
 
 @pytest.mark.anyio
@@ -11362,6 +11919,74 @@ async def test_tui_app_tools_reference_opens_filters_and_cancels() -> None:
 
 
 @pytest.mark.anyio
+async def test_tui_tools_reference_dims_open_when_no_tool_matches() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/tools"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        screen = app.screen
+        assert isinstance(screen, ToolsReferenceScreen)
+        row = screen.query_one(ButtonRow)
+        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
+        assert [b.label for b in row.buttons] == ["Close", "Open"]
+        assert not row.is_dimmed("open_selected")
+
+        screen.query_one("#tools-reference-search", Input).value = "no-such-tool"
+        await pilot.pause()
+        assert row.is_dimmed("open_selected")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+
+        screen.query_one("#tools-reference-search", Input).value = "bash"
+        await pilot.pause()
+        assert not row.is_dimmed("open_selected")
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+        output = app.screen
+        assert isinstance(output, CommandOutputScreen)
+        # A viewer with nothing to open has one button, Close.
+        output_row = output.query_one(ButtonRow)
+        assert [b.label for b in output_row.buttons] == ["Close"]
+        assert all(hasattr(output, f"action_{b.value}") for b in output_row.buttons)
+        await pilot.click(output_row.query(RowButton).last())
+        await pilot.pause()
+        assert app.screen is screen
+
+
+@pytest.mark.anyio
+async def test_tui_prompts_picker_edit_button_dismisses_with_edit() -> None:
+    template = PromptTemplate("review", Path("review.md"), "Review.", "Review changes")
+    app = TauTuiApp(FakeSession())
+    results: list[PromptTemplatePickerResult | None] = []
+
+    async with app.run_test() as pilot:
+        screen = PromptTemplatePickerScreen((template,))
+        app.push_screen(screen, results.append)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
+        assert [b.label for b in row.buttons] == ["Cancel", "Edit", "Insert"]
+
+        screen.query_one("#prompt-template-picker-search", Input).value = "zzz"
+        await pilot.pause()
+        assert row.is_dimmed("edit_cursor")
+        assert row.is_dimmed("select_cursor")
+
+        screen.query_one("#prompt-template-picker-search", Input).value = ""
+        await pilot.pause()
+        assert not row.is_dimmed("edit_cursor")
+        await pilot.click(row.query(RowButton)[1])
+        await pilot.pause()
+
+    assert results == [PromptTemplatePickerResult(action="edit", template=template)]
+
+
+@pytest.mark.anyio
 async def test_tui_app_tools_reference_groups_origins_and_searches_extension_names() -> None:
     session = FakeSession()
     tools = {tool.name: tool for tool in session.tools}
@@ -11614,9 +12239,11 @@ async def test_tui_app_command_modal_uses_centered_picker_style() -> None:
         assert command_output.styles.width.value == 76
         assert command_output.styles.max_width.value == 90
         assert command_output.styles.height.is_auto
-        assert command_output.styles.max_height.value == 70
+        assert command_output.styles.max_height.value == 90
         assert command_scroll.styles.height.is_auto
-        assert command_scroll.styles.max_height.value == 18
+        # 40% of the terminal's 24 rows, so the buttons fit below it.
+        # Fitted to the terminal, never past its usual cap of 18 rows.
+        assert 3 <= command_scroll.styles.max_height.value <= 18
 
 
 @pytest.mark.anyio
@@ -12151,6 +12778,74 @@ async def test_tui_custom_provider_dialog_refuses_a_built_in_name_as_the_session
 
 
 @pytest.mark.anyio
+async def test_tui_custom_provider_dialog_saves_from_any_field() -> None:
+    app = TauTuiApp(FakeSession())
+    results: list[object] = []
+
+    async with app.run_test() as pilot:
+        screen = CustomProviderLoginScreen(theme=TAU_DARK_THEME)
+        app.push_screen(screen, results.append)
+        await pilot.pause()
+        for input_id, value in (
+            ("custom-provider-name", "nebius"),
+            ("custom-provider-base-url", "https://api.example.test/v1"),
+            ("custom-provider-api-key-env", "NEBIUS_API_KEY"),
+            ("custom-provider-models", "m1"),
+            ("custom-provider-default-model", "m1"),
+        ):
+            screen.query_one(f"#{input_id}", Input).value = value
+        assert screen.query_one("#custom-provider-name", Input).has_focus
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # The key is required: the save is refused and the key's field marked.
+        assert results == []
+        key = screen.query_one("#custom-provider-api-key", Input)
+        assert key.has_focus
+        help_text = str(screen.query_one("#custom-provider-help", Static).render())
+        assert "API key is required" in help_text
+
+        key.value = "sk-key"
+        screen.query_one("#custom-provider-name", Input).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert len(results) == 1
+    result = results[0]
+    assert isinstance(result, CustomProviderLoginResult)
+    assert result.provider_name == "nebius"
+
+
+@pytest.mark.anyio
+async def test_tui_login_save_waits_for_a_key() -> None:
+    from tau_coding.provider_catalog import builtin_provider_entry
+    from tau_coding.tui.dialogs import ButtonRow
+
+    entry = builtin_provider_entry("openai")
+    assert entry is not None
+    app = TauTuiApp(FakeSession())
+    results: list[object] = []
+
+    async with app.run_test() as pilot:
+        screen = LoginScreen(entry, theme=TAU_DARK_THEME)
+        app.push_screen(screen, results.append)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert row.is_dimmed("save")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert results == []
+
+        screen.query_one("#login-api-key", Input).value = "sk-key"
+        await pilot.pause()
+        assert not row.is_dimmed("save")
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert results == ["sk-key"]
+
+
+@pytest.mark.anyio
 async def test_tui_logout_whose_reload_fails_says_the_key_is_removed_and_what_failed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -12306,8 +13001,9 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
         labels = [str(item.query_one(Label).render()) for item in provider_list.children]
         assert labels == ["Anthropic — anthropic"]
         # Logout's picker is not a step of a flow: Escape cancels it.
-        help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()) == "Enter selects · Esc cancels"
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Continue"]
+        assert not app.screen.query_one("#login-provider-help", Static).display
 
 
 @pytest.mark.anyio
@@ -12659,7 +13355,10 @@ async def test_tui_login_api_provider_picker_handles_no_matches() -> None:
         assert len(provider_list.children) == 0
         assert provider_list.index is None
         help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()) == "No matching providers · Ctrl+D closes · Esc goes back"
+        assert str(help_text.render()) == "No matching providers · Ctrl+D closes"
+        row = app.screen.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Back", "Continue"]
+        assert row.is_dimmed("select_cursor")
 
         await pilot.press("enter")
         await pilot.pause()
@@ -16690,3 +17389,67 @@ async def test_tui_app_extensions_screen_does_not_open_during_a_run(
 
         assert not isinstance(app.screen, ExtensionsScreen)
         assert notifications == ["Extensions can be switched only between runs."]
+
+
+def _gated_unarchive(app: TauTuiApp) -> tuple[asyncio.Event, list[str]]:
+    """Hold the client's restore open until the returned event is set."""
+    gate = asyncio.Event()
+    calls: list[str] = []
+
+    async def unarchive_session(session_id: str) -> bool:
+        calls.append(session_id)
+        await gate.wait()
+        return True
+
+    app.client.unarchive_session = unarchive_session  # type: ignore[method-assign]
+    return gate, calls
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_archived_enter_twice_resumes_once() -> None:
+    session, _, _ = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        gate, calls = _gated_unarchive(app)
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.press("f2", "enter", "enter")
+        await pilot.pause()
+        gate.set()
+        await pilot.pause()
+        await pilot.pause()
+
+        assert calls == ["archived-session"]
+        assert session.resumed_session_ids == ["archived-session"]
+        assert not isinstance(app.screen, SessionPickerScreen)
+
+
+@pytest.mark.anyio
+async def test_tui_app_session_picker_restore_under_another_screen_resumes_nothing() -> None:
+    session, _, _ = _archived_tab_session()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        gate, _ = _gated_unarchive(app)
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, SessionPickerScreen)
+        await pilot.press("f2", "enter")
+        await pilot.pause()
+        on_top = ChoiceDialog(
+            "Something else",
+            "Opened while the session was restoring.",
+            [DialogButton("Cancel", "cancel", "cancel"), DialogButton("OK", "ok", "default")],
+        )
+        app.push_screen(on_top)
+        await pilot.pause()
+        gate.set()
+        await pilot.pause()
+        await pilot.pause()
+
+        # The session is restored, but the screen on top stays and nothing resumes.
+        assert app.screen is on_top
+        assert session.resumed_session_ids == []
+        assert not picker.resuming

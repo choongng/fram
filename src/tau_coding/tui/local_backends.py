@@ -16,7 +16,7 @@ from rich.style import StyleType
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.events import DescendantFocus, Key
 from textual.renderables.bar import Bar as BarRenderable
@@ -42,9 +42,12 @@ from tau_coding.tui.config import TuiTheme
 from tau_coding.tui.dialogs import (
     CANCEL,
     CONFIRM,
+    ButtonActions,
     ButtonRole,
+    ButtonRow,
     ChoiceDialog,
     DialogButton,
+    FitsTerminal,
     confirm_buttons,
     fits_alert,
     key_help,
@@ -53,6 +56,9 @@ from tau_coding.tui.dialogs import (
 LocalUseCallback = Callable[[str, str], Awaitable[None] | None]
 LocalNotifyCallback = Callable[[str, str], None]
 LocalIdleCallback = Callable[[], bool]
+
+#: The cancel button of a picker or form; Escape presses it.
+_CANCEL_BUTTON = DialogButton("Cancel", CANCEL, "cancel")
 
 
 class _BlockProgressRenderable(BarRenderable):
@@ -87,9 +93,12 @@ class _LocalDownloadProgressBar(ProgressBar):
     BAR_RENDERABLE = _BlockProgressRenderable
 
 
-class LocalBackendPickerScreen(ModalScreen[str | None]):
+class LocalBackendPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Explicitly confirm a backend choice, including when there is one."""
 
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#local-backend-list": 16,
+    }
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("enter", "confirm", "Select", show=False),
@@ -125,12 +134,13 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
                     *[ListItem(Label(self._label(view), markup=False)) for view in self.views],
                     id="local-backend-list",
                 )
-                yield Static(
-                    key_help(("Enter", "selects"), ("Esc", "cancels")),
-                    id="local-backend-picker-footer",
-                )
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Open", "select_cursor", "default")),
+                id="local-backend-picker-buttons",
+            )
 
     def on_mount(self) -> None:
+        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.views)
         if self.views:
             backend_list = self.query_one("#local-backend-list", ListView)
             backend_list.index = self._selected_index()
@@ -145,7 +155,7 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_select_cursor()
+            self.query_one(ButtonRow).press_value("select_cursor")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         event.stop()
@@ -161,7 +171,8 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
         self._sync_selected()
 
     def action_select_cursor(self) -> None:
-        self.query_one("#local-backend-list", ListView).action_select_cursor()
+        if self.views:
+            self.query_one("#local-backend-list", ListView).action_select_cursor()
 
     def action_confirm(self) -> None:
         self.action_select_cursor()
@@ -192,14 +203,44 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
         return f"{view.backend.display_name}{marker}{effective}"
 
 
-class LocalBackendScreen(ModalScreen[None]):
-    """Generic local-backend action screen."""
+#: What the default button says on each action row: the action's name.
+_ACTION_BUTTON_LABELS: Mapping[str, str] = {
+    "search_models": "Search…",
+    "download_model": "Download…",
+    "configure": "Configure…",
+    "refresh": "Refresh",
+    "doctor": "Run Doctor",
+    "reset": "Reset…",
+    "cancel_download": "Cancel Download…",
+}
 
+#: Model states whose row opens a choice of using or unloading the model.
+_OPEN_MODEL_STATES = frozenset({"loaded", "sleeping", "available", None})
+
+
+class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
+    """Generic local-backend action screen.
+
+    Enter, or the default button, runs the highlighted row: it opens a
+    loaded model's choices, loads one that is not, or runs an action. The
+    button is named after what it does and dimmed where the row can do
+    nothing. Tab moves between the models and the actions.
+    """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#local-model-list": 10,
+        "#local-action-menu": 10,
+        "#local-backend-status": 6,
+    }
+    # The status scrolls, so on a short terminal the lists come first and it
+    # keeps a line.
+    FIT_LAST: ClassVar[frozenset[str]] = frozenset({"#local-backend-status"})
+    FIT_LEAST_OF: ClassVar[Mapping[str, int]] = {"#local-backend-status": 1}
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Close"),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
-        Binding("enter", "select_cursor", "Select", show=False),
+        Binding("enter", "activate", "Open", show=False, priority=True),
         Binding("tab", "toggle_section", "Switch section", show=False),
         Binding("shift+tab", "toggle_section", "Switch section", show=False),
     ]
@@ -236,15 +277,15 @@ class LocalBackendScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="local-backend-screen"):
             yield Static("Local backend", id="local-backend-title")
-            yield Static(
-                "Choose a model or backend action.",
-                id="local-backend-help",
-            )
             yield Static("Looking for a local server…", id="local-backend-status")
-            yield Static("Models", id="local-model-section-title")
-            yield ListView(id="local-model-list")
-            yield Static("Actions", id="local-action-section-title")
-            yield ListView(id="local-action-menu")
+            # Each list's heading is its border title, which saves the rows a
+            # short terminal needs for the buttons.
+            models = ListView(id="local-model-list")
+            models.border_title = "Models"
+            yield models
+            actions = ListView(id="local-action-menu")
+            actions.border_title = "Actions"
+            yield actions
             yield Static("", id="local-backend-progress")
             progress_bar = _LocalDownloadProgressBar(
                 total=1,
@@ -254,9 +295,13 @@ class LocalBackendScreen(ModalScreen[None]):
             )
             progress_bar.styles.width = "100%"
             yield progress_bar
-            yield Static(
-                key_help(("Tab", "switches section"), ("Enter", "selects"), ("Esc", "closes")),
-                id="local-backend-footer",
+            yield Static(key_help(("Tab", "switches section")), id="local-backend-footer")
+            yield ButtonRow(
+                (
+                    DialogButton("Close", CANCEL, "cancel"),
+                    DialogButton("Open", "activate", "default"),
+                ),
+                id="local-backend-buttons",
             )
 
     async def on_mount(self) -> None:
@@ -343,24 +388,78 @@ class LocalBackendScreen(ModalScreen[None]):
         elif event.key == "down":
             event.stop()
             self.action_cursor_down()
-        elif event.key == "enter":
-            event.stop()
-            self.action_select_cursor()
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if event.list_view.id == "local-model-list":
             self._sync_selected_model()
+        self._update_buttons()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """Run a clicked row, as Enter runs the highlighted one."""
         event.stop()
-        if event.list_view.id == "local-model-list":
-            if 0 <= event.index < len(self._model_items):
-                self._selected_model_id = self._model_items[event.index]
+        if self._on_top():
+            self._activate_row(event.list_view)
+
+    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
+        """Drop a press of a button renamed since, when its row has changed."""
+        if event.button not in event.control.buttons:
+            event.stop()
+            event.prevent_default()
+
+    def _on_top(self) -> bool:
+        """Whether this screen is in front, the one keys and clicks reach."""
+        return self.is_attached and self.app.screen is self
+
+    def action_activate(self) -> None:
+        """Run the highlighted row of the focused list."""
+        if self._on_top():
+            self._activate_row(self._focused_list())
+
+    def _activate_row(self, list_view: ListView) -> None:
+        if not self._default_label(list_view)[1]:
+            return  # the button is dimmed: this row does nothing
+        index = list_view.index
+        if list_view.id == "local-model-list":
+            if index is not None and 0 <= index < len(self._model_items):
+                self._selected_model_id = self._model_items[index]
                 self._activate_selected_model()
-        elif event.list_view.id == "local-action-menu":
-            self._activate_action(event.index)
+        elif index is not None:
+            self._activate_action(index)
+
+    def _default_label(self, list_view: ListView) -> tuple[str, bool]:
+        """What the default button says for `list_view`'s row, and whether it acts."""
+        index = list_view.index
+        if list_view.id == "local-model-list":
+            status = self.status
+            if status is None or index is None or not 0 <= index < len(self._model_items):
+                return "Open", False
+            model_id = self._model_items[index]
+            model = next((model for model in status.models if model.id == model_id), None)
+            if model is None:
+                return "Open", False
+            if model.state in _OPEN_MODEL_STATES:
+                return "Open", True
+            return "Load", (
+                model.state not in {"loading", "downloading", "unknown"}
+                and "load_model" in status.actions
+            )
+        if index is None or not 0 <= index < len(self._action_items):
+            return "Open", False
+        return _ACTION_BUTTON_LABELS.get(self._action_items[index][0], "Open"), True
+
+    def _update_buttons(self) -> None:
+        """Name the default after the highlighted row, dimmed if it does nothing."""
+        if not self.is_mounted:
+            return
+        label, acts = self._default_label(self._focused_list())
+        with suppress(NoMatches):
+            row = self.query_one("#local-backend-buttons", ButtonRow)
+            row.set_label("activate", label)
+            row.set_dimmed("activate", not acts)
 
     def action_cursor_up(self) -> None:
+        if not self._on_top():
+            return
         models = self.query_one("#local-model-list", ListView)
         actions = self.query_one("#local-action-menu", ListView)
         if actions.has_focus and self._model_items and actions.index in {None, 0}:
@@ -372,6 +471,8 @@ class LocalBackendScreen(ModalScreen[None]):
         self._sync_selected_model()
 
     def action_cursor_down(self) -> None:
+        if not self._on_top():
+            return
         models = self.query_one("#local-model-list", ListView)
         actions = self.query_one("#local-action-menu", ListView)
         if models.has_focus and self._action_items and models.index == len(self._model_items) - 1:
@@ -381,10 +482,9 @@ class LocalBackendScreen(ModalScreen[None]):
         self._focused_list().action_cursor_down()
         self._sync_selected_model()
 
-    def action_select_cursor(self) -> None:
-        self._focused_list().action_select_cursor()
-
     def action_toggle_section(self) -> None:
+        if not self._on_top():
+            return
         models = self.query_one("#local-model-list", ListView)
         actions = self.query_one("#local-action-menu", ListView)
         if models.has_focus and self._action_items:
@@ -399,12 +499,9 @@ class LocalBackendScreen(ModalScreen[None]):
         models_focused = models.has_focus
         models.set_class(not models_focused, "local-section-inactive")
         actions.set_class(models_focused, "local-section-inactive")
-        self.query_one("#local-model-section-title", Static).update(
-            "Models — focused" if models_focused else "Models"
-        )
-        self.query_one("#local-action-section-title", Static).update(
-            "Actions" if models_focused else "Actions — focused"
-        )
+        models.border_title = "Models — focused" if models_focused else "Models"
+        actions.border_title = "Actions" if models_focused else "Actions — focused"
+        self._update_buttons()
 
     def _focused_list(self) -> ListView:
         models = self.query_one("#local-model-list", ListView)
@@ -430,6 +527,9 @@ class LocalBackendScreen(ModalScreen[None]):
             self._confirm_cancel_download()
 
     def action_cancel(self) -> None:
+        """Close the screen; a download carries on without it."""
+        if not self._on_top():
+            return
         # on_unmount owns cancellation; let Textual begin the screen pop first.
         self.dismiss(None)
 
@@ -674,11 +774,16 @@ class LocalBackendScreen(ModalScreen[None]):
             return
         except Exception as exc:  # noqa: BLE001 - host keeps modal alive
             self._active_action = None
+            message = f"Could not complete action: {type(exc).__name__}"
             if self._can_update_ui:
-                self._show_message(f"Could not complete action: {type(exc).__name__}", "error")
+                self._show_message(message, "error")
+            elif action == "download_model":
+                self._notify_callback(message, "error")
             return
         self._active_action = None
         if not self._can_update_ui:
+            if action == "download_model":
+                self._notify_closed_download(result)
             return
         if result.stale:
             self._show_message("The backend changed while this action was running.", "warning")
@@ -690,6 +795,12 @@ class LocalBackendScreen(ModalScreen[None]):
             self.status = result.backend_status
             await self._render_status(result.backend_status)
         if result.confirmation is not None:
+            if not self._on_top():
+                self._show_message(
+                    "The backend asked for a confirmation. Run the action again to answer it.",
+                    "warning",
+                )
+                return
             self._open_operation_confirmation(result.confirmation, action, values, model_id)
             self._set_progress("")
             return
@@ -702,7 +813,9 @@ class LocalBackendScreen(ModalScreen[None]):
             self._show_message(result.message, "info")
         elif action == "refresh" and not preserve_download_progress:
             self._set_progress("")
-        if result.search_results:
+        if result.search_results and not self._on_top():
+            self._show_message("Search finished. Search again to choose a model.", "info")
+        elif result.search_results:
             self._set_progress("Select a model and quantization to download.")
             self.app.push_screen(
                 LocalSearchResultsScreen(result.search_results, theme=self.theme),
@@ -817,6 +930,7 @@ class LocalBackendScreen(ModalScreen[None]):
                 else diagnostic.message
             )
         self.query_one("#local-backend-status", Static).update("\n".join(lines))
+        self.call_after_refresh(self._fit_heights)
         await self._render_sections(status)
 
     async def _render_sections(self, status: LocalBackendStatus | None) -> None:
@@ -889,10 +1003,43 @@ class LocalBackendScreen(ModalScreen[None]):
             action_menu.focus()
         elif models:
             model_list.focus()
+        self._update_buttons()
+        self.call_after_refresh(self._fit_heights)
 
     @property
     def _can_update_ui(self) -> bool:
-        return not self._closing and self.is_mounted and self.is_attached and self.is_current
+        """Whether the screen is still open, though perhaps under a dialog."""
+        return (
+            not self._closing
+            and self.is_mounted
+            and self.is_attached
+            and self in self.app.screen_stack
+        )
+
+    def _notify_closed_download(self, result: LocalOperationResult) -> None:
+        """Say how a download ended after the screen closed.
+
+        Closing cancels every operation but a download, which carries on
+        without the screen; its outcome only has the notices left to show.
+        """
+        notify = self._notify_callback
+        errors = [d for d in result.diagnostics if d.severity == "error"]
+        if result.cancelled:
+            notify("Download cancelled.", "warning")
+        elif result.stale:
+            notify("The backend changed while the download ran.", "warning")
+        elif result.confirmation is not None:
+            notify(
+                "The download was not started: it needs a confirmation. "
+                "Run it again from the local backend screen.",
+                "warning",
+            )
+        elif errors:
+            for diagnostic in errors:
+                stage = f"{diagnostic.stage}: " if diagnostic.stage else ""
+                notify(f"Download failed. {stage}{diagnostic.message}", "error")
+        else:
+            notify(result.message or "Download finished.", "info")
 
     def _set_progress(
         self,
@@ -921,6 +1068,7 @@ class LocalBackendScreen(ModalScreen[None]):
                 progress_bar.update(total=None, progress=0)
             else:
                 progress_bar.update(total=1, progress=fraction)
+        self.call_after_refresh(self._fit_heights)
 
     def _show_message(self, message: str, level: str) -> None:
         if not self._can_update_ui:
@@ -929,9 +1077,16 @@ class LocalBackendScreen(ModalScreen[None]):
         self._set_progress(message)
 
 
-class LocalConfigureScreen(ModalScreen[LocalConfigValues | None]):
-    """Render arbitrary text, secret, and choice fields without backend UI code."""
+class LocalConfigureScreen(FitsTerminal, ButtonActions, ModalScreen[LocalConfigValues | None]):
+    """Render arbitrary text, secret, and choice fields without backend UI code.
 
+    Enter saves from any text field; Tab moves to the next field. A drop-down
+    takes Enter itself, to open.
+    """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#local-configure-fields": 20,
+    }
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("ctrl+s", "save", "Save", show=False),
@@ -948,45 +1103,57 @@ class LocalConfigureScreen(ModalScreen[LocalConfigValues | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="local-configure-screen"):
             yield Static("Configure local backend", id="local-configure-title")
-            for field in self.spec.fields:
-                field_id = self._field_ids[field.key]
-                yield Label(field.label, id=f"local-config-label-{field_id}")
-                if field.kind == "choice":
-                    yield Select(
-                        [(choice, choice) for choice in field.choices],
-                        allow_blank=not field.required,
-                        id=field_id,
-                    )
-                else:
-                    yield Input(
-                        placeholder=field.placeholder or "",
-                        password=field.kind == "secret",
-                        id=field_id,
-                    )
-            yield Static(
-                key_help(("Enter", "advances/saves"), ("Ctrl+S", "saves"), ("Esc", "cancels")),
-                id="local-configure-footer",
+            # The fields scroll, so the buttons stay in the box.
+            with VerticalScroll(id="local-configure-fields", can_focus=False):
+                for field in self.spec.fields:
+                    field_id = self._field_ids[field.key]
+                    yield Label(field.label, id=f"local-config-label-{field_id}")
+                    if field.kind == "choice":
+                        yield Select(
+                            [(choice, choice) for choice in field.choices],
+                            allow_blank=not field.required,
+                            id=field_id,
+                        )
+                    else:
+                        yield Input(
+                            placeholder=field.placeholder or "",
+                            password=field.kind == "secret",
+                            id=field_id,
+                        )
+            yield ButtonRow(
+                (
+                    DialogButton("Cancel", CANCEL, "cancel"),
+                    DialogButton("Save", "save", "default"),
+                ),
+                id="local-configure-buttons",
             )
+            keys: list[tuple[str, str]] = []
+            if len(self.spec.fields) > 1:
+                keys.append(("Tab", "moves to the next field"))
+            if any(field.kind == "choice" for field in self.spec.fields):
+                # A drop-down takes Enter to open, so Ctrl+S saves from it.
+                keys.append(("Ctrl+S", "saves"))
+            if keys:
+                yield Static(key_help(*keys), id="local-configure-footer")
 
     def on_mount(self) -> None:
         if self.spec.fields:
             self.query_one(f"#{self._field_ids[self.spec.fields[0].key]}").focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        field_ids = tuple(self._field_ids[field.key] for field in self.spec.fields)
-        if event.input.id not in field_ids:
+        if event.input.id not in self._field_ids.values():
             return
         event.stop()
-        index = field_ids.index(event.input.id)
-        if index == len(field_ids) - 1:
-            self.action_save()
-        else:
-            self.query_one(f"#{field_ids[index + 1]}").focus()
+        self.action_save()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.input.remove_class("-invalid")
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
     def action_save(self) -> None:
+        """Dismiss with the values, or mark the first required field left empty."""
         values: dict[str, str] = {}
         secret_keys: set[str] = set()
         for field in self.spec.fields:
@@ -996,15 +1163,22 @@ class LocalConfigureScreen(ModalScreen[LocalConfigValues | None]):
                 value = selected if isinstance(selected, str) else ""
             else:
                 value = cast(Input, widget).value
+                if field.required and not value.strip():
+                    widget.add_class("-invalid")
+                    widget.focus()
+                    return
             values[field.key] = value
             if field.kind == "secret":
                 secret_keys.add(field.key)
         self.dismiss(LocalConfigValues(values, secret_keys=frozenset(secret_keys)))
 
 
-class LocalChoiceConfirmScreen(ModalScreen[str | None]):
+class LocalChoiceConfirmScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Render an arbitrary backend confirmation without protocol knowledge."""
 
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#local-choice-list": 16,
+    }
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("up", "cursor_up", "Up", show=False),
@@ -1033,9 +1207,9 @@ class LocalChoiceConfirmScreen(ModalScreen[str | None]):
                 ],
                 id="local-choice-list",
             )
-            yield Static(
-                key_help(("Enter", "selects"), ("Esc", "cancels")),
-                id="local-confirm-footer",
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Choose", "select_cursor", "default")),
+                id="local-confirm-buttons",
             )
 
     def on_mount(self) -> None:
@@ -1052,6 +1226,7 @@ class LocalChoiceConfirmScreen(ModalScreen[str | None]):
             ),
         )
         choices.focus()
+        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.request.choices)
 
     def on_key(self, event: Key) -> None:
         if event.key == "up":
@@ -1062,7 +1237,7 @@ class LocalChoiceConfirmScreen(ModalScreen[str | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_select_cursor()
+            self.query_one(ButtonRow).press_value("select_cursor")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         event.stop()
@@ -1081,9 +1256,10 @@ class LocalChoiceConfirmScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class LocalSearchResultsScreen(ModalScreen[str | None]):
+class LocalSearchResultsScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Choose one backend-provided artifact variant for download."""
 
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#local-search-results-list": 16}
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("enter", "confirm", "Download", show=False),
@@ -1114,12 +1290,13 @@ class LocalSearchResultsScreen(ModalScreen[str | None]):
                 *[ListItem(Label(label, markup=False)) for _, label, _ in self.options],
                 id="local-search-results-list",
             )
-            yield Static(
-                key_help(("Enter", "continues"), ("Esc", "cancels")),
-                id="local-search-results-footer",
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Continue", "confirm", "default")),
+                id="local-search-results-buttons",
             )
 
     def on_mount(self) -> None:
+        self.query_one(ButtonRow).set_dimmed("confirm", not self.options)
         if not self.options:
             return
         index = next(
@@ -1139,7 +1316,7 @@ class LocalSearchResultsScreen(ModalScreen[str | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_select_cursor()
+            self.query_one(ButtonRow).press_value("confirm")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         event.stop()
@@ -1165,7 +1342,7 @@ class LocalSearchResultsScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class LocalModelActionScreen(ModalScreen[str | None]):
+class LocalModelActionScreen(ButtonActions, ModalScreen[str | None]):
     """Collect one opaque model reference for a backend-provided action."""
 
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
@@ -1188,19 +1365,27 @@ class LocalModelActionScreen(ModalScreen[str | None]):
         with Vertical(id="local-model-action-screen"):
             yield Static(self.title_text, id="local-model-action-title", markup=False)
             yield Input(placeholder=self.placeholder, id="local-model-action-input")
-            yield Static(
-                key_help(("Enter", "continues"), ("Esc", "cancels")),
-                id="local-model-action-footer",
+            yield ButtonRow(
+                (
+                    DialogButton("Cancel", CANCEL, "cancel"),
+                    DialogButton("Continue", "submit", "default"),
+                ),
+                id="local-model-action-buttons",
             )
 
     def on_mount(self) -> None:
         self.query_one("#local-model-action-input", Input).focus()
+        self.query_one(ButtonRow).set_dimmed("submit")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Offer Continue once there is a model to act on."""
+        self.query_one(ButtonRow).set_dimmed("submit", not event.value.strip())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        self._submit()
+        self.query_one(ButtonRow).press_value("submit")
 
-    def _submit(self) -> None:
+    def action_submit(self) -> None:
         value = self.query_one("#local-model-action-input", Input).value.strip()
         if value:
             self.dismiss(value)

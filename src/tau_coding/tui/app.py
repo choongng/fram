@@ -162,8 +162,11 @@ from tau_coding.tui.config import (
 from tau_coding.tui.dialogs import (
     CANCEL,
     CONFIRM,
+    ButtonActions,
+    ButtonRow,
     ChoiceDialog,
     DialogButton,
+    FitsTerminal,
     confirm_buttons,
     key_help,
 )
@@ -311,6 +314,13 @@ class _SidebarContribution:
 # The slot key of the status line. An extension's own widget keys are its own
 # words; this one cannot be typed by accident.
 _EXTENSION_STATUS_SLOT = "\x00tau-status"
+
+#: The cancel button of a form, editor or picker; Escape presses it.
+_CANCEL_BUTTON = DialogButton("Cancel", CANCEL, "cancel")
+#: The cancel button of a step in a flow: Escape goes back a step.
+_BACK_BUTTON = DialogButton("Back", "back", "cancel")
+#: A form's default button, running its ``action_save``.
+_SAVE_BUTTON = DialogButton("Save", "save", "default")
 
 
 class _TuiExtensionUiBridge:
@@ -1017,7 +1027,7 @@ class PromptInput(TextArea):
         return cast(CompletionActionTarget, self.app)
 
 
-class ExtensionSelectScreen(ModalScreen[str | None]):
+class ExtensionSelectScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Modal option picker backing `context.ui.select`.
 
     Binding/key wiring mirrors `SessionPickerScreen`. Note: the app binds
@@ -1026,6 +1036,10 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
     `action_accept_completion` screen allowlists for arrow keys to reach
     the option list.
     """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#extension-select-list": 16,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel"),
@@ -1054,8 +1068,9 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
                 *[ListItem(Label(option, markup=False)) for option in self.options],
                 id="extension-select-list",
             )
-            yield Static(
-                key_help(("Enter", "selects"), ("Esc", "cancels")), id="extension-select-help"
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Select", "select_cursor", "default")),
+                id="extension-select-buttons",
             )
 
     def on_mount(self) -> None:
@@ -1063,6 +1078,7 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
         option_list = self.query_one("#extension-select-list", ListView)
         option_list.index = 0
         option_list.focus()
+        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.options)
 
     def on_key(self, event: Key) -> None:
         """Route arrow and enter keys to the option list."""
@@ -1074,7 +1090,7 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_select_cursor()
+            self.query_one(ButtonRow).press_value("select_cursor")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """Dismiss with the chosen option."""
@@ -1097,7 +1113,7 @@ class ExtensionSelectScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class ExtensionInputScreen(ModalScreen[str | None]):
+class ExtensionInputScreen(ButtonActions, ModalScreen[str | None]):
     """Modal single-line text prompt backing `context.ui.input`."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [Binding("escape", "cancel", "Cancel")]
@@ -1125,8 +1141,9 @@ class ExtensionInputScreen(ModalScreen[str | None]):
                 placeholder=self.placeholder,
                 id="extension-input-field",
             )
-            yield Static(
-                key_help(("Enter", "submits"), ("Esc", "cancels")), id="extension-input-help"
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Submit", "submit", "default")),
+                id="extension-input-buttons",
             )
 
     def on_mount(self) -> None:
@@ -1138,15 +1155,23 @@ class ExtensionInputScreen(ModalScreen[str | None]):
         if event.input.id != "extension-input-field":
             return
         event.stop()
-        self.dismiss(event.value)
+        self.action_submit()
+
+    def action_submit(self) -> None:
+        """Dismiss with the entered text."""
+        self.dismiss(self.query_one("#extension-input-field", Input).value)
 
     def action_cancel(self) -> None:
         """Close without submitting text."""
         self.dismiss(None)
 
 
-class ExtensionEditorScreen(ModalScreen[str | None]):
+class ExtensionEditorScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Modal multi-line editor backing `context.ui.editor`."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#extension-editor-field": 12,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel"),
@@ -1164,9 +1189,11 @@ class ExtensionEditorScreen(ModalScreen[str | None]):
         with Vertical(id="extension-editor"):
             yield Static(self.title_text, id="extension-editor-title", markup=False)
             yield EditorTextArea(self.prefill, id="extension-editor-field")
-            yield Static(
-                key_help(("Ctrl+S", "submits"), ("Esc", "cancels")), id="extension-editor-help"
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Submit", "submit", "default")),
+                id="extension-editor-buttons",
             )
+            yield Static(key_help(("Ctrl+S", "submits")), id="extension-editor-help")
 
     def on_mount(self) -> None:
         """Focus the text."""
@@ -1217,8 +1244,12 @@ class ToolsReferenceSearchInput(Input):
         self._reference().action_open_selected()
 
 
-class ToolsReferenceScreen(ModalScreen[None]):
+class ToolsReferenceScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
     """Searchable tool table with navigable description details."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#tools-reference-list": 16,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Close"),
@@ -1250,9 +1281,12 @@ class ToolsReferenceScreen(ModalScreen[None]):
                 id="tools-reference-header",
             )
             yield ListView(id="tools-reference-list")
-            yield Static(
-                key_help(("Enter", "opens description"), ("Esc", "closes")),
-                id="tools-reference-help",
+            yield ButtonRow(
+                (
+                    DialogButton("Close", CANCEL, "cancel"),
+                    DialogButton("Open", "open_selected", "default"),
+                ),
+                id="tools-reference-buttons",
             )
 
     def on_mount(self) -> None:
@@ -1309,6 +1343,7 @@ class ToolsReferenceScreen(ModalScreen[None]):
         )
         tool_list = self.query_one("#tools-reference-list", ListView)
         tool_list.clear()
+        self.query_one(ButtonRow).set_dimmed("open_selected", not self.visible_tools)
         if not self.visible_tools:
             message = "No tools available." if not self.tools else "No tools match your search."
             tool_list.append(ListItem(Label(message, markup=False), disabled=True))
@@ -1447,8 +1482,12 @@ class PromptTemplateSearchInput(SessionPickerSearchInput):
     ]
 
 
-class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None]):
+class PromptTemplatePickerScreen(
+    FitsTerminal, ButtonActions, ModalScreen[PromptTemplatePickerResult | None]
+):
     """Searchable picker for loaded prompt templates."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#prompt-template-picker-list": 16}
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel"),
@@ -1470,6 +1509,14 @@ class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None])
                 placeholder="Search prompt templates", id="prompt-template-picker-search"
             )
             yield ListView(id="prompt-template-picker-list")
+            yield ButtonRow(
+                (
+                    _CANCEL_BUTTON,
+                    DialogButton("Edit", "edit_cursor"),
+                    DialogButton("Insert", "select_cursor", "default"),
+                ),
+                id="prompt-template-picker-buttons",
+            )
             yield Static("", id="prompt-template-picker-help")
 
     def on_mount(self) -> None:
@@ -1537,16 +1584,19 @@ class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None])
             for template in self.visible_templates
         )
         picker_list.index = 0 if self.visible_templates else None
+        row = self.query_one(ButtonRow)
+        for value in ("edit_cursor", "select_cursor"):
+            row.set_dimmed(value, not self.visible_templates)
         if self.visible_templates:
-            help_text = key_help(("Enter", "inserts"), ("Ctrl+E", "edits"), ("Esc", "cancels"))
+            help_text = key_help(("Ctrl+E", "edits"))
         elif self.templates:
-            help_text = key_help(("Esc", "cancels"), status="No matching prompt templates")
+            help_text = key_help(status="No matching prompt templates")
         else:
-            help_text = key_help(("Esc", "cancels"), status="No prompt templates loaded")
+            help_text = key_help(status="No prompt templates loaded")
         self.query_one("#prompt-template-picker-help", Static).update(help_text)
 
 
-class PromptTemplateEditorScreen(ModalScreen[str | None]):
+class PromptTemplateEditorScreen(ButtonActions, ModalScreen[str | None]):
     """Edit one prompt-template Markdown file inside the TUI."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
@@ -1564,10 +1614,11 @@ class PromptTemplateEditorScreen(ModalScreen[str | None]):
             yield Static(f"Edit /{self.template.name}", id="prompt-template-editor-title")
             yield Static(str(self.template.path), id="prompt-template-editor-path")
             yield EditorTextArea(self.source, id="prompt-template-editor-input")
-            yield Static(
-                key_help(("Ctrl+S", "saves"), ("Esc", "cancels")),
-                id="prompt-template-editor-help",
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Save", "save", "default")),
+                id="prompt-template-editor-buttons",
             )
+            yield Static(key_help(("Ctrl+S", "saves")), id="prompt-template-editor-help")
 
     def on_mount(self) -> None:
         self.query_one("#prompt-template-editor-input", TextArea).focus()
@@ -1581,7 +1632,12 @@ class PromptTemplateEditorScreen(ModalScreen[str | None]):
 
 
 class SidebarFileEditor(Vertical):
-    """Main-area editor for a file selected from the session sidebar."""
+    """Main-area editor for a file selected from the session sidebar.
+
+    A panel: Save writes the file in place and the editor stays open, so Close
+    is the way out. Enter is the editor's own new line; Ctrl+S and the Save
+    button save, Escape and the Close button close.
+    """
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "close", "Close", show=False, priority=True),
@@ -1614,6 +1670,10 @@ class SidebarFileEditor(Vertical):
         yield Static(f"Edit {self.kind}: {self.label}", id="sidebar-file-editor-title")
         yield Static(str(self.path), id="sidebar-file-editor-path")
         yield EditorTextArea(self.source, id="sidebar-file-editor-input")
+        yield ButtonRow(
+            (DialogButton("Close", "close", "cancel"), DialogButton("Save", "save", "default")),
+            id="sidebar-file-editor-buttons",
+        )
         yield Static(
             key_help(("Ctrl+S", "saves"), ("Esc", "closes")),
             id="sidebar-file-editor-help",
@@ -1632,9 +1692,34 @@ class SidebarFileEditor(Vertical):
             return False
         return source != self._saved_source
 
+    def _on_top(self) -> bool:
+        """Whether the editor's screen is the one in front, with no dialog over it."""
+        return self.is_attached and self.app.screen is self.screen
+
+    def _refuse_while_saving(self) -> bool:
+        """Say so and return True when a save is still running."""
+        if not self._saving:
+            return False
+        cast(TauTuiApp, self.app)._notify(f"Still saving {self.label}.", severity="warning")
+        return True
+
+    def _update_buttons(self) -> None:
+        """Dim both buttons while a save runs: each waits for it to end."""
+        with suppress(NoMatches):
+            row = self.query_one("#sidebar-file-editor-buttons", ButtonRow)
+            for value in ("close", "save"):
+                row.set_dimmed(value, self._saving)
+
+    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
+        """Run the pressed button's action, unless it changed since it was pressed."""
+        event.stop()
+        if event.button not in event.control.buttons:
+            return
+        await self.run_action(event.button.value)
+
     def action_save(self) -> None:
         """Write the current editor contents without closing the editor."""
-        if self._saving:
+        if not self._on_top() or self._refuse_while_saving():
             return
         self.app.run_worker(self._save(self._begin_save()), exclusive=False)
 
@@ -1645,10 +1730,12 @@ class SidebarFileEditor(Vertical):
 
     def _begin_save(self) -> str:
         """Mark a save as running and return the text it writes."""
+        text = self.query_one("#sidebar-file-editor-input", TextArea).text
         # Set before the worker starts, so a second Ctrl+S finds it saving.
         self._saving = True
+        self._update_buttons()
         self._set_status("Saving…")
-        return self.query_one("#sidebar-file-editor-input", TextArea).text
+        return text
 
     async def _save(self, source: str) -> bool:
         """Write `source`; return whether the file was saved."""
@@ -1670,12 +1757,13 @@ class SidebarFileEditor(Vertical):
             return True
         finally:
             self._saving = False
+            self._update_buttons()
             with suppress(NoMatches):
                 self.query_one("#sidebar-file-editor-input", TextArea).read_only = False
 
     def action_close(self) -> None:
         """Close the editor, asking first when it holds unsaved edits."""
-        if self._saving:
+        if not self._on_top() or self._refuse_while_saving():
             return
         if not self.is_dirty:
             self.handle.close()
@@ -1720,8 +1808,15 @@ class SidebarFileEditor(Vertical):
             self.handle.close()
 
 
-class SessionPickerScreen(ModalScreen[str | None]):
+class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     """Project-and-session navigator for indexed sessions."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#session-picker-project-list": 16,
+        "#session-picker-list": 16,
+    }
+    # On a short terminal each list gives way to a single row.
+    FIT_LEAST: ClassVar[int] = 1
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Close"),
@@ -1739,14 +1834,20 @@ class SessionPickerScreen(ModalScreen[str | None]):
         width: 110;
         max-width: 94%;
         height: auto;
-        max-height: 85%;
+        max-height: 90%;
+    }
+
+    #session-picker-title {
+        margin-bottom: 0;
     }
 
     #session-picker-tabs {
-        height: 3;
+        height: 1;
     }
 
     #session-picker-tabs Button {
+        height: 1;
+        min-width: 0;
         width: 1fr;
         border: none;
     }
@@ -1815,6 +1916,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
         self.records = tuple(records)
         self.archived_records = tuple(archived_records)
         self.showing_archived = False
+        # An archived session being restored on its way to resuming.
+        self.resuming = False
         self.local_cwd = local_cwd.resolve()
         self.theme = theme
         self.search_value = ""
@@ -1856,6 +1959,14 @@ class SessionPickerScreen(ModalScreen[str | None]):
                     )
                     yield OptionList(id="session-picker-list", markup=False, compact=True)
             yield Static("", id="session-picker-help")
+            yield ButtonRow(
+                (
+                    DialogButton("Close", CANCEL, "cancel"),
+                    DialogButton("Archive", "archive_cursor", "plain"),
+                    DialogButton("Resume", "select_cursor", "default"),
+                ),
+                id="session-picker-buttons",
+            )
 
     def on_mount(self) -> None:
         """Start in the current project's recent-session column."""
@@ -1915,15 +2026,9 @@ class SessionPickerScreen(ModalScreen[str | None]):
         if event.option_list.id == "session-picker-project-list":
             self.selected_project_index = event.option_index
             self._refresh_session_list()
-            if self.showing_archived:
-                self.action_unarchive_cursor()
-            else:
-                self.action_focus_sessions()
+            self.action_focus_sessions()
             return
-        if self.showing_archived:
-            self.action_unarchive_cursor()
-        else:
-            self._select_visible_record()
+        self._select_visible_record()
 
     def action_cursor_up(self) -> None:
         self._active_list().action_cursor_up()
@@ -1938,9 +2043,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
         self._set_active_column("sessions")
 
     def action_select_cursor(self) -> None:
-        if self.showing_archived:
-            self.action_unarchive_cursor()
-        elif self.active_column == "projects":
+        """Open the highlighted project's sessions, or resume the session."""
+        if self.active_column == "projects":
             self.action_focus_sessions()
         else:
             self._select_visible_record()
@@ -1969,7 +2073,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
     def action_archive_cursor(self) -> None:
         """Archive or unarchive the highlighted session or project."""
         app = cast(TauTuiApp, self.app)
-        if not self.project_cwds:
+        if not self._project_has_sessions():
             return
         if self.active_column == "projects":
             cwd = self.project_cwds[self.selected_project_index]
@@ -1989,9 +2093,6 @@ class SessionPickerScreen(ModalScreen[str | None]):
                 else app._archive_session_record(record, self)
             )
             app.run_worker(worker, exclusive=False)
-
-    def action_unarchive_cursor(self) -> None:
-        self.action_archive_cursor()
 
     async def _remove_records(self, cwd: Path, session_id: str | None = None) -> None:
         """Move newly archived metadata out of the active picker."""
@@ -2119,8 +2220,19 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     def _select_visible_record(self) -> None:
         index = self.query_one("#session-picker-list", OptionList).highlighted
-        if index is not None and index < len(self.visible_records):
-            self.dismiss(self.visible_records[index].id)
+        if index is None or index >= len(self.visible_records):
+            return
+        record = self.visible_records[index]
+        if self.showing_archived:
+            # Only the active index resumes: an archived session is restored
+            # on the way back, as opening an archived item restores it.
+            if self.resuming:
+                return
+            self.resuming = True
+            app = cast(TauTuiApp, self.app)
+            app.run_worker(app._restore_and_resume_session(record, self), exclusive=False)
+            return
+        self.dismiss(record.id)
 
     def _group_records_by_project(
         self,
@@ -2174,54 +2286,41 @@ class SessionPickerScreen(ModalScreen[str | None]):
         self._update_help()
 
     def _update_help(self) -> None:
+        archive = ("Alt+Enter", "unarchives" if self.showing_archived else "archives")
+        other_view = ("F2", "shows active" if self.showing_archived else "shows archived")
         if self.loading_other_projects and not self.current_project_loaded:
-            text = key_help(("Esc", "closes"), status="Loading sessions…")
+            text = key_help(status="Loading sessions…")
         elif self.loading_other_projects:
-            text = key_help(
-                ("Esc", "closes"),
-                status=("Loading other projects…", "Current sessions are ready"),
-            )
+            text = key_help(status=("Loading other projects…", "Current sessions are ready"))
         elif not self.project_cwds:
-            text = key_help(("Esc", "closes"), status="No active sessions or projects")
+            text = key_help(status="No active sessions or projects")
         elif not self.visible_records and self.active_column == "sessions":
-            text = key_help(
-                ("←", "selects project"),
-                ("F2", "shows active" if self.showing_archived else "shows archived"),
-                ("Esc", "closes"),
-                status="No matching sessions",
-            )
-        elif self.showing_archived and self.active_column == "projects":
-            text = key_help(
-                ("↑/↓", "selects project"),
-                ("→", "opens sessions"),
-                ("Enter", "unarchives"),
-                ("F2", "shows active"),
-                ("Esc", "closes"),
-            )
-        elif self.showing_archived:
-            text = key_help(
-                ("←", "selects project"),
-                ("Enter", "unarchives"),
-                ("F2", "shows active"),
-                ("Esc", "closes"),
-            )
+            text = key_help(("←", "selects project"), other_view, status="No matching sessions")
         elif self.active_column == "projects":
             text = key_help(
-                ("↑/↓", "selects project"),
-                ("→", "opens sessions"),
-                ("Alt+Enter", "archives"),
-                ("F2", "shows archived"),
-                ("Esc", "closes"),
+                ("↑/↓", "selects project"), ("→", "opens sessions"), archive, other_view
             )
         else:
-            text = key_help(
-                ("←", "selects project"),
-                ("Enter", "resumes"),
-                ("Alt+Enter", "archives"),
-                ("F2", "shows archived"),
-                ("Esc", "closes"),
-            )
+            text = key_help(("←", "selects project"), archive, other_view)
         self.query_one("#session-picker-help", Static).update(text)
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        """Name the buttons for the highlighted row, and dim them without one."""
+        row = self.query_one("#session-picker-buttons", ButtonRow)
+        on_projects = self.active_column == "projects"
+        row.set_label("select_cursor", "Open" if on_projects else "Resume")
+        row.set_label("archive_cursor", "Unarchive" if self.showing_archived else "Archive")
+        nothing = not self.project_cwds if on_projects else not self.visible_records
+        row.set_dimmed("select_cursor", nothing)
+        row.set_dimmed("archive_cursor", nothing or not self._project_has_sessions())
+
+    def _project_has_sessions(self) -> bool:
+        """Whether the highlighted project has sessions in this view."""
+        if not self.project_cwds:
+            return False
+        cwd = self.project_cwds[self.selected_project_index]
+        return bool(self.records_by_project.get(cwd))
 
 
 class SkillPickerSearchInput(Input):
@@ -2283,8 +2382,12 @@ class SkillPickerResult:
     action: Literal["insert", "transcript"]
 
 
-class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
+class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResult | None]):
     """Searchable modal containing every loaded skill."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#skill-picker-list": 16,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel", priority=True),
@@ -2308,6 +2411,14 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
             yield Static("Skills", id="skill-picker-title")
             yield SkillPickerSearchInput(placeholder="Search skills", id="skill-picker-search")
             yield ListView(id="skill-picker-list")
+            yield ButtonRow(
+                (
+                    _CANCEL_BUTTON,
+                    DialogButton("Show Full", "show_in_transcript"),
+                    DialogButton("Insert", "select_cursor", "default"),
+                ),
+                id="skill-picker-buttons",
+            )
             yield Static("", id="skill-picker-help")
 
     def on_mount(self) -> None:
@@ -2397,17 +2508,15 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
             for skill in self.visible_skills
         )
         skill_list.index = 0 if self.visible_skills else None
+        row = self.query_one(ButtonRow)
+        for value in ("show_in_transcript", "select_cursor"):
+            row.set_dimmed(value, not self.visible_skills)
         if not self.skills:
-            help_text = key_help(("Esc", "cancels"), status="No skills loaded")
+            help_text = key_help(status="No skills loaded")
         elif not self.visible_skills:
-            help_text = key_help(("Esc", "cancels"), status="No matching skills")
+            help_text = key_help(status="No matching skills")
         else:
-            help_text = key_help(
-                ("Enter", "inserts"),
-                ("F1", "describes"),
-                ("Alt+Enter", "shows full skill"),
-                ("Esc", "cancels"),
-            )
+            help_text = key_help(("F1", "describes"), ("Alt+Enter", "shows full skill"))
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
@@ -2462,8 +2571,10 @@ class _TreePickerListItem(ListItem):
 _TREE_PICKER_KEYS = frozenset({"escape", "up", "down", "enter", "s", "c", "l", "ctrl+f", "ctrl+l"})
 
 
-class TreePickerScreen(ModalScreen[TreePickerResult | None]):
+class TreePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TreePickerResult | None]):
     """Modal picker for branching from a previous session entry."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#tree-picker-list": 16}
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Close"),
@@ -2502,6 +2613,8 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         self.show_tool_calls = True
         self.labeled_only = False
         self.show_label_timestamps = False
+        # A label being saved: Label… waits for it.
+        self.saving_label = False
 
     def compose(self) -> ComposeResult:
         """Compose the tree picker."""
@@ -2515,12 +2628,30 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
                 self._help_text(),
                 id="tree-picker-help",
             )
+            yield ButtonRow(
+                (
+                    DialogButton("Close", CANCEL, "cancel"),
+                    DialogButton("Label…", "edit_label", "plain"),
+                    DialogButton("Branch with Summary", "select_with_summary", "plain"),
+                    DialogButton("Branch", "select_cursor", "default"),
+                ),
+                id="tree-picker-buttons",
+            )
 
     def on_mount(self) -> None:
         """Focus the tree list for keyboard navigation."""
         tree_list = self.query_one("#tree-picker-list", ListView)
         tree_list.index = _active_tree_choice_index(self.choices)
         tree_list.focus()
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        """Dim the buttons when there is no entry, or no way, to act on."""
+        row = self.query_one("#tree-picker-buttons", ButtonRow)
+        nothing = not self._visible_choices()
+        row.set_dimmed("select_cursor", nothing)
+        row.set_dimmed("select_with_summary", nothing)
+        row.set_dimmed("edit_label", nothing or self.on_label_change is None or self.saving_label)
 
     def on_key(self, event: Key) -> None:
         """Route tree picker keys to the list."""
@@ -2553,8 +2684,9 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
             self.action_toggle_label_timestamps()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """Dismiss with the selected entry id."""
-        self.dismiss(TreePickerResult(entry_id=self._visible_choices()[event.index].entry_id))
+        """Branch from the clicked or selected entry."""
+        if isinstance(event.item, _TreePickerListItem):
+            self._branch(event.item.choice)
 
     def action_cursor_up(self) -> None:
         """Move to the previous tree entry."""
@@ -2566,40 +2698,41 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
 
     def action_select_cursor(self) -> None:
         """Branch from the highlighted entry without a summary."""
-        self.query_one("#tree-picker-list", ListView).action_select_cursor()
+        self._branch(self._highlighted_choice())
 
     def action_select_with_summary(self) -> None:
         """Branch from the highlighted entry with a branch summary."""
-        tree_list = self.query_one("#tree-picker-list", ListView)
-        index = tree_list.index
-        if index is None:
-            return
-        self.dismiss(
-            TreePickerResult(entry_id=self._visible_choices()[index].entry_id, summarize=True)
-        )
+        self._branch(self._highlighted_choice(), summarize=True)
 
     def action_select_with_custom_summary(self) -> None:
         """Branch from the highlighted entry with custom summary instructions."""
-        tree_list = self.query_one("#tree-picker-list", ListView)
-        index = tree_list.index
-        if index is None:
+        choice = self._highlighted_choice()
+        if choice is None or self.app.screen is not self:
             return
         self.app.push_screen(
             BranchSummaryInstructionsScreen(theme=self.theme),
-            callback=lambda instructions: self._dismiss_with_custom_summary(index, instructions),
+            callback=lambda instructions: (
+                None
+                if instructions is None
+                else self._branch(choice, summarize=True, custom_instructions=instructions)
+            ),
         )
 
-    def _dismiss_with_custom_summary(self, index: int, instructions: str | None) -> None:
-        if instructions is None:
-            return
-        visible_choices = self._visible_choices()
-        if index >= len(visible_choices):
+    def _branch(
+        self,
+        choice: SessionTreeChoice | None,
+        *,
+        summarize: bool = False,
+        custom_instructions: str | None = None,
+    ) -> None:
+        """Close the tree to branch from `choice`, once, while it is on top."""
+        if choice is None or self.app.screen is not self:
             return
         self.dismiss(
             TreePickerResult(
-                entry_id=visible_choices[index].entry_id,
-                summarize=True,
-                custom_instructions=instructions,
+                entry_id=choice.entry_id,
+                summarize=summarize,
+                custom_instructions=custom_instructions,
             )
         )
 
@@ -2607,12 +2740,14 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         """Toggle tool-call entries in the tree picker."""
         selected_entry_id = self._selected_entry_id()
         self.show_tool_calls = not self.show_tool_calls
+        self._update_buttons()
         self.run_worker(self._refresh_choices(selected_entry_id=selected_entry_id))
 
     def action_toggle_labeled_only(self) -> None:
         """Toggle the Pi-style labeled-entry filter."""
         selected_entry_id = self._selected_entry_id()
         self.labeled_only = not self.labeled_only
+        self._update_buttons()
         self.run_worker(self._refresh_choices(selected_entry_id=selected_entry_id))
 
     def action_toggle_label_timestamps(self) -> None:
@@ -2623,8 +2758,11 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
 
     def action_edit_label(self) -> None:
         """Open a prefilled editor; submitting an empty value clears the label."""
+        if self.on_label_change is None:
+            self.app.notify("Session labels are not available.", severity="warning")
+            return
         selected = self._selected_choice()
-        if selected is None:
+        if selected is None or self.saving_label:
             return
         self.app.push_screen(
             ExtensionInputScreen(
@@ -2637,8 +2775,10 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         )
 
     def _handle_label_input(self, entry_id: str, value: str | None) -> None:
-        if value is None:
+        if value is None or self.saving_label:
             return
+        self.saving_label = True
+        self._update_buttons()
         self.run_worker(self._apply_label(entry_id, value))
 
     async def _apply_label(self, entry_id: str, value: str) -> None:
@@ -2650,6 +2790,11 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         except Exception as exc:  # noqa: BLE001 - keep the tree open and surface persistence errors
             self.app.notify(f"Error: {exc}", severity="error")
             return
+        finally:
+            self.saving_label = False
+            # Under another dialog the tree is still there to come back to.
+            if self in self.app.screen_stack:
+                self._update_buttons()
         self.choices = tuple(
             replace(
                 choice,
@@ -2660,7 +2805,8 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
             else choice
             for choice in self.choices
         )
-        await self._refresh_choices(selected_entry_id=entry_id)
+        if self in self.app.screen_stack:
+            await self._refresh_choices(selected_entry_id=entry_id)
 
     async def _refresh_choices(self, *, selected_entry_id: str | None = None) -> None:
         selected_entry_id = selected_entry_id or self._selected_entry_id()
@@ -2672,14 +2818,23 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
             _tree_choice_index(visible_choices, selected_entry_id) if visible_choices else None
         )
         self.query_one("#tree-picker-help", Static).update(self._help_text())
+        self._update_buttons()
+
+    def _highlighted_choice(self) -> SessionTreeChoice | None:
+        """The highlighted entry, if the current view still shows it.
+
+        Read from the row itself: after a view toggle the list is rebuilt
+        later, so an index into the new view may name another entry.
+        """
+        item = self.query_one("#tree-picker-list", ListView).highlighted_child
+        if not isinstance(item, _TreePickerListItem):
+            return None
+        visible = self._visible_choices()
+        return next((choice for choice in visible if choice.entry_id == item.choice.entry_id), None)
 
     def _selected_entry_id(self) -> str | None:
-        tree_list = self.query_one("#tree-picker-list", ListView)
-        index = tree_list.index
-        visible_choices = self._visible_choices()
-        if index is None or index >= len(visible_choices):
-            return None
-        return visible_choices[index].entry_id
+        choice = self._highlighted_choice()
+        return None if choice is None else choice.entry_id
 
     def _selected_choice(self) -> SessionTreeChoice | None:
         entry_id = self._selected_entry_id()
@@ -2707,14 +2862,12 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         # A toggle names what pressing it does next, as a Show/Hide menu item does.
         tool_calls = "hides tool calls" if self.show_tool_calls else "shows tool calls"
         return key_help(
-            ("Enter", "branches"),
             ("S", "branches with summary"),
             ("C", "branches with instructions…"),
             ("L", "labels…"),
             (self.tool_calls_hint, tool_calls),
             ("Ctrl+F", "shows all entries" if self.labeled_only else "shows labeled only"),
             ("Ctrl+L", "hides times" if self.show_label_timestamps else "shows times"),
-            ("Esc", "closes"),
         )
 
     def action_cancel(self) -> None:
@@ -2722,7 +2875,7 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         self.dismiss(None)
 
 
-class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
+class BranchSummaryInstructionsScreen(ButtonActions, ModalScreen[str | None]):
     """Prompt for custom branch-summary instructions."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [Binding("escape", "cancel", "Back")]
@@ -2739,20 +2892,32 @@ class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
                 id="branch-summary-instructions-title",
             )
             yield EditorTextArea(id="branch-summary-instructions-input")
+            yield ButtonRow(
+                (
+                    DialogButton("Back", "cancel", "cancel"),
+                    DialogButton("Branch", "submit", "default"),
+                ),
+                id="branch-summary-instructions-buttons",
+            )
             yield Static(
-                key_help(("Ctrl+S", "submits"), ("Esc", "goes back")),
+                key_help(("Ctrl+S", "branches")),
                 id="branch-summary-instructions-help",
             )
 
     def on_mount(self) -> None:
-        """Focus the instruction editor."""
+        """Focus the instruction editor; Branch waits for some instructions."""
         self.query_one("#branch-summary-instructions-input", TextArea).focus()
+        self.query_one(ButtonRow).set_dimmed("submit")
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        """Offer Branch once there are instructions to branch with."""
+        self.query_one(ButtonRow).set_dimmed("submit", not event.text_area.text.strip())
 
     def on_key(self, event: Key) -> None:
         """Submit on Ctrl+S (or Ctrl+Enter) and cancel on Escape."""
         if event.key in {"ctrl+s", "ctrl+enter"}:
             event.stop()
-            self.action_submit()
+            self.query_one(ButtonRow).press_value("submit")
         elif event.key == "escape":
             event.stop()
             self.action_cancel()
@@ -2784,8 +2949,12 @@ class CommandOutputScroll(VerticalScroll):
         self.scroll_y = min(self.max_scroll_y, self.scroll_y + 1)
 
 
-class CommandOutputScreen(ModalScreen[None]):
+class CommandOutputScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
     """Dismissible modal for slash-command output."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#command-output-scroll": 18,
+    }
 
     auto_copy_selection: bool = False
 
@@ -2816,7 +2985,13 @@ class CommandOutputScreen(ModalScreen[None]):
             yield Static(self.title_text, id="command-output-title")
             with CommandOutputScroll(id="command-output-scroll"):
                 yield Static(self.message, id="command-output-body", markup=False)
-            yield Static(self._help_text(), id="command-output-help")
+            # Close is the default as well as the cancel button: there is
+            # nothing else to do here.
+            yield ButtonRow(
+                (DialogButton("Close", "close", "default"),), id="command-output-buttons"
+            )
+            if self.auto_copy_selection:
+                yield Static(key_help(status="Select text to copy"), id="command-output-help")
 
     def on_mount(self) -> None:
         """Focus the scroll area so arrow keys navigate long output."""
@@ -2834,11 +3009,6 @@ class CommandOutputScreen(ModalScreen[None]):
     def action_close(self) -> None:
         """Close the command output modal."""
         self.dismiss(None)
-
-    def _help_text(self) -> str:
-        if self.auto_copy_selection:
-            return key_help(("Enter or Esc", "closes"), status="Select text to copy")
-        return key_help(("Enter or Esc", "closes"))
 
     def action_scroll_up(self) -> None:
         """Scroll command output up."""
@@ -2895,8 +3065,14 @@ class _LoginFlowAction(Enum):
     BACK = auto()
 
 
-class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
+class LoginProviderPickerScreen(
+    FitsTerminal, ButtonActions, ModalScreen[str | _LoginFlowAction | None]
+):
     """Searchable provider picker for the TUI login flow."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#login-provider-list": 12,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Back"),
@@ -2936,10 +3112,16 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
                 ],
                 id="login-provider-list",
             )
-            yield Static(
-                key_help(("Enter", "selects"), *self._closing_keys),
-                id="login-provider-help",
+            yield ButtonRow(
+                (
+                    # Escape goes back a step in the login flow, and cancels
+                    # a picker opened on its own.
+                    DialogButton("Back" if self.back_on_cancel else "Cancel", CANCEL, "cancel"),
+                    DialogButton("Continue", "select_cursor", "default"),
+                ),
+                id="login-provider-buttons",
             )
+            yield Static("", id="login-provider-help")
 
     async def on_mount(self) -> None:
         """Focus the provider search field."""
@@ -2971,7 +3153,7 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
             self.action_cursor_down()
         elif event.key == "enter":
             event.stop()
-            self.action_select_cursor()
+            self.query_one(ButtonRow).press_value("select_cursor")
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """Dismiss with the selected provider name."""
@@ -2995,8 +3177,8 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
         # In the login flow Escape steps back and Ctrl+D ends the flow, as on
         # the later login screens; standalone, both just cancel.
         if self.back_on_cancel:
-            return (("Ctrl+D", "closes"), ("Esc", "goes back"))
-        return (("Esc", "cancels"),)
+            return (("Ctrl+D", "closes"),)
+        return ()
 
     def action_cancel(self) -> None:
         """Go back in a login flow, or close a standalone provider picker."""
@@ -3028,12 +3210,14 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
             ]
         )
         provider_list.index = 0 if self.visible_providers else None
-        help_text = (
-            key_help(("Enter", "selects"), *self._closing_keys)
-            if self.visible_providers
-            else key_help(*self._closing_keys, status="No matching providers")
+        self.query_one(ButtonRow).set_dimmed("select_cursor", not self.visible_providers)
+        help_text = key_help(
+            *self._closing_keys,
+            status=None if self.visible_providers else "No matching providers",
         )
-        self.query_one("#login-provider-help", Static).update(help_text)
+        help_line = self.query_one("#login-provider-help", Static)
+        help_line.update(help_text)
+        help_line.display = bool(help_text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3049,7 +3233,7 @@ class CustomProviderLoginResult:
     api_key: str
 
 
-class LoginMethodPickerScreen(ModalScreen[str | None]):
+class LoginMethodPickerScreen(ButtonActions, ModalScreen[str | None]):
     """Login method picker for the TUI login flow."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
@@ -3084,7 +3268,10 @@ class LoginMethodPickerScreen(ModalScreen[str | None]):
                 ),
                 id="login-method-list",
             )
-            yield Static(key_help(("Enter", "selects"), ("Esc", "cancels")), id="login-method-help")
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Continue", "select_cursor", "default")),
+                id="login-method-buttons",
+            )
 
     def on_mount(self) -> None:
         """Focus the default subscription method."""
@@ -3168,8 +3355,12 @@ class LoginMethodListView(ListView):
         self.index = (current_index + offset) % item_count
 
 
-class ThemePickerScreen(ModalScreen[TuiThemeName | None]):
+class ThemePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TuiThemeName | None]):
     """Theme picker for the available TUI themes."""
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#theme-picker-list": 12,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "cancel", "Cancel", priority=True),
@@ -3206,7 +3397,10 @@ class ThemePickerScreen(ModalScreen[TuiThemeName | None]):
                 ],
                 id="theme-picker-list",
             )
-            yield Static(key_help(("Enter", "selects"), ("Esc", "cancels")), id="theme-picker-help")
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Use Theme", "select_cursor", "default")),
+                id="theme-picker-buttons",
+            )
 
     def on_mount(self) -> None:
         """Select the current theme."""
@@ -3694,8 +3888,17 @@ _CUSTOM_PROVIDER_INPUTS: dict[CustomProviderField, str] = {
 }
 
 
-class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFlowAction | None]):
-    """Prompt for adding an OpenAI-compatible custom provider."""
+class CustomProviderLoginScreen(
+    FitsTerminal, ButtonActions, ModalScreen[CustomProviderLoginResult | _LoginFlowAction | None]
+):
+    """Prompt for adding an OpenAI-compatible custom provider.
+
+    Enter saves from any field; Tab moves to the next one.
+    """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
+        "#custom-provider-fields": 21,
+    }
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
         Binding("escape", "back", "Back"),
@@ -3724,34 +3927,36 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
                 "Short provider name is used in commands/config.",
                 id="custom-provider-help",
             )
-            yield Input(placeholder="Provider name/id, e.g. nebius", id="custom-provider-name")
-            yield Input(
-                placeholder="Display name shown in UI, e.g. Nebius AI Studio",
-                id="custom-provider-display-name",
-            )
-            yield Input(
-                placeholder="OpenAI-compatible base URL, e.g. https://api.studio.nebius.ai/v1",
-                id="custom-provider-base-url",
-            )
-            yield Input(
-                placeholder="API key environment variable fallback, e.g. NEBIUS_API_KEY",
-                id="custom-provider-api-key-env",
-            )
-            yield Input(
-                placeholder="Model ids, comma-separated, e.g. model-a, model-b",
-                id="custom-provider-models",
-            )
-            yield Input(
-                placeholder="Default model id, must be listed above",
-                id="custom-provider-default-model",
-            )
-            yield Input(
-                placeholder="Paste API key to save for this provider",
-                password=True,
-                id="custom-provider-api-key",
-            )
+            with VerticalScroll(id="custom-provider-fields", can_focus=False):
+                yield Input(placeholder="Provider name/id, e.g. nebius", id="custom-provider-name")
+                yield Input(
+                    placeholder="Display name shown in UI, e.g. Nebius AI Studio",
+                    id="custom-provider-display-name",
+                )
+                yield Input(
+                    placeholder="OpenAI-compatible base URL, e.g. https://api.studio.nebius.ai/v1",
+                    id="custom-provider-base-url",
+                )
+                yield Input(
+                    placeholder="API key environment variable fallback, e.g. NEBIUS_API_KEY",
+                    id="custom-provider-api-key-env",
+                )
+                yield Input(
+                    placeholder="Model ids, comma-separated, e.g. model-a, model-b",
+                    id="custom-provider-models",
+                )
+                yield Input(
+                    placeholder="Default model id, must be listed above",
+                    id="custom-provider-default-model",
+                )
+                yield Input(
+                    placeholder="Paste API key to save for this provider",
+                    password=True,
+                    id="custom-provider-api-key",
+                )
+            yield ButtonRow((_BACK_BUTTON, _SAVE_BUTTON), id="login-buttons")
             yield Static(
-                key_help(("Enter", "advances/saves"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
+                key_help(("Tab", "moves to the next field"), ("Ctrl+D", "closes")),
                 id="login-footer",
             )
 
@@ -3760,21 +3965,17 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
         self.query_one("#custom-provider-name", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Advance through fields, then dismiss with provider details."""
-        input_id = event.input.id
-        if input_id not in self._INPUT_ORDER:
+        """Save from whichever field Enter was pressed in."""
+        if event.input.id not in self._INPUT_ORDER:
             return
         event.stop()
-        if input_id != self._INPUT_ORDER[-1]:
-            self._focus_next(input_id)
-            return
+        self.action_save()
+
+    def action_save(self) -> None:
+        """Dismiss with the provider details, or mark the field that is wrong."""
         result = self._collect_result()
         if result is not None:
             self.dismiss(result)
-
-    def _focus_next(self, input_id: str) -> None:
-        index = self._INPUT_ORDER.index(input_id)
-        self.query_one(f"#{self._INPUT_ORDER[index + 1]}", Input).focus()
 
     def _collect_result(self) -> CustomProviderLoginResult | None:
         def value(input_id: str) -> str:
@@ -3821,7 +4022,7 @@ class CustomProviderLoginScreen(ModalScreen[CustomProviderLoginResult | _LoginFl
         self.dismiss(None)
 
 
-class LoginScreen(ModalScreen[str | _LoginFlowAction | None]):
+class LoginScreen(ButtonActions, ModalScreen[str | _LoginFlowAction | None]):
     """Password prompt for saving a provider API key."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
@@ -3840,21 +4041,31 @@ class LoginScreen(ModalScreen[str | _LoginFlowAction | None]):
             yield Static(f"Login: {self.provider.display_name}", id="login-title")
             yield Static("Paste this provider's API key.", id="login-help")
             yield Input(placeholder="Paste API key", password=True, id="login-api-key")
-            yield Static(
-                key_help(("Enter", "saves"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
-                id="login-footer",
-            )
+            yield ButtonRow((_BACK_BUTTON, _SAVE_BUTTON), id="login-buttons")
+            yield Static(key_help(("Ctrl+D", "closes")), id="login-footer")
 
     def on_mount(self) -> None:
-        """Focus the API key field."""
+        """Focus the API key field; Save waits for a key."""
         self.query_one("#login-api-key", Input).focus()
+        self.query_one(ButtonRow).set_dimmed("save")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Offer Save once there is a key to save."""
+        if event.input.id == "login-api-key":
+            self.query_one(ButtonRow).set_dimmed("save", not event.value.strip())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Dismiss with the submitted API key."""
+        """Enter presses Save."""
         if event.input.id != "login-api-key":
             return
         event.stop()
-        self.dismiss(event.value.strip() or None)
+        self.query_one(ButtonRow).press_value("save")
+
+    def action_save(self) -> None:
+        """Dismiss with the API key."""
+        key = self.query_one("#login-api-key", Input).value.strip()
+        if key:
+            self.dismiss(key)
 
     def action_back(self) -> None:
         """Return to the login method picker without saving."""
@@ -3865,7 +4076,7 @@ class LoginScreen(ModalScreen[str | _LoginFlowAction | None]):
         self.dismiss(None)
 
 
-class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
+class OAuthLoginScreen(ButtonActions, ModalScreen[OAuthCredential | _LoginFlowAction | None]):
     """OAuth login flow for providers backed by subscription auth."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
@@ -3898,15 +4109,22 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
                 placeholder="Paste redirect URL or authorization code",
                 id="login-oauth-code",
             )
-            yield Static(
-                key_help(("Enter", "submits"), ("Ctrl+D", "closes"), ("Esc", "goes back")),
-                id="login-footer",
+            yield ButtonRow(
+                (_BACK_BUTTON, DialogButton("Submit Code", "submit_code", "default")),
+                id="login-buttons",
             )
+            yield Static(key_help(("Ctrl+D", "closes")), id="login-footer")
 
     def on_mount(self) -> None:
         """Focus the manual-code field and start OAuth."""
         self.query_one("#login-oauth-code", Input).focus()
+        self._dim_submit()
         self.run_worker(self._run_login(), exclusive=True)
+
+    def _dim_submit(self) -> None:
+        """Dim Submit Code while there is no code and the prompt needs one."""
+        empty = not self.query_one("#login-oauth-code", Input).value.strip()
+        self.query_one(ButtonRow).set_dimmed("submit_code", empty and not self._prompt_allows_empty)
 
     async def _run_login(self) -> None:
         try:
@@ -3965,10 +4183,13 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
     async def _prompt_for_code(self, prompt: OAuthPrompt) -> str:
         self.query_one("#login-help", Static).update(prompt.message)
         self._prompt_allows_empty = prompt.allow_empty
+        self._dim_submit()
         try:
             return await self._manual_code_input()
         finally:
             self._prompt_allows_empty = False
+            if self.is_attached:
+                self._dim_submit()
 
     async def _select_option(self, prompt: OAuthSelectPrompt) -> str | None:
         self.query_one("#login-help", Static).update(prompt.message)
@@ -3984,12 +4205,21 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
         finally:
             self._manual_code_future = None
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Offer Submit Code once there is a code."""
+        if event.input.id == "login-oauth-code":
+            self._dim_submit()
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Resolve the manual OAuth code fallback."""
+        """Enter presses Submit Code."""
         if event.input.id != "login-oauth-code":
             return
         event.stop()
-        value = event.value.strip()
+        self.query_one(ButtonRow).press_value("submit_code")
+
+    def action_submit_code(self) -> None:
+        """Resolve the manual OAuth code fallback."""
+        value = self.query_one("#login-oauth-code", Input).value.strip()
         if not value and not self._prompt_allows_empty:
             return
         self._manual_code_value = value
@@ -4372,7 +4602,7 @@ class TauTuiApp(App[None]):
         width: 76;
         max-width: 90%;
         height: auto;
-        max-height: 70%;
+        max-height: 90%;
         padding: 1 2;
         background: $tau-chrome-background;
         border: solid $tau-border;
@@ -4483,8 +4713,7 @@ class TauTuiApp(App[None]):
     #prompt-template-picker-help,
     #prompt-template-editor-help,
     #skill-picker-help,
-    #tree-picker-help,
-    #tools-reference-help {
+    #tree-picker-help {
         height: 1;
         margin-top: 1;
         color: $tau-muted-text;
@@ -4519,7 +4748,7 @@ class TauTuiApp(App[None]):
         width: 76;
         max-width: 90%;
         height: auto;
-        max-height: 70%;
+        max-height: 90%;
         padding: 1 2;
         background: $tau-chrome-background;
         border: solid $tau-border;
@@ -4552,8 +4781,6 @@ class TauTuiApp(App[None]):
         border: solid $tau-border;
     }
 
-    #extension-select-help,
-    #extension-input-help,
     #extension-editor-help {
         height: 1;
         margin-top: 1;
@@ -4588,7 +4815,6 @@ class TauTuiApp(App[None]):
     }
 
     #local-backend-picker-help,
-    #local-backend-help,
     #local-configure-screen Label,
     #local-confirm-message,
     #local-search-results-help {
@@ -4610,6 +4836,10 @@ class TauTuiApp(App[None]):
         margin-top: 1;
     }
 
+    #local-configure-screen Input.-invalid {
+        border: solid $error;
+    }
+
     #local-backend-list,
     #local-model-list,
     #local-action-menu,
@@ -4617,6 +4847,11 @@ class TauTuiApp(App[None]):
     #local-search-results-list {
         height: auto;
         max-height: 16;
+    }
+
+    #local-configure-fields,
+    #custom-provider-fields {
+        height: auto;
     }
 
     #local-model-list,
@@ -4637,12 +4872,38 @@ class TauTuiApp(App[None]):
         color: $tau-chrome-text;
     }
 
-    #local-model-section-title,
-    #local-action-section-title {
+    #local-backend-screen {
+        max-height: 90%;
+    }
+
+    /* The lists' headings are their border titles, and the status and the
+       progress line have no border, so the panel's parts stack without gaps
+       and leave a short terminal room for the buttons. */
+    #local-backend-screen #local-backend-status {
+        border: none;
+        padding: 0 1;
+        overflow-y: auto;
+    }
+
+    #local-backend-screen #local-backend-progress {
+        border: none;
         height: 1;
-        margin-top: 1;
-        color: $tau-chrome-text;
-        text-style: bold;
+        padding: 0 1;
+    }
+
+    #local-backend-screen #local-backend-status,
+    #local-backend-screen #local-backend-progress,
+    #local-backend-screen #local-backend-progress-bar,
+    #local-model-list,
+    #local-action-menu,
+    #local-backend-screen #local-backend-footer {
+        margin-top: 0;
+    }
+
+    #local-model-list,
+    #local-action-menu {
+        border-title-color: $tau-chrome-text;
+        border-title-style: bold;
     }
 
     #local-backend-progress-bar {
@@ -4661,12 +4922,8 @@ class TauTuiApp(App[None]):
         background: $tau-border;
     }
 
-    #local-backend-picker-footer,
     #local-backend-footer,
-    #local-configure-footer,
-    #local-confirm-footer,
-    #local-model-action-footer,
-    #local-search-results-footer {
+    #local-configure-footer {
         height: 1;
         margin-top: 1;
         color: $tau-muted-text;
@@ -4715,7 +4972,7 @@ class TauTuiApp(App[None]):
         width: 76;
         max-width: 90%;
         height: auto;
-        max-height: 70%;
+        max-height: 90%;
         padding: 1 2;
         background: $tau-chrome-background;
         color: $tau-chrome-text;
@@ -4763,7 +5020,7 @@ class TauTuiApp(App[None]):
         width: 76;
         max-width: 90%;
         height: auto;
-        max-height: 70%;
+        max-height: 90%;
         padding: 1 2;
         background: $tau-chrome-background;
         color: $tau-chrome-text;
@@ -4840,9 +5097,7 @@ class TauTuiApp(App[None]):
         border: solid $tau-prompt-border;
     }
 
-    #login-method-help,
     #login-provider-help,
-    #theme-picker-help,
     #extensions-help,
     #model-picker-help {
         height: 1;
@@ -7313,6 +7568,9 @@ class TauTuiApp(App[None]):
             return
         if isinstance(self.screen, SettingsScreen):
             return
+        if isinstance(self.screen, LocalBackendScreen):
+            self.screen.action_toggle_section()
+            return
         if isinstance(self.screen, ChoiceDialog):
             # Tab moves between an alert's buttons; Enter chooses.
             self.screen.action_cursor_down()
@@ -7328,7 +7586,6 @@ class TauTuiApp(App[None]):
             | ThemePickerScreen
             | ExtensionSelectScreen
             | LocalBackendPickerScreen
-            | LocalBackendScreen
             | LocalChoiceConfirmScreen
             | LocalSearchResultsScreen
             | ProjectTrustScreen,
@@ -7810,6 +8067,34 @@ class TauTuiApp(App[None]):
         if restored:
             await picker._restore_records(record.cwd, record.id)
             self._notify(f"Restored session: {record.id}")
+
+    async def _restore_and_resume_session(
+        self, record: SessionCompletionRecord, picker: SessionPickerScreen
+    ) -> None:
+        """Restore an archived session, then resume it from the picker."""
+        if not self.session_state.can("unarchive_session"):
+            picker.resuming = False
+            self._notify("This session manager does not support restoring.", severity="warning")
+            return
+        try:
+            restored = await self.client.unarchive_session(record.id)
+        except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
+            picker.resuming = False
+            self._notify(f"Could not restore session: {exc}", severity="error")
+            return
+        if not restored:
+            picker.resuming = False
+            self._notify(f"Session is no longer archived: {record.id}", severity="warning")
+            return
+        if self.screen is picker:
+            picker.dismiss(record.id)
+            return
+        # The picker closed, or something opened over it, while restoring:
+        # keep the restore, but resume nothing the user has moved on from.
+        picker.resuming = False
+        if picker.is_attached:
+            await picker._restore_records(record.cwd, record.id)
+        self._notify(f"Restored session: {record.id}")
 
     async def _unarchive_session_project(self, cwd: Path, picker: SessionPickerScreen) -> None:
         """Persist a project restore and update the open picker."""

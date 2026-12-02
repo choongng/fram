@@ -1,6 +1,7 @@
 # Dialog consistency
 
-Status: built.
+Status: first round built; second round (buttons, Enter and the Models dialog)
+in progress.
 
 The TUI has 29 modal screens and a sidebar editor. They were written one at a
 time, and each made its own choices about what Escape is called, which choice
@@ -17,9 +18,15 @@ Guidelines and applies them to Tau's dialogs:
    statement of the situation, buttons named for what they do, one safe default,
    and a Cancel that has no effect.
 
-It leaves out what does not carry over to a terminal: menu bars, window chrome,
-OK buttons under a list (Enter on the highlighted row does that job), and alert
-icons (a symbol's width is unreliable across terminals).
+It leaves out what does not carry over to a terminal: menu bars, window chrome
+and alert icons (a symbol's width is unreliable across terminals).
+
+The first round (rules 1 to 6) left buttons to alerts, on the reasoning that
+Enter on a highlighted row does a button's job. That lost three things the
+Macintosh gets from its buttons: a user sees what a dialog can do without
+reading a muted help line, can finish it with the mouse, and can see which
+action Enter will take. The second round (rules 7 and 8) puts a row of buttons
+on every dialog and stops Enter from doing two kinds of thing.
 
 ## Rules
 
@@ -31,7 +38,7 @@ Each dialog is one of these kinds, and the kind decides what Escape does.
 | ------ | -------------------------------------------------- | --------- |
 | Alert  | A question with two or three answers               | Cancels   |
 | Picker | A list; Enter on a row commits that row and closes | Cancels   |
-| Form   | One or more text fields, submitted once            | Cancels   |
+| Form   | Fields or switches, applied once by a button       | Cancels   |
 | Editor | Multi-line text, saved with Ctrl+S                 | Cancels   |
 | Panel  | Changes apply as you make them, or on closing      | Closes    |
 | Viewer | Text to read; nothing to change                    | Closes    |
@@ -47,11 +54,9 @@ session tree labels, is a panel, and Escape closes it, even though Enter on a
 row also commits and closes.
 
 A binding's description is the word in that column (`Cancel`, `Close` or
-`Back`), and the help line uses its verb (`Esc cancels`, `Esc closes`,
-`Esc goes back`). Two help lines say more because more happens: the extensions
-screen applies its switches on closing (`Esc applies and closes`; you back out
-of a switch by switching it back), and the project trust prompt that runs before
-Tau starts exits Tau when cancelled (`Esc exits Tau`).
+`Back`), and so is the button Escape presses (rule 7). The project trust prompt
+that runs before Tau starts says more because more happens: cancelling it exits
+Tau (`Esc exits Tau`).
 
 ### 2. Alerts
 
@@ -60,8 +65,7 @@ An alert is built from:
 - a **title** that states the question, such as `Reset local backend?`;
 - a **message** that says what will happen and anything the user should know;
 - two or three **buttons**, each named for what it does (`Reset`, `Cancel`),
-  never `Yes` and `No`;
-- a **help line**.
+  never `Yes` and `No`.
 
 Each button has a role:
 
@@ -92,17 +96,19 @@ these rules are written once.
 
 A key means the same thing in every dialog. These are reserved:
 
-| Key       | Meaning in a dialog                                       |
-| --------- | --------------------------------------------------------- |
-| Esc       | Cancel, close or go back, by the dialog's kind (rule 1)   |
-| Enter     | The default action: the highlighted row or default button |
-| Alt+Enter | The highlighted row's second action                       |
-| Ctrl+S    | Save or submit what has been written, from any field      |
-| Ctrl+D    | Close the login flow from any step                        |
-| Tab       | Move to the next tab, section or button                   |
-| F2        | Switch between a list's active and archived views         |
-| Ctrl+O    | Show or hide tool calls (as in the transcript)            |
-| Ctrl+T    | Show or hide thinking (as in the transcript)              |
+| Key       | Meaning in a dialog                                            |
+| --------- | -------------------------------------------------------------- |
+| Esc       | Cancel, close or go back, by the dialog's kind (rule 1)        |
+| Enter     | Press the default button: commit, or open (rule 8)             |
+| Alt+Enter | The highlighted row's second action                            |
+| Space     | Change the highlighted row in place: switch, tick or star      |
+| ←/→       | Choose among the highlighted row's values (rule 8)             |
+| Ctrl+S    | Save: an editor's default button, the Models dialog's `Done`   |
+| Ctrl+D    | Close the login flow from any step                             |
+| Tab       | Move to the next field or section (in an alert, button)        |
+| F2        | Switch a list to its other view: archived sessions, starred    |
+| Ctrl+O    | Show or hide tool calls (as in the transcript)                 |
+| Ctrl+T    | Show or hide thinking (as in the transcript)                   |
 
 Alt+Enter is the second action on a row: archive or unarchive a session, show a
 skill in full in the transcript. On the main screen Alt+Enter is the other way
@@ -130,22 +136,26 @@ session tree, are fine as long as they do not take a reserved key.
 
 ### 4. Help lines
 
-Every dialog has one help line, written the same way:
+A dialog has one help line for the keys its buttons do not show, written the
+same way everywhere; an alert, whose buttons are all it has, has none:
 
-    Enter selects · Alt+Enter archives · Esc closes
+    12 starred · Alt+Enter stars · Ctrl+S applies · F2 shows all models
 
 - Each entry is a key and a verb in the third person (`selects`, `closes`).
 - Keys are written as `Esc`, `Enter`, `Tab`, `Space`, `Ctrl+S`, `F2`, `↑/↓`.
   Arrow keys are left out unless they do something other than move.
 - Entries are separated by ` · `.
-- Esc comes last.
-- A status, such as `No matching skills` or `12 scoped`, comes first, as its own
-  entry, in sentence case.
+- A status, such as `No matching skills` or `12 starred`, comes first, as its
+  own entry, in sentence case.
+- Enter and Esc are left out where the dialog has buttons (rule 7): the
+  highlighted button is what Enter does and the cancel button is what Escape
+  does. Every other key stays, even one that also has a button.
 
 `key_help()` in `tau_coding.tui.dialogs` builds every help line from
 `(key, verb)` pairs and any statuses, so the format lives in one place. Tests
 hold the TUI to it: no string joins keys with ` - ` or spells out Escape, every
-help Static takes its text from code, and Esc is the last key in each call.
+help Static takes its text from code, and no help line names Enter or Esc where
+the dialog has a button row.
 
 ### 5. Ellipsis
 
@@ -165,7 +175,74 @@ Dialogs take their colours from the theme's variables (`$tau-chrome-background`,
 `$tau-border`, `$tau-muted-text`, and so on), never from literal colours, so
 they follow the theme the user picked.
 
-## Audit
+### 7. Buttons
+
+Every dialog ends with a row of buttons at the bottom right, as an alert does
+(rule 2), and the button roles are the same:
+
+- The **default** button is rightmost and starts highlighted, and Enter presses
+  it from anywhere in the dialog. (In a destructive alert the confirming button
+  is rightmost and the highlight starts on Cancel, rule 2.) In a multi-line
+  editor Enter types a new line, so Ctrl+S presses it there.
+- The **cancel** button is named for the dialog's kind (`Cancel`, `Close` or
+  `Back`, rule 1), and Escape presses it.
+- Any other button sits between them, and has a key of its own, which the help
+  line shows (`Alt+Enter archives`, `Ctrl+S` for Done).
+
+Buttons are named for what they do (`Save`, `Resume`, `Apply`, `Use Model`),
+never `OK`. In a list the default button names what Enter does to the
+highlighted row, and its label follows the row: `Open` on a row that leads to
+another screen, the action's own name on a row that runs one. When Enter does
+nothing to the row, or the list is empty, the button is dimmed and Enter does
+nothing. A viewer with nothing to open has one button, `Close`, which is the
+default as well as the cancel button.
+
+Each action a dialog offers on the highlighted row has a button, or a control in
+a detail pane: the session tree's `Label…` and `Branch with Summary` as well as
+`Branch`, the Models dialog's `Starred` box. Keys that only change what the list
+shows (archived sessions, timestamps, tool calls) have none; they stay in the
+help line.
+
+Every button can be clicked. Outside an alert the keyboard does not move onto
+the buttons: Enter and Escape reach the two that matter, Tab moves between the
+fields and sections, and the buttons show which key does what. In an alert there
+is nothing else to move between, so the arrow keys and Tab move the highlight
+across the buttons.
+
+`ButtonRow` in `tau_coding.tui.dialogs` draws every row, the alert's included.
+
+### 8. Enter commits or opens
+
+Enter presses the default button, so it does one kind of thing: it commits the
+dialog, runs the highlighted row's action, or opens what the row leads to. It
+never changes a row's value and leaves the dialog open. Changing a value has its
+own keys:
+
+- **Space** changes the highlighted row: switches an extension, ticks a setting
+  or the Models dialog's `Starred` box.
+- **←/→** choose among the row's values, as for the thinking level. In a list of
+  two columns, like the session picker's projects and sessions, they move
+  between the columns instead.
+- **Alt+Enter** is a row's second action (rule 3), which may change it in place:
+  archive or unarchive a session, star or unstar a model.
+
+Two things keep Enter where it is. An inline edit, like the settings list's text
+rows, is a one-field form inside the row, and Enter finishes it. A drop-down
+field opens on Enter, which is opening what the field leads to.
+
+A form with one field, like a login's key or an OAuth code, dims its default
+button while the field is empty, so Enter does nothing until there is something
+to submit. A form with several fields saves from any field: Tab moves to the
+next field and Enter presses the default button. The form's check runs as it
+does now, and a required field left empty is refused with the field marked, as a
+field that fails the check is. Enter no longer moves to the next field, so the
+help line says `Tab moves to the next field`.
+
+A dialog whose switches used to apply as they were switched now holds them until
+its default button is pressed, and its cancel button throws them away. That
+makes the dialog a form, not a panel: Escape cancels.
+
+## Audit, first round
 
 What each dialog does now, and what changes. "Esc" is the binding's description;
 "help" is what the help line says Escape does. Every help line also moves to
@@ -212,13 +289,160 @@ with Don't Save, Cancel and Save, Save being the default.
 
 The model picker is two dialogs in one. Choosing the active model is a picker
 (`Esc cancels`). Editing the scoped models toggles rows in place and stays open,
-so in that mode it is a panel (`Esc closes`).
+so in that mode it is a panel (`Esc closes`). The second round replaces both
+with one Models dialog, a form.
 
 Two dialogs change kind with how they were opened: the model picker, and the
 login provider picker, which is a step of the login flow but stands alone as
 Logout's picker. Their help lines follow the mode. Their Escape bindings are
 declared on the class, so each keeps one description (`Cancel` and `Back`). Tau
 draws no footer, so the help line is the only place the verb is shown.
+
+## The Models dialog
+
+`/model` and `/scoped-models` opened one screen class with two titles, the same
+list, and two meanings for Enter: in one it chose the active model, in the other
+it added or removed a scoped model and stayed open. They are now one dialog,
+`Models`, and `/scoped-models` is gone.
+
+```
+Models
+┌ Search models ─────────────────┐
+│ ★ ● anthropic:claude-opus-5-5  │  Claude Opus 5.5
+│ ★   anthropic:claude-sonnet-5-5│  anthropic
+│     anthropic:claude-haiku-5-5 │
+│     openai:gpt-5.4             │  [x] Starred
+│ ★   llama:qwen3-coder          │  Default thinking  ‹ medium ›
+│                                │
+│                                │  Context   1,000,000
+│                                │  Output    128,000
+│                                │  Input     text, image
+│                                │  Cost      $5 in · $25 out
+└────────────────────────────────┘
+                                 Cancel   Done   Use Model
+12 starred · Alt+Enter stars · Ctrl+S applies · Tab moves to details ·
+F2 shows starred only
+```
+
+- **The list** holds every model of every usable provider, as `/model` did. `★`
+  marks a starred model and `●` the active one. A starred model of a stable
+  dynamic provider that the provider no longer lists stays, marked unavailable;
+  the session already drops other unavailable starred models. F2 shows the
+  starred models only, and again all models, as it switches the session picker's
+  views. With nothing starred, the starred view says so in its status and lists
+  all models.
+- **The detail pane** follows the highlighted model: its name, provider, whether
+  it is starred, its default thinking level, its context window and output
+  limit, what it takes as input, and its price per million tokens when the
+  catalog has one. Tab moves into the pane and back. In the pane ↑/↓ move
+  between the two controls, Space ticks `Starred` and ←/→ choose the default
+  thinking level. A model with one thinking level, or none, shows the level and
+  offers no choice.
+- **Starring from the list.** The search field has the focus, and model names
+  have spaces, so Space types a space there. Alt+Enter, the row's second action
+  (rule 8), stars or unstars the highlighted model instead.
+- **Buttons.** `Use Model` switches to the highlighted model and applies what
+  was changed; it is dimmed on an unavailable model. `Done` (Ctrl+S) applies
+  what was changed and keeps the active model. `Cancel` (Escape) throws the
+  changes away. However the dialog was opened, `Use Model` is the default.
+- **Kind.** The dialog holds switches until a button applies them, so it is a
+  form (rule 8): Escape cancels.
+- **Narrow terminals.** Under 90 columns the pane sits below the list.
+
+Stars and thinking defaults are held in the dialog and applied when it closes
+with `Done` or `Use Model`. Applying reads the session's starred models afresh
+and calls `toggle_scoped_model` only for a model whose star differs from what
+the dialog holds, so a list that changed while the dialog was open is not
+flipped the wrong way. A model the session cannot star (a dynamic provider that
+does not keep stable references, a session that saves no provider settings) has
+its `Starred` box dimmed, from a `can_star` field on `ModelInfo`, which is false
+also for a model the session cannot use, since `toggle_scoped_model` refuses
+those. If a change is still refused, the others are applied and an alert names
+the ones that were not.
+
+**Default thinking** is the level a session uses for a model when it has no
+other level to keep: a session that starts on the model starts there. A switch
+keeps the current level when the new model offers it; when it does not, the
+switch today falls to the provider's default, and step 7 makes it use the
+model's default first, passing it to `_coerced_thinking_level` at both switch
+sites in `session.py`. The control is dimmed where the default cannot be kept: a
+dynamic provider, which has no `thinking_defaults`, or a session that saves no
+provider settings. Tau keeps the default per model in `providers.json`
+(`thinking_defaults`). The TUI's Shift+Tab and settings list change the current
+level without writing it; only a committed change from an RPC client does. The
+label says `Default` so that it is not taken for the current level. `ModelInfo`,
+which `describe_models` returns, gains the model's thinking levels, its default
+and `can_star`, and the session gains `set_thinking_default(choice, level)` on
+the client and the wire, to write a default without making the model active.
+
+Measured speed and a written description of the model would fit the pane, but
+neither reaches the frontend today: the speed is in the model profile on the
+session's machine and the catalog has no description. They are left for later.
+
+### Starred, not scoped
+
+The UI calls these models **starred**: the settings row, the list's marks, the
+F2 view and the help lines. Pi calls them scoped models, and Tau keeps Pi's name
+where it is stored or sent, so a configuration file and the session API stay as
+they are: the `scoped_models` key in `providers.json`, and `toggle_scoped_model`
+and `cycle_scoped_model` on the session and the session wire.
+
+Pi opens its scoped-models editor with `/scoped-models`. Tau drops that command,
+and its two-word form `/scoped models`, and edits stars in the Models dialog, a
+deviation the TUI guide, the slash-command reference and the packaged docs under
+`src/tau_coding/data/docs/` note. The providers-and-models and local-inference
+guides, which tell the reader to press Space in the `/model` picker, and the
+`/help` text in `commands.py` change with them. The settings row
+`Ctrl+P rotation` becomes `Starred models` and opens the Models dialog with only
+starred models shown.
+
+## Audit, second round
+
+What each dialog's buttons are, from left to right with the default last, and
+what Enter does where it changes. Keys other than Enter and Escape stay in the
+help line.
+
+| Dialog                       | Kind   | Buttons                         | Enter and Space                          |
+| ---------------------------- | ------ | ------------------------------- | ---------------------------------------- |
+| `ExtensionSelectScreen`      | Picker | Cancel · Select                 |                                          |
+| `ExtensionInputScreen`       | Form   | Cancel · Submit                 |                                          |
+| `ExtensionEditorScreen`      | Editor | Cancel · Submit                 |                                          |
+| `ToolsReferenceScreen`       | Viewer | Close · Open                    | A viewer with something to open          |
+| `PromptTemplatePickerScreen` | Picker | Cancel · Edit · Insert          |                                          |
+| `PromptTemplateEditorScreen` | Editor | Cancel · Save                   |                                          |
+| `SidebarFileEditor`          | Panel  | Close · Save                    |                                          |
+| `SessionPickerScreen`        | Panel  | Close · Archive · Resume        | Archived view: Enter resumes, not        |
+|                              |        |                                 | unarchives; Alt+Enter and the button,    |
+|                              |        |                                 | `Unarchive` there, unarchive. On a       |
+|                              |        |                                 | project row the default reads `Open`     |
+|                              |        |                                 | and moves to its sessions                |
+| `SkillPickerScreen`          | Picker | Cancel · Show Full · Insert     |                                          |
+| `TreePickerScreen`           | Panel  | Close · Label… · Branch with    |                                          |
+|                              |        | Summary · Branch                |                                          |
+| `BranchSummaryInstructions…` | Step   | Back · Branch                   |                                          |
+| `CommandOutputScreen`        | Viewer | Close                           |                                          |
+| `LoginMethodPickerScreen`    | Step   | Cancel · Continue               |                                          |
+| `LoginProviderPickerScreen`  | Step   | Back (or Cancel) · Continue     |                                          |
+| `CustomProviderLoginScreen`  | Step   | Back · Save                     | Saves from any field, not advances       |
+| `LoginScreen`                | Step   | Back · Save                     | Dimmed while the key is empty            |
+| `OAuthLoginScreen`           | Step   | Back · Submit Code              | Dimmed while the code is empty           |
+| `ThemePickerScreen`          | Picker | Cancel · Use Theme              |                                          |
+| `ExtensionsScreen`           | Form   | Cancel · Apply                  | Space switches; Enter applies and closes |
+| `ModelPickerScreen`          | Form   | Cancel · Done · Use Model       | The Models dialog (above)                |
+| `LocalBackendPickerScreen`   | Picker | Cancel · Open                   |                                          |
+| `LocalBackendScreen`         | Panel  | Close · Open                    | The default follows the row: `Open` on a |
+|                              |        |                                 | loaded model, `Load` on one that is not, |
+|                              |        |                                 | the action's name on an action row       |
+| `LocalConfigureScreen`       | Form   | Cancel · Save                   | Saves from any field but a drop-down     |
+| `LocalChoiceConfirmScreen`   | Picker | Cancel · Choose                 |                                          |
+| `LocalSearchResultsScreen`   | Picker | Cancel · Continue               |                                          |
+| `LocalModelActionScreen`     | Form   | Cancel · Continue               | Dimmed while the field is empty          |
+| `SettingsScreen`             | Panel  | Close · Open (or Edit…)         | Enter opens or edits; on a switch or     |
+|                              |        |                                 | choice row the button is dimmed and      |
+|                              |        |                                 | Space or ←/→ change it. Enter finishes   |
+|                              |        |                                 | an inline edit                           |
+
+Alerts (`ChoiceDialog`, `ProjectTrustScreen`) keep their rows.
 
 ## Confirmations from extensions
 
@@ -259,6 +483,10 @@ extension that uses them still runs under Pi's RPC protocol, whose clients
 ignore the extra fields. The rest of this note changes only how Tau's TUI draws
 its dialogs, which Pi leaves to each frontend.
 
+Pi's `/scoped-models` command has no counterpart in Tau: the Models dialog stars
+models instead, and the UI says starred where Pi says scoped. The stored and
+wire names stay Pi's (see "Starred, not scoped").
+
 ## Order of work
 
 Each step is one commit, apart from the code and its documentation.
@@ -278,3 +506,21 @@ Each step is one commit, apart from the code and its documentation.
 
 A test reads every dialog's bindings, and those of the inputs inside it, and
 checks that Escape is described as `Cancel`, `Close` or `Back`.
+
+### Second round
+
+1. This note.
+2. `ButtonRow` in `tau_coding.tui.dialogs`, drawn by every alert.
+3. Buttons on forms, editors and steps; a form saves from any field.
+4. Buttons on pickers and viewers.
+5. Buttons on panels, with their Enter changes, one commit per panel: the
+   session picker, the session tree, the settings list, the local backend screen
+   and the sidebar editor.
+6. The extensions screen becomes a form: Space switches, Apply applies.
+7. The session: `ModelInfo` gains thinking levels, the default and `can_star`;
+   `set_thinking_default` writes a default, on the client and the wire; a switch
+   to a model that does not offer the current level uses its default.
+8. The Models dialog; `/scoped-models` and `/scoped models` go, and the settings
+   row becomes `Starred models`.
+9. The TUI guide, the keybindings reference, the slash-command reference and the
+   packaged docs, with the deviation from Pi.

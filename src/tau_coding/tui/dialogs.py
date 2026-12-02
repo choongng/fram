@@ -1,21 +1,25 @@
-"""Shared dialog parts: the alert every confirmation uses, and the help line.
+"""Shared dialog parts: the button row, the alert, and the help line.
 
-The rules these follow are in ``dev-notes/design/dialog-consistency.md``. An
-alert states a question, offers two or three buttons named for what they do,
+The rules these follow are in ``dev-notes/design/dialog-consistency.md``. Every
+dialog ends with a row of buttons named for what they do, the default rightmost
+and highlighted. An alert states a question, offers two or three buttons,
 starts on a safe default, and treats Escape as a Cancel with no effect.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, cast
 
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
-from textual.events import Click, Key
-from textual.screen import ModalScreen
+from textual.css.scalar import Scalar, Unit
+from textual.events import Click, Key, Resize
+from textual.message import Message
+from textual.screen import ModalScreen, Screen
+from textual.widget import Widget
 from textual.widgets import Static
 
 #: What a button does when chosen. Enter starts on the ``default`` button, or
@@ -105,23 +109,291 @@ def _start_index(buttons: Sequence[DialogButton]) -> int:
     return 0
 
 
-class ChoiceButton(Static):
-    """A button in an alert's row; the highlighted one is where Enter goes."""
+class RowButton(Static):
+    """One button in a `ButtonRow`; clicking it presses it."""
 
     def __init__(self, button: DialogButton, index: int) -> None:
-        super().__init__(f" {button.label} ", markup=False, classes=f"choice-button -{button.role}")
-        self.button = button
+        super().__init__(f" {button.label} ", markup=False, classes=f"row-button -{button.role}")
+        # Only its place: the row holds the button, so a rename is in one place.
         self.index = index
 
     def on_click(self, event: Click) -> None:
-        """Choose this button."""
+        """Press this button."""
         event.stop()
-        screen = self.screen
-        if isinstance(screen, ChoiceDialog):
-            screen.choose(self.index)
+        row = self.parent
+        if isinstance(row, ButtonRow):
+            row.press(self.index)
 
 
-class ChoiceDialog(ModalScreen[str | None]):
+class ButtonRow(Horizontal):
+    """A dialog's buttons, in one row at the bottom right.
+
+    Buttons are given in reading order with the default last, so it sits
+    rightmost. The highlighted button is what Enter presses; it starts on the
+    default (or Cancel, when the confirmed action is destructive). Each button
+    has its own value. A dimmed button cannot be pressed, and the highlight
+    passes over it. Pressing a button posts `ButtonRow.Pressed`;
+    a dialog whose button values are action names can leave the message to
+    `ButtonActions`.
+    """
+
+    DEFAULT_CSS = """
+    ButtonRow {
+        height: 1;
+        width: 1fr;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+    ButtonRow > .row-button {
+        width: auto;
+        height: 1;
+        margin-left: 2;
+        background: $tau-transcript-background;
+    }
+    ButtonRow > .row-button.-destructive {
+        color: $error;
+    }
+    ButtonRow > .row-button.-highlight {
+        background: $tau-highlight-background;
+        color: $tau-highlight-text;
+        text-style: bold;
+    }
+    ButtonRow > .row-button.-dimmed {
+        background: $tau-transcript-background;
+        color: $tau-muted-text;
+        text-style: none;
+    }
+    """
+
+    class Pressed(Message):
+        """A button in the row was pressed."""
+
+        def __init__(self, row: ButtonRow, button: DialogButton) -> None:
+            super().__init__()
+            self.row = row
+            self.button = button
+
+        @property
+        def control(self) -> ButtonRow:
+            """The row the button is in."""
+            return self.row
+
+    def __init__(self, buttons: Sequence[DialogButton], *, id: str | None = None) -> None:
+        if not buttons:
+            raise ValueError("A button row holds at least one button")
+        if len({button.value for button in buttons}) != len(buttons):
+            raise ValueError("Each button in a row needs its own value")
+        super().__init__(id=id)
+        self.buttons = tuple(buttons)
+        self.index = _start_index(self.buttons)
+        self._dimmed: set[str] = set()
+
+    def compose(self) -> ComposeResult:
+        """Compose one widget per button."""
+        for index, button in enumerate(self.buttons):
+            yield RowButton(button, index)
+
+    def on_mount(self) -> None:
+        """Show where Enter starts."""
+        self._show_state()
+
+    @property
+    def highlighted(self) -> DialogButton:
+        """The button Enter presses."""
+        return self.buttons[self.index]
+
+    def move(self, step: int) -> None:
+        """Move the highlight one button right, or left for a negative `step`.
+
+        It wraps round and passes over dimmed buttons; when every other button
+        is dimmed it stays where it is.
+        """
+        direction = 1 if step > 0 else -1
+        for offset in range(1, len(self.buttons)):
+            index = (self.index + direction * offset) % len(self.buttons)
+            if self.buttons[index].value not in self._dimmed:
+                self.index = index
+                break
+        self._show_state()
+
+    def set_label(self, value: str, label: str) -> None:
+        """Rename the button whose value is `value`."""
+        self.buttons = tuple(
+            DialogButton(label, b.value, b.role) if b.value == value else b for b in self.buttons
+        )
+        for widget in self.query(RowButton):
+            if self.buttons[widget.index].value == value:
+                widget.update(f" {label} ")
+
+    def set_dimmed(self, value: str, dimmed: bool = True) -> None:
+        """Dim the button whose value is `value`, or bring it back."""
+        if dimmed:
+            self._dimmed.add(value)
+        else:
+            self._dimmed.discard(value)
+        self._show_state()
+
+    def is_dimmed(self, value: str) -> bool:
+        """Whether the button whose value is `value` is dimmed."""
+        return value in self._dimmed
+
+    def press(self, index: int | None = None) -> bool:
+        """Press the button at `index`, or the highlighted one.
+
+        Returns whether it was pressed: a dimmed button is not.
+        """
+        button = self.buttons[self.index if index is None else index]
+        if button.value in self._dimmed:
+            return False
+        self.post_message(self.Pressed(self, button))
+        return True
+
+    def press_value(self, value: str) -> bool:
+        """Press the button whose value is `value`, if it is in the row."""
+        for index, button in enumerate(self.buttons):
+            if button.value == value:
+                return self.press(index)
+        return False
+
+    def _show_state(self) -> None:
+        for widget in self.query(RowButton):
+            widget.set_class(widget.index == self.index, "-highlight")
+            widget.set_class(self.buttons[widget.index].value in self._dimmed, "-dimmed")
+
+
+class ButtonActions:
+    """Run a pressed button's value as an action of the dialog.
+
+    Mixed into a screen whose buttons are named after its actions, such as
+    ``DialogButton("Cancel", "cancel", "cancel")`` for ``action_cancel``, so a
+    click does what the key bound to the same action does.
+    """
+
+    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
+        """Run the pressed button's action, unless the dialog has already closed."""
+        event.stop()
+        if not cast("Screen[object]", self).is_active:
+            return
+        await cast("Widget", self).run_action(event.button.value)
+
+
+class FitsTerminal:
+    """Let a dialog's long parts give way so its buttons stay in the box.
+
+    Mixed into a screen whose list, output or fields can grow long. On each
+    resize every part named in `FIT_HEIGHTS` is capped so that the dialog's
+    box holds everything else in it as well, and never above its usual cap;
+    on a tall terminal the usual cap binds. The rows are shared out by need:
+    a part shorter than its share keeps all it needs, and what it leaves
+    goes to the longer parts. Parts named in `FIT_LAST` are given what the
+    others leave. Parts side by side, starting on the same line, share their
+    rows. Textual's ``vh`` unit would say part of this in CSS, but a
+    container beside the capped widget, such as the button row, makes the
+    box's auto height ignore a ``vh`` cap and stretch.
+    """
+
+    #: Selector to the most rows the part takes on a tall terminal.
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {}
+
+    #: The fewest rows a part is given, however short the terminal.
+    FIT_LEAST: ClassVar[int] = 3
+
+    #: Selector to the fewest rows of a part that can go below `FIT_LEAST`.
+    FIT_LEAST_OF: ClassVar[Mapping[str, int]] = {}
+
+    #: Selectors of the parts filled after the others, from what they leave.
+    FIT_LAST: ClassVar[frozenset[str]] = frozenset()
+
+    def on_resize(self, event: Resize) -> None:
+        """Fit the parts once the dialog is laid out at its new size."""
+        del event
+        cast("Widget", self).call_after_refresh(self._fit_heights)
+
+    def _fit_heights(self) -> None:
+        screen = cast("Screen[object]", self)
+        if not screen.is_attached or not screen.children:
+            return
+        box = screen.children[0]
+        parts = [
+            _FitPart(
+                widget,
+                most=most,
+                least=self.FIT_LEAST_OF.get(selector, self.FIT_LEAST),
+                last=selector in self.FIT_LAST,
+            )
+            for selector, most in self.FIT_HEIGHTS.items()
+            for widget in screen.query(selector)
+            if widget.display
+        ]
+        shown = [child for child in box.children if child.display]
+        if not parts or not shown:
+            return
+        # Parts that start on the same line, like two columns, sit side by
+        # side and share their rows.
+        lines: dict[int, list[_FitPart]] = {}
+        for part in parts:
+            lines.setdefault(part.widget.region.y, []).append(part)
+        # The box's children, top to bottom with their margins, whatever
+        # the box clips; less the parts, that is the rest of the dialog.
+        span = max(child.region.bottom for child in shown) - min(child.region.y for child in shown)
+        rest = span - sum(
+            max(part.widget.outer_size.height for part in line) for line in lines.values()
+        )
+        left = _rows_allowed(box.styles.max_height, screen.size.height)
+        left -= box.styles.gutter.height + rest
+        width = box.content_size.width
+        first = [line for line in lines.values() if not any(part.last for part in line)]
+        then = [line for line in lines.values() if any(part.last for part in line)]
+        # The last parts keep their fewest rows while the others are served.
+        held = sum(max(part.least for part in line) for line in then)
+        left -= held
+        for group, shared in ((first, True), (then, False)):
+            if group is then:
+                left += held
+            # Water-fill: the line that needs least is served first, so what
+            # it leaves of its share goes to the lines that need more. The
+            # last parts share nothing: each takes what is left.
+            group.sort(key=lambda line: max(part.need(screen, width) for part in line))
+            for count, line in enumerate(group):
+                remaining = len(group) - count if shared else 1
+                least = max(part.least for part in line)
+                need = max(part.need(screen, width) for part in line)
+                given = max(least, min(need, left // remaining))
+                for part in line:
+                    part.widget.styles.max_height = max(part.least, given)
+                left -= given
+
+
+class _FitPart:
+    """A part `FitsTerminal` caps, with what it needs and may be given."""
+
+    def __init__(self, widget: Widget, *, most: int, least: int, last: bool) -> None:
+        self.widget = widget
+        self.most = most
+        self.least = least
+        self.last = last
+
+    def need(self, screen: Screen[object], width: int) -> int:
+        """The rows the part would take uncapped, up to its usual cap."""
+        widget = self.widget
+        gutter = widget.styles.gutter
+        inner = widget.content_size.width or max(1, width - gutter.width)
+        content = widget.get_content_height(screen.size, screen.size, inner)
+        return max(self.least, min(self.most, content + gutter.height))
+
+
+def _rows_allowed(limit: Scalar | None, screen_rows: int) -> int:
+    """The rows a box's `max-height` allows it on a screen this tall."""
+    if limit is None or limit.unit is Unit.AUTO:
+        return screen_rows
+    if limit.unit is Unit.CELLS:
+        return int(limit.value)
+    # A share of the screen: `%`, `h` and `vh` all read the screen's height
+    # for a dialog box, which fills its modal screen.
+    return int(limit.value * screen_rows / 100)
+
+
+class ChoiceDialog(FitsTerminal, ModalScreen[str | None]):
     """An alert: a title, a message and a row of named buttons.
 
     Dismisses with the chosen button's value, or ``None`` on Escape. Callers
@@ -150,32 +422,13 @@ class ChoiceDialog(ModalScreen[str | None]):
     }
     #choice-dialog-message {
         height: auto;
+        max-height: 10;
+        overflow-y: auto;
         margin-bottom: 1;
     }
-    #choice-dialog-buttons {
-        height: 1;
-        align-horizontal: right;
-    }
-    .choice-button {
-        width: auto;
-        height: 1;
-        margin-left: 2;
-        background: $tau-transcript-background;
-    }
-    .choice-button.-destructive {
-        color: $error;
-    }
-    .choice-button.-highlight {
-        background: $tau-highlight-background;
-        color: $tau-highlight-text;
-        text-style: bold;
-    }
-    #choice-dialog-help {
-        height: 1;
-        margin-top: 1;
-        color: $tau-muted-text;
-    }
     """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#choice-dialog-message": 10}
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", priority=True),
@@ -197,35 +450,25 @@ class ChoiceDialog(ModalScreen[str | None]):
         super().__init__(id=dialog_id)
         self.title_text = title
         self.message = message
-        self.buttons = tuple(buttons)
-        self.index = _start_index(self.buttons)
+        self.row = ButtonRow(buttons, id="choice-dialog-buttons")
+
+    @property
+    def buttons(self) -> tuple[DialogButton, ...]:
+        """The alert's buttons, in reading order."""
+        return self.row.buttons
 
     def compose(self) -> ComposeResult:
-        """Compose the title, message, buttons and help line."""
+        """Compose the title, message and buttons."""
         with Vertical(id="choice-dialog"):
             yield Static(self.title_text, id="choice-dialog-title", markup=False)
             if self.message:
                 yield Static(self.message, id="choice-dialog-message", markup=False)
-            with Horizontal(id="choice-dialog-buttons"):
-                for index, button in enumerate(self.buttons):
-                    yield ChoiceButton(button, index)
-            yield Static(
-                key_help(("Enter", "selects"), ("Esc", "cancels")),
-                id="choice-dialog-help",
-            )
-
-    def on_mount(self) -> None:
-        """Highlight the button Enter starts on."""
-        self._show_highlight()
+            yield self.row
 
     @property
     def highlighted(self) -> DialogButton:
         """The button Enter would choose."""
-        return self.buttons[self.index]
-
-    def _show_highlight(self) -> None:
-        for widget in self.query(ChoiceButton):
-            widget.set_class(widget.index == self.index, "-highlight")
+        return self.row.highlighted
 
     def on_key(self, event: Key) -> None:
         """Keep Up, Down, Tab and Enter here when the app binds them first."""
@@ -242,21 +485,25 @@ class ChoiceDialog(ModalScreen[str | None]):
 
     def action_cursor_up(self) -> None:
         """Move to the button on the left."""
-        self.index = (self.index - 1) % len(self.buttons)
-        self._show_highlight()
+        self.row.move(-1)
 
     def action_cursor_down(self) -> None:
         """Move to the button on the right."""
-        self.index = (self.index + 1) % len(self.buttons)
-        self._show_highlight()
+        self.row.move(1)
 
     def action_select_cursor(self) -> None:
         """Choose the highlighted button."""
-        self.choose(self.index)
+        self.row.press()
 
-    def choose(self, index: int) -> None:
-        """Dismiss with the value of the button at `index`."""
-        self.dismiss(self.buttons[index].value)
+    def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
+        """Dismiss with the pressed button's value.
+
+        A second press queued behind the first finds the alert closed, and must
+        not dismiss the screen beneath it.
+        """
+        event.stop()
+        if self.is_active:
+            self.dismiss(event.button.value)
 
     def action_cancel(self) -> None:
         """Dismiss with nothing chosen."""
@@ -267,9 +514,12 @@ __all__ = [
     "CANCEL",
     "CONFIRM",
     "MAX_ALERT_BUTTONS",
+    "ButtonActions",
     "ButtonRole",
+    "ButtonRow",
     "ChoiceDialog",
     "DialogButton",
+    "RowButton",
     "confirm_buttons",
     "fits_alert",
     "key_help",

@@ -1,22 +1,30 @@
-"""The shared alert and help line every dialog is built from."""
+"""The shared button row, alert and help line every dialog is built from."""
 
 import ast
 import importlib
 import inspect
 import pkgutil
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.dom import DOMNode
+from textual.pilot import Pilot
+from textual.screen import ModalScreen
 from textual.widgets import Static
 
 from tau_coding import tui
 from tau_coding.tui.dialogs import (
-    ChoiceButton,
+    CONFIRM,
+    ButtonActions,
+    ButtonRow,
     ChoiceDialog,
     DialogButton,
+    RowButton,
+    confirm_buttons,
     fits_alert,
     key_help,
 )
@@ -118,13 +126,12 @@ async def test_the_dialog_shows_its_parts() -> None:
         assert str(screen.query_one("#choice-dialog-title", Static).render()) == (
             "Reset local backend?"
         )
-        buttons = list(screen.query(ChoiceButton))
+        buttons = list(screen.query(RowButton))
         assert [str(b.render()).strip() for b in buttons] == ["Cancel", "Reset"]
         assert buttons[0].has_class("-highlight")
         assert buttons[1].has_class("-destructive")
-        assert str(screen.query_one("#choice-dialog-help", Static).render()) == (
-            "Enter selects · Esc cancels"
-        )
+        # The buttons say what Enter and Escape do, so an alert has no help line.
+        assert not screen.query("#choice-dialog-help")
 
 
 @pytest.mark.anyio
@@ -149,9 +156,136 @@ async def test_clicking_a_button_chooses_it() -> None:
         await pilot.pause()
         app.push_screen(ChoiceDialog("Question?", "", THREE), chosen.append)
         await pilot.pause()
-        await pilot.click("ChoiceButton.-plain")
+        await pilot.click("RowButton.-plain")
         await pilot.pause()
     assert chosen == ["discard"]
+
+
+class _RowHost(ButtonActions, ModalScreen[str | None]):
+    """A dialog whose buttons run its actions, as forms and pickers do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.row = ButtonRow(
+            (
+                DialogButton("Cancel", "cancel", "cancel"),
+                DialogButton("Later", "later"),
+                DialogButton("Save", "save", "default"),
+            )
+        )
+
+    def compose(self) -> ComposeResult:
+        yield self.row
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_later(self) -> None:
+        self.dismiss("later")
+
+    def action_save(self) -> None:
+        self.dismiss("save")
+
+
+async def _press_in_row(
+    *steps: Callable[[_RowHost, Pilot[None]], Awaitable[object]],
+) -> list[str | None]:
+    app = TauTuiApp(FakeSession())
+    chosen: list[str | None] = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        host = _RowHost()
+        app.push_screen(host, chosen.append)
+        await pilot.pause()
+        for step in steps:
+            await step(host, pilot)
+            await pilot.pause()
+    return chosen
+
+
+@pytest.mark.anyio
+async def test_a_row_starts_on_its_default_button() -> None:
+    async def check(host: _RowHost, pilot: Pilot[None]) -> None:
+        assert host.row.highlighted.value == "save"
+        widgets = list(host.query(RowButton))
+        assert [w.has_class("-highlight") for w in widgets] == [False, False, True]
+
+    assert await _press_in_row(check) == []
+
+
+@pytest.mark.anyio
+async def test_clicking_a_row_button_runs_its_action() -> None:
+    async def click(host: _RowHost, pilot: Pilot[None]) -> None:
+        await pilot.click("RowButton.-plain")
+
+    assert await _press_in_row(click) == ["later"]
+
+
+@pytest.mark.anyio
+async def test_a_dimmed_button_cannot_be_pressed() -> None:
+    async def dim(host: _RowHost, pilot: Pilot[None]) -> None:
+        host.row.set_dimmed("save")
+        assert host.query(RowButton)[2].has_class("-dimmed")
+        assert host.row.press() is False
+        await pilot.click("RowButton.-default")
+
+    async def undim(host: _RowHost, pilot: Pilot[None]) -> None:
+        assert host.is_attached
+        host.row.set_dimmed("save", False)
+        assert host.row.press_value("save") is True
+
+    assert await _press_in_row(dim, undim) == ["save"]
+
+
+@pytest.mark.anyio
+async def test_a_button_can_be_renamed() -> None:
+    async def rename(host: _RowHost, pilot: Pilot[None]) -> None:
+        host.row.set_label("save", "Save As")
+        assert str(host.query(RowButton)[2].render()).strip() == "Save As"
+        assert host.row.highlighted.label == "Save As"
+        host.row.press()
+
+    assert await _press_in_row(rename) == ["save"]
+
+
+@pytest.mark.anyio
+async def test_the_highlight_passes_over_a_dimmed_button() -> None:
+    async def move(host: _RowHost, pilot: Pilot[None]) -> None:
+        host.row.set_dimmed("later")
+        host.row.move(-1)
+        assert host.row.highlighted.value == "cancel"
+        host.row.move(1)
+        assert host.row.highlighted.value == "save"
+        host.row.set_dimmed("cancel")
+        host.row.move(1)
+        assert host.row.highlighted.value == "save"
+
+    assert await _press_in_row(move) == []
+
+
+@pytest.mark.anyio
+async def test_a_second_queued_press_does_not_close_the_screen_beneath() -> None:
+    app = TauTuiApp(FakeSession())
+    chosen: list[str | None] = []
+    async with app.run_test() as pilot:
+        host = _RowHost()
+        app.push_screen(host)
+        await pilot.pause()
+        alert = ChoiceDialog("Reset?", "", confirm_buttons("Reset"))
+        app.push_screen(alert, chosen.append)
+        await pilot.pause()
+        alert.row.press()
+        alert.row.press()
+        await pilot.pause()
+        assert chosen == [CONFIRM]
+        assert app.screen is host
+
+
+def test_a_row_refuses_no_buttons_or_shared_values() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        ButtonRow(())
+    with pytest.raises(ValueError, match="its own value"):
+        ButtonRow((DialogButton("A", "x"), DialogButton("B", "x")))
 
 
 def _escape_descriptions() -> list[tuple[str, str]]:
@@ -190,7 +324,6 @@ _SPELLED_ESCAPE = re.compile(r"\bEscape\b(?! to )")
 _INSTRUCTION_IDS = frozenset(
     {
         "custom-provider-help",
-        "local-backend-help",
         "local-backend-picker-help",
         "local-search-results-help",
         "login-help",

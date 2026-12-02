@@ -130,16 +130,9 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
     provider = builtin_provider_entry("github-copilot")
     assert provider is not None
     screen = OAuthLoginScreen(provider, theme=TAU_DARK_THEME)
-    screen.compose()
 
-    # Exercise the prompt/input handshake inside a minimal Textual app context.
-    from textual.app import App
-
-    class TestApp(App[None]):
-        def on_mount(self) -> None:
-            self.push_screen(screen)
-
-    app = TestApp()
+    # Exercise the prompt/input handshake inside an app with Tau's CSS.
+    app = _themed_app(screen)
     async with app.run_test() as pilot:
         prompt_task = asyncio.create_task(
             screen._prompt_for_code(OAuthPrompt(message="Enterprise domain", allow_empty=True))
@@ -151,3 +144,19 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
 
         assert await prompt_task == ""
         assert str(screen.query_one("#login-help", Static).render()) == "Enterprise domain"
+
+
+@pytest.mark.anyio
+async def test_oauth_submit_code_is_dimmed_until_there_is_a_code() -> None:
+    from tau_coding.tui.dialogs import ButtonRow
+
+    screen = _login_screen()
+    app = _themed_app(screen)
+    app.copy_to_clipboard = lambda text: None  # type: ignore[method-assign]
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert row.is_dimmed("submit_code")
+        screen.query_one("#login-oauth-code", Input).value = "abc"
+        await pilot.pause()
+        assert not row.is_dimmed("submit_code")

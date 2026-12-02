@@ -6,6 +6,7 @@ from io import StringIO
 import pytest
 from rich.console import Console
 from textual.app import App
+from textual.events import Key
 from textual.widgets import Input, Label, ListView, ProgressBar, Select, Static
 
 from tau_coding.extensions import (
@@ -20,6 +21,7 @@ from tau_coding.extensions import (
     LocalConfigureSpec,
     LocalConfirmationChoice,
     LocalConfirmationRequest,
+    LocalDiagnostic,
     LocalModel,
     LocalOperationResult,
     LocalProgress,
@@ -28,13 +30,15 @@ from tau_coding.extensions import (
     OpenAICompatibleTransport,
     ProviderModel,
 )
+from tau_coding.local_backends import LocalConfigValues
 from tau_coding.tui.config import TAU_DARK_THEME
-from tau_coding.tui.dialogs import ChoiceDialog
+from tau_coding.tui.dialogs import ButtonRow, ChoiceDialog, RowButton
 from tau_coding.tui.local_backends import (
     LocalBackendPickerScreen,
     LocalBackendScreen,
     LocalChoiceConfirmScreen,
     LocalConfigureScreen,
+    LocalModelActionScreen,
     LocalSearchResultsScreen,
     confirmation_screen,
 )
@@ -129,10 +133,9 @@ async def test_single_backend_is_preselected_but_requires_explicit_confirmation(
         assert picker.selected == "backend"
         label = picker.query_one("#local-backend-list").children[0].query_one(Label)
         assert "Recommended" in label.render().plain
-        assert (
-            "Enter selects"
-            in picker.query_one("#local-backend-picker-footer", Static).render().plain
-        )
+        row = picker.query_one(ButtonRow)
+        assert [b.label for b in row.buttons] == ["Cancel", "Open"]
+        assert not row.is_dimmed("select_cursor")
         await pilot.press("enter")
         await pilot.pause()
 
@@ -188,18 +191,19 @@ async def test_backend_open_auto_refreshes_and_renders_clickable_models() -> Non
         assert "Downloaded model" in label
         assert "available to load" in label
         assert model_list.has_focus
-        assert "focused" in screen.query_one("#local-model-section-title", Static).render().plain
-        assert (
-            "focused" not in screen.query_one("#local-action-section-title", Static).render().plain
-        )
+        assert model_list.border_title == "Models — focused"
+        assert action_menu.border_title == "Actions"
+        buttons = screen.query_one(ButtonRow)
+        assert [b.label for b in buttons.buttons] == ["Close", "Load"]
 
         await pilot.press("tab")
         assert action_menu.has_focus
-        assert "focused" in screen.query_one("#local-action-section-title", Static).render().plain
+        assert action_menu.border_title == "Actions — focused"
+        assert [b.label for b in buttons.buttons] == ["Close", "Refresh"]
         await pilot.press("shift+tab")
         assert model_list.has_focus
 
-        model_list.action_select_cursor()
+        await pilot.click(model_list.children[0])
         await pilot.pause()
         assert loaded == ["downloaded"]
         assert "loaded" in model_list.children[0].query_one(Label).render().plain
@@ -337,6 +341,59 @@ async def test_confirmation_preselects_cancel_without_recommending_it() -> None:
         )
 
 
+async def test_clicking_choose_dismisses_with_the_highlighted_answer() -> None:
+    request = LocalConfirmationRequest(
+        "Download a large model?",
+        (
+            LocalConfirmationChoice("download", "Start download"),
+            LocalConfirmationChoice("cancel", "Cancel"),
+            LocalConfirmationChoice("small", "Download a smaller variant"),
+            LocalConfirmationChoice("later", "Remind me later"),
+        ),
+    )
+    app = _Host()
+    chosen: list[str | None] = []
+
+    async with app.run_test() as pilot:
+        screen = LocalChoiceConfirmScreen(request, theme=TAU_DARK_THEME)
+        app.push_screen(screen, chosen.append)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
+        assert [b.label for b in row.buttons] == ["Cancel", "Choose"]
+
+        await pilot.press("down")
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+
+    assert chosen == ["small"]
+
+
+async def test_backend_picker_with_no_backends_dims_open() -> None:
+    registry = LocalBackendRegistry(
+        DynamicProviderRegistry(generation_id="generation"), generation_id="generation"
+    )
+    app = _Host()
+    selected: list[str | None] = []
+
+    async with app.run_test() as pilot:
+        screen = LocalBackendPickerScreen(registry, theme=TAU_DARK_THEME)
+        app.push_screen(screen, selected.append)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
+        assert row.is_dimmed("select_cursor")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+    assert selected == [None]
+    await registry.aclose()
+
+
 async def test_a_short_confirmation_is_an_alert_starting_on_cancel() -> None:
     request = LocalConfirmationRequest(
         "Download a large model?",
@@ -445,6 +502,66 @@ async def test_configuration_screen_renders_text_secret_and_choice_fields() -> N
         assert len(tuple(app.screen.query(Input))) == 2
         assert app.screen.query_one("#local-config-input-1", Input).password is True
         assert app.screen.query_one("#local-config-input-2", Select)
+
+
+async def test_configuration_saves_from_any_field_but_marks_an_empty_required_one() -> None:
+    spec = LocalConfigureSpec(
+        (
+            LocalConfigField("endpoint", "Endpoint", "text", required=True),
+            LocalConfigField("token", "Token", "secret"),
+        )
+    )
+    app = _Host()
+    saved: list[LocalConfigValues | None] = []
+
+    async with app.run_test() as pilot:
+        screen = LocalConfigureScreen(spec, theme=TAU_DARK_THEME)
+        app.push_screen(screen, saved.append)
+        await pilot.pause()
+        screen.query_one("#local-config-input-1", Input).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+
+        endpoint = screen.query_one("#local-config-input-0", Input)
+        assert saved == []
+        assert endpoint.has_class("-invalid")
+        assert endpoint.has_focus
+
+        endpoint.value = "http://localhost:8080"
+        await pilot.pause()
+        assert not endpoint.has_class("-invalid")
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert len(saved) == 1
+    assert saved[0] is not None
+    assert dict(saved[0]) == {"endpoint": "http://localhost:8080", "token": ""}
+
+
+async def test_model_action_continue_waits_for_a_model_and_can_be_clicked() -> None:
+    app = _Host()
+    chosen: list[str | None] = []
+
+    async with app.run_test() as pilot:
+        screen = LocalModelActionScreen("Download model", theme=TAU_DARK_THEME)
+        app.push_screen(screen, chosen.append)
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        # Every button runs an action the screen has.
+        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
+        assert row.is_dimmed("submit")
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert chosen == []
+
+        screen.query_one("#local-model-action-input", Input).value = "owner/repo"
+        await pilot.pause()
+        assert not row.is_dimmed("submit")
+        await pilot.click(row.query(RowButton).last())
+        await pilot.pause()
+
+    assert chosen == ["owner/repo"]
 
 
 async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel() -> None:
@@ -695,5 +812,310 @@ async def test_reset_and_use_are_rechecked_after_the_host_becomes_idle() -> None
         screen._use_selected()
         await pilot.pause()
         assert used == [("provider", "model")]
+
+    await registry.aclose()
+
+
+def _model_registry(*models: LocalModel, actions=("refresh", "load_model", "reset")):
+    calls: list[str] = []
+
+    async def refresh(context):
+        del context
+        calls.append("refresh")
+        return LocalBackendStatus(state="ready", models=models, actions=actions)
+
+    async def load_model(model_id, context):
+        del context
+        calls.append(f"load {model_id}")
+        return LocalOperationResult(message=f"Loaded {model_id}.", committed=True)
+
+    registry = _registry(
+        refresh=refresh,
+        load_model=load_model,
+        reset=lambda context: LocalBackendStatus(state="ready"),
+    )
+    return registry, calls
+
+
+async def _open_panel(app, pilot, registry, **kwargs) -> LocalBackendScreen:
+    screen = LocalBackendScreen(registry, "backend", theme=TAU_DARK_THEME, **kwargs)
+    app.push_screen(screen)
+    for _ in range(3):
+        await pilot.pause()
+    return screen
+
+
+async def test_the_default_button_follows_the_highlighted_row() -> None:
+    registry, _ = _model_registry(
+        LocalModel("ready", state="loaded"),
+        LocalModel("cold", state="unloaded"),
+        LocalModel("busy", state="loading"),
+    )
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(app, pilot, registry)
+        row = screen.query_one(ButtonRow)
+        models = screen.query_one("#local-model-list", ListView)
+        expected = [("Open", False), ("Load", False), ("Load", True)]
+        for index, (label, dimmed) in enumerate(expected):
+            models.index = index
+            await pilot.pause()
+            assert [b.label for b in row.buttons] == ["Close", label]
+            assert row.is_dimmed("activate") is dimmed
+
+        await pilot.press("tab")
+        actions = screen.query_one("#local-action-menu", ListView)
+        labels = []
+        for index in range(len(actions.children)):
+            actions.index = index
+            await pilot.pause()
+            labels.append(row.buttons[1].label)
+        assert labels == ["Refresh", "Reset…"]
+        assert not row.is_dimmed("activate")
+        assert screen.query_one("#local-backend-footer", Static).render().plain == (
+            "Tab switches section"
+        )
+
+    await registry.aclose()
+
+
+async def test_enter_on_a_busy_model_does_nothing() -> None:
+    registry, calls = _model_registry(LocalModel("busy", state="loading"))
+    notices: list[str] = []
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(
+            app, pilot, registry, notify_callback=lambda message, level: notices.append(message)
+        )
+        notices.clear()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+        assert calls == ["refresh"]
+        assert notices == []
+
+    await registry.aclose()
+
+
+async def test_enter_twice_loads_a_model_once_and_says_why() -> None:
+    registry, calls = _model_registry(LocalModel("cold", state="unloaded"))
+    notices: list[str] = []
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(
+            app, pilot, registry, notify_callback=lambda message, level: notices.append(message)
+        )
+        app.post_message(Key("enter", None))
+        app.post_message(Key("enter", None))
+        await pilot.pause()
+        await screen._worker
+        await pilot.pause()
+        assert calls == ["refresh", "load cold"]
+        assert "An operation is already in progress." in notices
+        assert "Loaded cold." in notices
+
+    await registry.aclose()
+
+
+async def test_open_pressed_twice_opens_one_choice() -> None:
+    registry, _ = _model_registry(LocalModel("ready", state="loaded"))
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(app, pilot, registry)
+        row = screen.query_one(ButtonRow)
+        row.press_value("activate")
+        row.press_value("activate")
+        await pilot.pause()
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceDialog)
+        assert sum(isinstance(item, ChoiceDialog) for item in app.screen_stack) == 1
+
+    await registry.aclose()
+
+
+async def test_clicking_close_closes_and_a_renamed_press_is_dropped() -> None:
+    registry, calls = _model_registry(
+        LocalModel("cold", state="unloaded"), LocalModel("ready", state="loaded")
+    )
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(app, pilot, registry)
+        row = screen.query_one(ButtonRow)
+        models = screen.query_one("#local-model-list", ListView)
+        models.index = 0
+        await pilot.pause()
+        load = row.buttons[1]
+        assert load.label == "Load"
+        models.index = 1
+        await pilot.pause()
+        row.post_message(ButtonRow.Pressed(row, load))
+        await pilot.pause()
+        assert calls == ["refresh"]
+        assert app.screen is screen
+
+        await pilot.click(row.query(RowButton).first())
+        await pilot.pause()
+        assert app.screen is not screen
+
+    await registry.aclose()
+
+
+async def test_actions_wait_while_a_dialog_covers_the_panel() -> None:
+    registry, calls = _model_registry(LocalModel("cold", state="unloaded"))
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(app, pilot, registry)
+        await pilot.press("tab", "down")
+        await pilot.press("enter")  # Reset…
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceDialog)
+
+        screen.action_activate()
+        screen.action_toggle_section()
+        screen.action_cursor_up()
+        screen.action_cancel()
+        screen.on_list_view_selected(
+            ListView.Selected(screen.query_one("#local-model-list", ListView), None, 0)
+        )
+        await pilot.pause()
+        assert calls == ["refresh"]
+        assert isinstance(app.screen, ChoiceDialog)
+        assert sum(isinstance(item, ChoiceDialog) for item in app.screen_stack) == 1
+        assert screen in app.screen_stack
+        assert screen.query_one("#local-action-menu", ListView).has_focus
+
+    await registry.aclose()
+
+
+async def test_an_outcome_under_a_dialog_is_still_shown() -> None:
+    release = asyncio.Event()
+
+    async def refresh(context):
+        del context
+        await release.wait()
+        return LocalOperationResult(
+            backend_status=LocalBackendStatus(state="ready", actions=("refresh", "reset")),
+            message="Server found.",
+        )
+
+    registry = _registry(refresh=refresh, reset=lambda context: LocalBackendStatus(state="ready"))
+    notices: list[str] = []
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = LocalBackendScreen(
+            registry,
+            "backend",
+            theme=TAU_DARK_THEME,
+            notify_callback=lambda message, level: notices.append(message),
+        )
+        app.push_screen(screen)
+        await pilot.pause()
+        screen._confirm_reset()
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceDialog)
+        release.set()
+        await screen._worker
+        await pilot.pause()
+        assert "State: ready" in screen.query_one("#local-backend-status", Static).render().plain
+        assert "Server found." in notices
+
+    await registry.aclose()
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            LocalOperationResult(message="Download complete.", committed=True),
+            ("Download complete.", "info"),
+        ),
+        (
+            LocalOperationResult(),
+            ("Download finished.", "info"),
+        ),
+        (
+            LocalOperationResult(
+                confirmation=LocalConfirmationRequest(
+                    "Download 40 GiB?", (LocalConfirmationChoice("download", "Download"),)
+                )
+            ),
+            (
+                "The download was not started: it needs a confirmation. "
+                "Run it again from the local backend screen.",
+                "warning",
+            ),
+        ),
+        (
+            LocalOperationResult(
+                diagnostics=(
+                    LocalDiagnostic("disk full", severity="error", stage="write"),
+                    LocalDiagnostic("retrying", severity="info"),
+                )
+            ),
+            ("Download failed. write: disk full", "error"),
+        ),
+    ],
+)
+async def test_a_download_ending_after_close_says_how(result, expected) -> None:
+    release = asyncio.Event()
+
+    async def refresh(context):
+        del context
+        return LocalBackendStatus(state="ready", actions=("refresh", "download_model"))
+
+    async def download_model(model_id, context):
+        del model_id, context
+        await release.wait()
+        return result
+
+    registry = _registry(refresh=refresh, download_model=download_model)
+    notices: list[tuple[str, str]] = []
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(
+            app,
+            pilot,
+            registry,
+            notify_callback=lambda message, level: notices.append((message, level)),
+        )
+        screen._start_operation("download_model", model_id="owner/repo", confirmation="download")
+        await pilot.pause()
+        worker = screen._worker
+        screen.action_cancel()
+        await pilot.pause()
+        notices.clear()
+        release.set()
+        await worker
+        assert notices == [expected]
+
+    await registry.aclose()
+
+
+async def test_a_typed_ahead_enter_on_a_loaded_model_uses_it() -> None:
+    registry, calls = _model_registry(LocalModel("ready", state="loaded"))
+    used: list[tuple[str, str]] = []
+    app = _Host()
+
+    async def use(provider_id: str, model_id: str) -> None:
+        used.append((provider_id, model_id))
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        await _open_panel(app, pilot, registry, on_use=use)
+        app.post_message(Key("enter", None))
+        app.post_message(Key("enter", None))
+        for _ in range(3):
+            await pilot.pause()
+        # The second Enter reaches the Use/Unload choice, whose default is
+        # Use: what the person was after, and nothing is unloaded.
+        assert used == [("provider", "ready")]
+        assert calls == ["refresh"]
 
     await registry.aclose()
