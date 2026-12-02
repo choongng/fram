@@ -2403,10 +2403,11 @@ class CodingSession:
                 disabled.discard(name)
             else:
                 disabled.add(name)
+        # Found afresh either way: another process may have switched them.
+        self._extension_choices = None
         if disabled == before:
             return ()
         write_disabled_extensions(home, disabled)
-        self._extension_choices = None
         return tuple(sorted(before ^ disabled))
 
     @property
