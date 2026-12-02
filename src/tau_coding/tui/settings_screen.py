@@ -12,6 +12,10 @@ line of explanation underneath. How a row changes depends on its kind:
 Enter never changes a value in place, so on a switch or a choice the default
 button is dimmed and Enter does nothing.
 
+Delete (or Backspace) returns a session setting to its default: the value the
+session started with, from a launch flag, the environment, the model or Tau.
+A row left at its default shows its value dimmed, followed by "default".
+
 The rows write through the `SessionClient` setters, so a refusal arrives as an
 exception and its message shows in red under the row. They do not run slash
 commands. See `dev-notes/design/settings-and-command-args.md`.
@@ -32,6 +36,7 @@ from textual.widgets import Input, Label, Static
 
 from tau_coding.context_window import parse_auto_compaction_threshold
 from tau_coding.reasoning_guard import parse_reasoning_guard
+from tau_coding.session_types import SessionSetting
 from tau_coding.tui.dialogs import ButtonActions, ButtonRow, DialogButton, key_help
 
 if TYPE_CHECKING:
@@ -68,6 +73,10 @@ class SettingRow:
     write: Callable[[SessionClient, SettingsView, str], Awaitable[None]] | None = None
     #: Why the row cannot be changed now, or `None` when it can.
     unavailable: Callable[[SettingsView], str | None] | None = None
+    #: Whether the row holds its default; `None` for a row Delete cannot clear.
+    is_default: Callable[[SettingsView], bool] | None = None
+    #: Returns the row to its default.
+    clear: Callable[[SessionClient, SettingsView], Awaitable[None]] | None = None
 
 
 # -- reading -----------------------------------------------------------------------
@@ -177,6 +186,30 @@ async def _write_thinking(client: SessionClient, view: SettingsView, value: str)
     await client.set_thinking_level(value)
 
 
+def _thinking_is_default(view: SettingsView) -> bool:
+    default = view.state.default_thinking_level
+    return default is not None and view.state.thinking_level == default
+
+
+async def _clear_thinking(client: SessionClient, view: SettingsView) -> None:
+    default = view.state.default_thinking_level
+    if default is None:
+        raise ValueError("the session does not say which level is the default")
+    await client.set_thinking_level(default)
+
+
+def _session_default(key: SessionSetting) -> Callable[[SettingsView], bool]:
+    """Whether `key` is as the session started, unchanged since."""
+    return lambda view: key not in view.state.changed_settings
+
+
+def _session_clear(key: SessionSetting) -> Callable[[SessionClient, SettingsView], Awaitable[None]]:
+    async def clear(client: SessionClient, view: SettingsView) -> None:
+        await client.clear_setting(key)
+
+    return clear
+
+
 SETTING_ROWS: tuple[SettingRow, ...] = (
     SettingRow(
         key="model",
@@ -199,6 +232,8 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         values=_thinking_levels,
         write=_write_thinking,
         unavailable=_thinking_unavailable,
+        is_default=_thinking_is_default,
+        clear=_clear_thinking,
     ),
     SettingRow(
         key="auto-compact",
@@ -212,6 +247,8 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         show=_auto_compact_show,
         current=_auto_compact_current,
         write=_write_auto_compact,
+        is_default=_session_default("auto-compact"),
+        clear=_session_clear("auto-compact"),
     ),
     SettingRow(
         key="timed-compaction",
@@ -225,6 +262,8 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         show=_timed_show,
         current=lambda view: _on_off(view.state.timed_compaction_enabled),
         write=_write_timed,
+        is_default=_session_default("timed-compaction"),
+        clear=_session_clear("timed-compaction"),
     ),
     SettingRow(
         key="keepalive",
@@ -235,6 +274,8 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         show=lambda view: _on_off(view.state.cache_keepalive_enabled),
         current=lambda view: _on_off(view.state.cache_keepalive_enabled),
         write=_write_keepalive,
+        is_default=_session_default("keepalive"),
+        clear=_session_clear("keepalive"),
     ),
     SettingRow(
         key="reasoning-guard",
@@ -248,6 +289,8 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         show=_guard_show,
         current=_guard_current,
         write=_write_guard,
+        is_default=_session_default("reasoning-guard"),
+        clear=_session_clear("reasoning-guard"),
     ),
     SettingRow(
         key="theme",
@@ -320,12 +363,16 @@ class SettingRowView(Vertical):
         with Horizontal(classes="setting-line"):
             yield Label(self.row.label, classes="setting-label", markup=False)
             yield SettingValue(self.row.key)
+            yield Label("", classes="setting-default", markup=False)
         yield Static(self.row.explanation, classes="setting-explanation", markup=False)
         yield Static("", classes="setting-error", markup=False)
 
-    def show_value(self, value: str) -> None:
-        """Show `value` on the right."""
+    def show_value(self, value: str, *, default: bool = False) -> None:
+        """Show `value` on the right, dimmed and marked when it is the default."""
         self.query_one(".setting-value", Label).update(value)
+        # Text rather than display, so moving the highlight lays nothing out.
+        self.query_one(".setting-default", Label).update(" · default" if default else "")
+        self.set_class(default, "-default")
 
     def show_error(self, message: str | None) -> None:
         """Show `message` in red under the row, or clear it."""
@@ -418,8 +465,17 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         color: $tau-highlight-text;
     }
     .setting-row.-unavailable .setting-label,
-    .setting-row.-unavailable .setting-value {
+    .setting-row.-unavailable .setting-value,
+    .setting-row.-default .setting-value,
+    .setting-default {
         color: $tau-muted-text;
+    }
+    .setting-default {
+        width: auto;
+    }
+    .setting-row.-highlight.-default .setting-value,
+    .setting-row.-highlight .setting-default {
+        text-style: italic;
     }
     .setting-line {
         height: 1;
@@ -452,16 +508,32 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
     #settings-help {
         color: $tau-muted-text;
     }
+    /* An edit's own buttons sit on the highlighted line but keep the look
+       of a dialog's buttons, which the line's colours would otherwise take. */
+    #settings-edit-buttons {
+        width: auto;
+        margin-top: 0;
+        background: $tau-chrome-background;
+    }
+    #settings-edit-buttons > .row-button {
+        background: $tau-transcript-background;
+        color: $tau-chrome-text;
+    }
+    #settings-edit-buttons > .row-button.-highlight {
+        background: $tau-highlight-background;
+        color: $tau-highlight-text;
+    }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "Close", priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
-        Binding("enter", "activate", "Open", show=False, priority=True),
+        Binding("enter", "activate", "Open or edit", show=False, priority=True),
         Binding("space", "switch", "Switch", show=False),
         Binding("left", "previous_value", "Previous", show=False),
         Binding("right", "next_value", "Next", show=False),
+        Binding("delete,backspace", "clear_value", "Default", show=False),
     ]
 
     def __init__(
@@ -504,14 +576,7 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         """Compose the list, a heading before each section."""
         with Vertical(id="settings-screen"):
             yield Static("Settings", id="settings-title")
-            yield Static(
-                key_help(
-                    ("Space", "switches"),
-                    ("←/→", "chooses"),
-                    ("Click", "a value to change it"),
-                ),
-                id="settings-help",
-            )
+            yield Static(self._help(), id="settings-help")
             if self.note:
                 # What a setting's command said, such as the idle plan.
                 yield Static(self.note, id="settings-note", markup=False)
@@ -522,13 +587,9 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
                         section = row.section
                         yield Static(section, classes="settings-heading", markup=False)
                     yield SettingRowView(row)
-            yield ButtonRow(
-                (
-                    DialogButton("Close", "close", "cancel"),
-                    DialogButton("Open", "activate", "default"),
-                ),
-                id="settings-buttons",
-            )
+            # The row of buttons is for the list as a whole; a row's own
+            # buttons, Cancel and Apply, show beside it while it is edited.
+            yield ButtonRow((DialogButton("Close", "close_list", "cancel"),), id="settings-buttons")
 
     def on_mount(self) -> None:
         """Show the values and highlight the starting row."""
@@ -553,7 +614,10 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         for widget in self.query(SettingRowView):
             if widget.row.key == self.editing:
                 continue
-            widget.show_value(widget.row.show(view))
+            row = widget.row
+            widget.show_value(
+                row.show(view), default=row.is_default is not None and row.is_default(view)
+            )
             reason = widget.row.unavailable(view) if widget.row.unavailable else None
             widget.set_class(reason is not None, "-unavailable")
             if reason is not None:
@@ -562,28 +626,33 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
             elif widget.row.key in self._unavailable:
                 widget.show_error(None)
                 self._unavailable.discard(widget.row.key)
-        self._update_buttons()
+        self._update_help()
 
-    def _update_buttons(self) -> None:
-        """Name the buttons for the highlighted row, or the edit in progress.
+    def _update_help(self) -> None:
+        self.query_one("#settings-help", Static).update(self._help())
 
-        The default is dimmed where Enter does nothing: on a switch or a
-        choice, which Space and ←/→ change, and on a row that cannot be
-        changed now.
+    def _help(self) -> str:
+        """The keys for the highlighted row, or for the edit in progress.
+
+        Each row is its own control, so Enter's verb follows it: it opens a
+        screen's row and edits a typed one. A switch and a choice change in
+        place, with Space and ←/→.
         """
-        row = self.query_one("#settings-buttons", ButtonRow)
         if self.editing is not None:
-            row.set_label("close", "Cancel")
-            row.set_label("activate", "Apply")
-            row.set_dimmed("activate", False)
-            return
-        current = self.current_row
-        row.set_label("close", "Close")
-        row.set_label("activate", "Open" if current.kind == "screen" else "Edit…")
-        row.set_dimmed(
-            "activate",
-            current.kind in ("switch", "choice") or current.key in self._unavailable,
-        )
+            return key_help(("Enter", "applies"), ("Esc", "cancels"))
+        row = self.current_row
+        if row.key in self._unavailable:
+            return key_help(status="This setting cannot change now")
+        entries = {
+            "switch": [("Space", "switches")],
+            "choice": [("←/→", "chooses")],
+            "typed": [("Enter", "edits")],
+            "screen": [("Enter", "opens")],
+        }[row.kind]
+        if row.clear is not None:
+            entries.append(("Delete", "clears"))
+        entries.append(("Click", "a value to change it"))
+        return key_help(*entries)
 
     def highlight(self, key: str) -> None:
         """Highlight the row `key`."""
@@ -603,7 +672,7 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
     def _show_highlight(self) -> None:
         for widget in self.query(SettingRowView):
             widget.set_class(widget.row.key == self.current_row.key, "-highlight")
-        self._update_buttons()
+        self._update_help()
         self._scroll_to_current()
 
     def _scroll_to_current(self) -> None:
@@ -625,19 +694,12 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         if self.editing is None and self.index < len(self.rows) - 1:
             self._move_to(self.index + 1)
 
-    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
-        """Drop a press of a button that has since been renamed.
-
-        A double-click on Apply would otherwise apply the edit and then,
-        the button reading Edit… again, open it once more; and on Cancel,
-        abandon the edit and then close the list.
-        """
-        if event.button not in event.control.buttons:
-            event.stop()
-            event.prevent_default()
-
     async def click_value(self, key: str) -> None:
-        """Highlight `key`'s row and, on a switch or a choice, change it."""
+        """Highlight `key`'s row and change it, as its key does.
+
+        A switch switches and a choice moves to its next value; a typed row
+        is edited and a screen's row opens its screen.
+        """
         if not self._on_top():
             return
         if self.editing is not None:
@@ -648,6 +710,8 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
             await self.action_switch()
         elif row.kind == "choice":
             await self._choose(1)
+        else:
+            await self.action_activate()
 
     def _on_top(self) -> bool:
         """Whether the list is the screen in front, the one keys reach."""
@@ -673,11 +737,16 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
             self._start_edit(row)
 
     async def action_switch(self) -> None:
-        """Switch the highlighted row, if it is a switch."""
+        """Press the highlighted row with Space: switch it, or open or edit it.
+
+        Space does nothing to a choice, which ←/→ change.
+        """
         row = self.current_row
-        if not self._on_top() or self.editing is not None or row.kind != "switch":
+        if not self._on_top() or self.editing is not None or row.kind == "choice":
             return
-        if not self._refused(row):
+        if row.kind != "switch":
+            await self.action_activate()
+        elif not self._refused(row):
             await self._toggle(row)
 
     async def action_previous_value(self) -> None:
@@ -695,8 +764,18 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         if not self._refused(row):
             await self._step(row, step)
 
+    async def action_clear_value(self) -> None:
+        """Return the highlighted row to its default, if it has one."""
+        row = self.current_row
+        if not self._on_top() or self.editing is not None or row.clear is None:
+            return
+        assert row.is_default is not None
+        if self._refused(row) or row.is_default(self.view):
+            return
+        await self._apply(row, None)
+
     async def action_close(self) -> None:
-        """Abandon an edit, or close the list."""
+        """Abandon an edit, or close the list: Escape's innermost step."""
         if not self._on_top():
             return
         if self.editing is not None:
@@ -704,15 +783,35 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
             return
         self.dismiss(None)
 
+    async def action_close_list(self) -> None:
+        """Close the list, abandoning any edit: the `Close` button."""
+        if not self._on_top():
+            return
+        if self.editing is not None:
+            await self._end_edit()
+        self.dismiss(None)
+
+    async def action_apply_edit(self) -> None:
+        """Apply the edit in progress: its `Apply` button."""
+        if self._on_top() and self.editing is not None:
+            await self._finish_edit()
+
+    async def action_cancel_edit(self) -> None:
+        """Abandon the edit in progress: its `Cancel` button."""
+        if self._on_top() and self.editing is not None:
+            await self._end_edit()
+
     # -- changing ----------------------------------------------------------------
 
     def _refused(self, row: SettingRow) -> bool:
         reason = row.unavailable(self.view) if row.unavailable else None
         if reason is None:
             return False
-        self.row_view(row.key).show_error(f"Unavailable: {reason}.")
+        widget = self.row_view(row.key)
+        widget.show_error(f"Unavailable: {reason}.")
+        widget.add_class("-unavailable")
         self._unavailable.add(row.key)
-        self._update_buttons()
+        self._update_help()
         return True
 
     async def _toggle(self, row: SettingRow) -> None:
@@ -729,11 +828,16 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         index = values.index(current) + step if current in values else 0
         await self._apply(row, values[index % len(values)])
 
-    async def _apply(self, row: SettingRow, value: str) -> None:
-        assert row.write is not None
+    async def _apply(self, row: SettingRow, value: str | None) -> None:
+        """Write `value` to `row`, or clear it to its default when `None`."""
         error: str | None = None
         try:
-            await row.write(self.client, self.view, value)
+            if value is None:
+                assert row.clear is not None
+                await row.clear(self.client, self.view)
+            else:
+                assert row.write is not None
+                await row.write(self.client, self.view, value)
         except Exception as exc:  # noqa: BLE001 - every refusal shows under its row
             error = str(exc) or type(exc).__name__
         self.changed()
@@ -747,7 +851,7 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         self.call_after_refresh(self._scroll_to_current)
 
     def _start_edit(self, row: SettingRow) -> None:
-        if self.query("#settings-input"):
+        if self.query("#settings-input, #settings-edit-buttons"):
             return  # the last edit's input is still being taken away
         widget = self.row_view(row.key)
         widget.show_error(None)  # the edit starts afresh
@@ -756,9 +860,16 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         text = row.current(self.view) if row.current else ""
         self._edit_text = text
         editor = Input(value=text, id="settings-input", select_on_focus=True)
-        widget.query_one(".setting-line", Horizontal).mount(editor)
+        buttons = ButtonRow(
+            (
+                DialogButton("Cancel", "cancel_edit", "cancel"),
+                DialogButton("Apply", "apply_edit", "default"),
+            ),
+            id="settings-edit-buttons",
+        )
+        widget.query_one(".setting-line", Horizontal).mount(editor, buttons)
         self.editing = row.key
-        self._update_buttons()
+        self._update_help()
         editor.focus()
 
     async def _finish_edit(self) -> None:
@@ -775,8 +886,8 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         if key is None:
             return
         widget = self.row_view(key)
-        await widget.query("#settings-input").remove()
+        await widget.query("#settings-input, #settings-edit-buttons").remove()
         widget.query_one(".setting-value", Label).display = True
         self.query_one(SettingsList).focus()
         self.refresh_values()
-        self._update_buttons()
+        self._update_help()

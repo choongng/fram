@@ -240,6 +240,26 @@ prompt's submit path, together with restoring the prompt text and routing the
 message, so running one from the list would need that path pulled apart first,
 and a refusal would come back as a message no row can tell from a status.
 
+### Delete returns a setting to its default
+
+Tau has no layered settings to read a default from, only one value per setting.
+So the session keeps the configuration it started with and the settings changed
+since (`changed_settings`), and `clear_setting(key)` puts a setting back as it
+started: from a launch flag or an environment variable, the catalog's idle-cache
+settings, or the built-in default. That covers auto-compact, timed compaction,
+keepalive and the reasoning guard, and crosses the wire like the setters. For
+the thinking level the snapshot carries `default_thinking_level`, the level the
+model starts at (its saved default, else the session's starting level, else the
+provider's), and Delete sets it. The theme has no Delete: it is the TUI's own,
+outside the session.
+
+A row at its default, unchanged in this session, shows its value dimmed and
+followed by `· default`. The marker is a label whose text changes rather than
+one shown and hidden, and the help line names `Delete clears` short enough to
+stay on one line, so moving the highlight lays nothing out again. Delete on a
+row at its default does nothing; inside an edit, Delete and Backspace edit the
+text. Backspace clears as well, since a Mac's Delete key sends it.
+
 ### Commands open the list
 
 `/settings` opens the list at the top. A setting's command given no arguments,

@@ -201,6 +201,12 @@ nothing to the row, or the list is empty, the button is dimmed and Enter does
 nothing. A viewer with nothing to open has one button, `Close`, which is the
 default as well as the cancel button.
 
+A list whose rows are controls in their own right, as the settings list's are,
+has no default button: Enter acts on the row itself, and the one button,
+`Close`, is drawn as a default only while the Tab focus is on it. A row's own
+buttons belong beside the row, as the inline edit's `Cancel` and `Apply` do, not
+in the dialog's row of buttons.
+
 Each action a dialog offers on the highlighted row has a button, or a control in
 a detail pane: the session tree's `Label…` and `Branch with Summary` as well as
 `Branch`, the Models dialog's `Starred` box. Keys that only change what the list
@@ -456,10 +462,10 @@ help line.
 | `LocalChoiceConfirmScreen`   | Picker | Cancel · Choose                 |                                          |
 | `LocalSearchResultsScreen`   | Picker | Cancel · Continue               |                                          |
 | `LocalModelActionScreen`     | Form   | Cancel · Continue               | Dimmed while the field is empty          |
-| `SettingsScreen`             | Panel  | Close · Open (or Edit…)         | Enter opens or edits; on a switch or     |
-|                              |        |                                 | choice row the button is dimmed and      |
-|                              |        |                                 | Space or ←/→ change it. Enter finishes   |
-|                              |        |                                 | an inline edit                           |
+| `SettingsScreen`             | Panel  | Close                           | Each row is its own control: Enter opens |
+|                              |        |                                 | or edits it, Space or ←/→ change a       |
+|                              |        |                                 | switch or choice. An inline edit shows   |
+|                              |        |                                 | its own Cancel · Apply beside the input  |
 
 Alerts (`ChoiceDialog`, `ProjectTrustScreen`) keep their rows.
 

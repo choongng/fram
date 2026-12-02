@@ -30,25 +30,48 @@ class SettingsSession(FakeSession):
         self.timed_compaction_enabled = False
         self.reasoning_guard = ReasoningGuardSetting()
         self.reasoning_budget_chars: int | None = 24_000
+        self.default_thinking_level: str | None = "medium"
+        self.changed: set[str] = set()
+        self.cleared: list[str] = []
+
+    @property
+    def changed_settings(self) -> tuple[str, ...]:
+        order = ("auto-compact", "timed-compaction", "keepalive", "reasoning-guard")
+        return tuple(key for key in order if key in self.changed)
 
     def set_auto_compaction_enabled(self, enabled: bool) -> None:
         self.auto_compaction_enabled = enabled
+        self.changed.add("auto-compact")
 
     def set_auto_compact_token_threshold(self, threshold: int) -> None:
         self.auto_compact_token_threshold = threshold
         self.auto_compaction_enabled = True
+        self.changed.add("auto-compact")
 
     def set_cache_keepalive(self, enabled: bool) -> None:
         self.cache_keepalive_enabled = enabled
+        self.changed.add("keepalive")
 
     def set_timed_compaction(self, enabled: bool) -> None:
         if enabled and not self.auto_compaction_enabled:
             raise ValueError("Timed compaction needs auto-compact")
         self.timed_compaction_enabled = enabled
+        self.changed.add("timed-compaction")
 
     def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None:
         self.reasoning_guard = setting
         self.reasoning_budget_chars = setting.chars if setting.enabled else None
+        self.changed.add("reasoning-guard")
+
+    def clear_setting(self, setting: str) -> None:
+        # As the session started: keepalive off, the rest as `__init__` sets them.
+        if setting == "keepalive":
+            self.cache_keepalive_enabled = False
+        elif setting == "auto-compact":
+            self.auto_compaction_enabled = True
+            self.auto_compact_token_threshold = 200000
+        self.cleared.append(setting)
+        self.changed.discard(setting)
 
     def handle_command(self, text: str) -> CommandResult:
         if text == "/settings":
@@ -284,6 +307,9 @@ async def test_settings_marks_a_row_it_cannot_change() -> None:
         assert screen.row_view("thinking").has_class("-unavailable")
         assert _error(screen, "thinking") == "Unavailable: the model has no thinking levels."
         screen.highlight("thinking")
+        await pilot.pause()
+        help_line = screen.query_one("#settings-help", Static)
+        assert str(help_line.render()) == "This setting cannot change now"
         await pilot.press("right", "down")
         await pilot.pause()
         assert _error(screen, "thinking") == "Unavailable: the model has no thinking levels."
@@ -413,50 +439,148 @@ def _buttons(screen: SettingsScreen) -> ButtonRow:
     return screen.query_one("#settings-buttons", ButtonRow)
 
 
+def _edit_buttons(screen: SettingsScreen) -> ButtonRow:
+    return screen.query_one("#settings-edit-buttons", ButtonRow)
+
+
 @pytest.mark.anyio
-async def test_settings_help_leaves_enter_and_escape_to_the_buttons() -> None:
+async def test_settings_help_names_the_highlighted_rows_own_key() -> None:
     app = TauTuiApp(SettingsSession())
 
     async with app.run_test(size=(100, 60)) as pilot:
         screen = await _open(app, pilot)
         help_line = screen.query_one("#settings-help", Static)
+        assert str(help_line.render()) == "Enter opens · Click a value to change it"
+        screen.highlight("keepalive")  # a switch Delete returns to its default
+        await pilot.pause()
         assert str(help_line.render()) == (
-            "Space switches · ←/→ chooses · Click a value to change it"
+            "Space switches · Delete clears · Click a value to change it"
         )
+        screen.highlight("auto-compact")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert str(help_line.render()) == "Enter applies · Esc cancels"
+
+
+def _is_default(screen: SettingsScreen, key: str) -> bool:
+    return screen.row_view(key).has_class("-default")
 
 
 @pytest.mark.anyio
-async def test_settings_default_button_follows_the_row() -> None:
+async def test_settings_marks_a_value_left_at_its_default() -> None:
     session = SettingsSession()
-    session.available_thinking_levels = ()
     app = TauTuiApp(session)
 
     async with app.run_test(size=(100, 60)) as pilot:
         screen = await _open(app, pilot)
-        row = _buttons(screen)
-        expected = {
-            "model": ("Open", False),
-            "thinking": ("Edit…", True),
-            "auto-compact": ("Edit…", False),
-            "keepalive": ("Edit…", True),
-            "theme": ("Open", False),
-        }
-        for key, (label, dimmed) in expected.items():
-            screen.highlight(key)
-            assert [button.label for button in row.buttons] == ["Close", label], key
-            assert row.is_dimmed("activate") is dimmed, key
+        for key in ("thinking", "auto-compact", "timed-compaction", "keepalive"):
+            assert _is_default(screen, key), key
+        assert not _is_default(screen, "model")  # nothing to return to
+        marker = screen.row_view("keepalive").query_one(".setting-default", Label)
+        assert str(marker.render()) == " · default"
+
+        screen.highlight("keepalive")
+        await pilot.press("space")
+        await pilot.pause()
+        assert _value(screen, "keepalive") == "on"
+        assert not _is_default(screen, "keepalive")
+        assert str(marker.render()) == ""
+
+        screen.highlight("thinking")
+        await pilot.press("right")
+        await pilot.pause()
+        assert not _is_default(screen, "thinking")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key", ["delete", "backspace"])
+async def test_settings_delete_returns_a_row_to_its_default(key: str) -> None:
+    session = SettingsSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        screen.highlight("keepalive")
+        await pilot.press("space")
+        await pilot.pause()
+        assert session.cache_keepalive_enabled
+
+        await pilot.press(key)
+        await pilot.pause()
+        assert session.cleared == ["keepalive"]
+        assert _value(screen, "keepalive") == "off"
+        assert _is_default(screen, "keepalive")
+
+        await pilot.press(key)  # already the default: nothing to clear
+        await pilot.pause()
+        assert session.cleared == ["keepalive"]
+
+        screen.highlight("thinking")
+        await pilot.press("right")
+        await pilot.pause()
+        assert session.thinking_level == "high"
+        await pilot.press(key)
+        await pilot.pause()
+        assert session.thinking_level == "medium"
+        assert _is_default(screen, "thinking")
+
+
+@pytest.mark.anyio
+async def test_settings_delete_in_an_edit_deletes_text_not_the_setting() -> None:
+    session = SettingsSession()
+    session.changed.add("auto-compact")
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        screen.highlight("auto-compact")
+        await pilot.press("enter", "end", "backspace")
+        await pilot.pause()
+        assert screen.editing == "auto-compact"
+        assert screen.query_one("#settings-input", Input).value == "20000"
+        assert session.cleared == []
+
+
+@pytest.mark.anyio
+async def test_settings_delete_leaves_a_row_with_no_default_alone() -> None:
+    session = SettingsSession()
+    session.default_thinking_level = None  # a session that does not say
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        assert not _is_default(screen, "thinking")
+        screen.highlight("thinking")
+        await pilot.press("delete")
+        await pilot.pause()
+        assert session.thinking_level == "medium"
+        assert "does not say which level" in _error(screen, "thinking")
+        await pilot.press("escape")  # Delete on the model row does nothing
+        await pilot.pause()
+
+
+@pytest.mark.anyio
+async def test_settings_close_is_the_lists_only_button_and_an_edit_has_its_own() -> None:
+    app = TauTuiApp(SettingsSession())
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        assert [button.label for button in _buttons(screen).buttons] == ["Close"]
+        # Enter belongs to the rows, so the lone Close is not drawn as a default.
+        assert not _buttons(screen).query(RowButton).first().has_class("-highlight")
 
         screen.highlight("auto-compact")
         await pilot.press("enter")
         await pilot.pause()
-        assert [button.label for button in row.buttons] == ["Cancel", "Apply"]
+        assert [button.label for button in _edit_buttons(screen).buttons] == ["Cancel", "Apply"]
+        assert [button.label for button in _buttons(screen).buttons] == ["Close"]
         await pilot.press("escape")
         await pilot.pause()
-        assert [button.label for button in row.buttons] == ["Close", "Edit…"]
+        assert not screen.query("#settings-edit-buttons")
 
 
 @pytest.mark.anyio
-async def test_settings_an_unavailable_row_dims_its_default_until_it_can_change() -> None:
+async def test_settings_an_unavailable_row_edits_once_it_can_change() -> None:
     session = SettingsSession()
     app = TauTuiApp(session)
     rows = (
@@ -482,38 +606,68 @@ async def test_settings_an_unavailable_row_dims_its_default_until_it_can_change(
         )
         app.push_screen(screen)
         await pilot.pause()
-        assert _buttons(screen).is_dimmed("activate")
         await pilot.press("enter")
         await pilot.pause()
         assert screen.editing is None
 
         session.cache_keepalive_enabled = True
         screen.refresh_values()
-        assert not _buttons(screen).is_dimmed("activate")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert screen.editing == "gated"
 
 
 @pytest.mark.anyio
-async def test_settings_clicking_open_opens_the_rows_screen() -> None:
+async def test_settings_clicking_a_screens_value_opens_the_screen() -> None:
     app = TauTuiApp(SettingsSession())
 
     async with app.run_test(size=(100, 60)) as pilot:
         screen = await _open(app, pilot)
-        screen.highlight("theme")
-        await pilot.click(_buttons(screen).query(RowButton).last())
+        await screen.click_value("theme")
         await pilot.pause()
         assert isinstance(app.screen, ThemePickerScreen)
 
 
 @pytest.mark.anyio
-async def test_settings_open_pressed_twice_opens_one_screen() -> None:
+async def test_settings_clicking_a_typed_value_edits_it() -> None:
+    app = TauTuiApp(SettingsSession())
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        await screen.click_value("auto-compact")
+        await pilot.pause()
+        assert screen.editing == "auto-compact"
+        assert screen.query("#settings-input")
+
+
+@pytest.mark.anyio
+async def test_settings_space_edits_a_typed_row_and_opens_a_screens() -> None:
+    app = TauTuiApp(SettingsSession())
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        screen.highlight("auto-compact")
+        await pilot.press("space")
+        await pilot.pause()
+        assert screen.editing == "auto-compact"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        screen.highlight("theme")
+        await pilot.press("space")
+        await pilot.pause()
+        assert isinstance(app.screen, ThemePickerScreen)
+
+
+@pytest.mark.anyio
+async def test_settings_enter_twice_on_a_screens_row_opens_one_screen() -> None:
     app = TauTuiApp(SettingsSession())
 
     async with app.run_test(size=(100, 60)) as pilot:
         screen = await _open(app, pilot)
         screen.highlight("theme")
-        row = _buttons(screen)
-        row.press_value("activate")
-        row.press_value("activate")
+        await screen.action_activate()
+        await screen.action_activate()
         await pilot.pause()
         await pilot.pause()
 
@@ -549,7 +703,7 @@ async def test_settings_clicking_apply_and_cancel_during_an_edit() -> None:
         await pilot.press("enter")
         await pilot.pause()
         screen.query_one("#settings-input", Input).value = "50%"
-        await pilot.click(_buttons(screen).query(RowButton).last())
+        await pilot.click(_edit_buttons(screen).query(RowButton).last())
         await pilot.pause()
         assert session.auto_compact_token_threshold == 100_000
         assert screen.editing is None
@@ -557,7 +711,7 @@ async def test_settings_clicking_apply_and_cancel_during_an_edit() -> None:
         await pilot.press("enter")
         await pilot.pause()
         screen.query_one("#settings-input", Input).value = "off"
-        await pilot.click(_buttons(screen).query(RowButton).first())
+        await pilot.click(_edit_buttons(screen).query(RowButton).first())
         await pilot.pause()
         assert screen.editing is None
         assert session.auto_compaction_enabled is True
@@ -699,9 +853,9 @@ async def test_settings_apply_pressed_twice_applies_once_and_closes_the_edit() -
             original(threshold)
 
         session.set_auto_compact_token_threshold = counted  # type: ignore[method-assign]
-        row = _buttons(screen)
-        row.press_value("activate")
-        row.press_value("activate")
+        row = _edit_buttons(screen)
+        row.press_value("apply_edit")
+        row.press_value("apply_edit")
         for _ in range(3):
             await pilot.pause()
 
@@ -721,9 +875,9 @@ async def test_settings_cancel_pressed_twice_abandons_the_edit_and_stays_open() 
         screen.highlight("auto-compact")
         await pilot.press("enter")
         await pilot.pause()
-        row = _buttons(screen)
-        row.press_value("close")
-        row.press_value("close")
+        row = _edit_buttons(screen)
+        row.press_value("cancel_edit")
+        row.press_value("cancel_edit")
         await pilot.pause()
         await pilot.pause()
 
@@ -747,7 +901,7 @@ async def test_settings_enter_three_times_on_an_edit_never_doubles_the_input() -
 
 
 @pytest.mark.anyio
-async def test_settings_a_refusal_dims_the_default_at_once() -> None:
+async def test_settings_a_refusal_marks_the_row_at_once() -> None:
     session = SettingsSession()
     session.auto_compaction_enabled = False
     rows = (
@@ -775,10 +929,10 @@ async def test_settings_a_refusal_dims_the_default_at_once() -> None:
         app.push_screen(screen)
         await pilot.pause()
         screen._unavailable.clear()
-        _buttons(screen).set_dimmed("activate", False)
+        screen.row_view("gated").remove_class("-unavailable")
         await screen.action_activate()
         assert "gated" in screen._unavailable
-        assert _buttons(screen).is_dimmed("activate")
+        assert screen.row_view("gated").has_class("-unavailable")
 
 
 def _marks(screen: SettingsScreen) -> list[str]:
@@ -793,31 +947,13 @@ async def test_settings_tab_reaches_close_and_enter_presses_it() -> None:
         screen = await _open(app, pilot)
         await pilot.press("tab")
         await pilot.pause()
-        assert _marks(screen) == ["Close", "▸Open"]  # marked as the focus arrives
+        assert _marks(screen) == ["▸Close"]  # marked as the focus arrives
 
         await pilot.press("tab")  # back to the list: the mark goes
         await pilot.pause()
-        assert _marks(screen) == ["Close", "Open"]
+        assert _marks(screen) == ["Close"]
 
-        await pilot.press("tab", "left")
-        await pilot.pause()
-        assert _marks(screen) == ["▸Close", "Open"]
-        await pilot.press("enter")
-        await pilot.pause()
-        assert not isinstance(app.screen, SettingsScreen)
-
-
-@pytest.mark.anyio
-async def test_settings_tab_passes_over_a_dimmed_default() -> None:
-    app = TauTuiApp(SettingsSession())
-
-    async with app.run_test(size=(100, 60)) as pilot:
-        screen = await _open(app, pilot)
-        screen.highlight("keepalive")  # a switch: Edit… is dimmed
-        await pilot.press("tab")
-        await pilot.pause()
-        assert _marks(screen) == ["▸Close", "Edit…"]
-        await pilot.press("space")
+        await pilot.press("tab", "enter")
         await pilot.pause()
         assert not isinstance(app.screen, SettingsScreen)
 
@@ -832,7 +968,8 @@ async def test_settings_tab_reaches_cancel_during_an_edit() -> None:
         screen.highlight("auto-compact")
         await pilot.press("enter", "tab", "left")
         await pilot.pause()
-        assert _marks(screen) == ["▸Cancel", "Apply"]
+        marks = [str(b.render()).strip() for b in _edit_buttons(screen).query(RowButton)]
+        assert marks == ["▸Cancel", "Apply"]
         await pilot.press("enter")
         await pilot.pause()
         assert screen.editing is None

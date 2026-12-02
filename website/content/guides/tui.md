@@ -155,25 +155,32 @@ shortcuts](/reference/keybindings/#dialogs).
 
 `/settings` opens every session setting in one list: each row has the setting's
 name on the left, its value on the right, and what it does underneath. Move with
-**Up** and **Down**. Each row changes in its own way, and a click on a switch's
-or a choice's value changes it too:
+**Up** and **Down**. Each row is its own control and changes in its own way, and
+a click on its value does what its key does:
 
 - **On or off** (keepalive, timed compaction) switches at once with **Space**.
 - **A choice** (thinking level) moves either way with **Left** and **Right**.
-- **A typed value** opens an input on **Enter** (or **Edit…**): the auto-compact
-  threshold takes a token count, a percentage (`80%`) or `off`; the reasoning
-  guard takes `on`, `off` or a budget in characters. **Enter** applies it and
-  **Escape** abandons it.
+- **A typed value** opens an input on **Enter**, with its own **Cancel** and
+  **Apply** beside it: the auto-compact threshold takes a token count, a
+  percentage (`80%`) or `off`; the reasoning guard takes `on`, `off` or a budget
+  in characters. **Enter** applies it and **Escape** abandons it.
 - **A screen** (model, theme, extensions, local backends, logging in, adding an
-  API endpoint) opens on **Enter** (or **Open**) on top of the list. When it
-  closes, the list shows the new value of the model, theme or extensions. The
-  **Model** row also counts the starred models.
+  API endpoint) opens on **Enter** on top of the list. When it closes, the list
+  shows the new value of the model, theme or extensions. The **Model** row also
+  counts the starred models.
+
+**Delete** (or **Backspace**) returns the highlighted setting to its default:
+the value the session started with, from a launch flag, an environment variable,
+the model, or Tau's own default. A setting at its default shows its value
+dimmed, followed by `· default`; once you change it, it shows in full. The
+thinking level, auto-compact, timed compaction, keepalive and the reasoning
+guard have defaults to return to; on the other rows **Delete** does nothing.
 
 A value that does not read, or that the session refuses, leaves the setting as
 it was, with the reason in red under the row. A row the session cannot change,
 such as the thinking level of a model without thinking levels, is greyed, and
-the reason shows under it. **Escape** closes the list, or during an edit
-abandons the edit first.
+the reason shows under it. The list's one button is **Close**. **Escape** closes
+the list, or during an edit abandons the edit first.
 
 A setting's command given no value opens the list at that setting: `/keepalive`,
 `/autocompact`, `/autocompact timed` and `/reasoning-guard`. The command's

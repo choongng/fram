@@ -159,7 +159,10 @@ class ButtonRow(Horizontal, can_focus=True):
     button; a dialog's app routes those keys here with `RowKeys`. The mark
     starts on the default (or, while the default is dimmed, the button before
     it) and goes back to it when the focus leaves. Each button has its own
-    value. A dimmed button cannot be pressed, and the mark passes over it.
+    value. A dimmed button cannot be pressed, and the mark passes over it. A
+    row with neither a default nor a destructive button, such as a lone
+    `Close`, draws no default until it has the focus: Enter belongs to the
+    dialog's rows then.
     Pressing a button posts `ButtonRow.Pressed`; a dialog whose button values
     are action names can leave the message to `ButtonActions`.
     """
@@ -217,6 +220,9 @@ class ButtonRow(Horizontal, can_focus=True):
         self.buttons = tuple(buttons)
         #: The button drawn as the default, which Enter presses from elsewhere.
         self.default_index = _start_index(self.buttons)
+        # A row with nothing to commit, such as a lone Close beside a list
+        # whose rows take Enter, draws no default while it lacks the focus.
+        self._draws_default = any(b.role in ("default", "destructive") for b in self.buttons)
         #: The button the row presses: the focused one, else the default.
         self.index = self.default_index
         self._dimmed: set[str] = set()
@@ -321,7 +327,9 @@ class ButtonRow(Horizontal, can_focus=True):
             widget.update(_button_text(button.label, marked))
             # As in CUA, the drawn default follows the focus along the row, so
             # the highlighted button is always the one Enter presses.
-            default = self.index if has_focus else self.default_index
+            default = (
+                self.index if has_focus else self.default_index if self._draws_default else None
+            )
             widget.set_class(widget.index == default, "-highlight")
             widget.set_class(marked, "-focus")
             widget.set_class(button.value in self._dimmed, "-dimmed")
