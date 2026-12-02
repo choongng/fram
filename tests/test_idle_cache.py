@@ -743,3 +743,201 @@ async def test_a_compaction_being_written_is_waited_for_by_every_disarm(
         assert session._state.entries[-1].type == "custom"
     finally:
         await session.aclose()
+
+
+# Switches
+
+
+@pytest.mark.anyio
+async def test_the_command_line_switches_apply_when_the_session_sets_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAU_CACHE_KEEPALIVE", "on")
+    monkeypatch.setenv("TAU_TIMED_COMPACT", "on")
+    session = await _session(tmp_path, _reply())
+    try:
+        assert session.cache_keepalive_enabled
+        assert session.timed_compaction_enabled
+        session.set_cache_keepalive(False)
+        session.set_timed_compaction(False)
+        assert not session.cache_keepalive_enabled
+        assert not session.timed_compaction_enabled
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.parametrize(
+    ("session_value", "env", "catalog", "expected"),
+    [
+        (None, None, True, True),  # the catalog, where nothing else says
+        (None, "off", True, False),  # the command line beats the catalog
+        (None, "maybe", True, True),  # an unreadable value is not a setting
+        (True, "off", False, True),  # the session beats the command line
+        (False, "on", True, False),
+        (None, None, None, False),  # built in: off
+    ],
+)
+@pytest.mark.anyio
+async def test_each_switch_resolves_session_then_command_line_then_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    session_value: bool | None,
+    env: str | None,
+    catalog: bool | None,
+    expected: bool,
+) -> None:
+    from tau_coding.provider_catalog import IdleCacheSettings
+
+    for name in ("TAU_CACHE_KEEPALIVE", "TAU_TIMED_COMPACT"):
+        if env is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, env)
+    settings = (
+        None if catalog is None else IdleCacheSettings(keepalive=catalog, timed_compact=catalog)
+    )
+    monkeypatch.setattr(CodingSession, "_idle_cache_settings", lambda _self: settings)
+    session = await _session(
+        tmp_path, _reply(), cache_keepalive=session_value, timed_compaction=session_value
+    )
+    try:
+        assert session.cache_keepalive_enabled is expected
+        assert session.timed_compaction_enabled is expected
+    finally:
+        await session.aclose()
+
+
+def _priced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        CodingSession,
+        "_pricing_for_response",
+        lambda *_a, **_k: {"cacheRead": 0.3, "cacheWrite1h": 6.0},
+    )
+
+
+@pytest.mark.anyio
+async def test_turning_keepalive_on_while_idle_starts_the_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _priced(monkeypatch)
+    session = await _session(tmp_path, _reply())
+    try:
+        assert session._idle_cache._task is None
+        session.set_cache_keepalive(True)
+        task = session._idle_cache._task
+        assert task is not None
+        # Set again, or another switch changed: the waiting timer is left be.
+        session.set_cache_keepalive(True)
+        session.set_timed_compaction(False)
+        assert session._idle_cache._task is task
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_timer_stopped_on_purpose_stays_stopped_when_a_switch_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _priced(monkeypatch)
+    session = await _session(tmp_path, _reply(), cache_keepalive=True)
+    try:
+        assert session._idle_cache._task is not None
+        # A thinking-level change stops the timer: the next request differs.
+        await session.set_thinking_level("high")
+        session.set_timed_compaction(True)
+        session.set_auto_compaction_enabled(True)
+        task = session._idle_cache._task
+        assert task is None or task.done()
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_switch_turned_on_during_a_run_waits_for_the_run_to_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _priced(monkeypatch)
+    provider = _RefreshingProvider(
+        [[assistant_start(), text_delta("hi"), assistant_done(_reply())]] * 2
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+        )
+    )
+    try:
+        armed_during_run: list[bool] = []
+        async for _event in session.prompt("hello"):
+            if not armed_during_run:
+                session.set_cache_keepalive(True)
+                task = session._idle_cache._task
+                armed_during_run.append(task is not None and not task.done())
+        assert armed_during_run == [False]
+        assert session._idle_cache._task is not None
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_waiting_timer_acts_on_the_switches_as_they_are_when_it_is_due() -> None:
+    clock = _Clock()
+    host = _Host(clock, count=3)
+    timer = IdleCacheTimer(host, now_ms=clock, sleep=clock.sleep)
+
+    timer.arm()
+    await asyncio.sleep(0)
+    host.policy = IdleCachePolicy()  # keepalive turned off while it waits
+    await _idle(timer)
+
+    assert host.sent == []
+
+
+@pytest.mark.anyio
+async def test_a_keepalive_that_failed_is_not_sent_again_when_a_switch_changes() -> None:
+    clock = _Clock()
+    host = _Host(clock, count=3)
+    host.replies = [None]
+    timer = IdleCacheTimer(host, now_ms=clock, sleep=clock.sleep)
+
+    timer.arm()
+    await _idle(timer)
+    timer.resume()
+
+    assert len(host.sent) == 1
+    assert timer._task is None or timer._task.done()
+
+
+@pytest.mark.anyio
+async def test_an_unchanged_thinking_level_leaves_the_timer_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _priced(monkeypatch)
+    session = await _session(tmp_path, _reply(), cache_keepalive=True)
+    try:
+        task = session._idle_cache._task
+        assert task is not None
+        await session.set_thinking_level(session.thinking_level)
+        assert session._idle_cache._task is task and not task.done()
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_the_plan_says_why_nothing_happens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = await _session(tmp_path, _reply(ttl="5m"), cache_keepalive=True)
+    try:
+        assert "no 1-hour cache entry" in (session.describe_idle_cache() or "")
+    finally:
+        await session.aclose()
+    unpriced = await _session(tmp_path / "unpriced", _reply(), cache_keepalive=True)
+    try:
+        assert "No keepalives" in (unpriced.describe_idle_cache() or "")
+    finally:
+        await unpriced.aclose()
+

@@ -156,6 +156,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "export",
         "extensions",
         "hotkeys",
+        "keepalive",
         "local",
         "login",
         "logout",
@@ -715,3 +716,60 @@ def test_extension_choices_format_for_print_mode() -> None:
         (ExtensionChoice("linter", "user", "/x/linter.py", False),)
     ) == ("Extensions (/extensions on|off <name> to switch):\n  off  linter  (user: /x/linter.py)")
     assert format_extension_choices(()).startswith("No extensions to switch")
+
+
+class _IdleSession(FakeSession):
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__(tmp_path)
+        self.cache_keepalive_enabled = False
+        self.timed_compaction_enabled = False
+        self.auto_compaction_enabled = True
+
+    def set_cache_keepalive(self, enabled: bool) -> None:
+        self.cache_keepalive_enabled = enabled
+
+    def set_timed_compaction(self, enabled: bool) -> None:
+        self.timed_compaction_enabled = enabled
+
+    def describe_idle_cache(self) -> str | None:
+        return "Prompt cache: warm until 14:05; then lapses."
+
+
+def test_keepalive_shows_and_sets_the_switch(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = _IdleSession(tmp_path)
+
+    shown = registry.execute(session, "/keepalive")
+    turned_on = registry.execute(session, "/keepalive on")
+    refused = registry.execute(session, "/keepalive maybe")
+
+    assert shown.message == (
+        "Prompt-cache keepalive: off\nPrompt cache: warm until 14:05; then lapses."
+    )
+    assert turned_on.message is not None and turned_on.message.startswith(
+        "Prompt-cache keepalive: on"
+    )
+    assert refused.message is not None and "Setting unchanged" in refused.message
+    assert session.cache_keepalive_enabled is True
+
+
+def test_autocompact_timed_sets_timed_compaction(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = _IdleSession(tmp_path)
+
+    on = registry.execute(session, "/autocompact timed on")
+    assert session.timed_compaction_enabled is True
+    assert on.message is not None and on.message.startswith("Timed compaction: on")
+    session.auto_compaction_enabled = False
+    assert "does nothing" in (registry.execute(session, "/autocompact timed").message or "")
+    off = registry.execute(session, "/autocompact timed off")
+    assert off.message == "Timed compaction: off"
+    # The threshold is untouched.
+    assert session.auto_compact_token_threshold == 200
+
+
+def test_session_states_the_idle_plan(tmp_path: Path) -> None:
+    result = create_default_command_registry().execute(_IdleSession(tmp_path), "/session")
+
+    assert result.message is not None
+    assert "Prompt cache: warm until 14:05; then lapses." in result.message

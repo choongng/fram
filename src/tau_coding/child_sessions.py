@@ -732,6 +732,11 @@ class ChildSessions:
                     reasoning_guard=(
                         parent.reasoning_guard if guard is None else parse_reasoning_guard(guard)
                     ),
+                    # A child waits on its parent, which may never come back to
+                    # it: its idle is not one to pay for, whatever the
+                    # environment or the catalog says.
+                    cache_keepalive=False,
+                    timed_compaction=False,
                 )
             )
         except BaseException:

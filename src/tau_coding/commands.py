@@ -10,6 +10,7 @@ from typing import Protocol
 from tau_agent.tools import AgentTool
 from tau_coding.branding import BRANDING
 from tau_coding.context_window import parse_auto_compaction_threshold
+from tau_coding.idle_cache import parse_switch
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_catalog import BUILTIN_PROVIDER_CATALOG, builtin_provider_entry
 from tau_coding.reasoning_guard import ReasoningGuardSetting, parse_reasoning_guard
@@ -86,6 +87,18 @@ class CommandSession(Protocol):
     def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None: ...
 
     def set_auto_compaction_enabled(self, enabled: bool) -> None: ...
+
+    @property
+    def cache_keepalive_enabled(self) -> bool: ...
+
+    def set_cache_keepalive(self, enabled: bool) -> None: ...
+
+    @property
+    def timed_compaction_enabled(self) -> bool: ...
+
+    def set_timed_compaction(self, enabled: bool) -> None: ...
+
+    def describe_idle_cache(self) -> str | None: ...
 
     @property
     def context_window_tokens(self) -> int: ...
@@ -294,10 +307,19 @@ def create_default_command_registry() -> CommandRegistry:
     registry.register(
         SlashCommand(
             name="autocompact",
-            usage="/autocompact [tokens|percent%|off]",
-            description="Show or set the automatic compaction threshold.",
+            usage="/autocompact [tokens|percent%|off|timed on|timed off]",
+            description="Show or set the automatic compaction threshold, or timed compaction.",
             handler=_autocompact_command,
             search_terms=("compact", "threshold", "context"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="keepalive",
+            usage="/keepalive [on|off]",
+            description="Show or set whether an idle session keeps its prompt cache warm.",
+            handler=_keepalive_command,
+            search_terms=("cache", "prompt cache", "idle"),
         )
     )
     registry.register(
@@ -513,6 +535,19 @@ def _autocompact_command(context: CommandContext) -> CommandResult:
     session = context.session
     if not context.args.strip():
         return CommandResult(handled=True, message=_autocompact_status(session))
+    words = context.args.split()
+    if words[0].lower() == "timed":
+        if len(words) == 2:
+            try:
+                session.set_timed_compaction(parse_switch(words[1]))
+            except ValueError as exc:
+                return CommandResult(
+                    handled=True,
+                    message=f"{exc}\nSetting unchanged. {_timed_compaction_status(session)}",
+                )
+        elif len(words) > 2:
+            return CommandResult(handled=True, message="Usage: /autocompact timed [on|off]")
+        return CommandResult(handled=True, message=_timed_compaction_status(session))
     try:
         threshold = parse_auto_compaction_threshold(
             context.args, session.declared_context_window_tokens
@@ -536,6 +571,37 @@ def _autocompact_status(session: CommandSession) -> str:
     window = session.declared_context_window_tokens
     share = f" ({threshold * 100 // window}% of {window} context window)" if window else ""
     return f"Auto-compact threshold: {threshold} tokens{share}"
+
+
+def _timed_compaction_status(session: CommandSession) -> str:
+    if not session.timed_compaction_enabled:
+        return "Timed compaction: off"
+    if not session.auto_compaction_enabled:
+        return "Timed compaction: on, but auto-compact is off, so it does nothing"
+    return "Timed compaction: on" + _idle_plan_suffix(session)
+
+
+def _keepalive_command(context: CommandContext) -> CommandResult:
+    session = context.session
+    args = context.args.strip()
+    if args:
+        try:
+            session.set_cache_keepalive(parse_switch(args))
+        except ValueError as exc:
+            return CommandResult(
+                handled=True, message=f"{exc}\nSetting unchanged. {_keepalive_status(session)}"
+            )
+    return CommandResult(handled=True, message=_keepalive_status(session))
+
+
+def _keepalive_status(session: CommandSession) -> str:
+    state = "on" if session.cache_keepalive_enabled else "off"
+    return f"Prompt-cache keepalive: {state}" + _idle_plan_suffix(session)
+
+
+def _idle_plan_suffix(session: CommandSession) -> str:
+    plan = session.describe_idle_cache()
+    return f"\n{plan}" if plan else ""
 
 
 def _reasoning_guard_command(context: CommandContext) -> CommandResult:
@@ -618,6 +684,10 @@ def _status_command(context: CommandContext) -> CommandResult:
     lines.append(f"Resource diagnostics: {len(session.resource_diagnostics)}")
     if session.auto_compact_token_threshold is not None:
         lines.append(f"Auto compact threshold: {session.auto_compact_token_threshold}")
+    describe_idle_cache = getattr(session, "describe_idle_cache", None)
+    idle_plan = describe_idle_cache() if callable(describe_idle_cache) else None
+    if idle_plan:
+        lines.append(idle_plan)
     if session.session_id is not None:
         lines.append(f"Session: {session.session_id}")
     if session.session_title:

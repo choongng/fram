@@ -132,12 +132,15 @@ from tau_coding.history_index import (
     uncaptioned,
 )
 from tau_coding.idle_cache import (
+    CACHE_KEEPALIVE_ENV,
     DEFAULT_TIMED_COMPACT_FRACTION,
     KEEPALIVE_NAMESPACE,
+    TIMED_COMPACT_ENV,
     IdleCacheAnchor,
     IdleCachePolicy,
     IdleCacheTimer,
     keepalive_count_for_rates,
+    startup_switch,
 )
 from tau_coding.model_profiles import ModelProfileStore, context_chars_per_token
 from tau_coding.models_dev_store import ModelsDevRefreshResult, refresh_models_dev_catalog
@@ -2113,6 +2116,7 @@ class CodingSession:
         """Enable or disable automatic compaction for future turns."""
         self._auto_compact_enabled = enabled
         self._config = replace(self._config, auto_compact_enabled=enabled)
+        self._rearm_idle_cache()  # timed compaction follows auto-compaction
 
     def set_auto_compact_token_threshold(self, threshold: int) -> None:
         """Set the automatic compaction threshold for future turns and enable it.
@@ -2126,6 +2130,7 @@ class CodingSession:
         self._config = replace(
             self._config, auto_compact_token_threshold=threshold, auto_compact_enabled=True
         )
+        self._rearm_idle_cache()  # the size timed compaction waits for
 
     @property
     def auto_compaction_enabled(self) -> bool:
@@ -2424,11 +2429,35 @@ class CodingSession:
 
     @property
     def cache_keepalive_enabled(self) -> bool:
-        """Whether the session keeps its prompt cache warm while it waits."""
+        """Whether the session keeps its prompt cache warm while it waits.
+
+        Set for the session (`set_cache_keepalive`), else on the command line,
+        else per model in the catalog; off without any of them.
+        """
         if self._config.cache_keepalive is not None:
             return self._config.cache_keepalive
+        started = startup_switch(CACHE_KEEPALIVE_ENV)
+        if started is not None:
+            return started
         settings = self._idle_cache_settings()
         return settings is not None and settings.keepalive is True
+
+    def set_cache_keepalive(self, enabled: bool) -> None:
+        """Turn keepalive on or off for this session, from this idle on."""
+        self._config = replace(self._config, cache_keepalive=enabled)
+        self._rearm_idle_cache()
+
+    def set_timed_compaction(self, enabled: bool) -> None:
+        """Turn timed compaction on or off for this session, from this idle on."""
+        self._config = replace(self._config, timed_compaction=enabled)
+        self._rearm_idle_cache()
+
+    def _rearm_idle_cache(self) -> None:
+        # A waiting timer reads the new settings when its action is due; this
+        # starts one only where the old settings left none. During a run,
+        # the run arms it when it settles.
+        if not self._harness.is_running:
+            self._idle_cache.resume()
 
     @property
     def timed_compaction_enabled(self) -> bool:
@@ -2439,6 +2468,9 @@ class CodingSession:
         """
         if self._config.timed_compaction is not None:
             return self._config.timed_compaction
+        started = startup_switch(TIMED_COMPACT_ENV)
+        if started is not None:
+            return started
         settings = self._idle_cache_settings()
         return settings is not None and settings.timed_compact is True
 
@@ -2615,8 +2647,27 @@ class CodingSession:
         return usage
 
     def describe_idle_cache(self) -> str | None:
-        """What the session will do with its prompt cache while it waits."""
-        return self._idle_cache.describe()
+        """What the session will do with its prompt cache while it waits.
+
+        None during a run, and where there is no cache to keep and neither
+        switch is on.
+        """
+        if self._harness.is_running:
+            return None
+        plan = self._idle_cache.describe()
+        if plan is None:
+            if self.cache_keepalive_enabled or self.timed_compaction_enabled:
+                return (
+                    "Prompt cache: no 1-hour cache entry to keep, so nothing happens "
+                    "while the session waits."
+                )
+            return None
+        if self.cache_keepalive_enabled and self.idle_cache_policy().keepalive_count == 0:
+            plan += (
+                " No keepalives: the model has no keepalive_count or cacheWrite1h price"
+                " in the catalog."
+            )
+        return plan
 
     def _pricing_for_response(
         self,
@@ -3116,7 +3167,6 @@ class CodingSession:
         No active state changes until the candidate runtime exists and the
         provider-aware model entry is committed.
         """
-        await self._idle_cache.disarm()
         if self._harness.is_running:
             raise RuntimeError(
                 f"{BRANDING.product_name} is still working. Press "
@@ -3128,6 +3178,9 @@ class CodingSession:
                 # An explicit preference can change even when the runtime does not.
                 self._persist_default_model_choice()
             return ModelSelectionResult(choice, changed=False)
+        # Only a real change stops the idle timer: the cache belongs to the
+        # model being left.
+        await self._idle_cache.disarm()
 
         built = await self._build_model_provider(choice, thinking_level=None, observe_headers=True)
         candidate = built.provider
@@ -3606,9 +3659,6 @@ class CodingSession:
 
     async def set_thinking_level(self, level: str, *, persist_preference: bool = True) -> str:
         """Persist and activate a thinking mode for future turns."""
-        # The next request is sent with other thinking settings: the cached
-        # prefix no longer matches it, so keeping it warm buys nothing.
-        await self._idle_cache.disarm()
         normalized = normalize_thinking_level(level)
         available = self.available_thinking_levels
         if not available:
@@ -3621,6 +3671,9 @@ class CodingSession:
             )
         if normalized == self._thinking_level:
             return f"Thinking mode: {normalized}"
+        # The next request is sent with other thinking settings: the cached
+        # prefix no longer matches it, so keeping it warm buys nothing.
+        await self._idle_cache.disarm()
 
         previous = self._thinking_level
         self._thinking_level = normalized

@@ -24,6 +24,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from os import environ
 from typing import Literal, Protocol
 
 from tau_agent.messages import Usage
@@ -45,6 +46,30 @@ _STEP_SECONDS = 30.0
 DEFAULT_TIMED_COMPACT_FRACTION = 0.6
 #: The custom-entry namespace a keepalive's usage is recorded under.
 KEEPALIVE_NAMESPACE = "tau.cache_keepalive"
+
+
+#: Environment variables the CLI sets for `--cache-keepalive` and
+#: `--timed-compact`: print, RPC and the TUI each build their session.
+CACHE_KEEPALIVE_ENV = "TAU_CACHE_KEEPALIVE"
+TIMED_COMPACT_ENV = "TAU_TIMED_COMPACT"
+
+
+def startup_switch(name: str) -> bool | None:
+    """The on/off the environment variable `name` asks for; None when unset or unreadable."""
+    try:
+        return parse_switch(environ.get(name, ""))
+    except ValueError:
+        return None
+
+
+def parse_switch(text: str) -> bool:
+    """`on` or `off` (also `true`/`false`, `yes`/`no`, `1`/`0`)."""
+    value = text.strip().lower()
+    if value in {"1", "on", "true", "yes"}:
+        return True
+    if value in {"0", "off", "false", "no"}:
+        return False
+    raise ValueError(f"Expected on or off, not {text.strip()!r}")
 
 
 def keepalive_count_for_rates(rates: Mapping[str, float] | None) -> int | None:
@@ -192,6 +217,9 @@ class IdleCacheTimer:
         self._done = 0
         self._committing = False
         self._closed = False
+        #: Set by `disarm`, cleared by `arm`: the timer was stopped on purpose
+        #: since the last run settled, and `resume` leaves it so.
+        self._stopped = False
 
     def arm(self) -> None:
         """Start (or restart) the timer from the session's current state.
@@ -204,6 +232,7 @@ class IdleCacheTimer:
                 return  # a compaction being written: it ends the idle anyway
             self._task.cancel()
         self._task = None
+        self._stopped = False
         if self._closed:
             return
         try:
@@ -219,6 +248,17 @@ class IdleCacheTimer:
             self._done = 0
         self._task = asyncio.create_task(self._run(), name="tau-idle-cache")
 
+    def resume(self) -> None:
+        """Start the timer after a settings change, where nothing stopped it.
+
+        A running timer reads the settings when its next action is due, so it
+        is left alone, and so is one stopped since the last run settled (a
+        thinking-level or model change, a compaction, a run starting).
+        """
+        if self._stopped or (self._task is not None and not self._task.done()):
+            return
+        self.arm()
+
     async def close(self) -> None:
         """Stop the timer for good: a run that ends after this does not arm it."""
         self._closed = True
@@ -230,6 +270,7 @@ class IdleCacheTimer:
         A compaction that has its summary and is writing it is let finish:
         stopped there, the session would be left half compacted.
         """
+        self._stopped = True
         task = self._task
         if task is None or task.done() or task is asyncio.current_task():
             # From inside the task (its compaction going through a path that
@@ -274,6 +315,14 @@ class IdleCacheTimer:
             now_ms=self._now_ms(),
         )
 
+    def _next_step(self) -> IdleStep | None:
+        return next_idle_step(
+            self._host.idle_cache_policy(),
+            touched_ms=self._touched_ms,
+            keepalives_done=self._done,
+            compact_due=self._host.idle_compaction_due(),
+        )
+
     def committing(self) -> None:
         """Mark the timer's compaction as past the point it can be cancelled.
 
@@ -290,16 +339,16 @@ class IdleCacheTimer:
     async def _run(self) -> None:
         try:
             while True:
-                step = next_idle_step(
-                    self._host.idle_cache_policy(),
-                    touched_ms=self._touched_ms,
-                    keepalives_done=self._done,
-                    compact_due=self._host.idle_compaction_due(),
-                )
+                step = self._next_step()
                 if step is None:
                     return
                 while self._now_ms() < step.due_ms:
                     await self._sleep(min(_STEP_SECONDS, (step.due_ms - self._now_ms()) / 1000))
+                # The settings may have changed while it slept: act on them as
+                # they are now. The time due is the same, set by the last touch.
+                step = self._next_step()
+                if step is None:
+                    return
                 if self._now_ms() > step.expires_ms - _TOO_LATE_MS:
                     return  # slept through the expiry: the cache is gone
                 anchor = self._host.idle_cache_anchor()
@@ -307,6 +356,9 @@ class IdleCacheTimer:
                     return
                 if step.action == "compact":
                     await self._host.compact_idle()
+                    # Done, or failed: either way, not to be tried again
+                    # because a setting changed.
+                    self._stopped = True
                     return
                 sent_ms = self._now_ms()
                 usage = await self._host.refresh_idle_cache(anchor)
@@ -314,6 +366,8 @@ class IdleCacheTimer:
                     # Failed, or the request no longer matched the cached
                     # prefix (a setting changed since) and part of it was
                     # written: further keepalives would not save a rewrite.
+                    # Nor would sending it again because a setting changed.
+                    self._stopped = True
                     return
                 self._touched_ms = sent_ms
                 self._done += 1
@@ -321,5 +375,6 @@ class IdleCacheTimer:
             raise
         except Exception:  # noqa: BLE001 - an idle action must never break the session
             _logger.exception("idle prompt-cache action failed")
+            self._stopped = True
         finally:
             self._committing = False
