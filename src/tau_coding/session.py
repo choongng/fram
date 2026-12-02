@@ -66,6 +66,7 @@ from tau_ai.loop_cuts import cutting_looping_tool_arguments
 from tau_ai.model_catalog import ModelCatalogProvider, RuntimeModel, RuntimeModelCatalog
 from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
 from tau_ai.model_profile import ModelProfile, ProfileKey
+from tau_ai.model_profile import prompt_tokens as request_prompt_tokens
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
 from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSessions, ChildSpec
@@ -130,6 +131,13 @@ from tau_coding.history_index import (
     render_index,
     uncaptioned,
 )
+from tau_coding.idle_cache import (
+    KEEPALIVE_NAMESPACE,
+    IdleCacheAnchor,
+    IdleCachePolicy,
+    IdleCacheTimer,
+    keepalive_count_for_rates,
+)
 from tau_coding.model_profiles import ModelProfileStore, context_chars_per_token
 from tau_coding.models_dev_store import ModelsDevRefreshResult, refresh_models_dev_catalog
 from tau_coding.oauth import account_id_from_access_token
@@ -152,6 +160,7 @@ from tau_coding.prompt_templates import (
     expand_prompt_template_command,
     read_prompt_templates,
 )
+from tau_coding.provider_catalog import IdleCacheSettings
 from tau_coding.provider_config import (
     OpenAICodexProviderConfig,
     OpenAICompatibleProviderConfig,
@@ -605,6 +614,9 @@ class CodingSessionConfig:
     owns_initial_provider: bool = False
     auto_compact_token_threshold: int | None = None
     auto_compact_enabled: bool = True
+    #: Whether an idle session keeps its 1-hour prompt cache warm. None takes
+    #: the model's `idle_cache` setting. See `tau_coding.idle_cache`.
+    cache_keepalive: bool | None = None
     #: None reads the setting from the environment.
     reasoning_guard: ReasoningGuardSetting | None = None
     #: Seconds a model's `bash` call gets when it names no timeout. None leaves
@@ -784,6 +796,7 @@ class CodingSession:
         self._resource_paths = resource_paths_with_cwd(config.resource_paths, config.cwd)
         self._auto_compact_token_threshold = config.auto_compact_token_threshold
         self._auto_compact_enabled = config.auto_compact_enabled
+        self._idle_cache = IdleCacheTimer(self)
         self._reasoning_guard = (
             config.reasoning_guard
             if config.reasoning_guard is not None
@@ -1753,6 +1766,7 @@ class CodingSession:
         """Move the active leaf to a previous entry, preserving existing history."""
         if self._harness.is_running:
             raise RuntimeError(TREE_RUNNING_MESSAGE)
+        await self._idle_cache.disarm()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         entries = await self._read_session_entries()
         by_id = {entry.id: entry for entry in entries}
@@ -2396,6 +2410,124 @@ class CodingSession:
         self._session_stats_cache = (self._state, self._config, stats)
         return stats
 
+    def _idle_cache_settings(self) -> IdleCacheSettings | None:
+        """The active model's `idle_cache` setting from the catalog, if any."""
+        provider = _provider_config_for_name(self._config, self.provider_name)
+        if provider is None or not hasattr(provider, "model_metadata"):
+            return None
+        metadata = provider.model_metadata.get(self.model)
+        return None if metadata is None else metadata.idle_cache
+
+    @property
+    def cache_keepalive_enabled(self) -> bool:
+        """Whether the session keeps its prompt cache warm while it waits."""
+        if self._config.cache_keepalive is not None:
+            return self._config.cache_keepalive
+        settings = self._idle_cache_settings()
+        return settings is not None and settings.keepalive is True
+
+    def _last_cached_reply(self) -> tuple[int, AssistantMessage] | None:
+        """The last reply and its index, when its request wrote the 1-hour cache.
+
+        Only then is there an entry a keepalive can read: a 1-hour request is
+        not served from a 5-minute entry, and other providers record no cache
+        lifetime at all.
+        """
+        if _cache_refresher(self._harness.config.provider) is None:
+            return None
+        messages = self._harness.messages
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, AssistantMessage):
+                continue
+            usage = message.usage
+            if (
+                usage.cache_ttl != "1h"
+                or usage.cache_read + usage.cache_write == 0
+                or message.model != self.model
+            ):
+                return None
+            return index, message
+        return None
+
+    def idle_cache_policy(self) -> IdleCachePolicy:
+        """What the session will do over an idle, as its settings resolve now.
+
+        The keepalive count is the catalog's, else `floor(cacheWrite1h /
+        cacheRead)` of the cost tier that fits the last request; with neither,
+        keepalive is unavailable.
+        """
+        if not self.cache_keepalive_enabled:
+            return IdleCachePolicy()
+        settings = self._idle_cache_settings()
+        count = settings.keepalive_count if settings is not None else None
+        if count is None:
+            last = self._last_cached_reply()
+            if last is None:
+                return IdleCachePolicy()
+            message = last[1]
+            count = keepalive_count_for_rates(
+                self._pricing_for_response(
+                    message.provider, message.model, request_prompt_tokens(message.usage)
+                )
+            )
+        return IdleCachePolicy(keepalive_count=count or 0)
+
+    def idle_cache_anchor(self) -> IdleCacheAnchor | None:
+        """The last request that touched the cache, if an idle action can act on it."""
+        last = self._last_cached_reply()
+        if last is None:
+            return None
+        message = last[1]
+        duration = message.timing.total_duration_ms if message.timing is not None else 0
+        return IdleCacheAnchor(key=message, touched_ms=message.timestamp - duration)
+
+    def idle_compaction_due(self) -> bool:
+        """Whether timed compaction would compact now. Not yet built."""
+        return False
+
+    async def compact_idle(self) -> bool:
+        """Timed compaction. Not yet built."""
+        return False
+
+    async def refresh_idle_cache(self, anchor: IdleCacheAnchor) -> Usage | None:
+        """Resend the request that produced the anchor's reply, to read its cache.
+
+        The request is the one the agent loop sent, so its prefix matches the
+        cached entry; the provider stops reading at the usage. The usage is
+        recorded in the session so the statistics count its cost.
+        """
+        last = self._last_cached_reply()
+        refresh = _cache_refresher(self._harness.config.provider)
+        if last is None or last[1] is not anchor.key or refresh is None:
+            return None
+        index, message = last
+        usage = await refresh(
+            model=self._harness.config.model,
+            system=self._harness.config.system,
+            messages=provider_context(list(self._harness.messages[:index])),
+            tools=list(self._harness.config.tools),
+            cache_ttl="1h",  # _last_cached_reply only returns replies written at 1h
+        )
+        if usage is None:
+            return None
+        current = self._last_cached_reply()
+        if current is None or current[1] is not message:
+            return usage  # the conversation moved on while it was sent
+        await self.append_custom_entry(
+            KEEPALIVE_NAMESPACE,
+            {
+                "provider": message.provider,
+                "model": message.model,
+                "usage": usage.model_dump(mode="json"),
+            },
+        )
+        return usage
+
+    def describe_idle_cache(self) -> str | None:
+        """What the session will do with its prompt cache while it waits."""
+        return self._idle_cache.describe()
+
     def _pricing_for_response(
         self,
         provider_name: str,
@@ -2893,6 +3025,7 @@ class CodingSession:
         No active state changes until the candidate runtime exists and the
         provider-aware model entry is committed.
         """
+        await self._idle_cache.disarm()
         if self._harness.is_running:
             raise RuntimeError(
                 f"{BRANDING.product_name} is still working. Press "
@@ -3382,6 +3515,9 @@ class CodingSession:
 
     async def set_thinking_level(self, level: str, *, persist_preference: bool = True) -> str:
         """Persist and activate a thinking mode for future turns."""
+        # The next request is sent with other thinking settings: the cached
+        # prefix no longer matches it, so keeping it warm buys nothing.
+        await self._idle_cache.disarm()
         normalized = normalize_thinking_level(level)
         available = self.available_thinking_levels
         if not available:
@@ -3820,7 +3956,7 @@ class CodingSession:
     async def reload(self) -> CodingReloadSummary:
         """Stage and atomically publish a complete replacement snapshot."""
         self._require_idle("reload")
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         self._extension_choices = None
         before_skills = _skill_signatures(self._skills)
         before_prompt_templates = _prompt_template_signatures(self._prompt_templates)
@@ -4319,6 +4455,7 @@ class CodingSession:
                 runtime_provider_config=runtime_provider_config,
                 auto_compact_token_threshold=self._auto_compact_token_threshold,
                 auto_compact_enabled=self._auto_compact_enabled,
+                cache_keepalive=self._config.cache_keepalive,
                 reasoning_guard=self._reasoning_guard,
                 thinking_level=self._thinking_level,
                 thinking_level_override=self._config.thinking_level_override,
@@ -4537,7 +4674,7 @@ class CodingSession:
         (transcript persistence, parent ids) mutates here, not on the discarded
         replacement instance.
         """
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         old_runtime = self._extension_runtime
         # What `remove_tools` took belongs to this session, not another one.
         # Two sessions with no id are not known to be one.
@@ -4706,7 +4843,7 @@ class CodingSession:
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         plan = self._recent_preserving_compaction_plan()
         if plan is None:
@@ -4824,6 +4961,10 @@ class CodingSession:
         self._stop_observing_queued_requests()
         self._stop_observing_restarts()
         error: BaseException | None = None
+        try:
+            await self._idle_cache.close()
+        except BaseException as exc:
+            error = exc
         try:
             await self._stop_auto_naming()
         except BaseException as exc:
@@ -5039,7 +5180,7 @@ class CodingSession:
             )
 
         self._settle_hooks_abandoned = False
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._flush_pending_message_writes(context=context)
         await self._commit_preview()
         await self._refresh_runtime_model_limits()
@@ -5185,6 +5326,7 @@ class CodingSession:
             finally:
                 if events is not None:
                     settled_event = await self._settle_run()
+                    self._idle_cache.arm()
                 if first_run and first_user_text is not None:
                     if run_completed:
                         self._start_auto_naming(first_user_text, context=context)
@@ -5293,7 +5435,7 @@ class CodingSession:
         self._settle_hooks_abandoned = False
         await self._flush_pending_message_writes(context=context)
         await self._refresh_runtime_model_limits()
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._try_auto_compact(context=context, phase="auto_compact_before_continue")
         # id() values can be reused once earlier message objects are freed.
         self._ended_message_ids.clear()
@@ -5346,6 +5488,7 @@ class CodingSession:
             finally:
                 if events is not None:
                     settled_event = await self._settle_run()
+                    self._idle_cache.arm()
         if settled_event is not None:
             yield settled_event
 
@@ -5806,6 +5949,16 @@ class CodingSession:
             manager=self._config.session_manager,
             context=context,
         )
+
+    async def _stop_background_requests(self) -> None:
+        """Stop what the session sends on its own while it waits.
+
+        The idle prompt-cache timer and a naming request still going: a run, a
+        compaction, a reload or a session switch is about to change what they
+        were sent for.
+        """
+        await self._idle_cache.disarm()
+        await self._stop_auto_naming()
 
     async def _stop_auto_naming(self) -> None:
         """Stop a naming request that is still going and use the fallback name."""
@@ -7798,3 +7951,14 @@ def _append_session_entry_sync(storage: SessionStorage, entry: SessionEntry) -> 
             file.write(entry_to_json_line(entry))
         return
     raise RuntimeError("Session storage does not support synchronous initialization")
+
+
+def _cache_refresher(provider: object) -> Callable[..., Awaitable[Usage | None]] | None:
+    """The provider's `refresh_prompt_cache`, if it has one.
+
+    Looked up as an attribute, not with `isinstance`: the wrappers a session
+    puts around its provider forward attributes through `__getattr__`, which
+    a runtime protocol check does not see.
+    """
+    refresh = getattr(provider, "refresh_prompt_cache", None)
+    return refresh if callable(refresh) else None

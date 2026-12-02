@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from tau_agent.messages import AssistantMessage, CustomMessage, UserMessage
+from pydantic import ValidationError
+
+from tau_agent.messages import AssistantMessage, CustomMessage, Usage, UserMessage
 from tau_agent.session import BranchSummaryEntry, CompactionEntry, MessageEntry, ModelChangeEntry
-from tau_agent.session.entries import CustomMessageEntry, SessionEntry
+from tau_agent.session.entries import CustomEntry, CustomMessageEntry, SessionEntry
 from tau_ai.model_profile import prompt_tokens as request_prompt_tokens
+from tau_coding.idle_cache import KEEPALIVE_NAMESPACE
 
 PricingResolver = Callable[[str, str, int], Mapping[str, float] | None]
 _TOKENS_PER_MILLION = 1_000_000
@@ -104,6 +107,7 @@ def calculate_session_stats(
             continue
 
         message: AssistantMessage | None = None
+        keepalive = False
         if isinstance(entry, MessageEntry):
             if isinstance(entry.message, (UserMessage, CustomMessage)):
                 turn_count += 1
@@ -123,12 +127,23 @@ def calculate_session_stats(
             usage = entry.usage
             provider = entry.provider or current_provider
             model = entry.model or current_model
+        elif isinstance(entry, CustomEntry) and entry.namespace == KEEPALIVE_NAMESPACE:
+            # A prompt-cache keepalive: billed, but not a request of the
+            # conversation, so it leaves the latest-request figures alone.
+            try:
+                usage = Usage.model_validate(entry.data.get("usage"))
+            except ValidationError:
+                continue
+            keepalive = True
+            provider = str(entry.data.get("provider") or current_provider)
+            model = str(entry.data.get("model") or current_model)
         else:
             continue
 
         prompt_tokens = request_prompt_tokens(usage)
-        latest_prompt_tokens = prompt_tokens
-        latest_cached_input_tokens = usage.cache_read
+        if not keepalive:
+            latest_prompt_tokens = prompt_tokens
+            latest_cached_input_tokens = usage.cache_read
         input_tokens += prompt_tokens
         cached_input_tokens += usage.cache_read
         cache_write_tokens += usage.cache_write

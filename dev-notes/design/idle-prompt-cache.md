@@ -106,10 +106,15 @@ request read the cache instead of writing it.
 The provider builds that payload as `stream_response` would, reads the stream up
 to `message_start`, which carries the usage (`cache_read`, and any `cache_write`
 when the prefix did not match), and closes the connection. A keepalive is not
-retried; one that fails lets the cache lapse, as if keepalive were off.
+retried; one that fails lets the cache lapse, as if keepalive were off. One that
+writes anything (`cache_write > 0`) stops the keepalives too: a setting changed
+since the last request, so the cache no longer holds what the next one sends,
+and more keepalives would only pay for it again.
 
 That is an optional provider capability in `tau_ai`, beside
-`ModelLimitsProvider`:
+`ModelLimitsProvider`. The session looks the method up as an attribute, since
+its provider wrappers forward attributes and a protocol check does not see
+through them:
 
     @runtime_checkable
     class PromptCacheRefresher(Protocol):
@@ -126,10 +131,13 @@ which the session statistics count, so the cost of keepalives shows up in
 
 ## Never in the way
 
-- The timer starts when a run settles and is cancelled when a prompt arrives,
-  the model changes, or the session closes. A prompt that arrives while a
-  keepalive or timed compaction is in flight cancels it and waits for it to
-  stop. A cancelled compaction leaves the session as it was.
+- The timer starts when a run settles. It is cancelled when a run starts, on a
+  compaction, a reload, a session switch or a move in the tree, when the
+  thinking level or the provider changes, and for good when the session closes.
+  A run that starts while a keepalive or timed compaction is in flight cancels
+  it and waits for it to stop. A cancelled compaction leaves the session as it
+  was. A prompt an input hook handles is not a run, so it leaves the timer
+  alone.
 - Before acting, the timer checks that nothing has run since it was set: no run,
   compaction or new message.
 - Timed compaction is the one exception to "a session never compacts after a run
