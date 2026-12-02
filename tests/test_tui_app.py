@@ -129,6 +129,7 @@ from tau_coding.tui.app import (
     HIDDEN_THINKING_NOTICE,
     PASTE_DISPLAY_THRESHOLD,
     RESERVED_EXTENSION_INTERCEPTOR_KEYS,
+    BranchSummaryInstructionsScreen,
     CommandOutputScreen,
     CustomProviderLoginResult,
     CustomProviderLoginScreen,
@@ -7348,7 +7349,7 @@ async def test_tui_app_skills_picker_previews_description_and_shows_content_in_t
         await pilot.pause()
         assert app.screen is picker
 
-        await pilot.press("ctrl+enter")
+        await pilot.press("alt+enter")
         await pilot.pause()
 
         assert app.screen is not picker
@@ -9927,12 +9928,50 @@ async def test_tui_app_session_picker_archives_selected_session() -> None:
         assert search.has_focus
         search.value = "session"
         await pilot.pause()
-        await pilot.press("ctrl+enter")
+        await pilot.press("alt+enter")
         await pilot.pause()
 
         assert manager.archived_session_ids == ["session-1"]
         assert search.value == "session"
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
+
+
+def _two_session_records() -> list[CodingSessionRecord]:
+    return [
+        CodingSessionRecord(
+            id=f"session-{n}",
+            path=Path(f"/tmp/session-{n}.jsonl"),
+            cwd=Path("/workspace/project"),
+            model="fake-model",
+            title=f"Session {n}",
+            created_at=1.0,
+            updated_at=float(3 - n),
+        )
+        for n in (1, 2)
+    ]
+
+
+@pytest.mark.anyio
+async def test_tui_app_rebound_follow_up_key_does_not_archive() -> None:
+    session = FakeSession()
+    manager = _FakeSessionManager(_two_session_records())
+    session.session_manager = manager
+    settings = TuiSettings(keybindings=TuiKeybindings(queue_follow_up="ctrl+q"))
+    app = TauTuiApp(session, tui_settings=settings)
+
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+r")
+        assert isinstance(app.screen, SessionPickerScreen)
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+        assert manager.archived_session_ids == []
+
+        await pilot.press("alt+enter")
+        await pilot.pause()
+        # Exactly one archive, though the screen and its search input both
+        # know the key.
+        assert manager.archived_session_ids == ["session-1"]
+        assert session.prompt_texts == []
 
 
 @pytest.mark.anyio
@@ -10408,6 +10447,120 @@ async def test_tui_app_tree_summary_clears_transcript_while_summarizing() -> Non
 
 
 @pytest.mark.anyio
+async def test_tui_app_tree_picker_toggles_tool_calls_on_the_configured_key() -> None:
+    settings = TuiSettings(keybindings=TuiKeybindings(toggle_tool_results="ctrl+y"))
+    app = TauTuiApp(FakeSession(), tui_settings=settings)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, TreePickerScreen)
+        await pilot.press("ctrl+y")
+        await pilot.pause()
+
+        assert not app.screen.show_tool_calls
+        assert "Ctrl+Y tool calls hidden" in str(
+            app.screen.query_one("#tree-picker-help", Static).render()
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_app_branch_summary_instructions_submit_with_ctrl_s() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("up", "c")
+        await pilot.pause()
+        assert isinstance(app.screen, BranchSummaryInstructionsScreen)
+        await pilot.press(*"keep it short", "ctrl+s")
+        await pilot.pause()
+
+        assert session.tree_branch_requests == [("left", True, "keep it short")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("configured", "pressed", "hint"),
+    [
+        ("ctrl+y, f6", "f6", "Ctrl+Y"),
+        # The tree's own Ctrl+L keeps its meaning; tool calls fall back.
+        ("ctrl+l", "ctrl+o", "Ctrl+O"),
+    ],
+)
+async def test_tui_app_tree_picker_tool_calls_key_from_config(
+    configured: str, pressed: str, hint: str
+) -> None:
+    settings = TuiSettings(keybindings=TuiKeybindings(toggle_tool_results=configured))
+    app = TauTuiApp(FakeSession(), tui_settings=settings)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, TreePickerScreen)
+        await pilot.press(pressed)
+        await pilot.pause()
+
+        assert not app.screen.show_tool_calls
+        assert f"{hint} tool calls hidden" in str(
+            app.screen.query_one("#tree-picker-help", Static).render()
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_app_branch_summary_instructions_ignore_alt_enter_and_take_ctrl_enter() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("up", "c")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, BranchSummaryInstructionsScreen)
+        prompt.text = "hidden behind the dialog"
+        await pilot.press(*"brief", "alt+enter")
+        await pilot.pause()
+        assert app.screen is screen
+        assert session.prompt_texts == []
+
+        await pilot.press("ctrl+enter")
+        await pilot.pause()
+        assert session.tree_branch_requests == [("left", True, "brief")]
+
+
+@pytest.mark.anyio
+async def test_tui_app_alt_enter_over_a_dialog_does_not_send_the_prompt() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/tree"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, TreePickerScreen)
+        prompt.text = "hidden behind the tree"
+        await pilot.press("alt+enter")
+        await pilot.pause()
+
+        assert isinstance(app.screen, TreePickerScreen)
+        assert session.prompt_texts == []
+        assert prompt.text == "hidden behind the tree"
+
+
+@pytest.mark.anyio
 async def test_tui_app_tree_picker_toggles_tool_calls() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
@@ -10422,7 +10575,7 @@ async def test_tui_app_tree_picker_toggles_tool_calls() -> None:
         tree_list = app.screen.query_one("#tree-picker-list", ListView)
         assert tree_list.index == 3
 
-        await pilot.press("ctrl+t")
+        await pilot.press("ctrl+o")
         await pilot.pause()
 
         labels = [str(item.query_one(Label).render()) for item in tree_list.children]
@@ -10432,10 +10585,11 @@ async def test_tui_app_tree_picker_toggles_tool_calls() -> None:
             "* assistant: Right",
         ]
         assert tree_list.index == 2
-        assert "tool calls hidden" in str(
+        assert "Ctrl+O tool calls hidden" in str(
             app.screen.query_one("#tree-picker-help", Static).render()
         )
 
+        # Ctrl+T, the tree's old key, still works for a release.
         await pilot.press("ctrl+t")
         await pilot.pause()
 
@@ -11907,6 +12061,9 @@ async def test_tui_logout_opens_stored_credential_provider_picker(
         provider_list = app.screen.query_one("#login-provider-list", ListView)
         labels = [str(item.query_one(Label).render()) for item in provider_list.children]
         assert labels == ["Anthropic — anthropic"]
+        # Logout's picker is not a step of a flow: Escape cancels it.
+        help_text = app.screen.query_one("#login-provider-help", Static)
+        assert str(help_text.render()).endswith("Escape cancels")
 
 
 @pytest.mark.anyio
@@ -12258,7 +12415,7 @@ async def test_tui_login_api_provider_picker_handles_no_matches() -> None:
         assert len(provider_list.children) == 0
         assert provider_list.index is None
         help_text = app.screen.query_one("#login-provider-help", Static)
-        assert str(help_text.render()) == "No matching providers - Escape closes"
+        assert str(help_text.render()) == "No matching providers - Escape goes back"
 
         await pilot.press("enter")
         await pilot.pause()
@@ -12525,6 +12682,9 @@ async def test_tui_scoped_models_picker_toggles_scoped_models_without_switching_
         assert session.model_catalog_refresh_count == 1
         tabs = app.screen.query_one("#model-picker-tabs", Static)
         assert str(tabs.render()) == "Tabs: ● All models  ○ Scoped models"
+        # Rows switch in place, so this mode is a panel: Escape closes it.
+        help_text = app.screen.query_one("#model-picker-help", Static)
+        assert str(help_text.render()).endswith("Escape closes")
         await pilot.press("enter")
         await pilot.pause()
 

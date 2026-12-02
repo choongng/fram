@@ -208,6 +208,9 @@ SIDEBAR_MIN_WIDTH = 96
 SIDEBAR_MIN_HEIGHT = 38
 ACTIVITY_TICK_SECONDS = 0.15
 TOAST_REMOVAL_POLL_SECONDS = 0.05
+#: Keys for a dialog row's second action, such as archiving a session. Many
+#: terminals send Ctrl+Enter as plain Enter, so Alt+Enter is the one shown.
+SECOND_ACTION_KEYS = frozenset({"alt+enter", "ctrl+enter"})
 # Shown while the model thinks with thinking hidden, over the transcript's blank
 # placeholder row (see `ThinkingPlaceholder`), so the reply takes its place.
 HIDDEN_THINKING_NOTICE = "Thinking… Press Ctrl+T to show thinking tokens."
@@ -1169,7 +1172,7 @@ class ToolsReferenceSearchInput(Input):
     """Search input that keeps tool-reference navigation local."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", show=False, priority=True),
+        Binding("escape", "cancel", "Close", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
         Binding("enter", "open_selected", "Open", show=False, priority=True),
@@ -1350,7 +1353,7 @@ class SessionPickerSearchInput(Input):
     """Search input that keeps session-picker navigation local to the picker."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", show=False, priority=True),
+        Binding("escape", "cancel", "Close", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
         Binding("f2", "show_archived", "Archived", show=False, priority=True),
@@ -1361,7 +1364,9 @@ class SessionPickerSearchInput(Input):
 
     async def _on_key(self, event: Key) -> None:
         """Route the archive shortcut before Textual's default input handling."""
-        if event.key in {"ctrl+enter", "f2"} and isinstance(self.screen, SessionPickerScreen):
+        if event.key in {*SECOND_ACTION_KEYS, "f2"} and isinstance(
+            self.screen, SessionPickerScreen
+        ):
             event.stop()
             event.prevent_default()
             if event.key == "f2":
@@ -1388,7 +1393,7 @@ class SessionPickerSearchInput(Input):
                 self.screen.action_focus_projects()
             else:
                 self.screen.action_focus_sessions()
-        elif event.key == "ctrl+enter" and isinstance(self.screen, SessionPickerScreen):
+        elif event.key in SECOND_ACTION_KEYS and isinstance(self.screen, SessionPickerScreen):
             event.stop()
             event.prevent_default()
             self.screen.action_archive_cursor()
@@ -1418,6 +1423,14 @@ class PromptTemplatePickerResult:
     template: PromptTemplate
 
 
+class PromptTemplateSearchInput(SessionPickerSearchInput):
+    """The session picker's search input, in a picker whose Escape cancels."""
+
+    BINDINGS: ClassVar[list[BindingEntry]] = [
+        Binding("escape", "cancel", "Cancel", show=False, priority=True),
+    ]
+
+
 class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None]):
     """Searchable picker for loaded prompt templates."""
 
@@ -1437,7 +1450,7 @@ class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None])
     def compose(self) -> ComposeResult:
         with Vertical(id="prompt-template-picker"):
             yield Static("Prompt templates", id="prompt-template-picker-title")
-            yield SessionPickerSearchInput(
+            yield PromptTemplateSearchInput(
                 placeholder="Search prompt templates", id="prompt-template-picker-search"
             )
             yield ListView(id="prompt-template-picker-list")
@@ -1509,11 +1522,11 @@ class PromptTemplatePickerScreen(ModalScreen[PromptTemplatePickerResult | None])
         )
         picker_list.index = 0 if self.visible_templates else None
         if self.visible_templates:
-            help_text = "Enter inserts - Ctrl+E edits - Escape closes"
+            help_text = "Enter inserts - Ctrl+E edits - Escape cancels"
         elif self.templates:
-            help_text = "No matching prompt templates - Escape closes"
+            help_text = "No matching prompt templates - Escape cancels"
         else:
-            help_text = "No prompt templates loaded - Escape closes"
+            help_text = "No prompt templates loaded - Escape cancels"
         self.query_one("#prompt-template-picker-help", Static).update(help_text)
 
 
@@ -1536,7 +1549,7 @@ class PromptTemplateEditorScreen(ModalScreen[str | None]):
             yield Static(str(self.template.path), id="prompt-template-editor-path")
             yield EditorTextArea(self.source, id="prompt-template-editor-input")
             yield Static(
-                "Ctrl+S saves - Escape returns without saving",
+                "Ctrl+S saves - Escape cancels",
                 id="prompt-template-editor-help",
             )
 
@@ -1639,13 +1652,13 @@ class SessionPickerScreen(ModalScreen[str | None]):
     """Project-and-session navigator for indexed sessions."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Close"),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
         Binding("left", "focus_projects", "Projects", show=False),
         Binding("right", "focus_sessions", "Sessions", show=False),
         Binding("enter", "select_cursor", "Select", show=False),
-        Binding("ctrl+enter", "archive_cursor", "Archive", show=False, priority=True),
+        Binding("alt+enter,ctrl+enter", "archive_cursor", "Archive", show=False, priority=True),
         Binding("f2", "show_archived", "Archived", show=False, priority=True),
     ]
 
@@ -2104,12 +2117,12 @@ class SessionPickerScreen(ModalScreen[str | None]):
         elif self.active_column == "projects":
             text = (
                 "Up/Down selects project - Right opens sessions - "
-                "Ctrl+Enter archives - F2 shows archived - Escape closes"
+                "Alt+Enter archives - F2 shows archived - Escape closes"
             )
         else:
             text = (
                 "Left selects project - Up/Down navigates - Enter resumes - "
-                "Ctrl+Enter archives - F2 shows archived - Escape closes"
+                "Alt+Enter archives - F2 shows archived - Escape closes"
             )
         self.query_one("#session-picker-help", Static).update(text)
 
@@ -2144,7 +2157,7 @@ class SkillPickerSearchInput(Input):
             event.stop()
             event.prevent_default()
             self.action_show_description()
-        elif event.key == "ctrl+enter":
+        elif event.key in SECOND_ACTION_KEYS:
             event.stop()
             event.prevent_default()
             self.action_show_in_transcript()
@@ -2182,7 +2195,9 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
         Binding("down", "cursor_down", "Down", show=False, priority=True),
         Binding("enter", "select_cursor", "Insert", show=False, priority=True),
         Binding("f1", "show_description", "Description", show=False, priority=True),
-        Binding("ctrl+enter", "show_in_transcript", "Transcript", show=False, priority=True),
+        Binding(
+            "alt+enter,ctrl+enter", "show_in_transcript", "Transcript", show=False, priority=True
+        ),
     ]
 
     def __init__(self, skills: Sequence[Skill], *, theme: TuiTheme) -> None:
@@ -2286,11 +2301,11 @@ class SkillPickerScreen(ModalScreen[SkillPickerResult | None]):
         )
         skill_list.index = 0 if self.visible_skills else None
         if not self.skills:
-            help_text = "No skills loaded - Escape closes"
+            help_text = "No skills loaded - Escape cancels"
         elif not self.visible_skills:
-            help_text = "No matching skills - Escape closes"
+            help_text = "No matching skills - Escape cancels"
         else:
-            help_text = "Enter inserts - F1 describes - Ctrl+Enter shows full skill"
+            help_text = "Enter inserts - F1 describes - Alt+Enter shows full skill - Escape cancels"
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
@@ -2340,17 +2355,21 @@ class _TreePickerListItem(ListItem):
         )
 
 
+#: Keys the session tree uses for its own actions, which the configured
+#: tool-output key cannot take over.
+_TREE_PICKER_KEYS = frozenset({"escape", "up", "down", "enter", "s", "c", "l", "ctrl+f", "ctrl+l"})
+
+
 class TreePickerScreen(ModalScreen[TreePickerResult | None]):
     """Modal picker for branching from a previous session entry."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Close"),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
         Binding("enter", "select_cursor", "Branch", show=False),
         Binding("s", "select_with_summary", "Summarize", show=False),
         Binding("c", "select_with_custom_summary", "Custom summary", show=False),
-        Binding("ctrl+t", "toggle_tool_calls", "Tool calls", show=False),
         Binding("l", "edit_label", "Label", show=False),
         Binding("ctrl+f", "toggle_labeled_only", "Labeled", show=False),
         Binding("ctrl+l", "toggle_label_timestamps", "Label time", show=False),
@@ -2362,11 +2381,22 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         *,
         theme: TuiTheme,
         on_label_change: Callable[[str, str | None], Awaitable[float]] | None = None,
+        tool_calls_key: str = "ctrl+o",
     ) -> None:
         super().__init__()
         self.choices = tuple(choices)
         self.theme = theme
         self.on_label_change = on_label_change
+        # The transcript's tool-output key, unless it is one of the tree's own
+        # keys. Ctrl+T, the tree's old key, still works for a release but is
+        # not shown: everywhere else it is thinking.
+        keys = [
+            key
+            for key in (part.strip() for part in tool_calls_key.split(","))
+            if key and key not in _TREE_PICKER_KEYS
+        ] or ["ctrl+o"]
+        self.tool_calls_keys = frozenset(keys) | {"ctrl+t"}
+        self.tool_calls_hint = _key_hint(keys[0])
         self.show_tool_calls = True
         self.labeled_only = False
         self.show_label_timestamps = False
@@ -2407,7 +2437,7 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         elif event.key == "c":
             event.stop()
             self.action_select_with_custom_summary()
-        elif event.key == "ctrl+t":
+        elif event.key in self.tool_calls_keys:
             event.stop()
             self.action_toggle_tool_calls()
         elif event.key == "l":
@@ -2577,8 +2607,9 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
         time_state = "shown" if self.show_label_timestamps else "hidden"
         return (
             "Enter branch · L label/clear · S summary · C custom · "
-            f"Ctrl+T tool calls {tool_call_state} · Ctrl+F labels {labeled_state} · "
-            f"Ctrl+L times {time_state} · Esc close"
+            f"{self.tool_calls_hint} tool calls {tool_call_state} · "
+            f"Ctrl+F labels {labeled_state} · "
+            f"Ctrl+L times {time_state} · Esc closes"
         )
 
     def action_cancel(self) -> None:
@@ -2589,7 +2620,7 @@ class TreePickerScreen(ModalScreen[TreePickerResult | None]):
 class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
     """Prompt for custom branch-summary instructions."""
 
-    BINDINGS: ClassVar[list[BindingEntry]] = [Binding("escape", "cancel", "Cancel")]
+    BINDINGS: ClassVar[list[BindingEntry]] = [Binding("escape", "cancel", "Back")]
 
     def __init__(self, *, theme: TuiTheme) -> None:
         super().__init__()
@@ -2604,7 +2635,7 @@ class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
             )
             yield EditorTextArea(id="branch-summary-instructions-input")
             yield Static(
-                "Ctrl+Enter submits - Escape returns to tree",
+                "Ctrl+S submits - Escape goes back",
                 id="branch-summary-instructions-help",
             )
 
@@ -2613,8 +2644,8 @@ class BranchSummaryInstructionsScreen(ModalScreen[str | None]):
         self.query_one("#branch-summary-instructions-input", TextArea).focus()
 
     def on_key(self, event: Key) -> None:
-        """Submit on Ctrl+Enter and cancel on Escape."""
-        if event.key == "ctrl+enter":
+        """Submit on Ctrl+S (or Ctrl+Enter) and cancel on Escape."""
+        if event.key in {"ctrl+s", "ctrl+enter"}:
             event.stop()
             self.action_submit()
         elif event.key == "escape":
@@ -2717,7 +2748,7 @@ class LoginProviderSearchInput(Input):
     """Search input that keeps provider-picker navigation local."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", show=False, priority=True),
+        Binding("escape", "cancel", "Back", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
     ]
@@ -2763,7 +2794,7 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
     """Searchable provider picker for the TUI login flow."""
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Back"),
         Binding("ctrl+d", "close", "Close", priority=True),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
@@ -2800,7 +2831,7 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
                 ],
                 id="login-provider-list",
             )
-            yield Static("Enter selects - Escape closes", id="login-provider-help")
+            yield Static(f"Enter selects - {self._escape_help}", id="login-provider-help")
 
     async def on_mount(self) -> None:
         """Focus the provider search field."""
@@ -2851,6 +2882,10 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
         """Select the highlighted provider."""
         self._select_visible_provider()
 
+    @property
+    def _escape_help(self) -> str:
+        return "Escape goes back" if self.back_on_cancel else "Escape cancels"
+
     def action_cancel(self) -> None:
         """Go back in a login flow, or close a standalone provider picker."""
         self.dismiss(_LoginFlowAction.BACK if self.back_on_cancel else None)
@@ -2882,9 +2917,9 @@ class LoginProviderPickerScreen(ModalScreen[str | _LoginFlowAction | None]):
         )
         provider_list.index = 0 if self.visible_providers else None
         help_text = (
-            "Enter selects - Escape closes"
+            f"Enter selects - {self._escape_help}"
             if self.visible_providers
-            else "No matching providers - Escape closes"
+            else f"No matching providers - {self._escape_help}"
         )
         self.query_one("#login-provider-help", Static).update(help_text)
 
@@ -2937,7 +2972,7 @@ class LoginMethodPickerScreen(ModalScreen[str | None]):
                 ),
                 id="login-method-list",
             )
-            yield Static("Enter selects - Escape/Ctrl+D closes", id="login-method-help")
+            yield Static("Enter selects - Escape cancels", id="login-method-help")
 
     def on_mount(self) -> None:
         """Focus the default subscription method."""
@@ -3059,7 +3094,7 @@ class ThemePickerScreen(ModalScreen[TuiThemeName | None]):
                 ],
                 id="theme-picker-list",
             )
-            yield Static("Enter selects - Escape closes", id="theme-picker-help")
+            yield Static("Enter selects - Escape cancels", id="theme-picker-help")
 
     def on_mount(self) -> None:
         """Select the current theme."""
@@ -3498,7 +3533,8 @@ class ModelPickerScreen(ModalScreen[ModelChoice | None]):
                 if not self.visible_choices
                 else "Scoped models - Enter selects active model - Tab switches tabs"
             )
-        self.query_one("#model-picker-help", Static).update(help_text)
+        escape = "Escape closes" if self.picker_kind == "scoped" else "Escape cancels"
+        self.query_one("#model-picker-help", Static).update(f"{help_text} - {escape}")
 
 
 #: The dialog's input for each field a custom provider's check can fault.
@@ -5345,8 +5381,27 @@ class TauTuiApp(App[None]):
         await self._submit_prompt_from_editor(streaming_behavior="steer")
 
     async def action_submit_follow_up(self) -> None:
-        """Submit the current prompt as a queued follow-up while running."""
-        await self._submit_prompt_from_editor(streaming_behavior="follow_up")
+        """Queue the prompt as a follow-up, or take a dialog row's second action.
+
+        The follow-up key is Alt+Enter by default, which is also a dialog's
+        second-action key, and as a priority binding it reaches the app before
+        the dialog does, so the app passes it on. Over a dialog it never sends
+        the prompt hidden behind it. A follow-up key rebound away from the
+        second-action keys does nothing over a dialog, so it cannot archive.
+        """
+        screen = self.screen
+        if not isinstance(screen, ModalScreen):
+            await self._submit_prompt_from_editor(streaming_behavior="follow_up")
+            return
+        follow_up_keys = {
+            key.strip() for key in self.tui_settings.keybindings.queue_follow_up.split(",")
+        }
+        if not follow_up_keys & SECOND_ACTION_KEYS:
+            return
+        if isinstance(screen, SessionPickerScreen):
+            screen.action_archive_cursor()
+        elif isinstance(screen, SkillPickerScreen):
+            screen.action_show_in_transcript()
 
     async def _submit_prompt_from_editor(
         self,
@@ -7664,6 +7719,7 @@ class TauTuiApp(App[None]):
                 choices,
                 theme=self.tui_settings.resolved_theme,
                 on_label_change=self._set_tree_label,
+                tool_calls_key=self.tui_settings.keybindings.toggle_tool_results,
             ),
             callback=self._handle_tree_picker_result,
         )

@@ -1,8 +1,15 @@
 """The shared alert and help line every dialog is built from."""
 
+import importlib
+import inspect
+import pkgutil
+
 import pytest
+from textual.binding import Binding
+from textual.dom import DOMNode
 from textual.widgets import Static
 
+from tau_coding import tui
 from tau_coding.tui.dialogs import (
     ChoiceButton,
     ChoiceDialog,
@@ -136,3 +143,28 @@ async def test_clicking_a_button_chooses_it() -> None:
         await pilot.click("ChoiceButton.-plain")
         await pilot.pause()
     assert chosen == ["discard"]
+
+
+def _escape_descriptions() -> list[tuple[str, str]]:
+    """Every Escape binding declared in the TUI, as (class, description)."""
+    found: list[tuple[str, str]] = []
+    for info in pkgutil.walk_packages(tui.__path__, f"{tui.__name__}."):
+        module = importlib.import_module(info.name)
+        for name, cls in inspect.getmembers(module, inspect.isclass):
+            if cls.__module__ != module.__name__ or not issubclass(cls, DOMNode):
+                continue
+            for entry in cls.__dict__.get("BINDINGS", ()):
+                binding = entry if isinstance(entry, Binding) else Binding(*entry)
+                keys = {key.strip() for key in binding.key.split(",")}
+                if "escape" in keys:
+                    found.append((name, binding.description))
+    return found
+
+
+def test_every_escape_binding_says_cancel_close_or_back() -> None:
+    found = _escape_descriptions()
+    assert len(found) > 20
+    wrong = [(name, text) for name, text in found if text not in {"Cancel", "Close", "Back"}]
+    assert wrong == []
+    # The template picker borrows the session picker's input, but cancels.
+    assert ("PromptTemplateSearchInput", "Cancel") in found

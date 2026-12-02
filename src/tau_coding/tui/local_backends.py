@@ -125,7 +125,7 @@ class LocalBackendPickerScreen(ModalScreen[str | None]):
                     id="local-backend-list",
                 )
                 yield Static(
-                    "↑/↓ navigate - Enter selects - Escape closes",
+                    "↑/↓ navigate - Enter selects - Escape cancels",
                     id="local-backend-picker-footer",
                 )
 

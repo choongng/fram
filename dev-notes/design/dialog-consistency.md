@@ -107,7 +107,9 @@ skill in full in the transcript. On the main screen Alt+Enter is the other way
 to send a prompt (queue it as a follow-up), so in a list it is the other thing
 to do with a row. Ctrl+Enter did this job, but many terminals send Ctrl+Enter as
 plain Enter, so a user trying to archive a session would resume it instead.
-Ctrl+Enter stays as an alias where the terminal tells them apart.
+Ctrl+Enter stays as an alias where the terminal tells them apart. Over a dialog
+with no second action Alt+Enter does nothing: it never sends the prompt hidden
+behind the dialog, as it used to.
 
 Ctrl+O, Ctrl+T and Ctrl+D are the defaults of the configurable
 `toggle_tool_results`, `toggle_thinking` and `quit` keybindings; dialogs read
@@ -169,14 +171,14 @@ What each dialog does now, and what changes. "Esc" is the binding's description;
 | `ToolsReferenceScreen`       | Viewer | Esc Close; its search input's Esc says Cancel       | Input's Esc says Close                                |
 | `PromptTemplatePickerScreen` | Picker | Esc Cancel, help closes                             | `Esc cancels`                                         |
 | `PromptTemplateEditorScreen` | Editor | Help "returns without saving"                       | `Esc cancels`                                         |
-| `SidebarFileEditor`          | Editor | Esc Close; saves with Ctrl+S                        | Esc Cancel, `Esc cancels`                             |
+| `SidebarFileEditor`          | Panel  | Esc Close; saves with Ctrl+S                        |                                                       |
 | `SessionPickerScreen`        | Panel  | Esc Cancel, help closes; Ctrl+Enter archives        | Esc Close; Alt+Enter archives                         |
 | `SkillPickerScreen`          | Picker | Help closes, or no Esc; Ctrl+Enter shows full skill | `Esc cancels`; Alt+Enter shows full skill             |
 | `TreePickerScreen`           | Panel  | `Session Tree`; Ctrl+T tool calls; `Esc close`      | `Session tree`; tool-output key; ellipses; Esc Close  |
 | `BranchSummaryInstructions…` | Step   | Ctrl+Enter submits; Esc Cancel                      | Ctrl+S submits; Esc Back, `Esc goes back`             |
 | `CommandOutputScreen`        | Viewer | Enter or Esc closes                                 |                                                       |
 | `LoginMethodPickerScreen`    | Step   | First step; Esc Cancel; help `Escape/Ctrl+D closes` | `Esc cancels`                                         |
-| `LoginProviderPickerScreen`  | Step   | Esc Cancel returning back; help closes              | Esc Back, `Esc goes back`                             |
+| `LoginProviderPickerScreen`  | Step   | Esc Cancel returning back; help closes              | Esc Back, `Esc goes back`; as Logout's picker cancels |
 | `CustomProviderLoginScreen`  | Step   | Esc Back, Ctrl+D Close                              |                                                       |
 | `LoginScreen`                | Step   | Esc Back, Ctrl+D Close                              |                                                       |
 | `OAuthLoginScreen`           | Step   | Esc Back, Ctrl+D Close                              |                                                       |
@@ -193,9 +195,20 @@ What each dialog does now, and what changes. "Esc" is the binding's description;
 | `SettingsScreen`             | Panel  | Esc Close                                           |                                                       |
 | `ProjectTrustScreen`         | Alert  | Literal colours; `Escape exits Tau` standalone      | Theme variables; `Esc exits Tau`                      |
 
+The sidebar file editor saves in place with Ctrl+S and stays open, so once it
+has saved, Escape no longer undoes anything: it is a panel and Escape closes it,
+by the Cancel-becomes-Done rule. With unsaved edits, though, closing throws them
+away, so Escape over a changed buffer has to ask first.
+
 The model picker is two dialogs in one. Choosing the active model is a picker
 (`Esc cancels`). Editing the scoped models toggles rows in place and stays open,
 so in that mode it is a panel (`Esc closes`).
+
+Two dialogs change kind with how they were opened: the model picker, and the
+login provider picker, which is a step of the login flow but stands alone as
+Logout's picker. Their help lines follow the mode. Their Escape bindings are
+declared on the class, so each keeps one description (`Cancel` and `Back`). Tau
+draws no footer, so the help line is the only place the verb is shown.
 
 ## Confirmations from extensions
 
