@@ -33,7 +33,7 @@ from tau_coding.local_session_client import local_session_client
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_catalog import builtin_provider_entry
 from tau_coding.session_manager import CodingSessionRecord
-from tau_coding.session_types import SessionTreeChoice
+from tau_coding.session_types import ExtensionChoice, SessionTreeChoice
 from tau_coding.skills import Skill
 from tau_coding.tui.app import (
     BranchSummaryInstructionsScreen,
@@ -42,6 +42,7 @@ from tau_coding.tui.app import (
     ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
+    ExtensionsScreen,
     LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
@@ -234,6 +235,14 @@ _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
     "local-model-action": lambda: LocalModelActionScreen("Download model", theme=TAU_DARK_THEME),
     "choice-dialog": lambda: ChoiceDialog("Sure?", _LONG_TEXT, confirm_buttons("Do it")),
     "settings": _settings,
+    "extensions": lambda: ExtensionsScreen(
+        [
+            ExtensionChoice(f"ext{n}", "package", f"ext{n}.extension", n % 2 == 0)
+            for n in range(_MANY)
+        ],
+        theme=TAU_DARK_THEME,
+        on_apply=_never,
+    ),
 }
 
 

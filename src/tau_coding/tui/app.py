@@ -30,7 +30,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingsMap
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.events import Key, Resize
+from textual.events import Click, Key, Resize
 from textual.geometry import Region
 from textual.notifications import Notification
 from textual.screen import ModalScreen, Screen
@@ -3444,27 +3444,76 @@ class ThemePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TuiThemeName | 
         self.dismiss(None)
 
 
-class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
-    """Switch the user's extensions off and on, one row each.
+@dataclass(frozen=True, slots=True)
+class ExtensionsApplied:
+    """What an Apply on the extensions screen did.
 
-    Enter or Space switches the highlighted row. Closing returns the rows
-    whose state differs from when the screen opened, or None when none do,
-    so all the switches made here apply in one reload.
+    ``failed`` names the extensions that were not switched, each with the
+    reason; ``choices`` is the session's extensions as they are afterwards.
     """
 
+    failed: Mapping[str, str]
+    choices: tuple[ExtensionChoice, ...]
+
+
+#: Switches extensions on (True) or off (False), then reports what it did.
+ApplyExtensionChanges = Callable[[Mapping[str, bool]], Awaitable[ExtensionsApplied]]
+
+
+class ExtensionCheck(Label):
+    """An extension row's ``[x]`` box. Clicking it switches the row."""
+
+    def __init__(self, index: int, text: str) -> None:
+        super().__init__(text, classes="extension-check", markup=False)
+        self.index = index
+
+    def on_click(self, event: Click) -> None:
+        """Switch this row, as Space does."""
+        event.stop()
+        screen = self.screen
+        if isinstance(screen, ExtensionsScreen):
+            screen.click_switch(self.index)
+
+
+class ExtensionsScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
+    """Switch the user's extensions off and on, then apply the switches at once.
+
+    A form: Space, or a click on a row's ``[x]`` box, switches the extension in
+    the dialog only, and the row says what Apply will do. A click elsewhere on
+    a row only highlights it. Apply (Enter or
+    Ctrl+S) switches every changed extension in one reload and closes; Cancel
+    (Escape) throws the switches away. An extension that could not be
+    switched stays marked on its row, and the screen stays open.
+    """
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#extensions-list": 12}
+
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "close", "Close", priority=True),
+        Binding("escape", "cancel", "Cancel", priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
-        Binding("enter", "toggle_cursor", "Switch", show=False, priority=True),
+        Binding("enter", "apply", "Apply", show=False, priority=True),
+        Binding("ctrl+s", "apply", "Apply", show=False, priority=True),
         Binding("space", "toggle_cursor", "Switch", show=False, priority=True),
     ]
 
-    def __init__(self, choices: Sequence[ExtensionChoice], *, theme: TuiTheme) -> None:
+    def __init__(
+        self,
+        choices: Sequence[ExtensionChoice],
+        *,
+        theme: TuiTheme,
+        on_apply: ApplyExtensionChanges,
+    ) -> None:
         super().__init__()
         self.choices = tuple(choices)
         self.theme = theme
-        self.enabled = {choice.name: choice.enabled for choice in self.choices}
+        self._on_apply = on_apply
+        # What the session has, and what Apply would give it.
+        self.applied = {choice.name: choice.enabled for choice in self.choices}
+        self.enabled = dict(self.applied)
+        # Extensions the last Apply could not switch, with the reason.
+        self.failed: dict[str, str] = {}
+        self._applying = False
 
     def compose(self) -> ComposeResult:
         """Compose the extensions screen."""
@@ -3473,12 +3522,20 @@ class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
             if self.choices:
                 yield ListView(
                     *[
-                        ListItem(Label(self._label(choice), markup=False))
-                        for choice in self.choices
+                        ListItem(
+                            Horizontal(
+                                ExtensionCheck(index, self._check(choice)),
+                                Label(self._label(choice), classes="extension-text", markup=False),
+                                classes="extension-line",
+                            )
+                        )
+                        for index, choice in enumerate(self.choices)
                     ],
                     id="extensions-list",
                 )
-                help_text = key_help(("Enter or Space", "switches"), ("Esc", "applies and closes"))
+                yield Static(
+                    key_help(("Space", "switches"), ("Ctrl+S", "applies")), id="extensions-help"
+                )
             else:
                 yield Static(
                     "No extensions to switch. None were found in your extensions"
@@ -3486,8 +3543,10 @@ class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
                     " (--no-extensions).",
                     id="extensions-empty",
                 )
-                help_text = key_help(("Esc", "closes"))
-            yield Static(help_text, id="extensions-help")
+            yield ButtonRow(
+                (_CANCEL_BUTTON, DialogButton("Apply", "apply", "default")),
+                id="extensions-buttons",
+            )
 
     def on_mount(self) -> None:
         """Focus the first extension."""
@@ -3495,45 +3554,146 @@ class ExtensionsScreen(ModalScreen[dict[str, bool] | None]):
             extension_list = self.query_one("#extensions-list", ListView)
             extension_list.index = 0
             extension_list.focus()
+        self._update_buttons()
+
+    @property
+    def changes(self) -> dict[str, bool]:
+        """The switches Apply would make: the rows that differ from the session."""
+        return {
+            choice.name: self.enabled[choice.name]
+            for choice in self.choices
+            if self.enabled[choice.name] != self.applied[choice.name]
+        }
+
+    def _check(self, choice: ExtensionChoice) -> str:
+        return "[x]" if self.enabled[choice.name] else "[ ]"
 
     def _label(self, choice: ExtensionChoice) -> str:
-        marker = "[x]" if self.enabled[choice.name] else "[ ]"
+        name = choice.name
         location = (
             _short_path(Path(choice.location)) if choice.source == "user" else choice.location
         )
-        return f"{marker} {choice.name}  ({choice.source}: {location})"
+        label = f" {name}  ({choice.source}: {location})"
+        if name in self.failed:
+            return f"{label}  — not switched: {self.failed[name]}"
+        if self.enabled[name] != self.applied[name]:
+            return f"{label}  — {'on' if self.enabled[name] else 'off'} when applied"
+        return label
+
+    def _show_rows(self) -> None:
+        with suppress(NoMatches):
+            extension_list = self.query_one("#extensions-list", ListView)
+            for choice, item in zip(self.choices, extension_list.children, strict=False):
+                item.query_one(ExtensionCheck).update(self._check(choice))
+                item.query_one(".extension-text", Label).update(self._label(choice))
+
+    def _update_buttons(self) -> None:
+        """Dim Apply with nothing to apply, and both buttons while applying."""
+        with suppress(NoMatches):
+            row = self.query_one("#extensions-buttons", ButtonRow)
+            row.set_dimmed("apply", self._applying or not self.changes)
+            row.set_dimmed(CANCEL, self._applying)
+
+    def _on_top(self) -> bool:
+        return self.is_attached and self.app.screen is self
+
+    def _refuse_while_applying(self) -> bool:
+        """Say so and return True while an Apply is still running."""
+        if not self._applying:
+            return False
+        cast(TauTuiApp, self.app)._notify("Still applying the switches.", severity="warning")
+        return True
+
+    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
+        """Drop a press on a button renamed since it was pressed."""
+        if event.button not in event.control.buttons:
+            event.stop()
+            event.prevent_default()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """A click on a row only highlights it; Enter applies, through its binding."""
+        event.stop()
+
+    def click_switch(self, index: int) -> None:
+        """Highlight the row whose box was clicked and switch it."""
+        if not self._on_top() or not 0 <= index < len(self.choices):
+            return
+        self.query_one("#extensions-list", ListView).index = index
+        self._switch(index)
 
     def action_cursor_up(self) -> None:
         """Move to the previous extension."""
-        if self.choices:
+        if self.choices and self._on_top():
             self.query_one("#extensions-list", ListView).action_cursor_up()
 
     def action_cursor_down(self) -> None:
         """Move to the next extension."""
-        if self.choices:
+        if self.choices and self._on_top():
             self.query_one("#extensions-list", ListView).action_cursor_down()
 
     def action_toggle_cursor(self) -> None:
-        """Switch the highlighted extension."""
-        if not self.choices:
+        """Switch the highlighted extension, until Apply or Cancel."""
+        if not self.choices or not self._on_top():
             return
-        extension_list = self.query_one("#extensions-list", ListView)
-        index = extension_list.index
-        if index is None:
-            return
-        choice = self.choices[index]
-        self.enabled[choice.name] = not self.enabled[choice.name]
-        item = extension_list.children[index]
-        item.query_one(Label).update(self._label(choice))
+        index = self.query_one("#extensions-list", ListView).index
+        if index is not None:
+            self._switch(index)
 
-    def action_close(self) -> None:
-        """Close, returning the switches made here."""
-        changes = {
-            choice.name: self.enabled[choice.name]
-            for choice in self.choices
-            if self.enabled[choice.name] != choice.enabled
-        }
-        self.dismiss(changes or None)
+    def _switch(self, index: int) -> None:
+        if not 0 <= index < len(self.choices) or self._refuse_while_applying():
+            return
+        name = self.choices[index].name
+        self.enabled[name] = not self.enabled[name]
+        self.failed.pop(name, None)
+        self._show_rows()
+        self._update_buttons()
+
+    def action_apply(self) -> None:
+        """Switch every changed extension in one reload, then close."""
+        if not self._on_top() or self._refuse_while_applying():
+            return
+        changes = self.changes
+        if not changes:
+            return
+        self._applying = True
+        self._update_buttons()
+        # On the app, so a screen closed meanwhile does not cut a reload short.
+        self.app.run_worker(self._apply(changes), exclusive=False)
+
+    async def _apply(self, changes: Mapping[str, bool]) -> None:
+        notify = cast(TauTuiApp, self.app)._notify
+        try:
+            applied = await self._on_apply(changes)
+        except Exception as exc:  # noqa: BLE001 - the screen stays open to try again
+            reason = str(exc) or type(exc).__name__
+            notify(f"Could not switch the extensions: {reason}", severity="error")
+            applied = ExtensionsApplied(dict.fromkeys(changes, reason), self.choices)
+        finally:
+            self._applying = False
+        if self not in self.app.screen_stack:
+            return
+        # Measured afresh: the session's state is what the rows compare with.
+        fresh = {choice.name: choice.enabled for choice in applied.choices}
+        for name in self.applied:
+            self.applied[name] = fresh.get(name, self.applied[name])
+        self.failed = {name: reason for name, reason in applied.failed.items() if name in changes}
+        for name in self.enabled:
+            if name not in self.failed:
+                self.enabled[name] = self.applied[name]
+        if not self.failed and self.app.screen is self:
+            self.dismiss(None)
+            return
+        self._show_rows()
+        self._update_buttons()
+        if not self.failed:
+            # A dialog came up over the screen meanwhile; closing now would close that.
+            notify("The switches are applied. The Extensions screen is still open.")
+
+    def action_cancel(self) -> None:
+        """Close, throwing away the switches not yet applied."""
+        if not self._on_top() or self._refuse_while_applying():
+            return
+        self.dismiss(None)
 
 
 class ModelPickerSearchInput(Input):
@@ -5054,6 +5214,14 @@ class TauTuiApp(App[None]):
         background: $tau-transcript-background;
         color: $tau-screen-text;
         border: solid $tau-border;
+    }
+
+    #extensions-list .extension-line {
+        height: auto;
+    }
+
+    #extensions-list .extension-line Label {
+        width: auto;
     }
 
     #login-method-list ListItem Label,
@@ -7564,7 +7732,6 @@ class TauTuiApp(App[None]):
             self.screen.action_open_selected()
             return
         if isinstance(self.screen, ExtensionsScreen):
-            self.screen.action_toggle_cursor()
             return
         if isinstance(self.screen, SettingsScreen):
             return
@@ -8647,35 +8814,71 @@ class TauTuiApp(App[None]):
             ExtensionsScreen(
                 self.session_state.available_extensions,
                 theme=self.tui_settings.resolved_theme,
-            ),
-            callback=self._handle_extensions_result,
+                on_apply=self._apply_extension_changes,
+            )
         )
 
-    def _handle_extensions_result(self, changes: dict[str, bool] | None) -> None:
-        if changes:
-            self.run_worker(self._apply_extension_changes(changes), exclusive=False)
+    async def _apply_extension_changes(self, changes: Mapping[str, bool]) -> ExtensionsApplied:
+        """Switch each extension as `/extensions on|off` would, then reload once.
 
-    async def _apply_extension_changes(self, changes: Mapping[str, bool]) -> None:
-        """Switch extensions as `/extensions on|off` would, in one reload."""
+        Reports the extensions that were not switched, each with the reason,
+        so the screen can keep them marked, and the extensions as they are
+        afterwards. Each is switched on its own, so one refused leaves the
+        others switched. An extension already in the wanted state, switched
+        elsewhere, counts as switched: success is read from the session's
+        state, not from the command's words.
+        """
+        failed: dict[str, str] = {}
+        switched: dict[str, bool] = {}
+        for name, enabled in changes.items():
+            try:
+                command = await self.client.handle_command(
+                    f"/extensions {'on' if enabled else 'off'} {name}"
+                )
+            except Exception as exc:  # noqa: BLE001 - one refusal leaves the others
+                failed[name] = str(exc) or type(exc).__name__
+                continue
+            now = {choice.name: choice.enabled for choice in self._extension_choices()}
+            if command.reload_requested or now.get(name) == enabled:
+                switched[name] = enabled
+            else:
+                failed[name] = command.message or "not switched"
+        for name, reason in failed.items():
+            self._notify(f"Could not switch {name}: {reason}", severity="warning")
+        if not switched:
+            self._refresh()
+            return ExtensionsApplied(failed, self._extension_choices())
         words = ["/extensions"]
+        parts = []
         for state in ("off", "on"):
-            names = [name for name, enabled in changes.items() if enabled == (state == "on")]
+            names = [name for name, enabled in switched.items() if enabled == (state == "on")]
             if names:
                 words += [state, *names]
+                parts.append(f"Switched {state}: {', '.join(names)}.")
         text = " ".join(words)
-        command = await self.client.handle_command(text)
-        message = command.message
-        if command.reload_requested:
-            try:
-                summary = await self.client.reload()
-            except (RuntimeError, ValueError) as exc:
-                message = f"Could not reload: {exc}"
-            else:
-                await self._reload_session_themes()
-                message = with_reload_summary(message, format_reload_summary(summary))
-        if message:
-            self._append_command_message(text, message)
+        message = " ".join(parts)
+        self._notify(message)
+        try:
+            summary = await self.client.reload()
+        except Exception as exc:  # noqa: BLE001 - the switches are saved all the same
+            reload_message = f"Could not reload: {exc}"
+            self._notify(
+                f"{reload_message} The switches apply from the next reload.", severity="error"
+            )
+            message = f"{message}\n{reload_message}" if message else reload_message
+        else:
+            await self._reload_session_themes()
+            message = with_reload_summary(message, format_reload_summary(summary))
+        self._append_command_message(text, message)
         self._refresh()
+        return ExtensionsApplied(failed, self._extension_choices())
+
+    def _extension_choices(self) -> tuple[ExtensionChoice, ...]:
+        """The session's extensions as they are now, or none if it cannot say."""
+        try:
+            return tuple(self.session_state.available_extensions)
+        except Exception:  # noqa: BLE001 - a state read must not lose the outcome
+            return ()
 
     def _open_model_picker(self) -> None:
         choices = self._available_model_choices()

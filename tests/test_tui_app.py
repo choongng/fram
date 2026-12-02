@@ -133,6 +133,7 @@ from tau_coding.tui.app import (
     CommandOutputScreen,
     CustomProviderLoginResult,
     CustomProviderLoginScreen,
+    ExtensionCheck,
     ExtensionEditorScreen,
     ExtensionInputScreen,
     ExtensionSelectScreen,
@@ -17323,7 +17324,7 @@ async def test_tui_app_extensions_screen_switches_extensions_in_one_reload(
         await pilot.pause()
         screen = app.screen
         assert isinstance(screen, ExtensionsScreen)
-        labels = [str(item.query_one(Label).render()) for item in screen.query(ListItem)]
+        labels = [_extension_row_text(item) for item in screen.query(ListItem)]
         assert labels == [
             "[x] linter  (user: /x/extensions/linter.py)",
             "[ ] helper  (package: helper.extension)",
@@ -17332,17 +17333,433 @@ async def test_tui_app_extensions_screen_switches_extensions_in_one_reload(
         monkeypatch.setattr(app.client, "handle_command", handle_command)
         monkeypatch.setattr(app.client, "reload", reload)
         # Switch linter off and helper on; other twice, back to where it was.
-        await pilot.press("enter", "down", "space", "down", "space", "space")
+        await pilot.press("space", "down", "space", "down", "space", "space")
         await pilot.pause()
-        assert str(screen.query(ListItem)[0].query_one(Label).render()).startswith("[ ] linter")
-        await pilot.press("escape")
+        labels = [_extension_row_text(item) for item in screen.query(ListItem)]
+        assert labels == [
+            "[ ] linter  (user: /x/extensions/linter.py)  — off when applied",
+            "[x] helper  (package: helper.extension)  — on when applied",
+            "[x] other  (user: /x/extensions/other.py)",
+        ]
+        # Nothing applies until Apply.
+        assert commands == []
+        await pilot.press("enter")
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
 
         assert not isinstance(app.screen, ExtensionsScreen)
-        assert commands == ["/extensions off linter on helper"]
+        assert commands == ["/extensions off linter", "/extensions on helper"]
         assert len(reloads) == 1
+
+
+class _ExtensionsHarness:
+    """An open extensions screen whose switches go to a recorded fake client."""
+
+    def __init__(
+        self, app: TauTuiApp, session: FakeSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.app = app
+        self.session = session
+        self.commands: list[str] = []
+        self.reloads = 0
+        self.refuse: dict[str, str] = {}
+        self.gate: asyncio.Event | None = None
+        self.reload_error: Exception | None = None
+        self.notices: list[tuple[str, str | None]] = []
+        monkeypatch.setattr(app.client, "handle_command", self.handle_command)
+        monkeypatch.setattr(app.client, "reload", self.reload)
+        monkeypatch.setattr(tui_app, "format_reload_summary", lambda summary: "Reloaded.")
+
+        def notify(message: str, **kwargs: object) -> None:
+            severity = kwargs.get("severity")
+            self.notices.append((message, severity if isinstance(severity, str) else None))
+
+        app._notify = notify  # type: ignore[method-assign]
+
+    async def handle_command(self, text: str) -> CommandResult:
+        self.commands.append(text)
+        if self.gate is not None:
+            await self.gate.wait()
+        name = text.rsplit(" ", 1)[-1]
+        if name in self.refuse:
+            return CommandResult(handled=True, message=self.refuse[name])
+        state = "on" if " on " in text else "off"
+        self.set_state(name, state == "on")
+        return CommandResult(
+            handled=True, reload_requested=True, message=f"Switched {state}: {name}."
+        )
+
+    def set_state(self, name: str, enabled: bool) -> None:
+        """Switch `name` in the session, as a command or another process would."""
+        self.session.extension_choices = tuple(
+            replace(choice, enabled=enabled) if choice.name == name else choice
+            for choice in self.session.extension_choices
+        )
+
+    async def reload(self) -> object:
+        self.reloads += 1
+        if self.reload_error is not None:
+            raise self.reload_error
+        return object()
+
+    @property
+    def screen(self) -> ExtensionsScreen:
+        screen = self.app.screen
+        assert isinstance(screen, ExtensionsScreen)
+        return screen
+
+    def labels(self) -> list[str]:
+        return [_extension_row_text(item) for item in self.screen.query(ListItem)]
+
+    def row(self) -> ButtonRow:
+        return self.screen.query_one("#extensions-buttons", ButtonRow)
+
+
+def _extension_row_text(item: ListItem) -> str:
+    """A row as it reads: its box, then its name and where it is from."""
+    return "".join(str(label.render()) for label in item.query(Label))
+
+
+async def _open_extensions(
+    monkeypatch: pytest.MonkeyPatch, pilot: Any, app: TauTuiApp
+) -> _ExtensionsHarness:
+    app._open_extensions_screen()
+    await pilot.pause()
+    return _ExtensionsHarness(app, _EXTENSION_SESSIONS[app], monkeypatch)
+
+
+#: The session behind each app `_extensions_app` makes.
+_EXTENSION_SESSIONS: weakref.WeakKeyDictionary[TauTuiApp, FakeSession] = weakref.WeakKeyDictionary()
+
+
+def _extensions_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TauTuiApp:
+    isolate_home(monkeypatch, tmp_path)
+    session = FakeSession()
+    session.extension_choices = (
+        ExtensionChoice("linter", "package", "linter.extension", True),
+        ExtensionChoice("helper", "package", "helper.extension", False),
+    )
+    app = TauTuiApp(session)
+    _EXTENSION_SESSIONS[app] = session
+    return app
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_cancel_throws_switches_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        row = harness.row()
+        assert [button.label for button in row.buttons] == ["Cancel", "Apply"]
+        assert row.is_dimmed("apply")
+        await pilot.press("space")
+        await pilot.pause()
+        assert not row.is_dimmed("apply")
+        await pilot.press("space")
+        await pilot.pause()
+        assert row.is_dimmed("apply")
+        await pilot.press("space", "escape")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == []
+        assert harness.reloads == 0
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_enter_with_nothing_switched_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        await pilot.press("enter", "ctrl+s")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == []
+        assert harness.labels()[0] == "[x] linter  (package: linter.extension)"
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_applies_once_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        harness.gate = asyncio.Event()
+        await pilot.press("space", "enter", "enter", "escape", "space")
+        await pilot.pause()
+        row = harness.row()
+        assert row.is_dimmed("apply") and row.is_dimmed("cancel")
+        assert harness.notices == [("Still applying the switches.", "warning")] * 3
+        harness.gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == ["/extensions off linter"]
+        assert harness.reloads == 1
+        assert harness.notices[-1] == ("Switched off: linter.", None)
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_keeps_a_refused_switch_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        harness.refuse["helper"] = "No extension to switch named helper."
+        await pilot.press("space", "down", "space", "ctrl+s")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is harness.screen
+        assert harness.labels() == [
+            "[ ] linter  (package: linter.extension)",
+            "[x] helper  (package: helper.extension)  — not switched: "
+            "No extension to switch named helper.",
+        ]
+        assert harness.commands == ["/extensions off linter", "/extensions on helper"]
+        assert harness.reloads == 1
+        assert harness.notices == [
+            ("Could not switch helper: No extension to switch named helper.", "warning"),
+            ("Switched off: linter.", None),
+        ]
+        # Only the refused switch is left to apply.
+        assert harness.screen.changes == {"helper": True}
+        assert not harness.row().is_dimmed("apply")
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_a_box_click_switches_a_name_click_highlights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        items = list(harness.screen.query(ListItem))
+        extension_list = harness.screen.query_one("#extensions-list", ListView)
+        await pilot.click(items[1].query_one(".extension-text"))
+        await pilot.pause()
+        assert extension_list.index == 1
+        assert harness.screen.changes == {}
+
+        await pilot.click(items[0].query_one(ExtensionCheck))
+        await pilot.pause()
+        assert extension_list.index == 0
+        assert harness.labels()[0].endswith("— off when applied")
+        assert harness.commands == []
+
+        await pilot.click("#extensions-buttons .row-button.-default")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == ["/extensions off linter"]
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_tab_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        before = harness.labels()
+        await pilot.press("tab")
+        await pilot.pause()
+
+        assert app.screen is harness.screen
+        assert harness.labels() == before
+        assert harness.screen.changes == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [RuntimeError("busy"), OSError("disk full")])
+async def test_tui_app_extensions_screen_a_failed_reload_keeps_the_switches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        harness.reload_error = error
+        await pilot.press("space", "enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        # The command saved the switch; only loading it waits.
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.notices == [
+            ("Switched off: linter.", None),
+            (f"Could not reload: {error} The switches apply from the next reload.", "error"),
+        ]
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_all_refused_reloads_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        harness.refuse = {"linter": "Refused.", "helper": "Refused too."}
+        await pilot.press("space", "down", "space", "enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is harness.screen
+        assert harness.reloads == 0
+        assert harness.labels() == [
+            "[ ] linter  (package: linter.extension)  — not switched: Refused.",
+            "[x] helper  (package: helper.extension)  — not switched: Refused too.",
+        ]
+        assert harness.notices == [
+            ("Could not switch linter: Refused.", "warning"),
+            ("Could not switch helper: Refused too.", "warning"),
+        ]
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_counts_a_switch_made_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        await pilot.press("space")
+        await pilot.pause()
+        # Another process switches linter off before Apply.
+        harness.set_state("linter", False)
+        harness.refuse["linter"] = "Those extensions are already switched so."
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.reloads == 1
+        assert harness.notices == [("Switched off: linter.", None)]
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_stays_under_a_dialog_when_apply_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        screen = harness.screen
+        harness.gate = asyncio.Event()
+        await pilot.press("space", "enter")
+        await pilot.pause()
+        answers: list[str | None] = []
+        above = ChoiceDialog("Run tool?", "A tool wants to run.", confirm_buttons("Run"))
+        app.push_screen(above, answers.append)
+        await pilot.pause()
+        harness.gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is above
+        assert answers == []
+        assert screen in app.screen_stack
+        assert screen.changes == {}
+        assert harness.notices[-1] == (
+            "The switches are applied. The Extensions screen is still open.",
+            None,
+        )
+        assert _extension_row_text(screen.query(ListItem)[0]) == (
+            "[ ] linter  (package: linter.extension)"
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_measures_rows_against_fresh_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        harness.refuse["linter"] = "Refused."
+        await pilot.press("space")
+        await pilot.pause()
+        # helper, untouched here, is switched on elsewhere before Apply.
+        harness.set_state("helper", True)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is harness.screen
+        assert harness.labels() == [
+            "[ ] linter  (package: linter.extension)  — not switched: Refused.",
+            "[x] helper  (package: helper.extension)",
+        ]
+        assert harness.screen.changes == {"linter": False}
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_cancel_click_discards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        await pilot.press("space")
+        await pilot.click("#extensions-buttons .row-button.-cancel")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert not isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == []
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_waits_while_a_dialog_covers_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        screen = harness.screen
+        await pilot.press("space")
+        above = ChoiceDialog("Run tool?", "A tool wants to run.", confirm_buttons("Run"))
+        app.push_screen(above)
+        await pilot.pause()
+        screen.action_toggle_cursor()
+        screen.action_apply()
+        screen.action_cancel()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen is above
+        assert screen in app.screen_stack
+        assert screen.changes == {"linter": False}
+        assert harness.commands == []
+
+
+@pytest.mark.anyio
+async def test_tui_app_extensions_screen_ignores_a_press_on_a_renamed_button(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _extensions_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        harness = await _open_extensions(monkeypatch, pilot, app)
+        await pilot.press("space")
+        row = harness.row()
+        stale = row.buttons[1]
+        row.set_label("apply", "Apply Now")
+        row.post_message(ButtonRow.Pressed(row, stale))
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert isinstance(app.screen, ExtensionsScreen)
+        assert harness.commands == []
 
 
 @pytest.mark.anyio
