@@ -878,6 +878,25 @@ async def test_run_print_mode_system_command_prints_prompt_without_provider_call
 
 
 @pytest.mark.anyio
+async def test_run_print_mode_says_the_settings_list_is_interactive_only(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    provider = FakeProvider([])
+
+    ok = await run_print_mode(
+        prompt="/settings",
+        model="fake",
+        cwd=tmp_path,
+        provider=provider,
+        resource_paths=TauResourcePaths(root=tmp_path / "resources", agents_root=None),
+    )
+
+    assert ok is True
+    assert capsys.readouterr().out == "The /settings command is interactive-only.\n"
+    assert provider.calls == []
+
+
+@pytest.mark.anyio
 async def test_run_print_mode_prints_a_command_message_it_had_to_wait_for(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

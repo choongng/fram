@@ -80,6 +80,7 @@ to search and run them. Common ones:
 
 - `/session` — show model, tools, skills, and context usage for the session. Text selected in this modal is copied to the clipboard automatically.
 - `/system` — show the active system prompt grouped by source in the transcript without adding it to context or session history
+- `/settings` — every session setting in one list (see below)
 - `/model` — pick the active model
 - `/tools` — search active tools by origin and open their full descriptions
 - `/extensions` — switch extensions off or on: **Enter** or **Space** switches
@@ -96,6 +97,50 @@ opening or closing them moves nothing on screen. When slash-command autocomplete
 is open, **Enter** applies the highlighted suggestion without submitting it; use
 the arrow keys first to choose a different suggestion. **Tab** also applies the
 highlighted suggestion.
+
+The suggestions show each command's usage, such as `/keepalive [on|off]`. After
+a command and a space, they offer the values the word under the caret can take:
+`/keepalive ` offers `on` and `off`, `/theme ` the theme names,
+`/export --format ` the formats. Where a value has no fixed list, a hint shows
+what goes there instead: `/name ` hints `[new name]`, and `/autocompact 1` hints
+`[tokens|percent%|off]`.
+
+Command values differ from the rule above in one case. While you have typed none
+of the value, **Enter** submits the command as it is, so `/keepalive ` and
+**Enter** shows keepalive's status; **Tab** takes the highlighted value. Once
+you choose a value with the arrow keys, or type part of one (`/keepalive o`),
+**Enter** fills it in without submitting, and a second **Enter** runs the
+command. A command given a value it cannot read answers with what it expected
+and its usage.
+
+### The settings list
+
+`/settings` opens every session setting in one list: each row has the setting's
+name on the left, its value on the right, and what it does underneath. Move with
+**Up** and **Down**. What **Enter** does depends on the row:
+
+- **On or off** (keepalive, timed compaction) switches at once; **Space** does
+  too.
+- **A choice** (thinking level) moves to the next value; **Left** and **Right**
+  move either way.
+- **A typed value** opens an input: the auto-compact threshold takes a token
+  count, a percentage (`80%`) or `off`; the reasoning guard takes `on`, `off` or
+  a budget in characters. **Enter** applies it and **Escape** abandons it.
+- **A screen** (model, Ctrl+P rotation, theme, extensions, local backends,
+  logging in, adding an API endpoint) opens that setting's picker on top of the
+  list. When it closes, the list shows the new value of the model, rotation,
+  theme or extensions.
+
+A value that does not read, or that the session refuses, leaves the setting as
+it was, with the reason in red under the row. A row the session cannot change,
+such as the thinking level of a model without thinking levels, is greyed, and
+the reason shows under it. **Escape** closes the list, or during an edit
+abandons the edit first.
+
+A setting's command given no value opens the list at that setting: `/keepalive`,
+`/autocompact`, `/autocompact timed` and `/reasoning-guard`. The command's
+status, such as what keepalive will do while the session waits, shows above the
+list and stays in the transcript.
 
 The full list is in the [Slash commands reference](/reference/slash-commands/). For local inference, see the [local backends guide](/guides/local-inference/).
 

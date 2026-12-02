@@ -4,7 +4,12 @@ description: Every in-session slash command in the Tau TUI.
 ---
 
 Type these inside the interactive [TUI](/guides/tui/). Open the searchable
-command palette with **Ctrl+K**.
+command palette with **Ctrl+K**. After a command and a space, completion offers
+the values it takes, or a hint where there is no fixed list.
+
+In the TUI, a setting's command given no value (`/keepalive`, `/autocompact`,
+`/autocompact timed`, `/reasoning-guard`) shows its status and opens the
+[settings list](/guides/tui/#the-settings-list) at that setting.
 
 A built-in command checks its arguments against the forms shown here and refuses
 any other, so a command shown without arguments refuses one.
@@ -12,6 +17,7 @@ any other, so a command shown without arguments refuses one.
 | Command | Description |
 | --- | --- |
 | `/quit` | Exit the session |
+| `/settings` | Open every session setting in one list; see [the settings list](/guides/tui/#the-settings-list) |
 | `/reasoning-guard [on\|off\|chars]` | Show or set the reasoning guard for this session: the loop cut and the per-turn reasoning budget, in characters. `off` also turns off the cut of tool-call arguments that repeat, which only chat-completions providers have. |
 | `/new` | Start a new session |
 | `/session` | Show session info and stats (model, cwd, tools, skills, context) |

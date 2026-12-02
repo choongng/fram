@@ -170,6 +170,7 @@ from tau_coding.tui.local_backends import (
     LocalSearchResultsScreen,
 )
 from tau_coding.tui.project_trust import ProjectTrustScreen
+from tau_coding.tui.settings_screen import SettingsScreen, command_row
 from tau_coding.tui.state import (
     TuiState,
     assistant_block_is_visible,
@@ -5575,6 +5576,8 @@ class TauTuiApp(App[None]):
                 self._open_skills_picker()
             if command.theme_picker_requested:
                 self._open_theme_picker()
+            if command.settings_requested:
+                self._open_settings()
             if command.session_name is not None:
                 try:
                     await self.client.set_session_name(command.session_name)
@@ -5588,7 +5591,15 @@ class TauTuiApp(App[None]):
             if command.theme is not None:
                 self._set_tui_theme(command.theme)
             self.state.set_skills(self.session_state.skills)
-            if command.message:
+            settings_row = command_row(text)
+            if settings_row is not None:
+                # A setting's command given no arguments: the list opens at
+                # its row, showing the status the command reported, which
+                # also stays in the transcript once the list closes.
+                if command.message:
+                    self._append_command_message(text, command.message)
+                self._open_settings(start_row=settings_row, note=command.message)
+            elif command.message:
                 if _command_message_uses_notification(text, command.message):
                     self._notify(command.message)
                 elif _command_message_uses_transcript(text):
@@ -7176,6 +7187,8 @@ class TauTuiApp(App[None]):
         if isinstance(self.screen, ExtensionsScreen):
             self.screen.action_toggle_cursor()
             return
+        if isinstance(self.screen, SettingsScreen):
+            return
         if isinstance(
             self.screen,
             SessionPickerScreen
@@ -7228,6 +7241,7 @@ class TauTuiApp(App[None]):
             | LoginProviderPickerScreen
             | ThemePickerScreen
             | ExtensionsScreen
+            | SettingsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
             | ExtensionSelectScreen
@@ -7270,6 +7284,7 @@ class TauTuiApp(App[None]):
             | LoginProviderPickerScreen
             | ThemePickerScreen
             | ExtensionsScreen
+            | SettingsScreen
             | ModelPickerScreen
             | ToolsReferenceScreen
             | ExtensionSelectScreen
@@ -8359,6 +8374,35 @@ class TauTuiApp(App[None]):
             return
         self._refresh_chrome()
 
+    def _open_settings(self, *, start_row: str | None = None, note: str | None = None) -> None:
+        """Open the list of every setting, at `start_row` if given, with `note` above it."""
+        self.push_screen(
+            SettingsScreen(
+                state=self.session_state,
+                client=self.client,
+                theme_name=lambda: self.tui_settings.theme,
+                open_screen=self._open_setting_screen,
+                changed=self._refresh_chrome,
+                start_row=start_row,
+                note=note or None,
+            )
+        )
+
+    def _open_setting_screen(self, key: str) -> None:
+        """Open the screen a settings row needs, on top of the list."""
+        openers: dict[str, Callable[[], object]] = {
+            "model": self._open_model_picker,
+            "scoped-models": self._open_scoped_models_picker,
+            "theme": self._open_theme_picker,
+            "extensions": self._open_extensions_screen,
+            "local": self._open_local_backend_picker,
+            "login": self._open_login_picker,
+            "custom-provider": self._open_custom_provider_login,
+        }
+        opener = openers.get(key)
+        if opener is not None:
+            opener()
+
     def _open_theme_picker(self) -> None:
         self.push_screen(
             ThemePickerScreen(
@@ -8479,6 +8523,9 @@ class TauTuiApp(App[None]):
     def _refresh_chrome(self, *, theme: TuiTheme | None = None) -> None:
         """Refresh non-transcript chrome without remounting transcript blocks."""
         theme = theme or self.tui_settings.resolved_theme
+        for screen in self.screen_stack:
+            if isinstance(screen, SettingsScreen):
+                screen.refresh_values()
         self._sync_session_title()
         self._sync_text_selection_state()
         self._sync_queue_state()

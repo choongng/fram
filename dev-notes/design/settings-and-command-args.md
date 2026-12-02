@@ -1,6 +1,6 @@
 # Declared command arguments and one settings screen
 
-Status: being built, in four phases (below).
+Status: built.
 
 In the TUI it is hard to tell which values a slash command takes. Each command's
 usage is a string written by hand, apart from the code that parses its
@@ -191,8 +191,8 @@ Up and Down move between rows; section headings are skipped. What Enter does
 depends on the row:
 
 - **A switch** (`on` or `off`) changes at once. Space does too.
-- **A choice** (thinking level, theme) moves to the next value; Left and Right
-  move either way.
+- **A choice** (thinking level) moves to the next value; Left and Right move
+  either way.
 - **A value typed in** (auto-compact threshold, reasoning guard) turns the value
   into an input. Enter applies it and Escape abandons it. A value that does not
   parse leaves the setting as it was, and the problem shows in red under the
@@ -221,11 +221,15 @@ from the session snapshot, and how it writes:
 - Model, Ctrl+P rotation, extensions, local backends, adding a provider: the
   screens their commands open today, opened by the TUI's own methods.
 
-A typed row parses its text with the same parse function its command uses. The
-writes go through the `SessionClient` setters, which already cross the wire for
-an attached TUI and are what RPC calls; a refusal arrives as an exception, and
-its message shows in red under the row. A row is greyed with its reason where
-the session lacks the capability.
+A typed row parses its text with the same parse function its command uses, and
+its input opens on the value in force (the reasoning guard's budget, not just
+`on`), so Enter on unchanged text changes nothing. The writes go through the
+`SessionClient` setters, which already cross the wire for an attached TUI and
+are what RPC calls; a refusal arrives as an exception, and its message shows in
+red under the row until the highlight moves on. A row the session cannot change
+(thinking level, where the session has no thinking controls or the model no
+levels) is greyed, with its reason shown under it from the start. Timed
+compaction that is on while auto-compact is off says that it does nothing.
 
 The rows do not run slash commands. A command's result is handled inline in the
 prompt's submit path, together with restoring the prompt text and routing the
@@ -235,12 +239,13 @@ and a refusal would come back as a message no row can tell from a status.
 ### Commands open the list
 
 `/settings` opens the list at the top. A setting's command given no arguments,
-such as `/keepalive`, `/autocompact` or `/reasoning-guard`, opens it at that
-setting's row in the TUI, after showing the command's status message in the
-transcript as today. The message carries what no row can (the idle plan, or that
-timed compaction is on but does nothing while auto-compact is off), and is still
-there when the list closes. The TUI keeps the table from command name to row, so
-`commands.py` names no rows, and other frontends see no change.
+such as `/keepalive`, `/autocompact`, `/autocompact timed` or
+`/reasoning-guard`, opens it at that setting's row in the TUI. The command's
+status message shows above the rows, in place of the output window it would
+otherwise open, and goes into the transcript too. The message carries what no
+row can (the idle plan, for one), and is still there when the list closes. The
+TUI keeps the table from command name to row, so `commands.py` names no rows,
+and other frontends see no change.
 
 Commands that open a task screen keep doing so: `/model`, `/scoped-models`,
 `/extensions`, `/login`, `/logout`, `/local` and `/theme` open their screens

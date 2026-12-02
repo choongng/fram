@@ -1898,6 +1898,8 @@ async def run_print_mode(
                 )
             if command.sidebar_toggle_requested:
                 message = "The /sidebar command is interactive-only."
+            if command.settings_requested and not message:
+                message = "The /settings command is interactive-only."
             if command.extensions_picker_requested:
                 message = format_extension_choices(session.extension_choices)
             if command.reload_requested:

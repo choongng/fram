@@ -11,7 +11,7 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Accept a highlighted non-file completion; otherwise submit the prompt exactly as typed (including `@` file-reference text) |
+| `Enter` | Accept a highlighted non-file completion; otherwise submit the prompt exactly as typed (including `@` file-reference text). A suggested command value with none of it typed is accepted only after choosing it with the arrow keys. |
 | `Ctrl+J` | Insert a newline |
 | `Esc` | Cancel the active run |
 | `Enter` (while running) | Queue text as steering for the current run |

@@ -92,7 +92,7 @@ def test_command_completion_suggests_registered_commands() -> None:
         prompt_templates=(),
     )
 
-    assert [item.display for item in state.items] == ["/session", "/skills"]
+    assert [item.display for item in state.items] == ["/session", "/settings", "/skills"]
     assert state.selected is not None
     assert state.selected.apply("/se") == "/session"
 

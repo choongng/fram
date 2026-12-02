@@ -182,6 +182,7 @@ class CommandResult:
     scoped_models_picker_requested: bool = False
     skills_picker_requested: bool = False
     theme_picker_requested: bool = False
+    settings_requested: bool = False
     thinking_level: str | None = None
     theme: str | None = None
     message: str | None = None
@@ -573,6 +574,15 @@ def create_default_command_registry() -> CommandRegistry:
             description="Show or set the TUI theme.",
             handler=_theme_command,
             search_terms=("light", "dark", "contrast"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="settings",
+            args=CommandArgs(),
+            description="Show and change every setting in one list.",
+            handler=_settings_command,
+            search_terms=("preferences", "options", "config"),
         )
     )
     registry.register(
@@ -1070,6 +1080,10 @@ def _thinking_status_lines(session: CommandSession) -> list[str]:
 def _thinking_unavailable_reason(session: CommandSession) -> str | None:
     reason = getattr(session, "thinking_unavailable_reason", None)
     return reason if isinstance(reason, str) and reason else None
+
+
+def _settings_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, settings_requested=True)
 
 
 def _theme_command(context: CommandContext) -> CommandResult:
