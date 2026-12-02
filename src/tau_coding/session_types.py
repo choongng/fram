@@ -27,6 +27,18 @@ class ModelChoice:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelSettingsInfo:
+    """What the user has saved of a model, and what they may save."""
+
+    #: Whether the model may be added to or removed from the scoped list.
+    can_star: bool
+    #: Whether a default thinking level may be saved for the model.
+    can_set_thinking_default: bool
+    #: The saved default thinking level, None when none is saved.
+    thinking_default: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ExtensionChoice:
     """An extension the user can switch off or on, as `/extensions` lists it.
 

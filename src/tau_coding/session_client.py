@@ -85,6 +85,7 @@ OPTIONAL_CALLS: frozenset[str] = frozenset(
         "unarchive_project",
         "unarchive_session",
         "set_label",
+        "set_thinking_default",
         "set_thinking_level",
         "toggle_scoped_model",
         "tree_choices",
@@ -99,6 +100,10 @@ class ModelInfo:
     The answer of `SessionClient.describe_models`. A frontend that lists
     models with their limits and prices has it from here: the provider
     settings it would otherwise read are on the session's machine.
+
+    `thinking_default`, `can_star` and `can_set_thinking_default` are what
+    the user saved and may save. Only `describe_models` fills them; in
+    `SessionSnapshot.model_info` they keep their defaults.
     """
 
     provider_name: str
@@ -111,6 +116,15 @@ class ModelInfo:
     context_window: int
     max_tokens: int
     cost: Mapping[str, float]
+    #: The thinking levels the model offers, empty when it has none.
+    thinking_levels: tuple[str, ...] = ()
+    #: The saved level a switch to the model starts at, over the current one;
+    #: None when none is saved.
+    thinking_default: str | None = None
+    #: Whether `toggle_scoped_model` may add or remove the model.
+    can_star: bool = False
+    #: Whether `set_thinking_default` may save a default for the model.
+    can_set_thinking_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +548,15 @@ class SessionClient(Protocol):
     async def refresh_model_catalogs(self) -> None: ...
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]: ...
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        """Save the thinking level a switch to `choice` starts at; None clears it.
+
+        The model is not made active. A level the model does not offer is
+        refused, as is a model whose `ModelInfo.can_set_thinking_default` is
+        false.
+        """
+        ...
 
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None: ...
 

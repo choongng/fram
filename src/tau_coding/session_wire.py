@@ -567,6 +567,8 @@ class SessionCalls(Protocol):
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]: ...
 
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None: ...
+
     async def cycle_scoped_model(self, reverse: bool) -> None: ...
 
     async def set_thinking_level(self, level: str, commit: bool) -> None: ...
@@ -701,6 +703,7 @@ _SESSION_METHODS = (
     "forget_login",
     "refresh_model_catalogs",
     "toggle_scoped_model",
+    "set_thinking_default",
     "cycle_scoped_model",
     "set_thinking_level",
     "cycle_thinking_level",
@@ -1135,6 +1138,9 @@ class SessionServer:
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
         return list(await self._client.toggle_scoped_model(choice))
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        await self._client.set_thinking_default(choice, level)
 
     async def cycle_scoped_model(self, reverse: bool) -> None:
         await self._client.cycle_scoped_model(reverse=reverse)
@@ -1633,6 +1639,14 @@ class RemoteSessionClient:
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
         return tuple(await self._calls.toggle_scoped_model(choice))
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        try:
+            await self._calls.set_thinking_default(choice, level)
+        except RemoteError as exc:
+            if exc.code != "no_such_method":
+                raise
+            raise NotImplementedError("This server cannot save thinking defaults") from exc
 
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None:
         await self._calls.cycle_scoped_model(reverse)

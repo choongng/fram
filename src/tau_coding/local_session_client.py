@@ -61,6 +61,7 @@ from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
+    ModelSettingsInfo,
     QueuePromptResult,
     SessionTreeBranchResult,
     SessionTreeChoice,
@@ -84,6 +85,7 @@ _SESSION_CALLS: tuple[str, ...] = (
     "refresh_model_catalogs",
     "run_terminal_command",
     "set_label",
+    "set_thinking_default",
     "toggle_scoped_model",
     "tree_choices",
 )
@@ -163,11 +165,18 @@ def _session_file(session: Any) -> Path | None:
     return storage.path if isinstance(storage, JsonlSessionStorage) else None
 
 
-def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
+def model_info(
+    session: Any,
+    choice: ModelChoice | None = None,
+    settings: ModelSettingsInfo | None = None,
+) -> ModelInfo:
     """Say what the session's configuration holds of a model, the selected one by default.
 
     Where the configuration is silent the answer is what a Pi client is told
     of a model nothing describes: text in, completions API, no prices.
+    `settings`, the session's `describe_model_settings` answer for the
+    model, fills what the user saved and may save; without it those fields
+    keep their defaults.
     """
     selected = choice or ModelChoice(provider_name=session.provider_name, model=session.model)
     provider_config = getattr(session, "provider_config", None)
@@ -202,6 +211,14 @@ def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
         else None
     )
     cost = metadata.cost if metadata is not None else {}
+    active = selected == ModelChoice(provider_name=session.provider_name, model=session.model)
+    thinking_levels = (
+        provider_thinking_levels(provider, model=selected.model)
+        if provider is not None
+        else tuple(getattr(session, "available_thinking_levels", ()))
+        if active
+        else ()
+    )
     return ModelInfo(
         provider_name=selected.provider_name,
         model=selected.model,
@@ -228,6 +245,10 @@ def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
             "cacheRead": cost.get("cacheRead", 0.0),
             "cacheWrite": cost.get("cacheWrite", 0.0),
         },
+        thinking_levels=tuple(thinking_levels),
+        thinking_default=settings.thinking_default if settings is not None else None,
+        can_star=settings is not None and settings.can_star,
+        can_set_thinking_default=settings is not None and settings.can_set_thinking_default,
     )
 
 
@@ -745,7 +766,13 @@ class LocalSessionClient:
             await self.publish()
 
     async def describe_models(self, choices: Sequence[ModelChoice]) -> tuple[ModelInfo, ...]:
-        return tuple(model_info(self._session, choice) for choice in choices)
+        describe = getattr(self._session, "describe_model_settings", None)
+        if not callable(describe):
+            return tuple(model_info(self._session, choice) for choice in choices)
+        return tuple(
+            model_info(self._session, choice, settings)
+            for choice, settings in zip(choices, describe(choices), strict=True)
+        )
 
     async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None:
         try:
@@ -826,6 +853,15 @@ class LocalSessionClient:
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
         try:
             return tuple(self._session.toggle_scoped_model(choice))
+        finally:
+            await self.publish()
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        save = getattr(self._session, "set_thinking_default", None)
+        if save is None:
+            raise NotImplementedError("This session cannot save thinking defaults")
+        try:
+            save(choice, level)
         finally:
             await self.publish()
 

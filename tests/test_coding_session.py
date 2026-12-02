@@ -5,12 +5,13 @@ import sys
 from collections.abc import AsyncIterator, Sequence
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from PIL import Image
 
 from conftest import isolate_home
+from model_default_helpers import model_default_session
 from pi_event_helpers import assistant_done, assistant_error, assistant_start
 from tau_agent import (
     AgentMessage,
@@ -89,6 +90,7 @@ from tau_coding.extensions import (
     ProviderModel,
 )
 from tau_coding.extensions.runtime import InputHookOutcome
+from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_config import ProviderModelMetadata, provider_thinking_levels
 from tau_coding.session import (
@@ -9935,3 +9937,191 @@ async def test_provider_settings_carry_the_catalog_resolve_model_choice_checks(
         assert codex.context_windows == {"live-model": 500_000}
     finally:
         await session.aclose()
+
+
+async def _switch_by_selection(session: CodingSession, choice: ModelChoice) -> None:
+    await session.select_provider_model(choice, persist_default=False)
+
+
+async def _switch_by_choice(session: CodingSession, choice: ModelChoice) -> None:
+    session.set_model_choice(choice)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("switch", [_switch_by_selection, _switch_by_choice])
+async def test_a_switch_falls_to_the_models_default_when_it_lacks_the_current_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: Any
+) -> None:
+    # Saving nothing, so no later sync with saved settings moves the level.
+    session, _ = await model_default_session(
+        tmp_path,
+        monkeypatch,
+        thinking_defaults={"reasoner": "high"},
+        persist_provider_settings=False,
+        start=ModelChoice("other", "plain"),
+    )
+    # `other:plain` has no levels; the level it holds is not one `reasoner` offers.
+    assert session.thinking_level not in ("default", "low", "high")
+
+    await switch(session, ModelChoice("openai", "reasoner"))
+
+    assert session.model == "reasoner"
+    assert session.thinking_level == "high"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("switch", [_switch_by_selection, _switch_by_choice])
+async def test_a_switch_ignores_a_model_default_the_model_does_not_offer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: Any
+) -> None:
+    # Saving nothing, so no later sync with saved settings moves the level.
+    session, _ = await model_default_session(
+        tmp_path,
+        monkeypatch,
+        thinking_defaults={"reasoner": "medium"},
+        persist_provider_settings=False,
+        start=ModelChoice("other", "plain"),
+    )
+
+    await switch(session, ModelChoice("openai", "reasoner"))
+
+    # The provider's default, as with no model default at all.
+    assert session.thinking_level == "low"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("switch", [_switch_by_selection, _switch_by_choice])
+async def test_a_switch_starts_at_the_models_default_over_the_current_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: Any
+) -> None:
+    # The model offers the current level too; its remembered one still wins.
+    session, _ = await model_default_session(
+        tmp_path,
+        monkeypatch,
+        thinking_defaults={"reasoner": "high"},
+        persist_provider_settings=False,
+        start=ModelChoice("other", "deep"),
+    )
+    await session.set_thinking_level("low", persist_preference=False)
+
+    await switch(session, ModelChoice("openai", "reasoner"))
+
+    assert session.model == "reasoner"
+    assert session.thinking_level == "high"
+
+
+@pytest.mark.anyio
+async def test_a_thinking_default_is_saved_cleared_and_leaves_the_model_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, tau_paths = await model_default_session(tmp_path, monkeypatch)
+    reasoner = ModelChoice("openai", "reasoner")
+    client = LocalSessionClient(session)
+
+    await client.set_thinking_default(reasoner, "high")
+
+    assert session.model == "plain"
+    saved = load_provider_settings(tau_paths).get_provider("openai")
+    assert saved.thinking_defaults == {"reasoner": "high"}
+    (info,) = await client.describe_models([reasoner])
+    assert info.thinking_default == "high"
+
+    await client.set_thinking_default(reasoner, None)
+
+    saved = load_provider_settings(tau_paths).get_provider("openai")
+    assert saved.thinking_defaults == {}
+    (info,) = await client.describe_models([reasoner])
+    assert info.thinking_default is None
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_thinking_default_the_model_does_not_offer_is_refused_and_not_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, tau_paths = await model_default_session(tmp_path, monkeypatch)
+
+    with pytest.raises(ProviderConfigError, match="not available"):
+        session.set_thinking_default(ModelChoice("openai", "reasoner"), "medium")
+    with pytest.raises(ProviderConfigError, match="has no thinking levels"):
+        session.set_thinking_default(ModelChoice("openai", "plain"), "low")
+    with pytest.raises(ProviderConfigError, match="not saved in the provider settings"):
+        session.set_thinking_default(ModelChoice("openai", "absent"), "low")
+
+    assert not (tau_paths.home / "providers.json").exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_session_that_saves_no_provider_settings_writes_no_thinking_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, tau_paths = await model_default_session(
+        tmp_path, monkeypatch, persist_provider_settings=False
+    )
+    reasoner = ModelChoice("openai", "reasoner")
+
+    with pytest.raises(ProviderConfigError, match="does not save provider settings"):
+        session.set_thinking_default(reasoner, "high")
+
+    (info,) = await LocalSessionClient(session).describe_models([reasoner])
+    assert (info.can_star, info.can_set_thinking_default) == (False, False)
+    assert not (tau_paths.home / "providers.json").exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_model_is_described_with_its_thinking_levels_default_and_starring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, _ = await model_default_session(
+        tmp_path, monkeypatch, thinking_defaults={"reasoner": "high"}
+    )
+
+    plain, reasoner, missing = await LocalSessionClient(session).describe_models(
+        [
+            ModelChoice("openai", "plain"),
+            ModelChoice("openai", "reasoner"),
+            ModelChoice("openai", "absent"),
+        ]
+    )
+
+    assert (plain.thinking_levels, plain.thinking_default) == ((), None)
+    assert (reasoner.thinking_levels, reasoner.thinking_default) == (
+        ("default", "low", "high"),
+        "high",
+    )
+    assert (reasoner.can_star, reasoner.can_set_thinking_default) == (True, True)
+    assert (plain.can_star, plain.can_set_thinking_default) == (True, False)
+    assert (missing.can_star, missing.can_set_thinking_default) == (False, False)
+    # The setter refuses exactly where the description says it would.
+    for info in (plain, missing):
+        with pytest.raises(ProviderConfigError):
+            session.set_thinking_default(ModelChoice(info.provider_name, info.model), "low")
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_dynamic_provider_has_no_saved_thinking_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, tau_paths = await model_default_session(tmp_path, monkeypatch)
+    session.extension_runtime.provider_registry.register(
+        "test",
+        DynamicProvider(
+            id="local",
+            display_name="Local",
+            models=(ProviderModel("reasoner", reasoning=True, thinking_levels=("off", "high")),),
+            default_model="reasoner",
+            transport=OpenAICompatibleTransport("http://localhost:8080/v1"),
+        ),
+    )
+    dynamic = ModelChoice("local", "reasoner")
+
+    with pytest.raises(ProviderConfigError, match="Dynamic provider local"):
+        session.set_thinking_default(dynamic, "high")
+
+    (info,) = await LocalSessionClient(session).describe_models([dynamic])
+    assert (info.can_set_thinking_default, info.thinking_default) == (False, None)
+    assert not (tau_paths.home / "providers.json").exists()
+    await session.aclose()

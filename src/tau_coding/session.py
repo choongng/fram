@@ -258,6 +258,9 @@ from tau_coding.session_types import (
     ModelSelectionResult as ModelSelectionResult,
 )
 from tau_coding.session_types import (
+    ModelSettingsInfo as ModelSettingsInfo,
+)
+from tau_coding.session_types import (
     QueuePromptResult as QueuePromptResult,
 )
 from tau_coding.session_types import (
@@ -3376,15 +3379,63 @@ class CodingSession:
         """Return whether a provider/model pair is in the scoped model list."""
         return choice in self.scoped_model_choices
 
-    def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
-        """Add or remove a model from the persisted scoped model list."""
+    def describe_model_settings(
+        self, choices: Sequence[ModelChoice]
+    ) -> tuple[ModelSettingsInfo, ...]:
+        """What the user has saved of each of `choices`, and what they may save."""
+        available = frozenset(self.available_model_choices)
+        scoped = frozenset(self.scoped_model_choices)
+        durable_settings = self._durable_settings_for_write()
+        described: list[ModelSettingsInfo] = []
+        for choice in choices:
+            try:
+                saved = (
+                    durable_settings.get_provider(choice.provider_name)
+                    if durable_settings is not None
+                    else None
+                )
+            except ProviderConfigError:
+                saved = None
+            described.append(
+                ModelSettingsInfo(
+                    can_star=_succeeds(
+                        self._scoped_toggle, choice, available=available, scoped=scoped
+                    ),
+                    can_set_thinking_default=_succeeds(self._thinking_default_provider, choice),
+                    thinking_default=(
+                        saved.thinking_defaults.get(choice.model) if saved is not None else None
+                    ),
+                )
+            )
+        return tuple(described)
+
+    def _durable_settings_for_write(self) -> ProviderSettings | None:
+        return cast(
+            "ProviderSettings | None",
+            getattr(self, "_durable_provider_settings", self._provider_settings),
+        )
+
+    def _scoped_toggle(
+        self,
+        choice: ModelChoice,
+        *,
+        available: frozenset[ModelChoice] | None = None,
+        scoped: frozenset[ModelChoice] | None = None,
+    ) -> Callable[..., ProviderSettings]:
+        """The writer that would toggle `choice`; raises when it cannot be starred.
+
+        `available` and `scoped`, when given, stand for the session's
+        available and scoped model choices, so a caller asking of many
+        models works them out once.
+        """
         if self._provider_settings is None:
             raise ProviderConfigError("Provider settings are not available for this session")
         if not self._saves_provider_settings():
             raise ProviderConfigError("This session does not save provider settings")
-        available = set(self.available_model_choices)
-        existing = choice in self.scoped_model_choices
-        durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
+        if available is None:
+            available = frozenset(self.available_model_choices)
+        existing = choice in (scoped if scoped is not None else self.scoped_model_choices)
+        durable_settings = self._durable_settings_for_write()
         effective = self._provider_registry.effective(choice.provider_name)
         if effective is not None and isinstance(effective.definition, DynamicProvider):
             if not (
@@ -3398,23 +3449,78 @@ class CodingSession:
                 raise ProviderConfigError(
                     f"Model is unavailable: {choice.provider_name}:{choice.model}"
                 )
-            toggle = toggle_saved_stable_scoped_model
-        else:
-            if choice not in available:
-                raise ProviderConfigError(
-                    f"Model is not available: {choice.provider_name}:{choice.model}"
-                )
-            durable_provider = (
-                durable_settings.get_provider(choice.provider_name)
-                if durable_settings is not None
-                else None
+            return toggle_saved_stable_scoped_model
+        if choice not in available:
+            raise ProviderConfigError(
+                f"Model is not available: {choice.provider_name}:{choice.model}"
             )
-            toggle = (
-                toggle_saved_scoped_model
-                if durable_provider is not None and choice.model in durable_provider.models
-                else toggle_saved_stable_scoped_model
-            )
+        durable_provider = (
+            durable_settings.get_provider(choice.provider_name)
+            if durable_settings is not None
+            else None
+        )
+        return (
+            toggle_saved_scoped_model
+            if durable_provider is not None and choice.model in durable_provider.models
+            else toggle_saved_stable_scoped_model
+        )
 
+    def _thinking_default_provider(self, choice: ModelChoice) -> ProviderConfig:
+        """The saved provider `set_thinking_default` would write `choice`'s default to.
+
+        Raises when there is none: the session saves no provider settings,
+        the provider is dynamic, or the saved provider does not list the
+        model or gives it no thinking levels.
+        """
+        if self._provider_settings is None:
+            raise ProviderConfigError("Provider settings are not available for this session")
+        if not self._saves_provider_settings():
+            raise ProviderConfigError("This session does not save provider settings")
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            raise ProviderConfigError(
+                f"Dynamic provider {choice.provider_name} has no saved thinking defaults"
+            )
+        durable_settings = self._durable_settings_for_write()
+        if durable_settings is None:
+            raise ProviderConfigError("Provider settings are not available for this session")
+        provider = durable_settings.get_provider(choice.provider_name)
+        if choice.model not in provider.models:
+            raise ProviderConfigError(
+                f"Model is not saved in the provider settings: "
+                f"{choice.provider_name}:{choice.model}"
+            )
+        if not provider_thinking_levels(provider, model=choice.model):
+            raise ProviderConfigError(
+                f"{choice.provider_name}:{choice.model} has no thinking levels"
+            )
+        return provider
+
+    def set_thinking_default(self, choice: ModelChoice, level: ThinkingLevel | None) -> None:
+        """Save `choice`'s default thinking level without making it active; None clears it.
+
+        Refused where `_thinking_default_provider` finds no saved provider
+        for it, and for a level the model does not offer.
+        """
+        self._thinking_default_provider(choice)
+        durable_settings = self._durable_settings_for_write()
+        updated_settings = save_provider_thinking_level(
+            provider_name=choice.provider_name,
+            model=choice.model,
+            thinking_level=level,
+            paths=self._resource_paths.home_paths,
+            fallback_settings=durable_settings,
+        )
+        if hasattr(self, "_durable_provider_settings"):
+            self._durable_provider_settings = updated_settings
+            self._apply_runtime_model_catalogs()
+        else:  # narrowly supports lightweight host/test session doubles
+            self._provider_settings = updated_settings
+
+    def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
+        """Add or remove a model from the persisted scoped model list."""
+        toggle = self._scoped_toggle(choice)
+        durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
         updated_settings = toggle(
             provider_name=choice.provider_name,
             model=choice.model,
@@ -7714,6 +7820,15 @@ class _BuiltProvider:
     inference_provider: str | None = None
     inference_provider_mode: InferenceProviderMode = "automatic"
     image_support: bool | None = None
+
+
+def _succeeds(attempt: Callable[..., object], *arguments: object, **options: object) -> bool:
+    """Whether `attempt(*arguments, **options)` runs without a `ProviderConfigError`."""
+    try:
+        attempt(*arguments, **options)
+    except ProviderConfigError:
+        return False
+    return True
 
 
 def _coerced_thinking_level(

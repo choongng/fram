@@ -588,11 +588,14 @@ def save_provider_thinking_level(
     *,
     provider_name: str,
     model: str,
-    thinking_level: ThinkingLevel,
+    thinking_level: ThinkingLevel | None,
     paths: TauPaths | None = None,
     fallback_settings: ProviderSettings | None = None,
 ) -> ProviderSettings:
-    """Reload settings, persist one provider/model thinking preference, and return them."""
+    """Reload settings, persist one provider/model thinking preference, and return them.
+
+    None clears the preference.
+    """
     settings = _load_provider_settings_for_write(paths, fallback_settings=fallback_settings)
     updated = set_provider_thinking_level(
         settings,
@@ -714,23 +717,27 @@ def set_provider_thinking_level(
     *,
     provider_name: str,
     model: str,
-    thinking_level: ThinkingLevel,
+    thinking_level: ThinkingLevel | None,
 ) -> ProviderSettings:
-    """Return settings with a remembered thinking level for one provider/model."""
+    """Return settings with a remembered thinking level for one provider/model.
+
+    None forgets the level, so the model falls back to its provider's default.
+    """
     provider = settings.get_provider(provider_name)
     validate_provider_model(provider, model)
-    normalized = normalize_thinking_level(thinking_level)
-    available = provider_thinking_levels(provider, model=model)
-    if normalized not in available:
-        modes = ", ".join(available) or "none"
-        raise ProviderConfigError(
-            f"Thinking mode {normalized} is not available for "
-            f"{provider_name}:{model}. Available modes: {modes}"
-        )
-    updated_provider = replace(
-        provider,
-        thinking_defaults={**provider.thinking_defaults, model: normalized},
-    )
+    if thinking_level is None:
+        defaults = {key: level for key, level in provider.thinking_defaults.items() if key != model}
+    else:
+        normalized = normalize_thinking_level(thinking_level)
+        available = provider_thinking_levels(provider, model=model)
+        if normalized not in available:
+            modes = ", ".join(available) or "none"
+            raise ProviderConfigError(
+                f"Thinking mode {normalized} is not available for "
+                f"{provider_name}:{model}. Available modes: {modes}"
+            )
+        defaults = {**provider.thinking_defaults, model: normalized}
+    updated_provider = replace(provider, thinking_defaults=defaults)
     providers = tuple(
         updated_provider if item.name == provider_name else item for item in settings.providers
     )
