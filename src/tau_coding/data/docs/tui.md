@@ -1,9 +1,9 @@
 # Tau TUI
 
 Tau's interactive interface uses Textual behind an adapter boundary. The
-portable `tau_agent` harness emits provider-neutral events; the TUI renders
-them and owns interaction. Ctrl+P cycles forward through scoped models;
-Shift+Ctrl+P cycles backward.
+portable `tau_agent` harness emits provider-neutral events; the TUI renders them
+and owns interaction. Ctrl+P cycles forward through starred models; Shift+Ctrl+P
+cycles backward.
 
 ## `/system`
 
@@ -24,27 +24,33 @@ token-weighted. TTFT is the arithmetic mean of provider-wait time through Tau's
 first text, thinking, or tool-call output event. Older assistant messages
 without persisted timing still count toward token usage but not these metrics.
 
-## `/model` and `/scoped-models`
+## `/model` and starred models
 
-The pickers open from cached/bundled choices immediately, then start remote
-catalog refresh only after the first screen refresh and update the open list.
+`/model` opens the Models dialog: the model list, with a pane for the
+highlighted model beside it. Alt+Enter stars or unstars the highlighted model,
+F2 shows only the starred ones, and Ctrl+P cycles through them. In the pane,
+Space ticks `Starred` and ←/→ choose the model's default thinking level. Changes
+wait until Done (Ctrl+S) or Use Model (Enter) applies them; Escape discards
+them.
+
+The dialog opens from cached/bundled choices immediately, then starts remote
+catalog refresh only after the first screen refresh and updates the open list.
 The virtualized model list renders only visible rows and does not mount the
-entire catalog twice. Closing either picker cancels its owned catalog refresh;
-closing scoped models without changing the effective thinking level avoids
-refreshing the sidebar. A model selected from the picker updates the session
-after the modal has closed. This includes the
+entire catalog twice. Closing the dialog cancels its owned catalog refresh;
+closing it with nothing to apply avoids refreshing the sidebar. A model chosen
+in the dialog updates the session after the modal has closed. This includes the
 account-scoped OpenAI Codex model snapshot, so models discovered in an earlier
-session are available before a refresh. Both commands refresh the Codex catalog;
+session are available before a refresh. The dialog refreshes the Codex catalog;
 refresh failures leave the existing list usable. A missing active model after a
-catalog refresh does not prevent either picker from opening or interrupt the
-committed provider. Model selections and thinking
-changes in the TUI update immediately, but only the final selection is recorded
-in session history before the next accepted user message. At that commit point,
-Tau also remembers the selected model and any explicitly chosen thinking level
-for that provider/model pair. Unsent selections are lost on restart and leave
-saved defaults unchanged. Automatic thinking coercion during a model preview is
-never saved. Use `tau update --models` for forced public-catalog revalidation or
-`TAU_OFFLINE=1` to disable catalog network access.
+catalog refresh does not prevent the dialog from opening or interrupt the
+committed provider. Model selections and thinking changes in the TUI update
+immediately, but only the final selection is recorded in session history before
+the next accepted user message. At that commit point, Tau also remembers the
+selected model and any explicitly chosen thinking level for that provider/model
+pair. Unsent selections are lost on restart and leave saved defaults unchanged.
+Automatic thinking coercion during a model preview is never saved. Use
+`tau update --models` for forced public-catalog revalidation or `TAU_OFFLINE=1`
+to disable catalog network access.
 
 ## `/sidebar`
 

@@ -81,10 +81,12 @@ to search and run them. Common ones:
 - `/session` — show model, tools, skills, and context usage for the session. Text selected in this modal is copied to the clipboard automatically.
 - `/system` — show the active system prompt grouped by source in the transcript without adding it to context or session history
 - `/settings` — every session setting in one list (see below)
-- `/model` — pick the active model
+- `/model` — choose the active model, star models, and set each model's
+  default thinking level (see [Models and starring](#models-and-starring))
 - `/tools` — search active tools by origin and open their full descriptions
-- `/extensions` — switch extensions off or on: **Enter** or **Space** switches
-  the highlighted one, and **Escape** applies the changes and reloads
+- `/extensions` — switch extensions off or on: **Space** (or a click on a
+  row's box) marks the highlighted one to switch, and **Apply** (**Enter** or
+  **Ctrl+S**) applies the changes and reloads; **Escape** throws them away
 - `/compact` — summarize and shrink the context
 - `/resume`, `/tree` — open previous sessions or branch from history
 - `/prompts` — search prompt templates, insert an invocation, or edit the template file with **Ctrl+E**
@@ -115,34 +117,50 @@ and its usage.
 
 ### Dialogs
 
-Every dialog the commands open works the same way. The line at its foot names
-the keys it takes, such as `Enter selects · Esc cancels`. **Enter** does the
-highlighted thing. **Esc** cancels a dialog that asks you for something, so
-nothing changes; it closes a panel or viewer, keeping what you did there; and in
-the login flow it goes back one step, while **Ctrl+D** closes the flow. The help
-line always says which. **Alt+Enter** is a row's second action, such as
-archiving a session. A key whose help ends with `…`, such as `L labels…`, asks
-for more before it acts. When Tau asks before deleting something, the highlight
-starts on **Cancel**. The full list is under [Keyboard
+Every dialog the commands open works the same way. It ends in a row of buttons
+named for what they do, such as `Close · Archive · Resume`, and any of them can
+be clicked. The rightmost is the default, and **Enter** presses it from anywhere
+in the dialog; it is dimmed, and Enter does nothing, when there is nothing to
+do. **Esc** presses **Cancel**, **Close** or **Back**: Cancel in a dialog that
+asks you for something, so nothing changes; Close in a panel or viewer, keeping
+what you did there; and Back in the login flow, which goes back one step, while
+**Ctrl+D** closes the flow.
+
+**Enter** commits or opens: it runs the highlighted row's action, or opens what
+the row leads to. It never changes a value in place. A value changes with
+**Space**, which switches or ticks the highlighted row, with **Left** and
+**Right**, which choose among its values, or with a click on it. **Alt+Enter**
+is a row's second action, such as archiving a session or starring a model. In
+the session picker's archived view (**F2**), **Enter** restores the highlighted
+session and resumes it; **Alt+Enter** only restores it.
+
+The extensions screen and the Models dialog are forms: they hold your changes
+until **Apply** or **Done**, and **Esc** throws them away.
+
+The line at a dialog's foot names the keys its buttons do not show, such as
+`Alt+Enter archives · F2 shows archived`. A key whose help ends with `…`, such
+as `L labels…`, asks for more before it acts. When Tau asks before deleting
+something, the highlight starts on **Cancel**. The full list is under [Keyboard
 shortcuts](/reference/keybindings/#dialogs).
 
 ### The settings list
 
 `/settings` opens every session setting in one list: each row has the setting's
 name on the left, its value on the right, and what it does underneath. Move with
-**Up** and **Down**. What **Enter** does depends on the row:
+**Up** and **Down**. Each row changes in its own way, and a click on a switch's
+or a choice's value changes it too:
 
-- **On or off** (keepalive, timed compaction) switches at once; **Space** does
-  too.
-- **A choice** (thinking level) moves to the next value; **Left** and **Right**
-  move either way.
-- **A typed value** opens an input: the auto-compact threshold takes a token
-  count, a percentage (`80%`) or `off`; the reasoning guard takes `on`, `off` or
-  a budget in characters. **Enter** applies it and **Escape** abandons it.
-- **A screen** (model, Ctrl+P rotation, theme, extensions, local backends,
-  logging in, adding an API endpoint) opens that setting's picker on top of the
-  list. When it closes, the list shows the new value of the model, rotation,
-  theme or extensions.
+- **On or off** (keepalive, timed compaction) switches at once with **Space**.
+- **A choice** (thinking level) moves either way with **Left** and **Right**.
+- **A typed value** opens an input on **Enter** (or **Edit…**): the auto-compact
+  threshold takes a token count, a percentage (`80%`) or `off`; the reasoning
+  guard takes `on`, `off` or a budget in characters. **Enter** applies it and
+  **Escape** abandons it.
+- **A screen** (model, starred models, theme, extensions, local backends,
+  logging in, adding an API endpoint) opens on **Enter** (or **Open**) on top of
+  the list. When it closes, the list shows the new value of the model, starred
+  models, theme or extensions. **Starred models** opens the Models dialog
+  showing only the starred ones.
 
 A value that does not read, or that the session refuses, leaves the setting as
 it was, with the reason in red under the row. A row the session cannot change,
@@ -306,20 +324,49 @@ when you want to reduce what is sent to the model.
 
 ## Picking models and themes
 
-- **`/model`** opens the model picker from cached/bundled models immediately,
-  then refreshes catalogs in the background after the picker first renders.
-  Its model list renders only visible rows and updates the open list. Closing
-  either model picker stops its in-progress catalog refresh; cancelling a
-  scoped-model picker does not rebuild the sidebar unnecessarily. The
-  account-scoped Codex snapshot is also reused across sessions, and `/model`
-  refreshes it.
-- **`/scoped-models`** opens the favorite-model picker and refreshes provider
-  catalogs in the background too, so newly discovered Codex models can be
-  scoped without opening `/model` first. Use `tau update --models` to force
-  public-catalog refresh or `TAU_OFFLINE=1` to disable catalog network access.
-- **Ctrl+P** quickly cycles forward through your *scoped* (favorite) models;
-  **Shift+Ctrl+P** cycles backward. Neither opens the picker. Manage that list
-  with `/scoped-models`.
+### Models and starring
+
+**`/model`** opens the Models dialog: every model of every usable provider on
+the left, and on the right a pane for the highlighted one. `★` marks a starred
+model and `●` the active one. Type to search the list.
+
+- **Use Model** (**Enter**) switches to the highlighted model and closes.
+  **Done** (**Ctrl+S**) keeps the active model. Either applies the stars and
+  defaults you changed; **Cancel** (**Esc**) throws them away. Done and Ctrl+S
+  do nothing until something changes.
+- **Alt+Enter** stars or unstars the highlighted model. **F2** shows only the
+  starred models, and all models again.
+- **Tab** moves into the pane and back. There **Up** and **Down** move between
+  its two controls: **Space** ticks `Starred`, and **Left** and **Right** choose
+  the model's `Default thinking` level, the level a session uses when it starts
+  on the model or switches to it from a level the model does not offer.
+  `not set` leaves it to the provider. Clicking either control changes it too.
+  The pane also shows the model's context window, output limit, input types, and
+  price when the catalog has one.
+- **Ctrl+P** cycles forward through your starred models; **Shift+Ctrl+P** cycles
+  backward. Neither opens the dialog.
+
+Changes are applied when the dialog closes, against the starred models as they
+are then, so a model starred elsewhere meanwhile is not unstarred. If the
+session refuses a change, the rest are applied and an alert names the refused
+ones. Under 90 columns the pane sits below the list.
+
+The dialog opens from cached/bundled models immediately, then refreshes catalogs
+in the background, including the account-scoped Codex snapshot, and updates the
+open list, which renders only visible rows. Closing the dialog stops its catalog
+refresh. Use `tau update --models` to force public-catalog refresh or
+`TAU_OFFLINE=1` to disable catalog network access.
+
+> [!NOTE] Tau departs from Pi here
+> Pi calls these models *scoped* and edits them with a separate
+> `/scoped-models` command. Tau folds them into the Models dialog and calls them
+> *starred*; there is no `/scoped-models`. Tau's own `scoped_models` key in
+> `~/.tau/providers.json` keeps Pi's word, as do the `toggle_scoped_model` and
+> `cycle_scoped_model` session calls. Pi stores its list as `enabledModels` in
+> its `settings.json`, so nothing is shared between the two.
+
+### Selections and themes
+
 - Model and thinking selections update the status display immediately. Tau records
   only the final selections when you send the next message, before that message
   enters session history. It then remembers the selected model and any explicitly

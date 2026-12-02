@@ -127,7 +127,7 @@ from tau_coding.provider_login import (
     CustomProviderLogin,
     custom_provider_problem,
 )
-from tau_coding.session_client import FrontendHost, SessionClient
+from tau_coding.session_client import FrontendHost, ModelInfo, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE,
@@ -777,11 +777,11 @@ class PromptInput(TextArea):
         await self._completion_target().action_cycle_thinking()
 
     async def action_cycle_model(self) -> None:
-        """Cycle the app-level scoped model forward."""
+        """Cycle the app-level starred model forward."""
         await self._completion_target().action_cycle_model()
 
     async def action_cycle_model_reverse(self) -> None:
-        """Cycle the app-level scoped model backward."""
+        """Cycle the app-level starred model backward."""
         await self._completion_target().action_cycle_model_reverse()
 
     def action_toggle_tool_results(self) -> None:
@@ -3696,345 +3696,626 @@ class ExtensionsScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         self.dismiss(None)
 
 
-class ModelPickerSearchInput(Input):
-    """Search input that keeps model-picker control keys local to the picker."""
+@dataclass(frozen=True, slots=True)
+class ModelsOutcome:
+    """What the Models dialog closes with: the changes it held, and the model to use.
+
+    `stars` says, for each model whose star was changed, whether it is to be
+    starred; `thinking_defaults` the default thinking level saved for each
+    model whose default was changed (None clears it). `use` is the model to
+    switch to, or None to keep the active one.
+    """
+
+    stars: Mapping[ModelChoice, bool]
+    thinking_defaults: Mapping[ModelChoice, str | None]
+    use: ModelChoice | None = None
+
+    @property
+    def changes(self) -> int:
+        """How many stars and defaults the dialog changed."""
+        return len(self.stars) + len(self.thinking_defaults)
+
+
+class ModelsList(OptionList, can_focus=False):
+    """The Models dialog's list. The search field keeps the focus."""
+
+
+class ModelDetailPane(VerticalScroll, can_focus=True):
+    """The Models dialog's pane for the highlighted model.
+
+    ↑/↓ (through the dialog) move between its two controls; Space ticks
+    `Starred` and ←/→ choose the default thinking level.
+    """
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel", show=False, priority=True),
-        Binding("tab", "toggle_mode", "Mode", show=False, priority=True),
-        Binding("ctrl+i", "toggle_mode", "Mode", show=False, priority=True),
-        Binding("up", "cursor_up", "Up", show=False, priority=True),
-        Binding("down", "cursor_down", "Down", show=False, priority=True),
+        Binding("space", "tick", "Star", show=False),
+        Binding("left", "choose(-1)", "Previous level", show=False),
+        Binding("right", "choose(1)", "Next level", show=False),
     ]
 
-    def _picker(self) -> ModelPickerScreen:
-        return cast(ModelPickerScreen, self.screen)
+    def _dialog(self) -> ModelsScreen | None:
+        screen = self.screen
+        return screen if isinstance(screen, ModelsScreen) else None
 
-    def on_key(self, event: Key) -> None:
-        """Route picker control keys before the input edits its text."""
-        if event.key == "up":
-            event.stop()
-            event.prevent_default()
-            self.action_cursor_up()
-        elif event.key == "down":
-            event.stop()
-            event.prevent_default()
-            self.action_cursor_down()
-        elif event.key in {"tab", "ctrl+i"}:
-            event.stop()
-            event.prevent_default()
-            self.action_toggle_mode()
-        elif event.key == "escape":
-            event.stop()
-            event.prevent_default()
-            self.action_cancel()
+    def action_tick(self) -> None:
+        """Tick or untick `Starred`, when it is the selected control."""
+        if (dialog := self._dialog()) is not None:
+            dialog.action_tick_control()
 
-    def action_cursor_up(self) -> None:
-        """Move the model picker selection up."""
-        self._picker().action_cursor_up()
+    def action_choose(self, step: int) -> None:
+        """Choose the previous or next default level, when it is the selected control."""
+        if (dialog := self._dialog()) is not None:
+            dialog.action_choose_level(step)
 
-    def action_cursor_down(self) -> None:
-        """Move the model picker selection down."""
-        self._picker().action_cursor_down()
+    def on_focus(self) -> None:
+        """Show the selected control and the pane's keys."""
+        if (dialog := self._dialog()) is not None:
+            dialog.show_details()
 
-    def action_toggle_mode(self) -> None:
-        """Toggle between all and scoped picker modes."""
-        self._picker().action_toggle_mode()
-
-    def action_cancel(self) -> None:
-        """Close the model picker."""
-        self._picker().action_cancel()
+    def on_blur(self) -> None:
+        """Show the list's keys again."""
+        if (dialog := self._dialog()) is not None:
+            dialog.show_details()
 
 
-class ModelPickerScreen(ModalScreen[ModelChoice | None]):
-    """Model picker for the active TUI provider."""
+class ModelStarBox(Static):
+    """The detail pane's ``[x] Starred`` box. Clicking it ticks it."""
+
+    def on_click(self, event: Click) -> None:
+        """Tick or untick, as Space does."""
+        event.stop()
+        screen = self.screen
+        if isinstance(screen, ModelsScreen):
+            screen.click_star()
+
+
+class ModelThinkingValue(Static):
+    """The detail pane's default thinking value. Clicking it chooses the next."""
+
+    def on_click(self, event: Click) -> None:
+        """Choose the next level, as → does."""
+        event.stop()
+        screen = self.screen
+        if isinstance(screen, ModelsScreen):
+            screen.click_thinking()
+
+
+#: The detail pane's controls, in the order ↑/↓ move through them.
+_MODEL_CONTROLS: tuple[str, ...] = ("star", "thinking")
+
+
+class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None]):
+    """Choose the active model, star models and set their default thinking.
+
+    A form: stars and defaults are held in the dialog until `Done` (Ctrl+S)
+    or `Use Model` (Enter) closes it with them, and `Cancel` (Escape) throws
+    them away. The app applies them against the session's state as it is
+    then. The list shows every model of every usable provider, with starred
+    models marked; F2 shows only the starred ones. The pane beside the list
+    (below it on a narrow terminal) shows the highlighted model.
+    """
+
+    #: Under this many columns the pane sits below the list.
+    NARROW_COLUMNS: ClassVar[int] = 90
+
+    FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {"#models-list": 14, "#models-detail": 12}
+    # On a short terminal the list and pane give way to a row each.
+    FIT_LEAST: ClassVar[int] = 1
 
     BINDINGS: ClassVar[list[BindingEntry]] = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("tab", "toggle_mode", "Mode", show=False, priority=True),
-        Binding("ctrl+i", "toggle_mode", "Mode", show=False, priority=True),
-        Binding("up", "cursor_up", "Up", show=False),
-        Binding("down", "cursor_down", "Down", show=False),
-        Binding("enter", "accept_model", "Select", show=False),
+        Binding("escape", "cancel", "Cancel", priority=True),
+        Binding("enter", "use_model", "Use Model", show=False, priority=True),
+        Binding("ctrl+s", "done", "Done", show=False, priority=True),
+        Binding("f2", "toggle_starred_view", "Starred", show=False, priority=True),
+        Binding("alt+enter,ctrl+enter", "star_cursor", "Star", show=False, priority=True),
+        Binding("tab,shift+tab", "switch_section", "Details", show=False, priority=True),
+        Binding("up", "cursor_up", "Up", show=False, priority=True),
+        Binding("down", "cursor_down", "Down", show=False, priority=True),
     ]
 
     def __init__(
         self,
         choices: Sequence[ModelChoice],
         *,
-        scoped_choices: Sequence[ModelChoice],
-        current_model: str,
-        provider_name: str,
+        starred: Sequence[ModelChoice],
+        current: ModelChoice,
         theme: TuiTheme,
-        on_toggle_scoped: Callable[[ModelChoice], Awaitable[Sequence[ModelChoice]]] | None = None,
-        picker_kind: Literal["model", "scoped"] = "model",
-        initial_thinking_level: str | None = None,
+        infos: Sequence[ModelInfo] = (),
+        starred_only: bool = False,
     ) -> None:
         super().__init__()
         self.on_first_refresh: Callable[[], None] | None = None
         self.refresh_worker: Worker[None] | None = None
-        self.initial_thinking_level = initial_thinking_level
-        available = tuple(dict.fromkeys(choices))
-        self.scoped_choices = tuple(dict.fromkeys(scoped_choices))
-        self.unavailable_choices = frozenset(self.scoped_choices) - frozenset(available)
-        self.choices = tuple(dict.fromkeys((*available, *self.scoped_choices)))
-        self.visible_choices = self.choices
-        self.current_model = current_model
-        self.provider_name = provider_name
+        self.current = current
         self.theme = theme
-        self.on_toggle_scoped = on_toggle_scoped
-        self.picker_kind = picker_kind
-        self.mode: Literal["all", "scoped"] = "all"
+        self.starred_only = starred_only
         self.search_value = ""
+        self.visible_choices: tuple[ModelChoice, ...] = ()
+        self.infos: dict[ModelChoice, ModelInfo] = {}
+        # The session's stars as last read, and the changes held against them.
+        self.applied_stars: tuple[ModelChoice, ...] = ()
+        self.held_stars: dict[ModelChoice, bool] = {}
+        self.held_defaults: dict[ModelChoice, str | None] = {}
+        # Set when the session could not say what the models' settings are.
+        self.settings_failed = False
+        self.can_star_without_settings = False
+        self.control = 0
+        self.choices: tuple[ModelChoice, ...] = ()
+        self.unavailable_choices: frozenset[ModelChoice] = frozenset()
+        self._take_choices(choices, starred)
+        self._take_infos(infos)
+
+    # -- state ---------------------------------------------------------------
+
+    def _take_choices(self, choices: Sequence[ModelChoice], starred: Sequence[ModelChoice]) -> bool:
+        """Take a catalog and the session's stars; return whether the rows changed."""
+        available = tuple(dict.fromkeys(choices))
+        stars = tuple(dict.fromkeys(starred))
+        updated = tuple(dict.fromkeys((*available, *stars)))
+        unavailable = frozenset(stars) - frozenset(available)
+        if (
+            stars == self.applied_stars
+            and updated == self.choices
+            and unavailable == self.unavailable_choices
+        ):
+            return False
+        self.applied_stars = stars
+        self.choices = updated
+        self.unavailable_choices = unavailable
+        # A held star the session now has is no longer a change, and a model
+        # the catalog no longer lists (and is not starred) takes its changes with it.
+        for choice, star in list(self.held_stars.items()):
+            if star == (choice in self.applied_stars) or choice not in self.choices:
+                del self.held_stars[choice]
+        for choice in list(self.held_defaults):
+            if choice not in self.choices:
+                del self.held_defaults[choice]
+        return True
+
+    def _take_infos(self, infos: Sequence[ModelInfo]) -> None:
+        for info in infos:
+            choice = ModelChoice(provider_name=info.provider_name, model=info.model)
+            self.infos[choice] = info
+            if self.held_defaults.get(choice, info.thinking_default) == info.thinking_default:
+                self.held_defaults.pop(choice, None)
+
+    def is_starred(self, choice: ModelChoice) -> bool:
+        """Whether the model is starred in the dialog, held changes included."""
+        return self.held_stars.get(choice, choice in self.applied_stars)
+
+    def thinking_default(self, choice: ModelChoice) -> str | None:
+        """The model's default thinking level in the dialog, held changes included."""
+        info = self.infos.get(choice)
+        saved = info.thinking_default if info is not None else None
+        return self.held_defaults.get(choice, saved)
+
+    def outcome(self, use: ModelChoice | None = None) -> ModelsOutcome:
+        """The held changes, and the model to switch to."""
+        return ModelsOutcome(
+            stars=dict(self.held_stars), thinking_defaults=dict(self.held_defaults), use=use
+        )
+
+    @property
+    def highlighted_choice(self) -> ModelChoice | None:
+        """The highlighted model, or None when the list shows none."""
+        with suppress(NoMatches):
+            index = self.query_one("#models-list", ModelsList).highlighted
+            if index is not None and 0 <= index < len(self.visible_choices):
+                return self.visible_choices[index]
+        return None
+
+    def _can_star(self, choice: ModelChoice) -> bool:
+        info = self.infos.get(choice)
+        if info is None:
+            return self.settings_failed and self.can_star_without_settings
+        return info.can_star
+
+    def _levels(self, choice: ModelChoice) -> tuple[str | None, ...]:
+        """The defaults to choose among: none saved, or a level; empty when no choice."""
+        info = self.infos.get(choice)
+        if info is None or len(info.thinking_levels) < 2:
+            return ()
+        return (None, *info.thinking_levels)
+
+    def _can_choose_level(self, choice: ModelChoice) -> bool:
+        info = self.infos.get(choice)
+        return info is not None and info.can_set_thinking_default and bool(self._levels(choice))
+
+    # -- composition -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        """Compose the model picker."""
-        with Vertical(id="model-picker"):
-            title = (
-                f"Model: {self.provider_name}" if self.picker_kind == "model" else "Scoped models"
+        """Compose the search field, the list and pane, the help line and buttons."""
+        with Vertical(id="models-dialog"):
+            yield Static("Models", id="models-title")
+            yield Input(placeholder="Search models", id="models-search")
+            with Container(id="models-body"):
+                yield ModelsList(id="models-list", markup=False, compact=True)
+                with ModelDetailPane(id="models-detail"):
+                    yield Static("", id="models-detail-name", markup=False)
+                    yield Static("", id="models-detail-provider", markup=False)
+                    yield ModelStarBox("", id="models-star", classes="models-control", markup=False)
+                    with Horizontal(id="models-thinking-line"):
+                        yield Static("Default thinking  ", id="models-thinking-label")
+                        yield ModelThinkingValue(
+                            "", id="models-thinking", classes="models-control", markup=False
+                        )
+                    yield Static("", id="models-detail-facts", markup=False)
+            yield Static("", id="models-help")
+            yield ButtonRow(
+                (
+                    _CANCEL_BUTTON,
+                    DialogButton("Done", "done"),
+                    DialogButton("Use Model", "use_model", "default"),
+                ),
+                id="models-buttons",
             )
-            yield Static(title, id="model-picker-title")
-            yield Static("", id="model-picker-tabs")
-            yield ModelPickerSearchInput(placeholder="Search models", id="model-picker-search")
-            yield OptionList(
-                *(self._label_for_choice(choice) for choice in self.choices),
-                id="model-picker-list",
-                markup=False,
-                compact=True,
-            )
-            yield Static("", id="model-picker-help")
 
     def on_mount(self) -> None:
-        """Focus the search field."""
-        search = self.query_one("#model-picker-search", Input)
-        search.focus()
-        # compose() already mounted the cached rows; only set selection/help.
-        self._refresh_model_list(rebuild_rows=False)
+        """Fill the list, focus the search field and lay out for the terminal."""
+        self._set_layout(self.app.size.width)
+        self.query_one("#models-search", Input).focus()
+        self._refresh_list()
         if self.on_first_refresh is not None:
             self.call_after_refresh(self.on_first_refresh)
 
+    def on_resize(self, event: Resize) -> None:
+        """Put the pane below the list on a narrow terminal, then fit."""
+        self._set_layout(event.size.width)
+        super().on_resize(event)
+
+    def _set_layout(self, width: int) -> None:
+        with suppress(NoMatches):
+            dialog = self.query_one("#models-dialog", Vertical)
+            dialog.set_class(width < self.NARROW_COLUMNS, "-stacked")
+
+    def _label(self, choice: ModelChoice) -> str:
+        star = "★" if self.is_starred(choice) else " "
+        active = "●" if choice == self.current else " "
+        suffix = "  (unavailable)" if choice in self.unavailable_choices else ""
+        return f"{star} {active} {choice.provider_name}:{choice.model}{suffix}"
+
+    def _refresh_list(self, *, keep: ModelChoice | None = None) -> None:
+        """Rebuild the rows for the view and search, highlighting `keep` if shown."""
+        base = self.choices
+        if self.starred_only and any(self.is_starred(choice) for choice in self.choices):
+            base = tuple(choice for choice in self.choices if self.is_starred(choice))
+        self.visible_choices = _filter_model_choices(base, self.search_value)
+        model_list = self.query_one("#models-list", ModelsList)
+        model_list.clear_options()
+        model_list.add_options(self._label(choice) for choice in self.visible_choices)
+        target = keep if keep in self.visible_choices else self.current
+        if not self.visible_choices:
+            model_list.highlighted = None
+        elif target in self.visible_choices:
+            model_list.highlighted = self.visible_choices.index(target)
+        else:
+            model_list.highlighted = 0
+        self.show_details()
+
+    def _relabel_rows(self) -> None:
+        """Redraw each shown row's marks in place; the rows stay where they are."""
+        model_list = self.query_one("#models-list", ModelsList)
+        for index, choice in enumerate(self.visible_choices):
+            model_list.replace_option_prompt_at_index(index, self._label(choice))
+
+    def _pane_focused(self) -> bool:
+        return isinstance(self.focused, ModelDetailPane)
+
+    def show_details(self) -> None:
+        """Show the highlighted model in the pane, with the dims, help and buttons."""
+        with suppress(NoMatches):
+            self._show_pane()
+            self._show_help()
+            self._update_buttons()
+        # The pane's and help line's heights follow the model; share the rows again.
+        self.call_after_refresh(self._fit_heights)
+
+    def _show_pane(self) -> None:
+        choice = self.highlighted_choice
+        name = self.query_one("#models-detail-name", Static)
+        provider = self.query_one("#models-detail-provider", Static)
+        star = self.query_one("#models-star", ModelStarBox)
+        thinking_line = self.query_one("#models-thinking-line", Horizontal)
+        thinking = self.query_one("#models-thinking", ModelThinkingValue)
+        facts = self.query_one("#models-detail-facts", Static)
+        star.display = thinking_line.display = choice is not None
+        if choice is None:
+            name.update("No model")
+            provider.update("")
+            facts.update("")
+            return
+        info = self.infos.get(choice)
+        name.update(info.name if info is not None and info.name else choice.model)
+        provider.update(choice.provider_name)
+        star.update(f"{'[x]' if self.is_starred(choice) else '[ ]'} Starred")
+        star.set_class(not self._can_star(choice), "-dimmed")
+        thinking.update(self._thinking_text(choice))
+        thinking.set_class(not self._can_choose_level(choice), "-dimmed")
+        focused = self._pane_focused()
+        controls = (star, thinking)
+        for index, control in enumerate(controls):
+            control.set_class(focused and index == self.control, "-selected")
+        if focused:
+            controls[self.control].scroll_visible(animate=False)
+        facts.update(self._facts(choice, info))
+
+    def _thinking_text(self, choice: ModelChoice) -> str:
+        info = self.infos.get(choice)
+        if info is None:
+            return "unknown" if self.settings_failed else "…"
+        level = self.thinking_default(choice)
+        if not self._levels(choice):
+            # One level or none: shown, with nothing to choose.
+            return level or (info.thinking_levels[0] if info.thinking_levels else "none")
+        return f"‹ {level or 'not set'} ›"
+
+    def _facts(self, choice: ModelChoice, info: ModelInfo | None) -> str:
+        if choice in self.unavailable_choices:
+            return "Unavailable: its provider no longer lists it."
+        if info is None:
+            if self.settings_failed:
+                return "Could not read the models' settings."
+            return "Reading the model's details…"
+        lines = [
+            f"Context   {info.context_window:,}" if info.context_window else "Context   unknown",
+            f"Output    {info.max_tokens:,}",
+            f"Input     {', '.join(info.input)}",
+        ]
+        cost_in = info.cost.get("input", 0.0)
+        cost_out = info.cost.get("output", 0.0)
+        if cost_in or cost_out:
+            lines.append(f"Cost      ${cost_in:g} in · ${cost_out:g} out")
+        return "\n".join(lines)
+
+    def _show_help(self) -> None:
+        choice = self.highlighted_choice
+        count = sum(1 for model in self.choices if self.is_starred(model))
+        statuses = [f"{count} starred"]
+        if self.starred_only and not count:
+            statuses.append("Nothing starred, so all models are shown")
+        if not self.visible_choices:
+            statuses.append("No matching models")
+        starred = choice is not None and self.is_starred(choice)
+        star_verb = "unstars" if starred else "stars"
+        entries: list[tuple[str, str]] = []
+        if self._pane_focused():
+            if _MODEL_CONTROLS[self.control] == "star":
+                entries.append(("Space", star_verb))
+            else:
+                entries.append(("←/→", "chooses the default"))
+        else:
+            entries.append(("Alt+Enter", star_verb))
+        entries.append(("Ctrl+S", "applies"))
+        entries.append(("Tab", "moves to the list" if self._pane_focused() else "moves to details"))
+        entries.append(("F2", "shows all models" if self.starred_only else "shows starred only"))
+        self.query_one("#models-help", Static).update(key_help(*entries, status=statuses))
+
+    def _update_buttons(self) -> None:
+        """Dim Use Model with no usable model highlighted, and Done with nothing to apply."""
+        choice = self.highlighted_choice
+        row = self.query_one("#models-buttons", ButtonRow)
+        row.set_dimmed("use_model", choice is None or choice in self.unavailable_choices)
+        row.set_dimmed("done", not self.outcome().changes)
+
+    # -- updates from the app --------------------------------------------------
+
+    def update_choices(
+        self, choices: Sequence[ModelChoice], starred: Sequence[ModelChoice]
+    ) -> None:
+        """Publish a refreshed catalog without replacing the open dialog."""
+        keep = self.highlighted_choice
+        if self._take_choices(choices, starred) and self.is_mounted:
+            self._refresh_list(keep=keep)
+
+    def update_infos(self, infos: Sequence[ModelInfo]) -> None:
+        """Publish what the session says of the models: limits, stars and defaults."""
+        self._take_infos(infos)
+        self.settings_failed = False
+        if self.is_mounted:
+            self.show_details()
+
+    def settings_unread(self, *, can_star: bool) -> None:
+        """Say the session could not read the models' settings.
+
+        Starring then follows `can_star`, the session's own say, and the
+        default thinking control stays dimmed for models it has not described.
+        """
+        self.settings_failed = True
+        self.can_star_without_settings = can_star
+        if self.is_mounted:
+            self.show_details()
+
+    def cancel_refresh(self) -> None:
+        """Stop work owned by this dialog when it is no longer shown."""
+        if self.refresh_worker is not None and not self.refresh_worker.is_finished:
+            self.refresh_worker.cancel()
+
+    def on_unmount(self) -> None:
+        """Also cancel when a caller removes the dialog without dismissing it."""
+        self.cancel_refresh()
+
+    # -- events ----------------------------------------------------------------
+
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Filter model choices as the search value changes."""
-        if event.input.id != "model-picker-search":
+        """Filter the list as the search changes."""
+        if event.input.id != "models-search":
             return
         event.stop()
         if self.search_value == event.value:
             return
         self.search_value = event.value
-        self._refresh_model_list()
+        self._refresh_list(keep=self.highlighted_choice)
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Select the highlighted model from the search field."""
-        if event.input.id != "model-picker-search":
-            return
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Enter is the Use Model binding's; the field submits nothing."""
         event.stop()
-        await self._select_visible_choice()
 
-    def _reset_model_list_index(self) -> None:
-        """Move selection to the current model or first visible row."""
-        model_list = self.query_one("#model-picker-list", OptionList)
-        if not self.visible_choices:
-            model_list.highlighted = None
-            return
-        try:
-            model_list.highlighted = self.visible_choices.index(
-                ModelChoice(provider_name=self.provider_name, model=self.current_model)
-            )
-        except ValueError:
-            model_list.highlighted = 0
-
-    async def on_key(self, event: Key) -> None:
-        """Route model picker keys to the list."""
-        if event.key == "up":
-            event.stop()
-            self.action_cursor_up()
-        elif event.key == "down":
-            event.stop()
-            self.action_cursor_down()
-        elif event.key == "enter":
-            event.stop()
-            await self.action_accept_model()
-        elif event.key in {"tab", "ctrl+i"}:
-            event.stop()
-            self.action_toggle_mode()
-
-    async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Handle the selected row."""
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        """Follow the highlight with the pane."""
         event.stop()
-        await self._select_visible_choice()
+        self.show_details()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """A click on a row only highlights it; Enter uses the model, through its binding."""
+        event.stop()
+
+    def _on_top(self) -> bool:
+        return self.is_attached and self.app.screen is self
+
+    def _notify(self, message: str, *, severity: Literal["information", "warning"]) -> None:
+        notify = getattr(self.app, "_notify", None)
+        if callable(notify):
+            notify(message, severity=severity)
+        else:
+            self.app.notify(message, severity=severity)
+
+    # -- actions ---------------------------------------------------------------
 
     def action_cursor_up(self) -> None:
-        """Move to the previous model."""
-        self.query_one("#model-picker-list", OptionList).action_cursor_up()
+        """Move to the previous model, or the pane's previous control."""
+        if not self._on_top():
+            return
+        if self._pane_focused():
+            self._select_control(0)
+        else:
+            self.query_one("#models-list", ModelsList).action_cursor_up()
 
     def action_cursor_down(self) -> None:
-        """Move to the next model."""
-        self.query_one("#model-picker-list", OptionList).action_cursor_down()
-
-    async def action_accept_model(self) -> None:
-        """Select the highlighted model."""
-        await self._select_visible_choice()
-
-    def action_toggle_mode(self) -> None:
-        """Toggle between all models and scoped models."""
-        self.mode = "scoped" if self.mode == "all" else "all"
-        self._refresh_model_list()
-
-    async def action_toggle_scoped(self) -> None:
-        """Add or remove the highlighted model from scoped models."""
-        if self.on_toggle_scoped is None or not self.visible_choices:
+        """Move to the next model, or the pane's next control."""
+        if not self._on_top():
             return
-        model_list = self.query_one("#model-picker-list", OptionList)
-        index = model_list.highlighted
-        if index is None:
+        if self._pane_focused():
+            self._select_control(len(_MODEL_CONTROLS) - 1)
+        else:
+            self.query_one("#models-list", ModelsList).action_cursor_down()
+
+    def _select_control(self, index: int) -> None:
+        self.control = index
+        self.show_details()
+
+    def action_switch_section(self) -> None:
+        """Move between the list and the highlighted model's pane."""
+        if not self._on_top():
             return
-        choice = self.visible_choices[index]
-        self.scoped_choices = tuple(dict.fromkeys(await self.on_toggle_scoped(choice)))
-        self._refresh_model_list()
+        if self._pane_focused():
+            self.query_one("#models-search", Input).focus()
+        elif self.highlighted_choice is None:
+            self._notify("No model is highlighted.", severity="warning")
+        else:
+            self.query_one("#models-detail", ModelDetailPane).focus()
+
+    def action_toggle_starred_view(self) -> None:
+        """Show only the starred models, or all models again."""
+        if not self._on_top():
+            return
+        self.starred_only = not self.starred_only
+        self._refresh_list(keep=self.highlighted_choice)
+
+    def action_star_cursor(self) -> None:
+        """Star or unstar the highlighted model, until Done or Use Model."""
+        if self._on_top() and (choice := self.highlighted_choice) is not None:
+            self._toggle_star(choice)
+
+    def action_tick_control(self) -> None:
+        """Tick or untick `Starred`, when the pane has it selected."""
+        if not self._on_top() or not self._pane_focused():
+            return
+        if _MODEL_CONTROLS[self.control] == "star" and (choice := self.highlighted_choice):
+            self._toggle_star(choice)
+
+    def action_choose_level(self, step: int) -> None:
+        """Choose the default thinking level, when the pane has it selected."""
+        if not self._on_top() or not self._pane_focused():
+            return
+        if _MODEL_CONTROLS[self.control] == "thinking" and (choice := self.highlighted_choice):
+            self._choose_level(choice, step)
+
+    def click_star(self) -> None:
+        """Tick or untick the clicked `Starred` box."""
+        if self._on_top() and (choice := self.highlighted_choice) is not None:
+            self.control = _MODEL_CONTROLS.index("star")
+            self._toggle_star(choice)
+
+    def click_thinking(self) -> None:
+        """Choose the next default level, for a click on the value."""
+        if self._on_top() and (choice := self.highlighted_choice) is not None:
+            self.control = _MODEL_CONTROLS.index("thinking")
+            self._choose_level(choice, 1)
+
+    def _toggle_star(self, choice: ModelChoice) -> None:
+        if choice not in self.infos and not self.settings_failed:
+            self._notify("Still reading the models' settings.", severity="warning")
+            return
+        if not self._can_star(choice):
+            self._notify(
+                f"{choice.provider_name}:{choice.model} cannot be starred in this session.",
+                severity="warning",
+            )
+            return
+        star = not self.is_starred(choice)
+        if star == (choice in self.applied_stars):
+            self.held_stars.pop(choice, None)
+        else:
+            self.held_stars[choice] = star
+        self._relabel_rows()
+        self.show_details()
+
+    def _choose_level(self, choice: ModelChoice, step: int) -> None:
+        info = self.infos.get(choice)
+        label = f"{choice.provider_name}:{choice.model}"
+        if info is None:
+            self._notify(
+                f"Could not read the settings of {label}, so its default cannot be chosen."
+                if self.settings_failed
+                else "Still reading the models' settings.",
+                severity="warning",
+            )
+            return
+        levels = self._levels(choice)
+        if not levels:
+            self._notify(f"{label} offers no choice of thinking level.", severity="warning")
+            return
+        if not info.can_set_thinking_default:
+            self._notify(
+                f"A default thinking level cannot be saved for {label} in this session.",
+                severity="warning",
+            )
+            return
+        current = self.thinking_default(choice)
+        index = levels.index(current) if current in levels else 0
+        level = levels[(index + step) % len(levels)]
+        if level == info.thinking_default:
+            self.held_defaults.pop(choice, None)
+        else:
+            self.held_defaults[choice] = level
+        self.show_details()
+
+    def action_use_model(self) -> None:
+        """Switch to the highlighted model and apply the held changes."""
+        if not self._on_top():
+            return
+        choice = self.highlighted_choice
+        if choice is None or choice in self.unavailable_choices:
+            return
+        self.cancel_refresh()
+        self.dismiss(self.outcome(use=choice))
+
+    def action_done(self) -> None:
+        """Apply the held changes and keep the active model."""
+        if not self._on_top():
+            return
+        outcome = self.outcome()
+        if not outcome.changes:
+            return
+        self.cancel_refresh()
+        self.dismiss(outcome)
 
     def action_cancel(self) -> None:
-        """Close without selecting a model."""
+        """Close, throwing the held changes away."""
+        if not self._on_top():
+            return
         self.cancel_refresh()
         self.dismiss(None)
-
-    def cancel_refresh(self) -> None:
-        """Stop work owned by this picker when it is no longer visible."""
-        if self.refresh_worker is not None and not self.refresh_worker.is_finished:
-            self.refresh_worker.cancel()
-
-    def on_unmount(self) -> None:
-        """Also cancel when a caller removes the picker without dismissing it."""
-        self.cancel_refresh()
-
-    def update_choices(
-        self,
-        choices: Sequence[ModelChoice],
-        scoped_choices: Sequence[ModelChoice],
-    ) -> None:
-        """Publish a refreshed catalog without replacing the open picker."""
-        available = tuple(dict.fromkeys(choices))
-        scoped = tuple(dict.fromkeys(scoped_choices))
-        updated = tuple(dict.fromkeys((*available, *scoped)))
-        unavailable = frozenset(scoped) - frozenset(available)
-        if (
-            scoped == self.scoped_choices
-            and updated == self.choices
-            and unavailable == self.unavailable_choices
-        ):
-            return
-        self.scoped_choices = scoped
-        self.unavailable_choices = unavailable
-        self.choices = updated
-        self._refresh_model_list()
-
-    async def _select_visible_choice(self) -> None:
-        if not self.visible_choices:
-            return
-        model_list = self.query_one("#model-picker-list", OptionList)
-        index = model_list.highlighted
-        if index is None:
-            return
-        choice = self.visible_choices[index]
-        if self.picker_kind == "scoped":
-            await self.action_toggle_scoped()
-            return
-        if choice in self.unavailable_choices:
-            return
-        self.cancel_refresh()
-        self.dismiss(choice)
-
-    def _label_for_choice(self, choice: ModelChoice) -> str:
-        return _model_picker_label(
-            choice,
-            current_model=self.current_model,
-            current_provider=self.provider_name,
-            scoped=choice in self.scoped_choices,
-            unavailable=choice in self.unavailable_choices,
-        )
-
-    def _refresh_model_list(self, *, rebuild_rows: bool = True) -> None:
-        base_choices = self.scoped_choices if self.mode == "scoped" else self.choices
-        self.visible_choices = _filter_model_choices(base_choices, self.search_value)
-        if rebuild_rows:
-            model_list = self.query_one("#model-picker-list", OptionList)
-            model_list.clear_options()
-            model_list.add_options(
-                self._label_for_choice(choice) for choice in self.visible_choices
-            )
-        self._reset_model_list_index()
-        scope_count = len(self.scoped_choices)
-        tabs = self.query_one("#model-picker-tabs", Static)
-        escape = ("Esc", self._escape_verb)
-        if self.picker_kind == "scoped":
-            if self.mode == "all":
-                tabs.update("Tabs: ● All models  ○ Scoped models")
-                help_text = (
-                    key_help(
-                        ("Tab", "switches to scoped models"),
-                        escape,
-                        status="All models: no matching models",
-                    )
-                    if not self.visible_choices
-                    else key_help(
-                        ("Enter", "adds or removes scoped model"),
-                        ("Tab", "switches tabs"),
-                        escape,
-                        status=("All models", f"{scope_count} scoped", "Active model is unchanged"),
-                    )
-                )
-            else:
-                tabs.update("Tabs: ○ All models  ● Scoped models")
-                help_text = (
-                    key_help(
-                        ("Tab", "switches to all models"),
-                        escape,
-                        status="Scoped models: no scoped models",
-                    )
-                    if not self.visible_choices
-                    else key_help(
-                        ("Enter", "removes scoped model"),
-                        ("Tab", "switches tabs"),
-                        escape,
-                        status="Scoped models",
-                    )
-                )
-        elif self.mode == "all":
-            tabs.update("Tabs: ● All models  ○ Scoped models")
-            help_text = (
-                key_help(
-                    ("Tab", "switches to scoped models"),
-                    escape,
-                    status="All models: no matching models",
-                )
-                if not self.visible_choices
-                else key_help(
-                    ("Enter", "selects active model"),
-                    ("Tab", "switches tabs"),
-                    escape,
-                    status=("All models", f"{scope_count} scoped"),
-                )
-            )
-        else:
-            tabs.update("Tabs: ○ All models  ● Scoped models")
-            help_text = (
-                key_help(
-                    ("Tab", "switches to all models"),
-                    escape,
-                    status="Scoped models: no matching models",
-                )
-                if not self.visible_choices
-                else key_help(
-                    ("Enter", "selects active model"),
-                    ("Tab", "switches tabs"),
-                    escape,
-                    status="Scoped models",
-                )
-            )
-        self.query_one("#model-picker-help", Static).update(help_text)
-
-    @property
-    def _escape_verb(self) -> str:
-        return "closes" if self.picker_kind == "scoped" else "cancels"
 
 
 #: The dialog's input for each field a custom provider's check can fault.
@@ -5168,15 +5449,14 @@ class TauTuiApp(App[None]):
     LoginProviderPickerScreen,
     ThemePickerScreen,
     ExtensionsScreen,
-    ModelPickerScreen {
+    ModelsScreen {
         align: center middle;
     }
 
     #login-method-picker,
     #login-provider-picker,
     #theme-picker,
-    #extensions-screen,
-    #model-picker {
+    #extensions-screen {
         width: 76;
         max-width: 90%;
         height: auto;
@@ -5191,16 +5471,10 @@ class TauTuiApp(App[None]):
     #login-provider-title,
     #theme-picker-title,
     #extensions-title,
-    #model-picker-title {
+    #models-title {
         height: 1;
         color: $tau-chrome-text;
         text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #model-picker-tabs {
-        height: 1;
-        color: $tau-muted-text;
         margin-bottom: 1;
     }
 
@@ -5208,7 +5482,7 @@ class TauTuiApp(App[None]):
     #login-provider-list,
     #theme-picker-list,
     #extensions-list,
-    #model-picker-list {
+    #models-list {
         height: auto;
         max-height: 12;
         background: $tau-transcript-background;
@@ -5228,7 +5502,7 @@ class TauTuiApp(App[None]):
     #login-provider-list ListItem Label,
     #theme-picker-list ListItem Label,
     #extensions-list ListItem Label,
-    #model-picker-list {
+    #models-list {
         color: $tau-screen-text;
     }
 
@@ -5240,7 +5514,7 @@ class TauTuiApp(App[None]):
         color: $tau-highlight-text;
     }
 
-    #model-picker-list > .option-list--option-highlighted {
+    #models-list > .option-list--option-highlighted {
         background: $tau-highlight-background;
         color: $tau-highlight-text;
     }
@@ -5257,7 +5531,7 @@ class TauTuiApp(App[None]):
     }
 
     #login-provider-search,
-    #model-picker-search {
+    #models-search {
         height: 3;
         margin-bottom: 1;
         background: $tau-prompt-background;
@@ -5266,9 +5540,99 @@ class TauTuiApp(App[None]):
     }
 
     #login-provider-help,
-    #extensions-help,
-    #model-picker-help {
+    #extensions-help {
         height: 1;
+        margin-top: 1;
+        color: $tau-muted-text;
+    }
+
+    #models-dialog {
+        width: 110;
+        max-width: 94%;
+        height: auto;
+        max-height: 90%;
+        padding: 1 2;
+        background: $tau-chrome-background;
+        color: $tau-chrome-text;
+        border: solid $tau-border;
+    }
+
+    #models-body {
+        layout: horizontal;
+        height: auto;
+    }
+
+    #models-dialog.-stacked #models-body {
+        layout: vertical;
+    }
+
+    #models-dialog.-stacked #models-search {
+        margin-bottom: 0;
+    }
+
+    #models-list {
+        width: 1fr;
+        max-height: 14;
+    }
+
+    #models-detail {
+        width: 44;
+        height: auto;
+        max-height: 12;
+        padding: 0 0 0 2;
+        scrollbar-size-vertical: 1;
+    }
+
+    #models-dialog.-stacked #models-list,
+    #models-dialog.-stacked #models-detail {
+        width: 100%;
+    }
+
+    #models-dialog.-stacked #models-detail {
+        padding: 0 1;
+    }
+
+    #models-detail Static {
+        height: auto;
+    }
+
+    #models-detail-name {
+        text-style: bold;
+    }
+
+    #models-detail-provider,
+    #models-thinking-label {
+        color: $tau-muted-text;
+    }
+
+    #models-detail #models-star {
+        width: auto;
+        margin-top: 1;
+    }
+
+    #models-thinking-line {
+        height: 1;
+    }
+
+    #models-thinking-line Static {
+        width: auto;
+    }
+
+    #models-detail .models-control.-dimmed {
+        color: $tau-muted-text;
+    }
+
+    #models-detail .models-control.-selected {
+        background: $tau-highlight-background;
+        color: $tau-highlight-text;
+    }
+
+    #models-detail #models-detail-facts {
+        margin-top: 1;
+    }
+
+    #models-help {
+        height: auto;
         margin-top: 1;
         color: $tau-muted-text;
     }
@@ -5977,6 +6341,8 @@ class TauTuiApp(App[None]):
             screen.action_archive_cursor()
         elif isinstance(screen, SkillPickerScreen):
             screen.action_show_in_transcript()
+        elif isinstance(screen, ModelsScreen):
+            screen.action_star_cursor()
 
     async def _submit_prompt_from_editor(
         self,
@@ -6026,10 +6392,7 @@ class TauTuiApp(App[None]):
         command = await self.client.handle_command(text)
         if command.handled:
             if command.model_picker_requested:
-                self._open_model_picker()
-                return
-            if command.scoped_models_picker_requested:
-                self._open_scoped_models_picker()
+                self._open_models_dialog()
                 return
             if command.clear_requested:
                 self.state.clear()
@@ -7725,8 +8088,8 @@ class TauTuiApp(App[None]):
 
     def action_accept_completion(self) -> None:
         """Accept the currently selected prompt completion."""
-        if isinstance(self.screen, ModelPickerScreen):
-            self.screen.action_toggle_mode()
+        if isinstance(self.screen, ModelsScreen):
+            self.screen.action_switch_section()
             return
         if isinstance(self.screen, ToolsReferenceScreen):
             self.screen.action_open_selected()
@@ -7792,7 +8155,7 @@ class TauTuiApp(App[None]):
             | ThemePickerScreen
             | ExtensionsScreen
             | SettingsScreen
-            | ModelPickerScreen
+            | ModelsScreen
             | ToolsReferenceScreen
             | ChoiceDialog
             | ExtensionSelectScreen
@@ -7834,7 +8197,7 @@ class TauTuiApp(App[None]):
             | ThemePickerScreen
             | ExtensionsScreen
             | SettingsScreen
-            | ModelPickerScreen
+            | ModelsScreen
             | ToolsReferenceScreen
             | ChoiceDialog
             | ExtensionSelectScreen
@@ -8100,11 +8463,11 @@ class TauTuiApp(App[None]):
         await self._cycle_thinking_level()
 
     async def action_cycle_model(self) -> None:
-        """Cycle forward through scoped models."""
+        """Cycle forward through starred models."""
         await self._cycle_model(reverse=False)
 
     async def action_cycle_model_reverse(self) -> None:
-        """Cycle backward through scoped models."""
+        """Cycle backward through starred models."""
         await self._cycle_model(reverse=True)
 
     async def _cycle_model(self, *, reverse: bool) -> None:
@@ -8880,112 +9243,183 @@ class TauTuiApp(App[None]):
         except Exception:  # noqa: BLE001 - a state read must not lose the outcome
             return ()
 
-    def _open_model_picker(self) -> None:
+    def _open_models_dialog(self, *, starred_only: bool = False) -> None:
+        """Open the Models dialog, showing only starred models with `starred_only`."""
         choices = self._available_model_choices()
-        scoped = self.session_state.scoped_model_choices
-        if not choices and not scoped and not self.session_state.has_stale_active_model:
+        starred = self.session_state.scoped_model_choices
+        if not choices and not starred and not self.session_state.has_stale_active_model:
             self._notify(
                 "No configured providers are usable. Run /login to set up a provider.",
                 severity="warning",
             )
             return
-        picker = ModelPickerScreen(
+        dialog = ModelsScreen(
             choices,
-            scoped_choices=scoped,
-            current_model=self.session_state.model,
-            provider_name=self.session_state.provider_name,
+            starred=starred,
+            current=ModelChoice(
+                provider_name=self.session_state.provider_name, model=self.session_state.model
+            ),
             theme=self.tui_settings.resolved_theme,
-            on_toggle_scoped=None,
-            picker_kind="model",
+            starred_only=starred_only,
         )
-        picker.on_first_refresh = lambda: self._start_model_picker_refresh(picker)
+        dialog.on_first_refresh = lambda: self._start_models_dialog_refresh(dialog)
         self.push_screen(
-            picker, callback=lambda choice: self._handle_model_picker_result(picker, choice)
+            dialog, callback=lambda outcome: self._handle_models_result(dialog, outcome)
         )
 
-    def _start_model_picker_refresh(self, picker: ModelPickerScreen) -> None:
-        if self.screen is picker:
-            picker.refresh_worker = self.run_worker(
-                self._refresh_open_model_picker(picker), exclusive=False
+    def _start_models_dialog_refresh(self, dialog: ModelsScreen) -> None:
+        if dialog in self.screen_stack:
+            dialog.refresh_worker = self.run_worker(
+                self._refresh_open_models_dialog(dialog), exclusive=False
             )
 
-    async def _refresh_open_model_picker(self, picker: ModelPickerScreen) -> None:
-        if not self.session_state.can("refresh_model_catalogs"):
+    async def _refresh_open_models_dialog(self, dialog: ModelsScreen) -> None:
+        """Read the models' settings, then refresh the catalogs and read them all again."""
+        await self._describe_into(dialog)
+        if dialog not in self.screen_stack or not self.session_state.can("refresh_model_catalogs"):
             return
         try:
             await self.client.refresh_model_catalogs()
-        except Exception as error:
-            if self.screen is picker:
+        except Exception as error:  # noqa: BLE001 - the cached list stays usable
+            if dialog in self.screen_stack:
                 self._notify(f"Could not refresh model catalogs: {error}", severity="warning")
             return
-        if self.screen is picker and picker.is_mounted:
-            picker.update_choices(
-                self._available_model_choices(),
-                self.session_state.scoped_model_choices,
-            )
+        if dialog not in self.screen_stack or not dialog.is_mounted:
+            return
+        dialog.update_choices(
+            self._available_model_choices(), self.session_state.scoped_model_choices
+        )
+        # A refreshed catalog can change any model's limits and levels, not only new ones'.
+        await self._describe_into(dialog)
 
-    def _open_scoped_models_picker(self) -> None:
-        choices = self._available_model_choices()
-        scoped = self.session_state.scoped_model_choices
-        if not choices and not scoped and not self.session_state.has_stale_active_model:
+    async def _describe_into(self, dialog: ModelsScreen) -> None:
+        """Give the dialog what the session says of its models, or say it cannot."""
+        if not dialog.choices:
+            return
+        try:
+            infos = await self.client.describe_models(dialog.choices)
+        except Exception as error:  # noqa: BLE001 - the list works without the pane's facts
+            if dialog in self.screen_stack and dialog.is_mounted:
+                self._notify(f"Could not read the models' settings: {error}", severity="warning")
+                dialog.settings_unread(can_star=self.session_state.can("toggle_scoped_model"))
+            return
+        if dialog in self.screen_stack and dialog.is_mounted:
+            dialog.update_infos(infos)
+
+    def _handle_models_result(self, dialog: ModelsScreen, outcome: ModelsOutcome | None) -> None:
+        dialog.cancel_refresh()
+        if outcome is not None:
+            self.call_after_refresh(self._start_models_apply, outcome)
+
+    def _start_models_apply(self, outcome: ModelsOutcome) -> None:
+        self.run_worker(self._apply_models(outcome), exclusive=False)
+
+    async def _apply_models(self, outcome: ModelsOutcome) -> None:
+        """Apply the Models dialog's changes against the session as it is now."""
+        starred, unstarred, star_refusals = await self._apply_stars(outcome.stars)
+        saved, default_refusals = await self._apply_thinking_defaults(outcome.thinking_defaults)
+        refused = [*star_refusals, *default_refusals]
+        switched = outcome.use is not None and await self._select_model(outcome.use)
+        if switched or starred or unstarred or saved:
+            # A star or default can change the thinking level the chrome shows.
+            self._refresh_chrome()
+        if refused:
+            self._show_models_refusals(refused)
+        elif outcome.changes:
+            self._notify(_models_applied_notice(starred, unstarred, saved))
+
+    def _show_models_refusals(self, refused: Sequence[str]) -> None:
+        """Name the refused changes: in an alert, or a notice if a dialog is open."""
+        if isinstance(self.screen, ModalScreen):
             self._notify(
-                "No configured providers are usable. Run /login to set up a provider.",
-                severity="warning",
+                "Some changes were not applied:\n" + "\n".join(refused), severity="warning"
             )
             return
-        picker = ModelPickerScreen(
-            choices,
-            scoped_choices=scoped,
-            current_model=self.session_state.model,
-            provider_name=self.session_state.provider_name,
-            theme=self.tui_settings.resolved_theme,
-            on_toggle_scoped=self._toggle_scoped_model,
-            picker_kind="scoped",
-            initial_thinking_level=self.session_state.thinking_level,
-        )
-        picker.on_first_refresh = lambda: self._start_model_picker_refresh(picker)
         self.push_screen(
-            picker, callback=lambda choice: self._handle_scoped_models_picker_result(picker, choice)
+            ChoiceDialog(
+                "Some changes were not applied",
+                "\n".join(refused),
+                (
+                    DialogButton("Open Models", "open"),
+                    DialogButton("Close", CANCEL, "default"),
+                ),
+            ),
+            callback=self._handle_models_refusal,
         )
 
-    async def _toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
+    def _handle_models_refusal(self, answer: str | None) -> None:
+        if answer != "open":
+            return
+        if any(isinstance(screen, ModelsScreen) for screen in self.screen_stack):
+            # Another Models dialog opened meanwhile; a second would stack on it.
+            return
+        self._open_models_dialog()
+
+    async def _apply_stars(self, stars: Mapping[ModelChoice, bool]) -> tuple[int, int, list[str]]:
+        """Star and unstar against the session's stars as read now.
+
+        Return how many models were starred and unstarred, and what was refused.
+        """
+        if not stars:
+            return 0, 0, []
         if not self.session_state.can("toggle_scoped_model"):
-            self._notify("Scoped model controls are not available.", severity="warning")
-            return self.session_state.scoped_model_choices
-        try:
-            return await self.client.toggle_scoped_model(choice)
-        except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
-            self._notify(f"Could not update scoped models: {exc}", severity="error")
-            return self.session_state.scoped_model_choices
+            return (
+                0,
+                0,
+                [
+                    f"{'Star' if star else 'Unstar'} {_model_name(choice)}: "
+                    "this session cannot star models"
+                    for choice, star in stars.items()
+                ],
+            )
+        starred = unstarred = 0
+        refused: list[str] = []
+        current = set(self.session_state.scoped_model_choices)
+        for choice, star in stars.items():
+            if (choice in current) == star:
+                continue
+            try:
+                current = set(await self.client.toggle_scoped_model(choice))
+            except Exception as exc:  # noqa: BLE001 - the other changes still apply
+                refused.append(f"{'Star' if star else 'Unstar'} {_model_name(choice)}: {exc}")
+                continue
+            if star:
+                starred += 1
+            else:
+                unstarred += 1
+        return starred, unstarred, refused
 
-    def _handle_scoped_models_picker_result(
-        self, picker: ModelPickerScreen, choice: ModelChoice | None
-    ) -> None:
-        del choice
-        picker.cancel_refresh()
-        if (
-            picker.initial_thinking_level is not None
-            and picker.initial_thinking_level != self.session_state.thinking_level
-        ):
-            self.call_after_refresh(self._refresh_chrome)
-
-    def _handle_model_picker_result(
-        self, picker: ModelPickerScreen, choice: ModelChoice | None
-    ) -> None:
-        picker.cancel_refresh()
-        if choice is not None:
-            self.call_after_refresh(self._start_selected_model_switch, choice)
-
-    def _start_selected_model_switch(self, choice: ModelChoice) -> None:
-        self.run_worker(self._switch_model(choice), exclusive=False)
+    async def _apply_thinking_defaults(
+        self, defaults: Mapping[ModelChoice, str | None]
+    ) -> tuple[int, list[str]]:
+        """Save each changed default thinking level; say how many saved, and what was refused."""
+        saved = 0
+        refused: list[str] = []
+        for choice, level in defaults.items():
+            what = f"Default thinking {level or 'not set'} for {_model_name(choice)}"
+            if not self.session_state.can("set_thinking_default"):
+                refused.append(f"{what}: this session cannot save thinking defaults")
+                continue
+            try:
+                await self.client.set_thinking_default(choice, level)
+            except Exception as exc:  # noqa: BLE001 - the other changes still apply
+                refused.append(f"{what}: {exc}")
+                continue
+            saved += 1
+        return saved, refused
 
     async def _switch_model(self, choice: ModelChoice) -> None:
+        if await self._select_model(choice):
+            self._refresh_chrome()
+
+    async def _select_model(self, choice: ModelChoice) -> bool:
+        """Switch to `choice`; return whether it switched. The caller refreshes the chrome."""
         try:
             await self.client.select_model(choice)
         except Exception as exc:  # noqa: BLE001 - surface model switch failures in the TUI
             self._notify(f"Could not switch model: {exc}", severity="error")
-            return
-        self._refresh_chrome()
+            return False
+        return True
 
     def _open_settings(self, *, start_row: str | None = None, note: str | None = None) -> None:
         """Open the list of every setting, at `start_row` if given, with `note` above it."""
@@ -9004,8 +9438,8 @@ class TauTuiApp(App[None]):
     def _open_setting_screen(self, key: str) -> None:
         """Open the screen a settings row needs, on top of the list."""
         openers: dict[str, Callable[[], object]] = {
-            "model": self._open_model_picker,
-            "scoped-models": self._open_scoped_models_picker,
+            "model": self._open_models_dialog,
+            "starred-models": partial(self._open_models_dialog, starred_only=True),
             "theme": self._open_theme_picker,
             "extensions": self._open_extensions_screen,
             "local": self._open_local_backend_picker,
@@ -9055,12 +9489,19 @@ class TauTuiApp(App[None]):
 
     async def _cycle_scoped_model(self, *, reverse: bool = False) -> None:
         if not self.session_state.can("cycle_scoped_model"):
-            self._notify("Scoped model controls are not available.", severity="warning")
+            self._notify("Starred model controls are not available.", severity="warning")
+            return
+        available = set(self._available_model_choices())
+        if not any(choice in available for choice in self.session_state.scoped_model_choices):
+            self._notify(
+                "No starred models. Star models in the Models dialog (/model).",
+                severity="warning",
+            )
             return
         try:
             await self.client.cycle_scoped_model(reverse=reverse)
         except Exception as exc:  # noqa: BLE001 - surface session state failures in the TUI
-            self._notify(f"Could not switch scoped model: {exc}", severity="error")
+            self._notify(f"Could not switch starred model: {exc}", severity="error")
             return
         self._refresh_chrome()
 
@@ -9932,21 +10373,22 @@ def _theme_picker_label(theme_name: TuiThemeName, *, current_theme: TuiThemeName
     return f"{marker} {theme_name}"
 
 
-def _model_picker_label(
-    choice: ModelChoice,
-    *,
-    current_model: str,
-    current_provider: str,
-    scoped: bool = False,
-    unavailable: bool = False,
-) -> str:
-    marker = (
-        "* "
-        if (choice.provider_name == current_provider and choice.model == current_model)
-        else "  "
-    )
-    suffix = (" [scoped]" if scoped else "") + (" [unavailable]" if unavailable else "")
-    return f"{marker}{choice.provider_name}:{choice.model}{suffix}"
+def _model_name(choice: ModelChoice) -> str:
+    return f"{choice.provider_name}:{choice.model}"
+
+
+def _models_applied_notice(starred: int, unstarred: int, saved: int) -> str:
+    """Say what the Models dialog's changes did, as one sentence."""
+    parts = []
+    if starred:
+        parts.append(f"starred {starred} model{'s' if starred != 1 else ''}")
+    if unstarred:
+        parts.append(f"unstarred {unstarred} model{'s' if unstarred != 1 else ''}")
+    if saved:
+        parts.append(f"saved {saved} default thinking level{'s' if saved != 1 else ''}")
+    if not parts:
+        return "Models: the stars were already as chosen."
+    return "Models: " + ", ".join(parts) + "."
 
 
 def _filter_login_providers(

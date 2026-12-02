@@ -54,8 +54,10 @@ names, and the handler reads a later `on` or `off` in that list as switching
 state again. Its usage reads `/extensions on <name...>` and
 `/extensions off <name...>`.
 
-Two forms stay outside the declaration and are parsed before it: `/skill:<name>`
-and `/scoped models` as another way to write `/scoped-models`.
+Two forms stayed outside the declaration and were parsed before it:
+`/skill:<name>`, and `/scoped models` as another way to write `/scoped-models`.
+The Models dialog (`dialog-consistency.md`) has since removed both scoped-models
+forms, so only `/skill:<name>` remains.
 
 ### JSON Schema as the type language
 
@@ -187,19 +189,19 @@ its value on the right, and a line or two of explanation underneath:
         Compact before an idle session's prompt cache lapses, if the
         context is already near the threshold.
 
-Up and Down move between rows; section headings are skipped. What Enter does
-depends on the row:
+Up and Down move between rows; section headings are skipped. A click on a value
+changes it. Enter only edits a typed value or opens a screen:
 
-- **A switch** (`on` or `off`) changes at once. Space does too.
-- **A choice** (thinking level) moves to the next value; Left and Right move
-  either way.
-- **A value typed in** (auto-compact threshold, reasoning guard) turns the value
-  into an input. Enter applies it and Escape abandons it. A value that does not
-  parse leaves the setting as it was, and the problem shows in red under the
-  row.
+- **A switch** (`on` or `off`) changes with Space.
+- **A choice** (thinking level) changes with Left and Right, which move either
+  way through its values.
+- **A value typed in** (auto-compact threshold, reasoning guard): Enter turns
+  the value into an input. Enter applies it and Escape abandons it. A value that
+  does not parse leaves the setting as it was, and the problem shows in red
+  under the row.
 - **A screen** opens the screen that setting needs, on top of the list. When it
   closes, the list shows the new value. These are the settings that need more
-  than one value: the model, the models in the Ctrl+P rotation, the extensions,
+  than one value: the model, the starred models Ctrl+P cycles, the extensions,
   the local backends, and adding a provider or an API endpoint.
 
 Escape closes the list.
@@ -218,8 +220,10 @@ from the session snapshot, and how it writes:
 - Theme, a screen: the theme picker, which handles many custom themes better
   than cycling, and sets the theme in the TUI's own process, where custom themes
   are registered.
-- Model, Ctrl+P rotation, extensions, local backends, adding a provider: the
-  screens their commands open today, opened by the TUI's own methods.
+- Model, starred models, extensions, local backends, adding a provider: the
+  screens their commands open today, opened by the TUI's own methods. The
+  starred-models row (once `Ctrl+P rotation`) opens the Models dialog showing
+  only starred models.
 
 A typed row parses its text with the same parse function its command uses, and
 its input opens on the value in force (the reasoning guard's budget, not just
@@ -247,10 +251,10 @@ row can (the idle plan, for one), and is still there when the list closes. The
 TUI keeps the table from command name to row, so `commands.py` names no rows,
 and other frontends see no change.
 
-Commands that open a task screen keep doing so: `/model`, `/scoped-models`,
-`/extensions`, `/login`, `/logout`, `/local` and `/theme` open their screens
-directly, since that is what someone typing them wants. The screens stay: they
-are what the rows open.
+Commands that open a task screen keep doing so: `/model`, `/extensions`,
+`/login`, `/logout`, `/local` and `/theme` open their screens directly (as
+`/scoped-models` did until the Models dialog replaced it), since that is what
+someone typing them wants. The screens stay: they are what the rows open.
 
 ### Where it lives
 

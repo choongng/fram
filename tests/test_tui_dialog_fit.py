@@ -32,8 +32,9 @@ from tau_coding.extensions import (
 from tau_coding.local_session_client import local_session_client
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.provider_catalog import builtin_provider_entry
+from tau_coding.session_client import ModelInfo
 from tau_coding.session_manager import CodingSessionRecord
-from tau_coding.session_types import ExtensionChoice, SessionTreeChoice
+from tau_coding.session_types import ExtensionChoice, ModelChoice, SessionTreeChoice
 from tau_coding.skills import Skill
 from tau_coding.tui.app import (
     BranchSummaryInstructionsScreen,
@@ -46,6 +47,7 @@ from tau_coding.tui.app import (
     LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
+    ModelsScreen,
     OAuthLoginScreen,
     PromptTemplateEditorScreen,
     PromptTemplatePickerScreen,
@@ -160,6 +162,35 @@ def _settings() -> SettingsScreen:
     )
 
 
+def _models() -> ModelsScreen:
+    choices = [ModelChoice("provider", f"model-{n}") for n in range(_MANY)]
+    infos = [
+        ModelInfo(
+            provider_name=choice.provider_name,
+            model=choice.model,
+            name=f"Model {n}",
+            api="openai-completions",
+            base_url="",
+            reasoning=True,
+            input=("text", "image"),
+            context_window=1_000_000,
+            max_tokens=128_000,
+            cost={"input": 5.0, "output": 25.0},
+            thinking_levels=("low", "medium", "high"),
+            can_star=True,
+            can_set_thinking_default=True,
+        )
+        for n, choice in enumerate(choices)
+    ]
+    return ModelsScreen(
+        choices,
+        starred=choices[:12],
+        current=choices[0],
+        theme=TAU_DARK_THEME,
+        infos=infos,
+    )
+
+
 def _provider(name: str) -> Any:
     entry = builtin_provider_entry(name)
     assert entry is not None
@@ -235,6 +266,7 @@ _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
     "local-model-action": lambda: LocalModelActionScreen("Download model", theme=TAU_DARK_THEME),
     "choice-dialog": lambda: ChoiceDialog("Sure?", _LONG_TEXT, confirm_buttons("Do it")),
     "settings": _settings,
+    "models": _models,
     "extensions": lambda: ExtensionsScreen(
         [
             ExtensionChoice(f"ext{n}", "package", f"ext{n}.extension", n % 2 == 0)
@@ -246,7 +278,7 @@ _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
 }
 
 
-@pytest.mark.parametrize("size", [(80, 24), (80, 20), (120, 50)])
+@pytest.mark.parametrize("size", [(80, 24), (80, 20), (120, 20), (120, 50)])
 @pytest.mark.parametrize("name", sorted(_DIALOGS))
 async def test_everything_in_the_dialog_box_fits_on_screen(
     name: str, size: tuple[int, int]

@@ -1,7 +1,7 @@
 # Dialog consistency
 
-Status: first round built; second round (buttons, Enter and the Models dialog)
-in progress.
+Status: built, both rounds. The second round (buttons, Enter and the Models
+dialog) departed from this note in places; see "As built" at the end.
 
 The TUI has 29 modal screens and a sidebar editor. They were written one at a
 time, and each made its own choices about what Escape is called, which choice
@@ -428,7 +428,7 @@ help line.
 | `OAuthLoginScreen`           | Step   | Back · Submit Code              | Dimmed while the code is empty           |
 | `ThemePickerScreen`          | Picker | Cancel · Use Theme              |                                          |
 | `ExtensionsScreen`           | Form   | Cancel · Apply                  | Space switches; Enter applies and closes |
-| `ModelPickerScreen`          | Form   | Cancel · Done · Use Model       | The Models dialog (above)                |
+| `ModelsScreen`               | Form   | Cancel · Done · Use Model       | The Models dialog (above)                |
 | `LocalBackendPickerScreen`   | Picker | Cancel · Open                   |                                          |
 | `LocalBackendScreen`         | Panel  | Close · Open                    | The default follows the row: `Open` on a |
 |                              |        |                                 | loaded model, `Load` on one that is not, |
@@ -509,18 +509,68 @@ checks that Escape is described as `Cancel`, `Close` or `Back`.
 
 ### Second round
 
-1. This note.
-2. `ButtonRow` in `tau_coding.tui.dialogs`, drawn by every alert.
+All done; the commit for each step follows it.
+
+1. This note. (`d7c4d9530`)
+2. `ButtonRow` in `tau_coding.tui.dialogs`, drawn by every alert. (`494ad2e53`)
 3. Buttons on forms, editors and steps; a form saves from any field.
-4. Buttons on pickers and viewers.
+   (`0078fbd95`)
+4. Buttons on pickers and viewers. (`c9f5d2843`)
 5. Buttons on panels, with their Enter changes, one commit per panel: the
-   session picker, the session tree, the settings list, the local backend screen
-   and the sidebar editor.
+   session picker (`65c209b22`), the session tree (`8ec88cbaf`), the settings
+   list (`49409eac2`), the local backend screen (`5b3a02788`) and the sidebar
+   editor (`17f279975`).
 6. The extensions screen becomes a form: Space switches, Apply applies.
+   (`e4e9fab20`, `06988a8f2`)
 7. The session: `ModelInfo` gains thinking levels, the default and `can_star`;
    `set_thinking_default` writes a default, on the client and the wire; a switch
    to a model that does not offer the current level uses its default.
+   (`1f20764b0`)
 8. The Models dialog; `/scoped-models` and `/scoped models` go, and the settings
-   row becomes `Starred models`.
-9. The TUI guide, the keybindings reference, the slash-command reference and the
-   packaged docs, with the deviation from Pi.
+   row becomes `Starred models`. The packaged docs changed with it.
+   (`cca8c6ac9`)
+9. The TUI guide, the keybindings reference, the slash-command reference, the
+   providers, local-inference and configuration pages, with the deviation from
+   Pi. (This docs commit.)
+
+## As built
+
+Where the second round departed from the note above:
+
+- **The default thinking control** cycles `not set` and then the model's levels.
+  The note did not say how to clear a default; saving `not set` clears it, and
+  the provider's default applies again.
+- **Space and ←/→ do one thing each.** In the Models dialog's pane Space acts
+  only on `Starred` and ←/→ only on `Default thinking`, so no key changes the
+  other control. In the starred view an unstarred row stays until the view
+  changes, so a second Alt+Enter cannot reach a different model.
+- **`Done` is dimmed until something changes**, and Ctrl+S then does nothing,
+  rather than closing a dialog with nothing to apply.
+- **Changes apply after the dialog closes.** The note had the dialog apply them
+  as it closed; the app applies them once it has gone, against the session as it
+  is then. A refusal is named in an alert with `Open Models` and `Close` (an
+  alert needs two buttons), or in a notice when another dialog is on top. The
+  applied notice counts only stars that actually changed.
+- **`Use Model` applies every held change**, for any model, not only the
+  highlighted one, then switches.
+- **When the models' settings cannot be read**, the dialog still works: the
+  catalog refresh runs anyway, starring follows the session's own permission,
+  and the default control is dimmed. A refresh re-reads every model, and changes
+  held for a model the refresh removed are dropped.
+- **The session picker restores before it resumes.** Only the active index
+  resumes, so Enter in the archived view unarchives the session and then resumes
+  it. If the picker closed or was covered meanwhile, the restore stands and
+  nothing resumes.
+- **The extensions form judges success by re-read state.** A row counts as
+  switched when the extension ends in the wanted state, read back from the
+  session, so one switched elsewhere meanwhile is not an error. Refused rows
+  stay marked with the reason and the screen stays open.
+
+Left for later:
+
+- At 80x16 and below, some dialogs do not fit: their buttons can fall outside
+  the box. The fit tests cover 80x20 and up.
+- Pressing Enter quickly on a settings list's text row can reopen the edit just
+  finished.
+- The login flow still binds Ctrl+D itself rather than a remapped `quit` (rule
+  3), and the Models dialog's pane has no speed or description yet.

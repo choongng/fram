@@ -30,9 +30,8 @@ any other, so a command shown without arguments refuses one.
 | `/resume [session-id]` | Resume a previous session, or open the picker |
 | `/tree` | Branch from an earlier point in the session tree |
 | `/name <new name>` | Rename the current session and, in supported terminals, the terminal tab title |
-| `/model` | Refresh provider catalogs and open the model picker |
+| `/model` | Refresh provider catalogs and open the [Models dialog](/guides/tui/#models-and-starring): choose the active model, star models for the Ctrl+P / Shift+Ctrl+P quick-cycle, and set each model's default thinking level |
 | `/tools` | Browse active tools and open their full descriptions |
-| `/scoped-models` | Refresh provider catalogs and choose favorite models for the Ctrl+P / Shift+Ctrl+P quick-cycle |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |
 | `/local` | Choose and manage a registered local backend; interactive-only. Compatible llama.cpp routers add explicit load/unload, Hugging Face GGUF search, and server-side download actions with confirmation and reconciliation. |
@@ -44,6 +43,14 @@ any other, so a command shown without arguments refuses one.
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/skills` | Open a searchable picker of loaded skills and insert a selection into the prompt |
 | `/skill:<name> [request]` | Expand a loaded skill into your prompt |
+
+> [!NOTE] No `/scoped-models`
+> Tau departs from Pi here. Pi edits the models Ctrl+P cycles through with a
+> separate `/scoped-models` command and calls them scoped models; Tau stars them
+> in the Models dialog (`/model`) and calls them starred. Tau's own
+> `scoped_models` key in `~/.tau/providers.json` keeps Pi's word, as do the
+> `toggle_scoped_model` and `cycle_scoped_model` session calls. Pi stores its
+> list as `enabledModels` in its `settings.json`, so nothing is shared.
 
 `/system` labels contiguous prompt sections with their origin, including Tau's
 built-in prompt, `SYSTEM.md` and `APPEND_SYSTEM.md` files, project instruction

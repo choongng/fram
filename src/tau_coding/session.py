@@ -3688,7 +3688,7 @@ class CodingSession:
         available = set(self.available_model_choices)
         scoped = tuple(choice for choice in self.scoped_model_choices if choice in available)
         if not scoped:
-            raise ProviderConfigError("No scoped models configured.")
+            raise ProviderConfigError("No starred models.")
         current = ModelChoice(self.provider_name, self.model)
         try:
             index = scoped.index(current)
@@ -3753,7 +3753,7 @@ class CodingSession:
         available = set(self.available_model_choices)
         scoped = tuple(choice for choice in self.scoped_model_choices if choice in available)
         if not scoped:
-            raise ProviderConfigError("No scoped models configured.")
+            raise ProviderConfigError("No starred models.")
         current = ModelChoice(provider_name=self.provider_name, model=self.model)
         try:
             current_index = scoped.index(current)

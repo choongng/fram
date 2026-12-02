@@ -140,7 +140,7 @@ def _model_show(view: SettingsView) -> str:
     return f"{state.provider_name}:{state.model}" if state.provider_name else state.model
 
 
-def _rotation_show(view: SettingsView) -> str:
+def _starred_show(view: SettingsView) -> str:
     count = len(view.state.scoped_model_choices)
     if not count:
         return "none"
@@ -204,12 +204,12 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         unavailable=_thinking_unavailable,
     ),
     SettingRow(
-        key="scoped-models",
+        key="starred-models",
         section="Model",
-        label="Ctrl+P rotation",
+        label="Starred models",
         kind="screen",
-        explanation="The models Ctrl+P cycles through.",
-        show=_rotation_show,
+        explanation="The models Ctrl+P cycles through. Opens the Models dialog showing only them.",
+        show=_starred_show,
     ),
     SettingRow(
         key="auto-compact",

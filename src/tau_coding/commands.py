@@ -179,7 +179,6 @@ class CommandResult:
     model_selection_model: str | None = None
     tools_picker_requested: bool = False
     extensions_picker_requested: bool = False
-    scoped_models_picker_requested: bool = False
     skills_picker_requested: bool = False
     theme_picker_requested: bool = False
     settings_requested: bool = False
@@ -299,10 +298,6 @@ class CommandRegistry:
             return CommandResult(handled=False)
 
         command = self.get(name)
-        if command is None and name == "scoped" and args.lower() == "models":
-            command = self.get("scoped-models")
-            name = "scoped-models"
-            args = ""
         if command is None:
             return CommandResult(handled=False)
 
@@ -536,8 +531,9 @@ def create_default_command_registry() -> CommandRegistry:
         SlashCommand(
             name="model",
             args=CommandArgs(params=(CommandParam("model", rest=True, choices="models"),)),
-            description="Choose the active model.",
+            description="Choose the active model, star models and set their default thinking.",
             handler=_model_command,
+            search_terms=("star", "starred", "ctrl+p"),
         )
     )
     registry.register(
@@ -556,15 +552,6 @@ def create_default_command_registry() -> CommandRegistry:
             description="Browse tools available to the active session.",
             handler=_tools_command,
             search_terms=("capabilities", "reference"),
-        )
-    )
-    registry.register(
-        SlashCommand(
-            name="scoped-models",
-            args=CommandArgs(),
-            description="Choose models available to quick-cycle with Ctrl+P.",
-            handler=_scoped_models_command,
-            search_terms=("scope", "quick", "cycle", "ctrl+p"),
         )
     )
     registry.register(
@@ -817,7 +804,7 @@ def _hotkeys_command(context: CommandContext) -> CommandResult:
         "- Esc: cancel active run",
         "- Ctrl+K: open slash-command completions",
         "- Ctrl+R: open session picker",
-        "- Ctrl+P / Shift+Ctrl+P: cycle scoped models forward / backward",
+        "- Ctrl+P / Shift+Ctrl+P: cycle starred models forward / backward",
         "- Shift+Tab: cycle thinking mode",
         "- Ctrl+T: toggle thinking tokens",
         "- Ctrl+O: collapse or expand tool output",
@@ -1020,10 +1007,6 @@ def _model_command(context: CommandContext) -> CommandResult:
         return CommandResult(handled=True, message=f"Current model: {model}")
 
     return CommandResult(handled=True, model_picker_requested=True)
-
-
-def _scoped_models_command(context: CommandContext) -> CommandResult:
-    return CommandResult(handled=True, scoped_models_picker_requested=True)
 
 
 def _thinking_command(context: CommandContext) -> CommandResult:

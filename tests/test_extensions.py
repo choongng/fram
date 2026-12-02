@@ -1147,7 +1147,9 @@ def test_extension_command_cannot_shadow_builtin(tmp_path: Path) -> None:
 
     command = registry.get("model")
     assert command is not None
-    assert command.description == "Choose the active model."
+    assert command.description == (
+        "Choose the active model, star models and set their default thinking."
+    )
     assert any("could not register command" in diag.message for diag in runtime.diagnostics)
 
 

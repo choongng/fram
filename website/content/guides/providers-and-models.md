@@ -119,12 +119,12 @@ substantially smaller limits through its authenticated model catalog.
 Tau loads the last successful account-specific snapshot from
 `~/.tau/codex-models-store.json` when a session starts, so models discovered in a
 previous session are immediately available without opening a picker. It refreshes
-the authenticated catalog in the background when `/model` or `/scoped-models`
-opens. Since OpenAI filters the response by official-client version, Tau resolves
+the authenticated catalog in the background when `/model` opens. Since OpenAI
+filters the response by official-client version, Tau resolves
 the current stable `@openai/codex` release from the npm registry and caches that
 safe, non-secret version for four hours at `~/.tau/codex-version-store.json`.
 Failed lookups use the stale cached version or Tau's bundled fallback. A
-successful refresh replaces the Codex model picker inventory, so newly enabled
+successful refresh replaces the Models dialog's Codex list, so newly enabled
 and newly client-gated models appear without a Tau release. Models unavailable to
 the account are not copied from the separate public API catalog. Tau also uses
 reported context windows, compaction thresholds, input modalities, and reasoning
@@ -389,20 +389,24 @@ complete boundary.
 
 ## Choosing and switching models
 
-- **`/model`** — open the picker (lists models across configured providers;
-  choosing one can switch the active provider too).
+- **`/model`** — open the [Models dialog](/guides/tui/#models-and-starring)
+  (lists models across configured providers; choosing one can switch the active
+  provider too). Its pane also stars the model and sets its default thinking
+  level.
 - **`tau -m <model>`** or **`tau --provider <name> -m <model>`** — choose at
   launch.
-- **Ctrl+P** / **Shift+Ctrl+P** — cycle your *scoped* (favorite) models
-  forward / backward without opening the picker.
-  Build the list with `/scoped-models`, or press `Space` on a model in the
-  `/model` picker. In the `/scoped-models` modal, press `Tab` to switch to a
-  scoped-only view where `Enter` removes models from the list.
+- **Ctrl+P** / **Shift+Ctrl+P** — cycle your *starred* models forward / backward
+  without opening the dialog. Star a model with **Alt+Enter** in the `/model`
+  list, or tick `Starred` in its pane; **F2** shows only the starred ones. Pi
+  calls these scoped models and edits them with `/scoped-models`, which Tau does
+  not have. Tau's own `scoped_models` key in `~/.tau/providers.json` keeps Pi's
+  word; Pi stores its list as `enabledModels` in its `settings.json`, so nothing
+  is shared.
 
-Both pickers open from the current snapshot without waiting for provider settings
+The dialog opens from the current snapshot without waiting for provider settings
 to reload. A background refresh that omits the active model leaves its existing
 runtime working, but does not offer that model as a new selection. Even an empty
-catalog does not prevent the picker from opening when the active model is stale.
+catalog does not prevent the dialog from opening when the active model is stale.
 
 A `/model` (or Ctrl+P/Shift+Ctrl+P) selection applies immediately to the session
 and is previewed in the status bar until your next message, when Tau commits it.
@@ -462,11 +466,11 @@ Phase 1 established the contracts and registry mechanics. The `/local` host now
 provides the generic TUI flow for registered dynamic local backends. Dynamic
 providers still do not become durable catalog entries or automatic startup
 fallbacks: configure a backend, then choose its provider/model explicitly. The
-trusted built-in llama.cpp provider is the narrow scoped-model exception: Tau
+trusted built-in llama.cpp provider is the narrow starred-model exception: Tau
 may persist only its stable provider ID plus exact model ID. An unloaded/stale
 reference remains visible as unavailable and cannot trigger load or download.
-User and project dynamic providers cannot opt into durable references. See
-the [local backends guide](/guides/local-inference/) and
+User and project dynamic providers cannot opt into durable references. See the
+[local backends guide](/guides/local-inference/) and
 [Extensions](/guides/extensions/#dynamic-providers).
 
 ## Adding a custom / local provider

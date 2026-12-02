@@ -114,6 +114,7 @@ from tau_coding.session import (
 )
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
+from tau_coding.session_types import ModelSettingsInfo
 from tau_coding.session_wire import LoginsNotSupportedError
 from tau_coding.skills import Skill, format_skill_invocation
 from tau_coding.system_prompt import (
@@ -141,7 +142,9 @@ from tau_coding.tui.app import (
     LoginMethodPickerScreen,
     LoginProviderPickerScreen,
     LoginScreen,
-    ModelPickerScreen,
+    ModelDetailPane,
+    ModelsList,
+    ModelsScreen,
     OAuthLoginScreen,
     PromptInput,
     PromptTemplateEditorScreen,
@@ -304,6 +307,8 @@ class FakeSession:
             ModelChoice(provider_name="local", model="local-model"),
         )
         self.scoped_model_choices: tuple[ModelChoice, ...] = ()
+        self.thinking_defaults: dict[ModelChoice, str] = {}
+        self.unstarrable: set[ModelChoice] = set()
         self.available_providers = ("openai",)
         self.tools = tuple(local_coding_tools(self.cwd))
         self.extension_tool_sources: dict[str, str] = {}
@@ -469,8 +474,6 @@ class FakeSession:
             return CommandResult(handled=True, model_picker_requested=True)
         if text == "/tools":
             return CommandResult(handled=True, tools_picker_requested=True)
-        if text in {"/scoped-models", "/scoped models"}:
-            return CommandResult(handled=True, scoped_models_picker_requested=True)
         if text.startswith("/thinking "):
             return CommandResult(handled=True, thinking_level=text.removeprefix("/thinking "))
         if text == "/theme":
@@ -504,9 +507,27 @@ class FakeSession:
         self.scoped_model_choices = tuple(scoped)
         return self.scoped_model_choices
 
+    def describe_model_settings(
+        self, choices: Sequence[ModelChoice]
+    ) -> tuple[ModelSettingsInfo, ...]:
+        return tuple(
+            ModelSettingsInfo(
+                can_star=choice not in self.unstarrable,
+                can_set_thinking_default=True,
+                thinking_default=self.thinking_defaults.get(choice),
+            )
+            for choice in choices
+        )
+
+    def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        if level is None:
+            self.thinking_defaults.pop(choice, None)
+        else:
+            self.thinking_defaults[choice] = level
+
     def cycle_scoped_model(self, *, reverse: bool = False) -> ModelChoice:
         if not self.scoped_model_choices:
-            raise ValueError("No scoped models configured.")
+            raise ValueError("No starred models.")
         current = ModelChoice(provider_name=self.provider_name, model=self.model)
         try:
             index = self.scoped_model_choices.index(current)
@@ -11773,7 +11794,7 @@ def test_tui_model_picker_guides_setup_when_no_provider_is_usable() -> None:
 
     app._notify = fake_notify  # type: ignore[method-assign]
 
-    app._open_model_picker()
+    app._open_models_dialog()
 
     assert notifications == [
         ("No configured providers are usable. Run /login to set up a provider.", "warning")
@@ -11789,9 +11810,9 @@ async def test_tui_model_picker_opens_with_empty_catalog_and_stale_active_model(
     app = TauTuiApp(session)
 
     async with app.run_test() as pilot:
-        app._open_model_picker()
+        app._open_models_dialog()
         await pilot.pause()
-        assert isinstance(app.screen, ModelPickerScreen)
+        assert isinstance(app.screen, ModelsScreen)
         assert app.screen.visible_choices == ()
 
 
@@ -13395,8 +13416,28 @@ async def test_tui_login_api_key_opens_api_provider_picker() -> None:
         assert app.screen.provider.name == "anthropic"
 
 
+def _model_rows(screen: ModelsScreen) -> list[str]:
+    model_list = screen.query_one("#models-list", ModelsList)
+    return [str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)]
+
+
+def _models_help(screen: ModelsScreen) -> str:
+    return str(screen.query_one("#models-help", Static).render())
+
+
+async def _open_models(pilot: Any, app: TauTuiApp) -> ModelsScreen:
+    prompt = app.query_one("#prompt")
+    prompt.value = "/model"
+    await pilot.press("enter")
+    await pilot.pause()
+    await pilot.pause()
+    screen = app.screen
+    assert isinstance(screen, ModelsScreen)
+    return screen
+
+
 @pytest.mark.anyio
-async def test_tui_model_opens_interactive_picker() -> None:
+async def test_tui_model_opens_the_models_dialog() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
     notifications: list[str] = []
@@ -13408,40 +13449,34 @@ async def test_tui_model_opens_interactive_picker() -> None:
     app._notify = fake_notify  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/model"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, ModelPickerScreen)
-        tabs = app.screen.query_one("#model-picker-tabs", Static)
-        assert str(tabs.render()) == "Tabs: ● All models  ○ Scoped models"
-        model_list = app.screen.query_one("#model-picker-list", OptionList)
-        labels = [
-            str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)
+        screen = await _open_models(pilot, app)
+        assert str(screen.query_one("#models-title", Static).render()) == "Models"
+        assert _model_rows(screen) == [
+            "  ● openai:fake-model",
+            "    openai:other-model",
+            "    local:local-model",
         ]
-        assert labels == [
-            "* openai:fake-model",
-            "  openai:other-model",
-            "  local:local-model",
-        ]
+        assert _models_help(screen) == (
+            "0 starred · Alt+Enter stars · Ctrl+S applies · Tab moves to details"
+            " · F2 shows starred only"
+        )
+        name = screen.query_one("#models-detail-name", Static)
+        assert str(name.render()) == "fake-model"
+        star = screen.query_one("#models-star", Static)
+        assert str(star.render()) == "[ ] Starred"
+        assert not star.has_class("-dimmed")
+        thinking = screen.query_one("#models-thinking", Static)
+        assert str(thinking.render()) == "‹ not set ›"
+        buttons = screen.query_one("#models-buttons", ButtonRow)
+        assert [button.label for button in buttons.buttons] == ["Cancel", "Done", "Use Model"]
+        assert buttons.is_dimmed("done")
+        assert not buttons.is_dimmed("use_model")
 
-        search = app.screen.query_one("#model-picker-search", Input)
+        search = screen.query_one("#models-search", Input)
         assert search.has_focus
         search.value = "local"
         await pilot.pause()
-
-        labels = [
-            str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)
-        ]
-        assert labels == ["  local:local-model"]
-
-        await pilot.press("tab")
-        await pilot.pause()
-        assert str(tabs.render()) == "Tabs: ○ All models  ● Scoped models"
-
-        await pilot.press("tab")
-        await pilot.pause()
+        assert _model_rows(screen) == ["    local:local-model"]
         await pilot.press("enter")
         await pilot.pause()
 
@@ -13453,10 +13488,7 @@ async def test_tui_model_opens_interactive_picker() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("command", ["/model", "/scoped-models"])
-async def test_tui_closing_model_picker_cancels_its_refresh_without_chrome_rebuild(
-    command: str,
-) -> None:
+async def test_tui_closing_the_models_dialog_cancels_its_refresh_without_chrome_rebuild() -> None:
     class PendingCatalogSession(FakeSession):
         def __init__(self) -> None:
             super().__init__()
@@ -13474,11 +13506,7 @@ async def test_tui_closing_model_picker_cancels_its_refresh_without_chrome_rebui
     session = PendingCatalogSession()
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = command
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, ModelPickerScreen)
+        await _open_models(pilot, app)
         assert session.started.is_set()
         chrome_refreshes = 0
         original_refresh_chrome = app._refresh_chrome
@@ -13491,103 +13519,46 @@ async def test_tui_closing_model_picker_cancels_its_refresh_without_chrome_rebui
         app._refresh_chrome = track_chrome  # type: ignore[method-assign]
         await pilot.press("escape")
         await pilot.pause()
-        assert not isinstance(app.screen, ModelPickerScreen)
+        assert not isinstance(app.screen, ModelsScreen)
         assert session.cancelled.is_set()
         assert chrome_refreshes == 0
 
 
 @pytest.mark.anyio
-async def test_tui_scoped_picker_help_names_both_outcomes_of_enter() -> None:
-    app = TauTuiApp(FakeSession())
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/scoped-models"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, ModelPickerScreen)
-        help_line = str(app.screen.query_one("#model-picker-help", Static).render())
-
-        # Enter scopes an unscoped model and unscopes a scoped one.
-        assert "Enter adds or removes scoped model" in help_line
-
-
-@pytest.mark.anyio
-async def test_tui_scoped_picker_refreshes_chrome_when_thinking_changes() -> None:
-    session = FakeSession()
-    original_toggle = session.toggle_scoped_model
-
-    def toggle_and_change_thinking(choice: ModelChoice) -> tuple[ModelChoice, ...]:
-        session.thinking_level = "high"
-        return original_toggle(choice)
-
-    session.toggle_scoped_model = toggle_and_change_thinking  # type: ignore[method-assign]
-    app = TauTuiApp(session)
-    async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/scoped-models"
-        await pilot.press("enter")
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, ModelPickerScreen)
-        assert app.screen.initial_thinking_level == "medium"
-        assert session.thinking_level == "high"
-        refreshes = 0
-        original_refresh_chrome = app._refresh_chrome
-
-        def track_chrome(*args: object, **kwargs: object) -> None:
-            nonlocal refreshes
-            refreshes += 1
-            original_refresh_chrome(*args, **kwargs)
-
-        app._refresh_chrome = track_chrome  # type: ignore[method-assign]
-        await pilot.press("escape")
-        await pilot.pause()
-        assert refreshes == 1
-
-
-@pytest.mark.anyio
-async def test_tui_model_selection_runs_after_picker_closes() -> None:
+async def test_tui_model_selection_runs_after_the_models_dialog_closes() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
     was_closed: list[bool] = []
     async with app.run_test() as pilot:
 
-        async def track_switch(choice: ModelChoice) -> None:
+        async def track_switch(choice: ModelChoice) -> bool:
             del choice
-            was_closed.append(not isinstance(app.screen, ModelPickerScreen))
+            was_closed.append(not isinstance(app.screen, ModelsScreen))
+            return True
 
-        app._switch_model = track_switch  # type: ignore[method-assign]
-        prompt = app.query_one("#prompt")
-        prompt.value = "/model"
-        await pilot.press("enter")
-        await pilot.pause()
+        app._select_model = track_switch  # type: ignore[method-assign]
+        await _open_models(pilot, app)
         await pilot.press("enter")
         await pilot.pause()
         assert was_closed == [True]
 
 
 @pytest.mark.anyio
-async def test_tui_model_picker_virtualizes_large_cached_catalog() -> None:
+async def test_tui_models_dialog_virtualizes_large_cached_catalog() -> None:
     session = FakeSession()
     session.available_model_choices = tuple(
         ModelChoice("openai", f"model-{index}") for index in range(1200)
     )
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/model"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, ModelPickerScreen)
-        model_list = app.screen.query_one("#model-picker-list", OptionList)
+        screen = await _open_models(pilot, app)
+        model_list = screen.query_one("#models-list", ModelsList)
         assert model_list.option_count == 1200
         assert not list(model_list.query(ListItem))
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("command", ["/model", "/scoped-models"])
-async def test_tui_model_picker_shows_cached_choices_before_remote_refresh(command: str) -> None:
+async def test_tui_models_dialog_shows_cached_choices_before_remote_refresh() -> None:
     class SlowCatalogSession(FakeSession):
         def __init__(self) -> None:
             super().__init__()
@@ -13605,116 +13576,525 @@ async def test_tui_model_picker_shows_cached_choices_before_remote_refresh(comma
     session = SlowCatalogSession()
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = command
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, ModelPickerScreen)
-        picker = app.screen
-        model_list = picker.query_one("#model-picker-list", OptionList)
+        screen = await _open_models(pilot, app)
+        model_list = screen.query_one("#models-list", ModelsList)
         assert model_list.option_count == 3
-        assert picker.visible_choices[1] == ModelChoice("openai", "other-model")
+        assert screen.visible_choices[1] == ModelChoice("openai", "other-model")
         assert session.refresh_started.is_set()
 
         session.finish_refresh.set()
         await pilot.pause()
+        await pilot.pause()
         assert model_list.option_count == 2
-        assert picker.visible_choices[1] == ModelChoice("openai", "new-model")
+        assert screen.visible_choices[1] == ModelChoice("openai", "new-model")
+        # The new model's settings are read too.
+        assert ModelChoice("openai", "new-model") in screen.infos
         first = model_list.get_option_at_index(0)
-        picker.update_choices(session.available_model_choices, ())
+        screen.update_choices(session.available_model_choices, ())
         assert model_list.get_option_at_index(0) is first
 
 
 @pytest.mark.anyio
-async def test_tui_scoped_models_picker_toggles_scoped_models_without_switching_model() -> None:
+async def test_tui_models_dialog_holds_stars_until_done() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
+    notifications: list[str] = []
 
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/scoped-models"
-        await pilot.press("enter")
+        screen = await _open_models(pilot, app)
+        await pilot.press("alt+enter")
         await pilot.pause()
-
-        assert isinstance(app.screen, ModelPickerScreen)
-        assert session.model_catalog_refresh_count == 1
-        tabs = app.screen.query_one("#model-picker-tabs", Static)
-        assert str(tabs.render()) == "Tabs: ● All models  ○ Scoped models"
-        # Rows switch in place, so this mode is a panel: Escape closes it.
-        help_text = app.screen.query_one("#model-picker-help", Static)
-        assert str(help_text.render()).endswith("Esc closes")
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert session.scoped_model_choices == (
-            ModelChoice(provider_name="openai", model="fake-model"),
-        )
-        assert session.provider_name == "openai"
-        assert session.model == "fake-model"
-        model_list = app.screen.query_one("#model-picker-list", OptionList)
-        labels = [
-            str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)
-        ]
-        assert labels[0] == "* openai:fake-model [scoped]"
-
-        await pilot.press("enter")
-        await pilot.pause()
-
+        assert _model_rows(screen)[0] == "★ ● openai:fake-model"
+        assert _models_help(screen).startswith("1 starred · Alt+Enter unstars")
         assert session.scoped_model_choices == ()
-        assert session.provider_name == "openai"
-        assert session.model == "fake-model"
+        assert not screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
+
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelsScreen)
+
+    assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
+    assert (session.provider_name, session.model) == ("openai", "fake-model")
+    assert notifications == ["Models: starred 1 model."]
 
 
 @pytest.mark.anyio
-async def test_tui_scoped_models_picker_tab_shows_only_scoped_models_for_unselect() -> None:
+async def test_tui_models_dialog_star_key_pressed_twice_leaves_nothing_to_apply() -> None:
     session = FakeSession()
-    session.scoped_model_choices = (
-        ModelChoice(provider_name="openai", model="fake-model"),
-        ModelChoice(provider_name="openai", model="other-model"),
-    )
     app = TauTuiApp(session)
-
     async with app.run_test() as pilot:
-        prompt = app.query_one("#prompt")
-        prompt.value = "/scoped-models"
-        await pilot.press("enter")
+        screen = await _open_models(pilot, app)
+        await pilot.press("alt+enter", "alt+enter")
         await pilot.pause()
+        assert _model_rows(screen)[0] == "  ● openai:fake-model"
+        assert screen.outcome().changes == 0
+        assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
+        # Done has nothing to apply, so Ctrl+S leaves the dialog open.
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.screen is screen
 
-        assert isinstance(app.screen, ModelPickerScreen)
-        assert session.model_catalog_refresh_count == 1
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_cancel_throws_the_changes_away() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        await _open_models(pilot, app)
+        await pilot.press("alt+enter")
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelsScreen)
+
+    assert session.scoped_model_choices == ()
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_applies_stars_against_the_current_list() -> None:
+    session = FakeSession()
+    toggled: list[ModelChoice] = []
+    original_toggle = session.toggle_scoped_model
+
+    def track_toggle(choice: ModelChoice) -> tuple[ModelChoice, ...]:
+        toggled.append(choice)
+        return original_toggle(choice)
+
+    session.toggle_scoped_model = track_toggle  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    fake = ModelChoice("openai", "fake-model")
+    other = ModelChoice("openai", "other-model")
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await _open_models(pilot, app)
+        await pilot.press("alt+enter", "down", "alt+enter")
+        # Starred elsewhere while the dialog was open: Done must not unstar it.
+        session.scoped_model_choices = (fake,)
+        await pilot.press("ctrl+s", "ctrl+s")
+        await pilot.pause()
+        await pilot.pause()
+        assert not any(isinstance(screen, ModelsScreen) for screen in app.screen_stack)
+
+    assert toggled == [other]
+    assert session.scoped_model_choices == (fake, other)
+    # Only the star that changed is counted.
+    assert notifications == ["Models: starred 1 model."]
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_drops_changes_held_for_models_a_refresh_removed() -> None:
+    app = TauTuiApp(FakeSession())
+    fake = ModelChoice("openai", "fake-model")
+    other = ModelChoice("openai", "other-model")
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("down", "alt+enter")
+        await pilot.pause()
+        screen.held_defaults[other] = "off"
+        assert screen.outcome().changes == 2
+        screen.update_choices((fake,), ())
+        await pilot.pause()
+        assert screen.outcome().changes == 0
+        assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_pane_stars_and_sets_the_default_then_uses_the_model() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    fake = ModelChoice("openai", "fake-model")
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
         await pilot.press("tab")
         await pilot.pause()
-
-        tabs = app.screen.query_one("#model-picker-tabs", Static)
-        assert str(tabs.render()) == "Tabs: ○ All models  ● Scoped models"
-        model_list = app.screen.query_one("#model-picker-list", OptionList)
-        labels = [
-            str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)
-        ]
-        assert labels == [
-            "* openai:fake-model [scoped]",
-            "  openai:other-model [scoped]",
-        ]
-
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert session.scoped_model_choices == (
-            ModelChoice(provider_name="openai", model="other-model"),
+        pane = screen.query_one("#models-detail", ModelDetailPane)
+        assert pane.has_focus
+        assert _models_help(screen) == (
+            "0 starred · Space stars · Ctrl+S applies · Tab moves to the list"
+            " · F2 shows starred only"
         )
-        assert session.provider_name == "openai"
-        assert session.model == "fake-model"
-        labels = [
-            str(model_list.get_option_at_index(i).prompt) for i in range(model_list.option_count)
-        ]
-        assert labels == ["  openai:other-model [scoped]"]
+        star = screen.query_one("#models-star", Static)
+        assert star.has_class("-selected")
+        # ←/→ do nothing while Starred is selected; Space types nothing.
+        await pilot.press("right", "space")
+        await pilot.pause()
+        assert str(star.render()) == "[x] Starred"
+        assert screen.thinking_default(fake) is None
+        await pilot.press("down", "right", "right")
+        await pilot.pause()
+        thinking = screen.query_one("#models-thinking", Static)
+        assert thinking.has_class("-selected")
+        assert str(thinking.render()) == "‹ minimal ›"
+        assert "←/→ chooses the default" in _models_help(screen)
+        # Space does nothing while the default is selected.
+        await pilot.press("space")
+        await pilot.pause()
+        assert str(star.render()) == "[x] Starred"
+        assert screen.query_one("#models-search", Input).value == ""
+        # Back in the list, a model with no levels shows "none", with no choice.
+        await pilot.press("tab", "down")
+        await pilot.pause()
+        assert str(thinking.render()) == "none"
+        assert thinking.has_class("-dimmed")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelsScreen)
 
-        await pilot.press("tab")
+    # Use Model switches and applies the changes held for another model.
+    assert (session.provider_name, session.model) == ("openai", "other-model")
+    assert session.scoped_model_choices == (fake,)
+    assert session.thinking_defaults == {fake: "minimal"}
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_not_set_clears_the_default() -> None:
+    session = FakeSession()
+    fake = ModelChoice("openai", "fake-model")
+    session.thinking_defaults = {fake: "minimal"}
+    saved: list[str | None] = []
+    original_set = session.set_thinking_default
+
+    def track_set(choice: ModelChoice, level: str | None) -> None:
+        saved.append(level)
+        original_set(choice, level)
+
+    session.set_thinking_default = track_set  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("tab", "down", "left", "left")
+        await pilot.pause()
+        assert str(screen.query_one("#models-thinking", Static).render()) == "‹ not set ›"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
         await pilot.pause()
 
-        tabs = app.screen.query_one("#model-picker-tabs", Static)
-        assert str(tabs.render()) == "Tabs: ● All models  ○ Scoped models"
+    assert saved == [None]
+    assert session.thinking_defaults == {}
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_alerts_naming_a_refused_default() -> None:
+    session = FakeSession()
+
+    def refuse(choice: ModelChoice, level: str | None) -> None:
+        del choice, level
+        raise ValueError("read-only settings")
+
+    session.set_thinking_default = refuse  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        await _open_models(pilot, app)
+        await pilot.press("tab", "down", "right", "ctrl+s")
+        await pilot.pause()
+        await pilot.pause()
+        alert = app.screen
+        assert isinstance(alert, ChoiceDialog)
+        assert alert.message == "Default thinking off for openai:fake-model: read-only settings"
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_works_when_the_settings_cannot_be_read() -> None:
+    session = FakeSession()
+    described: list[tuple[ModelChoice, ...]] = []
+
+    def fail(choices: Sequence[ModelChoice]) -> tuple[ModelSettingsInfo, ...]:
+        described.append(tuple(choices))
+        raise ValueError("settings offline")
+
+    session.describe_model_settings = fail  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.pause()
+        # The catalogs are refreshed anyway, and every model is read again after.
+        assert session.model_catalog_refresh_count == 1
+        assert len(described) == 2
+        assert described[1] == screen.choices
+        facts = str(screen.query_one("#models-detail-facts", Static).render())
+        assert facts == "Could not read the models' settings."
+        thinking = screen.query_one("#models-thinking", Static)
+        assert str(thinking.render()) == "unknown"
+        assert thinking.has_class("-dimmed")
+        assert not screen.query_one("#models-star", Static).has_class("-dimmed")
+        # Starring follows the session's own say.
+        await pilot.press("alt+enter")
+        await pilot.pause()
+        assert screen.outcome().changes == 1
+        await pilot.press("tab", "down", "right")
+        await pilot.pause()
+        assert screen.outcome().changes == 1
+
+    assert "Could not read the models' settings: settings offline" in notifications
+    assert "Still reading the models' settings." not in notifications
+    assert notifications[-1] == (
+        "Could not read the settings of openai:fake-model, so its default cannot be chosen."
+    )
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_arrow_keys_in_the_search_move_the_caret() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("a", "b", "left", "x", "right", "y")
+        await pilot.pause()
+        assert screen.query_one("#models-search", Input).value == "axby"
+        assert screen.outcome().changes == 0
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_moves_the_pane_when_resized_across_the_width() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _open_models(pilot, app)
+        dialog = screen.query_one("#models-dialog")
+        assert not dialog.has_class("-stacked")
+        await pilot.resize_terminal(80, 40)
+        await pilot.pause()
+        assert dialog.has_class("-stacked")
+        await pilot.resize_terminal(100, 40)
+        await pilot.pause()
+        assert not dialog.has_class("-stacked")
+
+
+@pytest.mark.anyio
+async def test_tui_ctrl_p_with_nothing_starred_says_how_to_star() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+
+    assert notifications == ["No starred models. Star models in the Models dialog (/model)."]
+    assert session.model == "fake-model"
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_clicks_change_the_pane_controls() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.click("#models-star")
+        await pilot.click("#models-thinking")
+        await pilot.pause()
+        assert str(screen.query_one("#models-star", Static).render()) == "[x] Starred"
+        assert str(screen.query_one("#models-thinking", Static).render()) == "‹ off ›"
+        await pilot.click(screen.query_one("#models-buttons", ButtonRow).query(RowButton)[1])
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelsScreen)
+
+    fake = ModelChoice("openai", "fake-model")
+    assert session.scoped_model_choices == (fake,)
+    assert session.thinking_defaults == {fake: "off"}
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_space_in_the_search_types_a_space() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("space")
+        await pilot.pause()
+        assert screen.query_one("#models-search", Input).value == " "
+        assert screen.outcome().changes == 0
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_f2_shows_starred_models_only() -> None:
+    session = FakeSession()
+    session.scoped_model_choices = (ModelChoice("openai", "other-model"),)
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("f2")
+        await pilot.pause()
+        assert _model_rows(screen) == ["★   openai:other-model"]
+        assert _models_help(screen).endswith("F2 shows all models")
+        # Unstarred in the starred view, the row stays until the view changes.
+        await pilot.press("alt+enter")
+        await pilot.pause()
+        assert _model_rows(screen) == ["    openai:other-model"]
+        await pilot.press("f2")
+        await pilot.pause()
+        assert len(_model_rows(screen)) == 3
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_starred_view_with_nothing_starred_shows_all() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("f2")
+        await pilot.pause()
+        assert len(_model_rows(screen)) == 3
+        assert _models_help(screen).startswith(
+            "0 starred · Nothing starred, so all models are shown"
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_starred_models_setting_opens_the_starred_view() -> None:
+    session = FakeSession()
+    session.scoped_model_choices = (ModelChoice("openai", "other-model"),)
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        app._open_setting_screen("starred-models")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ModelsScreen)
+        assert screen.starred_only
+        assert _model_rows(screen) == ["★   openai:other-model"]
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_dims_what_the_session_cannot_save() -> None:
+    session = FakeSession()
+    fake = ModelChoice("openai", "fake-model")
+    session.unstarrable = {fake}
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        assert screen.query_one("#models-star", Static).has_class("-dimmed")
+        await pilot.press("alt+enter")
+        await pilot.pause()
+        assert screen.outcome().changes == 0
+        await pilot.press("down")
+        await pilot.pause()
+        assert not screen.query_one("#models-star", Static).has_class("-dimmed")
+
+    assert notifications == ["openai:fake-model cannot be starred in this session."]
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_marks_an_unavailable_starred_model() -> None:
+    session = FakeSession()
+    gone = ModelChoice("dynamic", "gone-model")
+    session.scoped_model_choices = (gone,)
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        assert _model_rows(screen)[-1] == "★   dynamic:gone-model  (unavailable)"
+        await pilot.press("down", "down", "down")
+        await pilot.pause()
+        assert screen.highlighted_choice == gone
+        assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("use_model")
+        facts = str(screen.query_one("#models-detail-facts", Static).render())
+        assert facts == "Unavailable: its provider no longer lists it."
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen
+    assert (session.provider_name, session.model) == ("openai", "fake-model")
+
+
+@pytest.mark.anyio
+async def test_tui_models_dialog_alerts_naming_refused_changes() -> None:
+    session = FakeSession()
+    original_toggle = session.toggle_scoped_model
+
+    def refuse_other(choice: ModelChoice) -> tuple[ModelChoice, ...]:
+        if choice.model == "other-model":
+            raise ValueError("not today")
+        return original_toggle(choice)
+
+    session.toggle_scoped_model = refuse_other  # type: ignore[method-assign]
+    app = TauTuiApp(session)
+    async with app.run_test() as pilot:
+        await _open_models(pilot, app)
+        await pilot.press("alt+enter", "down", "alt+enter", "ctrl+s")
+        await pilot.pause()
+        await pilot.pause()
+        alert = app.screen
+        assert isinstance(alert, ChoiceDialog)
+        assert alert.title_text == "Some changes were not applied"
+        assert alert.message == "Star openai:other-model: not today"
+        assert [button.label for button in alert.buttons] == ["Open Models", "Close"]
+        await pilot.press("left", "enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsScreen)
+        assert sum(isinstance(screen, ModelsScreen) for screen in app.screen_stack) == 1
+
+    assert session.scoped_model_choices == (ModelChoice("openai", "fake-model"),)
+
+
+@pytest.mark.anyio
+async def test_tui_models_refusals_do_not_stack_a_second_models_dialog() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+
+    def fake_notify(message: str, **kwargs: object) -> None:
+        del kwargs
+        notifications.append(message)
+
+    app._notify = fake_notify  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        # Another dialog is open when the refusals come: they become a notice.
+        app._show_models_refusals(["Star openai:other-model: not today"])
+        await pilot.pause()
+        assert app.screen is screen
+        assert notifications == [
+            "Some changes were not applied:\nStar openai:other-model: not today"
+        ]
+        # Open Models with a Models dialog already open adds no second one.
+        app._handle_models_refusal("open")
+        await pilot.pause()
+        assert sum(isinstance(item, ModelsScreen) for item in app.screen_stack) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("width", "stacked"), [(80, True), (89, True), (90, False), (120, False)])
+async def test_tui_models_dialog_puts_the_pane_below_the_list_when_narrow(
+    width: int, stacked: bool
+) -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test(size=(width, 40)) as pilot:
+        screen = await _open_models(pilot, app)
+        assert screen.query_one("#models-dialog").has_class("-stacked") is stacked
+        model_list = screen.query_one("#models-list", ModelsList)
+        pane = screen.query_one("#models-detail", ModelDetailPane)
+        if stacked:
+            assert pane.region.y >= model_list.region.bottom
+        else:
+            assert pane.region.y == model_list.region.y
 
 
 @pytest.mark.anyio

@@ -33,8 +33,8 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+P` | Cycle scoped (favorite) models forward |
-| `Shift+Ctrl+P` | Cycle scoped (favorite) models backward |
+| `Ctrl+P` | Cycle starred models forward (star them in `/model`) |
+| `Shift+Ctrl+P` | Cycle starred models backward |
 | `Shift+Tab` | Cycle the thinking mode |
 | `Ctrl+T` | Toggle display of thinking/reasoning tokens |
 | `Ctrl+B` | Show or hide the session sidebar (session-only, like `/sidebar`) |
@@ -52,20 +52,28 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 
 ## Dialogs
 
-These keys mean the same thing in every dialog. The help line at the foot of a
-dialog names the ones it takes.
+These keys mean the same thing in every dialog. Every dialog ends in a row of
+buttons, and every button can be clicked; the help line at the foot of a dialog
+names the keys its buttons do not show.
 
 | Key | Action |
 | --- | --- |
-| `Enter` | The highlighted row, or the highlighted button in an alert |
-| `Esc` | What the help line says: cancel, so nothing changes; close, keeping what you did; or go back one step in the login flow |
-| `Alt+Enter` | The highlighted row's second action: archive a session, show a skill in full (`Ctrl+Enter` too, in terminals that tell it apart from Enter) |
-| `Ctrl+S` | Save or submit what you have written |
+| `Enter` | Press the default (rightmost) button: commit, run the highlighted row's action, or open what it leads to. It never changes a value. In the settings list it also finishes an inline edit |
+| `Esc` | Press the cancel button: `Cancel`, so nothing changes; `Close`, keeping what you did; or `Back` one step in the login flow |
+| `Space` | Change the highlighted row in place: switch a setting or an extension, tick a model's `Starred` box |
+| `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; in an alert, move between the buttons |
+| `Alt+Enter` | The highlighted row's second action: archive or unarchive a session, show a skill in full, star or unstar a model (`Ctrl+Enter` too, in terminals that tell it apart from Enter) |
+| `Ctrl+S` | Save or submit what you have written; apply the extensions screen; `Done` in the Models dialog |
 | `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
-| `Tab` | Move to the next section or button, or switch the model picker's tab |
-| `←` / `→` | Move between an alert's buttons (as do `Tab` and `Shift+Tab`) |
-| `F2` | Switch a list between its active and archived views |
+| `Tab` | Move to the next field or section (the Models dialog's list and pane, the local backend panel's models and actions); in an alert, the next button |
+| `F2` | Switch a list to its other view: archived sessions, starred models |
+| `F1` (in `/skills`) | Show the highlighted skill's description |
 | `Ctrl+O` | Show or hide tool calls in the session tree |
+
+In the session picker's archived view, `Enter` restores the session and resumes
+it; `Alt+Enter` only restores it. The extensions screen and the Models dialog
+hold your changes until `Apply` or `Done`, and `Esc` throws them away. In the
+settings list a click on a switch's or a choice's value changes it.
 
 The session tree follows a remapped `toggle_tool_results` key.
 
