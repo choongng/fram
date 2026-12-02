@@ -14,7 +14,7 @@ from textual.binding import Binding
 from textual.dom import DOMNode
 from textual.pilot import Pilot
 from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.widgets import Input, Static
 
 from tau_coding import tui
 from tau_coding.tui.dialogs import (
@@ -26,6 +26,7 @@ from tau_coding.tui.dialogs import (
     RowButton,
     confirm_buttons,
     fits_alert,
+    item_buttons,
     key_help,
 )
 from test_tui_app import FakeSession, TauTuiApp
@@ -234,6 +235,66 @@ async def test_the_default_highlight_follows_the_focus_along_the_row() -> None:
     assert await _press_in_row(move) == []
 
 
+class _ItemHost(ButtonActions, ModalScreen[str | None]):
+    """A dialog with a command on its item as well as its own buttons."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.item = item_buttons(DialogButton("Edit…", "edit"), id="item")
+        self.row = ButtonRow(
+            (
+                DialogButton("Cancel", "cancel", "cancel"),
+                DialogButton("Insert", "insert", "default"),
+            )
+        )
+
+    def compose(self) -> ComposeResult:
+        yield Input(id="field")  # where the focus starts, as in a picker's search
+        yield self.item
+        yield self.row
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_edit(self) -> None:
+        self.dismiss("edit")
+
+    def action_insert(self) -> None:
+        self.dismiss("insert")
+
+
+@pytest.mark.anyio
+async def test_a_dialog_draws_one_default_as_the_focus_reaches_an_items_command() -> None:
+    app = TauTuiApp(FakeSession())
+    chosen: list[str | None] = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        host = _ItemHost()
+        app.push_screen(host, chosen.append)
+        await pilot.pause()
+
+        def highlights() -> list[bool]:
+            return [w.has_class("-highlight") for w in host.query(RowButton)]
+
+        assert highlights() == [False, False, True]  # an item's row has no default
+        host.item.focus()
+        await pilot.pause()
+        assert highlights() == [True, False, False]  # Edit… alone, as Enter presses it
+        host.item.blur()
+        await pilot.pause()
+        assert highlights() == [False, False, True]
+        host.item.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+    assert chosen == ["edit"]
+
+
+def test_an_items_commands_are_plain_buttons() -> None:
+    with pytest.raises(ValueError, match="plain"):
+        item_buttons(DialogButton("Go", "go", "default"), id="item")
+
+
 @pytest.mark.anyio
 async def test_clicking_a_row_button_runs_its_action() -> None:
     async def click(host: _RowHost, pilot: Pilot[None]) -> None:
@@ -256,17 +317,6 @@ async def test_a_dimmed_button_cannot_be_pressed() -> None:
         assert host.row.press_value("save") is True
 
     assert await _press_in_row(dim, undim) == ["save"]
-
-
-@pytest.mark.anyio
-async def test_a_button_can_be_renamed() -> None:
-    async def rename(host: _RowHost, pilot: Pilot[None]) -> None:
-        host.row.set_label("save", "Save As")
-        assert str(host.query(RowButton)[2].render()).strip() == "▸Save As"
-        assert host.row.highlighted.label == "Save As"
-        host.row.press()
-
-    assert await _press_in_row(rename) == ["save"]
 
 
 @pytest.mark.anyio

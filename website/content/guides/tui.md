@@ -90,7 +90,7 @@ to search and run them. Common ones:
   **Ctrl+S**) applies the changes and reloads; **Escape** throws them away
 - `/compact` — summarize and shrink the context
 - `/resume`, `/tree` — open previous sessions or branch from history
-- `/prompts` — search prompt templates, insert an invocation, or edit the template file with **Ctrl+E**
+- `/prompts` — search prompt templates, insert an invocation, or edit the template file with **Ctrl+E** or the **Edit…** button under the list
 - `/hotkeys` — show the keyboard shortcuts
 - `/local` — choose and manage a registered local backend
 - `/sidebar` — show or hide the sidebar for this session
@@ -198,12 +198,13 @@ saved/environment/default endpoint; **Configure** accepts another URL and an
 optional secret key. It renders models and backend actions as separate arrow-key
 navigable sections. Only the focused section shows a `focused` marker, accent
 border, and highlighted row; Tab moves to the next section and then to the
-buttons. Enter selects from the focused section and Escape closes. Expensive
-load/download operations require a separate confirmation with model details, and
-active downloads show a full-width block bar with router-reported byte progress,
-including after reopening `/local`. The actions section exposes Hugging Face
-search/download, explicit active-download cancellation, status, refresh, Doctor,
-and reset; the model section owns load, use, and unload.
+**Close** button, the panel's only one. Enter runs the focused section's
+highlighted row, and the help line names what it will do; Escape closes.
+Expensive load/download operations require a separate confirmation with model
+details, and active downloads show a full-width block bar with router-reported
+byte progress, including after reopening `/local`. The actions section exposes
+Hugging Face search/download, explicit active-download cancellation, status,
+refresh, Doctor, and reset; the model section owns load, use, and unload.
 
 Configure, refresh, status, Doctor, and reset work asynchronously, show
 structured progress/diagnostics, and are cancelled when the screen closes. A

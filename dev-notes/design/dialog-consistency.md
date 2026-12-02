@@ -194,24 +194,30 @@ Every dialog ends with a row of buttons at the bottom right, as an alert does
   where it has one, is in the help line (`Ctrl+S` for Done).
 
 Buttons are named for what they do (`Save`, `Resume`, `Apply`, `Use Model`),
-never `OK`. In a list the default button names what Enter does to the
-highlighted row, and its label follows the row: `Open` on a row that leads to
-another screen, the action's own name on a row that runs one. When Enter does
-nothing to the row, or the list is empty, the button is dimmed and Enter does
-nothing. A viewer with nothing to open has one button, `Close`, which is the
-default as well as the cancel button.
+never `OK`. The row at the bottom is for the dialog as a whole: its cancel
+button and the buttons that commit the dialog, the default and any other way to
+finish with the highlighted row (`Branch with Summary` beside `Branch`). Their
+labels never change with the row, as a menu item's never do. A button that does
+nothing for the highlighted row, or with the list empty, is dimmed rather than
+renamed, and Enter does nothing then, save on a row that holds others, such as a
+project or a group of models, which Enter opens as a tree opens a folder. A
+viewer with nothing to open has one button, `Close`, which is the default as
+well as the cancel button.
+
+A command on the highlighted row alone, one that leaves the dialog open, is not
+in that row. It sits just under the list in a row of its own, `item_buttons`, or
+in the row's detail pane: the prompt templates' `Edit…`, the session picker's
+`Archive`, the session tree's `Label…`, the Models dialog's `Starred` box. Its
+buttons are plain, so it draws no default, and it is its own stop in the Tab
+order, between the list and the dialog's buttons. While it has the focus the
+dialog's default gives up its highlight, so the dialog shows one default at a
+time. Keys that only change what the list shows (archived sessions, timestamps,
+tool calls) have no button; they stay in the help line.
 
 A list whose rows are controls in their own right, as the settings list's are,
 has no default button: Enter acts on the row itself, and the one button,
 `Close`, is drawn as a default only while the Tab focus is on it. A row's own
-buttons belong beside the row, as the inline edit's `Cancel` and `Apply` do, not
-in the dialog's row of buttons.
-
-Each action a dialog offers on the highlighted row has a button, or a control in
-a detail pane: the session tree's `Label…` and `Branch with Summary` as well as
-`Branch`, the Models dialog's `Starred` box. Keys that only change what the list
-shows (archived sessions, timestamps, tool calls) have none; they stay in the
-help line.
+buttons belong beside the row, as the inline edit's `Cancel` and `Apply` do.
 
 Every button can be clicked, and every button can be reached from the keyboard.
 The button row is the last stop in a dialog's Tab order, after its fields and
@@ -432,18 +438,19 @@ help line.
 | `ExtensionInputScreen`       | Form   | Cancel · Submit                 |                                          |
 | `ExtensionEditorScreen`      | Editor | Cancel · Submit                 |                                          |
 | `ToolsReferenceScreen`       | Viewer | Close · Open                    | A viewer with something to open          |
-| `PromptTemplatePickerScreen` | Picker | Cancel · Edit · Insert          |                                          |
+| `PromptTemplatePickerScreen` | Picker | Cancel · Insert                 | `Edit…` sits under the list              |
 | `PromptTemplateEditorScreen` | Editor | Cancel · Save                   |                                          |
 | `SidebarFileEditor`          | Panel  | Close · Save                    |                                          |
-| `SessionPickerScreen`        | Panel  | Close · Archive · Resume        | Archived view: Enter resumes, not        |
-|                              |        |                                 | unarchives; the button, `Unarchive`      |
-|                              |        |                                 | there, unarchives. On a                  |
-|                              |        |                                 | project row the default reads `Open`     |
-|                              |        |                                 | and moves to its sessions                |
+| `SessionPickerScreen`        | Panel  | Close · Resume                  | `Archive` and `Unarchive` sit under the  |
+|                              |        |                                 | list, the one the view has no use for    |
+|                              |        |                                 | dimmed. Archived view: Enter resumes,    |
+|                              |        |                                 | not unarchives. On a project row         |
+|                              |        |                                 | `Resume` is dimmed and Enter opens its   |
+|                              |        |                                 | sessions                                 |
 | `SkillPickerScreen`          | Picker | Cancel · Show Full · Insert     | The highlighted skill's description      |
 |                              |        |                                 | shows under the list; F1 opened it       |
-| `TreePickerScreen`           | Panel  | Close · Label… · Branch with    |                                          |
-|                              |        | Summary · Branch                |                                          |
+| `TreePickerScreen`           | Panel  | Close · Branch with Summary ·   | `Label…` sits under the list: it leaves  |
+|                              |        | Branch                          | the tree open                            |
 | `BranchSummaryInstructions…` | Step   | Back · Branch                   |                                          |
 | `CommandOutputScreen`        | Viewer | Close                           |                                          |
 | `LoginMethodPickerScreen`    | Step   | Cancel · Continue               |                                          |
@@ -455,9 +462,9 @@ help line.
 | `ExtensionsScreen`           | Form   | Cancel · Apply                  | Space switches; Enter applies and closes |
 | `ModelsScreen`               | Panel  | Close · Use Model               | The Models dialog (above)                |
 | `LocalBackendPickerScreen`   | Picker | Cancel · Open                   |                                          |
-| `LocalBackendScreen`         | Panel  | Close · Open                    | The default follows the row: `Open` on a |
-|                              |        |                                 | loaded model, `Load` on one that is not, |
-|                              |        |                                 | the action's name on an action row       |
+| `LocalBackendScreen`         | Panel  | Close                           | Each model and action row is a command   |
+|                              |        |                                 | that Enter or a click runs; the help     |
+|                              |        |                                 | line names what Enter does on the row    |
 | `LocalConfigureScreen`       | Form   | Cancel · Save                   | Saves from any field but a drop-down     |
 | `LocalChoiceConfirmScreen`   | Picker | Cancel · Choose                 |                                          |
 | `LocalSearchResultsScreen`   | Picker | Cancel · Continue               |                                          |

@@ -171,6 +171,7 @@ from tau_coding.tui.dialogs import (
     FitsTerminal,
     RowKeys,
     confirm_buttons,
+    item_buttons,
     key_help,
 )
 from tau_coding.tui.file_drop import normalize_dropped_paths
@@ -1490,12 +1491,11 @@ class PromptTemplatePickerScreen(
                 placeholder="Search prompt templates", id="prompt-template-picker-search"
             )
             yield ListView(id="prompt-template-picker-list")
+            yield item_buttons(
+                DialogButton("Edit…", "edit_cursor"), id="prompt-template-picker-item-buttons"
+            )
             yield ButtonRow(
-                (
-                    _CANCEL_BUTTON,
-                    DialogButton("Edit", "edit_cursor"),
-                    DialogButton("Insert", "select_cursor", "default"),
-                ),
+                (_CANCEL_BUTTON, DialogButton("Insert", "select_cursor", "default")),
                 id="prompt-template-picker-buttons",
             )
             yield Static("", id="prompt-template-picker-help")
@@ -1565,9 +1565,13 @@ class PromptTemplatePickerScreen(
             for template in self.visible_templates
         )
         picker_list.index = 0 if self.visible_templates else None
-        row = self.query_one(ButtonRow)
-        for value in ("edit_cursor", "select_cursor"):
-            row.set_dimmed(value, not self.visible_templates)
+        none = not self.visible_templates
+        self.query_one("#prompt-template-picker-item-buttons", ButtonRow).set_dimmed(
+            "edit_cursor", none
+        )
+        self.query_one("#prompt-template-picker-buttons", ButtonRow).set_dimmed(
+            "select_cursor", none
+        )
         if self.visible_templates:
             help_text = key_help(("Ctrl+E", "edits"))
         elif self.templates:
@@ -1692,10 +1696,8 @@ class SidebarFileEditor(Vertical):
                 row.set_dimmed(value, self._saving)
 
     async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
-        """Run the pressed button's action, unless it changed since it was pressed."""
+        """Run the pressed button's action."""
         event.stop()
-        if event.button not in event.control.buttons:
-            return
         await self.run_action(event.button.value)
 
     def action_save(self) -> None:
@@ -1880,6 +1882,20 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
     #session-picker-list {
         padding: 0 1;
     }
+
+    #session-picker-foot {
+        height: auto;
+        margin-top: 1;
+    }
+
+    #session-picker-item-buttons {
+        width: auto;
+    }
+
+    #session-picker-foot > #session-picker-help {
+        width: 1fr;
+        margin: 0 0 0 2;
+    }
     """
 
     def __init__(
@@ -1938,11 +1954,19 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
                         classes="session-picker-column-title",
                     )
                     yield OptionList(id="session-picker-list", markup=False, compact=True)
-            yield Static("", id="session-picker-help")
+            # Commands on the highlighted project or session, which leave the
+            # picker open; the view decides which of the two applies. They
+            # share their line with the help, so a short terminal keeps a row.
+            with Horizontal(id="session-picker-foot"):
+                yield item_buttons(
+                    DialogButton("Archive", "archive_cursor"),
+                    DialogButton("Unarchive", "unarchive_cursor"),
+                    id="session-picker-item-buttons",
+                )
+                yield Static("", id="session-picker-help")
             yield ButtonRow(
                 (
                     DialogButton("Close", CANCEL, "cancel"),
-                    DialogButton("Archive", "archive_cursor", "plain"),
                     DialogButton("Resume", "select_cursor", "default"),
                 ),
                 id="session-picker-buttons",
@@ -1984,7 +2008,7 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
             "left": self.action_focus_projects,
             "right": self.action_focus_sessions,
             "enter": self.action_select_cursor,
-            "delete": self.action_archive_cursor,
+            "delete": self._toggle_archived,
         }
         action = actions.get(event.key)
         if action is not None:
@@ -2051,7 +2075,17 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
         self._refresh_session_list()
 
     def action_archive_cursor(self) -> None:
-        """Archive or unarchive the highlighted session or project."""
+        """Archive the highlighted session or project, in the active view."""
+        if not self.showing_archived:
+            self._toggle_archived()
+
+    def action_unarchive_cursor(self) -> None:
+        """Unarchive the highlighted session or project, in the archived view."""
+        if self.showing_archived:
+            self._toggle_archived()
+
+    def _toggle_archived(self) -> None:
+        """Archive or unarchive the highlighted session or project, as the view has it."""
         app = cast(TauTuiApp, self.app)
         if not self._project_has_sessions():
             return
@@ -2283,14 +2317,21 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
         self._update_buttons()
 
     def _update_buttons(self) -> None:
-        """Name the buttons for the highlighted row, and dim them without one."""
+        """Dim the buttons that do nothing for the highlighted row.
+
+        Resume is dimmed on a project, which Enter opens instead, as a tree
+        opens a folder; Archive in the archived view and Unarchive in the
+        active one.
+        """
         row = self.query_one("#session-picker-buttons", ButtonRow)
         on_projects = self.active_column == "projects"
-        row.set_label("select_cursor", "Open" if on_projects else "Resume")
-        row.set_label("archive_cursor", "Unarchive" if self.showing_archived else "Archive")
-        nothing = not self.project_cwds if on_projects else not self.visible_records
-        row.set_dimmed("select_cursor", nothing)
-        row.set_dimmed("archive_cursor", nothing or not self._project_has_sessions())
+        row.set_dimmed("select_cursor", on_projects or not self.visible_records)
+        nothing = (not self.project_cwds if on_projects else not self.visible_records) or (
+            not self._project_has_sessions()
+        )
+        item = self.query_one("#session-picker-item-buttons", ButtonRow)
+        item.set_dimmed("archive_cursor", nothing or self.showing_archived)
+        item.set_dimmed("unarchive_cursor", nothing or not self.showing_archived)
 
     def _project_has_sessions(self) -> bool:
         """Whether the highlighted project has sessions in this view."""
@@ -2593,6 +2634,9 @@ class TreePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TreePickerResult
                 *self._list_items(),
                 id="tree-picker-list",
             )
+            # Labelling an entry leaves the tree open: it is the entry's own
+            # command. The buttons below finish with the entry.
+            yield item_buttons(DialogButton("Label…", "edit_label"), id="tree-picker-item-buttons")
             yield Static(
                 self._help_text(),
                 id="tree-picker-help",
@@ -2600,7 +2644,6 @@ class TreePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TreePickerResult
             yield ButtonRow(
                 (
                     DialogButton("Close", CANCEL, "cancel"),
-                    DialogButton("Label…", "edit_label", "plain"),
                     DialogButton("Branch with Summary", "select_with_summary", "plain"),
                     DialogButton("Branch", "select_cursor", "default"),
                 ),
@@ -2620,7 +2663,9 @@ class TreePickerScreen(FitsTerminal, ButtonActions, ModalScreen[TreePickerResult
         nothing = not self._visible_choices()
         row.set_dimmed("select_cursor", nothing)
         row.set_dimmed("select_with_summary", nothing)
-        row.set_dimmed("edit_label", nothing or self.on_label_change is None or self.saving_label)
+        self.query_one("#tree-picker-item-buttons", ButtonRow).set_dimmed(
+            "edit_label", nothing or self.on_label_change is None or self.saving_label
+        )
 
     def on_key(self, event: Key) -> None:
         """Route tree picker keys to the list."""
@@ -3572,12 +3617,6 @@ class ExtensionsScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             return False
         cast(TauTuiApp, self.app)._notify("Still applying the switches.", severity="warning")
         return True
-
-    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
-        """Drop a press on a button renamed since it was pressed."""
-        if event.button not in event.control.buttons:
-            event.stop()
-            event.prevent_default()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """A click on a row only highlights it; Enter applies, through its binding."""

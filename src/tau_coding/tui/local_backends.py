@@ -204,14 +204,15 @@ class LocalBackendPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | No
 
 
 #: What the default button says on each action row: the action's name.
-_ACTION_BUTTON_LABELS: Mapping[str, str] = {
-    "search_models": "Search…",
-    "download_model": "Download…",
-    "configure": "Configure…",
-    "refresh": "Refresh",
-    "doctor": "Run Doctor",
-    "reset": "Reset…",
-    "cancel_download": "Cancel Download…",
+#: What Enter does on each row of the actions list, for the help line.
+_ACTION_VERBS: Mapping[str, str] = {
+    "search_models": "searches for models",
+    "download_model": "downloads a model",
+    "configure": "configures the server",
+    "refresh": "refreshes",
+    "doctor": "runs Doctor",
+    "reset": "resets the server",
+    "cancel_download": "cancels the download",
 }
 
 #: Model states whose row opens a choice of using or unloading the model.
@@ -299,11 +300,10 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             progress_bar.styles.width = "100%"
             yield progress_bar
             yield Static(key_help(("Tab", "moves to the next section")), id="local-backend-footer")
+            # Each row is a command that Enter or a click runs, as in the
+            # settings list, so the dialog's one button is Close.
             yield ButtonRow(
-                (
-                    DialogButton("Close", CANCEL, "cancel"),
-                    DialogButton("Open", "activate", "default"),
-                ),
+                (DialogButton("Close", CANCEL, "cancel"),),
                 id="local-backend-buttons",
             )
 
@@ -397,19 +397,13 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if event.list_view.id == "local-model-list":
             self._sync_selected_model()
-        self._update_buttons()
+        self._update_help()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """Run a clicked row, as Enter runs the highlighted one."""
         event.stop()
         if self._on_top():
             self._activate_row(event.list_view)
-
-    async def on_button_row_pressed(self, event: ButtonRow.Pressed) -> None:
-        """Drop a press of a button renamed since, when its row has changed."""
-        if event.button not in event.control.buttons:
-            event.stop()
-            event.prevent_default()
 
     def _on_top(self) -> bool:
         """Whether this screen is in front, the one keys and clicks reach."""
@@ -421,8 +415,8 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             self._activate_row(self._focused_list())
 
     def _activate_row(self, list_view: ListView) -> None:
-        if not self._default_label(list_view)[1]:
-            return  # the button is dimmed: this row does nothing
+        if self._row_verb(list_view) is None:
+            return  # this row does nothing now
         index = list_view.index
         if list_view.id == "local-model-list":
             if index is not None and 0 <= index < len(self._model_items):
@@ -431,36 +425,36 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         elif index is not None:
             self._activate_action(index)
 
-    def _default_label(self, list_view: ListView) -> tuple[str, bool]:
-        """What the default button says for `list_view`'s row, and whether it acts."""
+    def _row_verb(self, list_view: ListView) -> str | None:
+        """What Enter does on `list_view`'s highlighted row, or None if nothing."""
         index = list_view.index
         if list_view.id == "local-model-list":
             status = self.status
             if status is None or index is None or not 0 <= index < len(self._model_items):
-                return "Open", False
+                return None
             model_id = self._model_items[index]
             model = next((model for model in status.models if model.id == model_id), None)
             if model is None:
-                return "Open", False
+                return None
             if model.state in _OPEN_MODEL_STATES:
-                return "Open", True
-            return "Load", (
-                model.state not in {"loading", "downloading", "unknown"}
-                and "load_model" in status.actions
-            )
+                return "opens the model"
+            if model.state in {"loading", "downloading", "unknown"}:
+                return None
+            return "loads the model" if "load_model" in status.actions else None
         if index is None or not 0 <= index < len(self._action_items):
-            return "Open", False
-        return _ACTION_BUTTON_LABELS.get(self._action_items[index][0], "Open"), True
+            return None
+        return _ACTION_VERBS.get(self._action_items[index][0], "opens")
 
-    def _update_buttons(self) -> None:
-        """Name the default after the highlighted row, dimmed if it does nothing."""
+    def _update_help(self) -> None:
+        """Name in the help line what Enter does on the highlighted row."""
         if not self.is_mounted:
             return
-        label, acts = self._default_label(self._focused_list())
+        verb = self._row_verb(self._focused_list())
+        entries = [("Tab", "moves to the next section")]
+        if verb is not None:
+            entries.insert(0, ("Enter", verb))
         with suppress(NoMatches):
-            row = self.query_one("#local-backend-buttons", ButtonRow)
-            row.set_label("activate", label)
-            row.set_dimmed("activate", not acts)
+            self.query_one("#local-backend-footer", Static).update(key_help(*entries))
 
     def action_cursor_up(self) -> None:
         if not self._on_top():
@@ -506,7 +500,7 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         actions.set_class(not actions_focused, "local-section-inactive")
         models.border_title = "Models — focused" if models_focused else "Models"
         actions.border_title = "Actions — focused" if actions_focused else "Actions"
-        self._update_buttons()
+        self._update_help()
 
     def _focused_list(self) -> ListView:
         models = self.query_one("#local-model-list", ListView)
@@ -1009,7 +1003,7 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             action_menu.focus()
         elif models:
             model_list.focus()
-        self._update_buttons()
+        self._update_help()
         self.call_after_refresh(self._fit_heights)
 
     @property

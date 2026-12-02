@@ -6259,21 +6259,6 @@ async def test_tui_sidebar_editor_buttons_wait_while_a_dialog_covers_it(tmp_path
 
 
 @pytest.mark.anyio
-async def test_tui_sidebar_editor_ignores_a_press_on_a_renamed_button(tmp_path: Path) -> None:
-    app, context_path = _sidebar_editor_app(tmp_path)
-    async with app.run_test(size=(120, 40)) as pilot:
-        editor = await _open_sidebar_editor(app, pilot)
-        row = editor.query_one("#sidebar-file-editor-buttons", ButtonRow)
-        stale = row.buttons[0]
-        row.set_label("close", "Done")
-        row.post_message(ButtonRow.Pressed(row, stale))
-        await pilot.pause()
-
-        assert editor.is_attached
-        assert app._extension_main_view is not None
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("size", [(80, 24), (80, 20), (120, 50)])
 async def test_tui_sidebar_editor_buttons_stay_on_screen(
     tmp_path: Path, size: tuple[int, int]
@@ -10357,11 +10342,11 @@ async def test_tui_app_session_picker_archives_selected_session() -> None:
 async def _press_by_keyboard(pilot: Any, value: str) -> None:
     """Press the top dialog's button `value` as a keyboard user does.
 
-    Tab moves onto the button row, → moves the mark to the button, and Enter
-    presses it.
+    Tab moves onto the button's row, → moves the mark to the button, and
+    Enter presses it.
     """
     screen = pilot.app.screen
-    row = screen.query_one(ButtonRow)
+    row = next(row for row in screen.query(ButtonRow) if any(b.value == value for b in row.buttons))
     for _ in range(len(screen.focus_chain)):
         if row.has_focus:
             break
@@ -10439,17 +10424,21 @@ async def test_tui_app_session_picker_archived_tab_restores_session_and_project(
         await pilot.press("ctrl+f")
         assert app.screen.showing_archived is True
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 1
-        row = app.screen.query_one(ButtonRow)
-        assert [button.label for button in row.buttons] == ["Close", "Unarchive", "Resume"]
+        row = app.screen.query_one("#session-picker-buttons", ButtonRow)
+        assert [button.label for button in row.buttons] == ["Close", "Resume"]
+        item = app.screen.query_one("#session-picker-item-buttons", ButtonRow)
+        assert [button.label for button in item.buttons] == ["Archive", "Unarchive"]
+        assert item.is_dimmed("archive_cursor")
+        assert not item.is_dimmed("unarchive_cursor")
         help_text = str(app.screen.query_one("#session-picker-help", Static).render())
         assert help_text == "← selects project · Ctrl+F shows active"
 
-        await _press_by_keyboard(pilot, "archive_cursor")
+        await _press_by_keyboard(pilot, "unarchive_cursor")
         assert manager.restored_session_ids == ["archived-session"]
 
         app.screen.query_one("#session-picker-search", Input).focus()
         await pilot.press("left", "down")
-        await _press_by_keyboard(pilot, "archive_cursor")
+        await _press_by_keyboard(pilot, "unarchive_cursor")
         assert manager.restored_project_cwds == [archived_project.cwd]
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
         assert session.resumed_session_ids == []
@@ -10482,7 +10471,7 @@ async def test_tui_app_session_picker_unarchive_button_unarchives() -> None:
         await pilot.press("ctrl+r")
         await pilot.pause()
         await pilot.press("ctrl+f")
-        row = app.screen.query_one(ButtonRow)
+        row = app.screen.query_one("#session-picker-item-buttons", ButtonRow)
         await pilot.click(row.query(RowButton)[1])
         await pilot.pause()
 
@@ -10492,7 +10481,7 @@ async def test_tui_app_session_picker_unarchive_button_unarchives() -> None:
 
 
 @pytest.mark.anyio
-async def test_tui_app_session_picker_default_button_follows_the_row() -> None:
+async def test_tui_app_session_picker_buttons_keep_their_labels() -> None:
     session, manager, archived_project = _archived_tab_session()
     app = TauTuiApp(session)
 
@@ -10501,24 +10490,31 @@ async def test_tui_app_session_picker_default_button_follows_the_row() -> None:
         await pilot.pause()
         screen = app.screen
         assert isinstance(screen, SessionPickerScreen)
-        row = screen.query_one(ButtonRow)
+        row = screen.query_one("#session-picker-buttons", ButtonRow)
+        item = screen.query_one("#session-picker-item-buttons", ButtonRow)
         assert row.highlighted.label == "Resume"
-        assert [button.label for button in row.buttons] == ["Close", "Archive", "Resume"]
+        assert [button.label for button in row.buttons] == ["Close", "Resume"]
+        assert [button.label for button in item.buttons] == ["Archive", "Unarchive"]
+        assert not item.is_dimmed("archive_cursor")
+        assert item.is_dimmed("unarchive_cursor")
         help_text = str(screen.query_one("#session-picker-help", Static).render())
         assert help_text == "← selects project · Ctrl+F shows archived"
 
+        # On a project Resume is dimmed, not renamed: Enter opens the project.
         await pilot.press("left")
-        assert row.highlighted.label == "Open"
+        assert [button.label for button in row.buttons] == ["Close", "Resume"]
+        assert row.is_dimmed("select_cursor")
         help_text = str(screen.query_one("#session-picker-help", Static).render())
         assert help_text == ("↑/↓ selects project · → opens sessions · Ctrl+F shows archived")
 
-        # Open, like Enter and →, moves to the highlighted project's sessions.
         await pilot.press("ctrl+f", "down")
         assert screen.project_cwds[screen.selected_project_index] == archived_project.cwd
-        await pilot.click(row.query(RowButton).last())
+        assert item.is_dimmed("archive_cursor")
+        assert not item.is_dimmed("unarchive_cursor")
+        await pilot.press("enter")
         await pilot.pause()
         assert screen.active_column == "sessions"
-        assert row.highlighted.label == "Resume"
+        assert not row.is_dimmed("select_cursor")
         assert session.resumed_session_ids == []
         assert manager.restored_project_cwds == []
 
@@ -10533,7 +10529,7 @@ async def test_tui_app_session_picker_resume_button_resumes() -> None:
         await pilot.press("ctrl+r")
         await pilot.pause()
         await pilot.press("down")
-        row = app.screen.query_one(ButtonRow)
+        row = app.screen.query_one("#session-picker-buttons", ButtonRow)
         await pilot.click(row.query(RowButton).last())
         await pilot.pause()
 
@@ -10769,9 +10765,10 @@ async def test_tui_app_session_picker_search_with_no_matches_shows_help_text() -
         assert str(help_text.render()) == (
             "No matching sessions · ← selects project · Ctrl+F shows archived"
         )
-        row = app.screen.query_one(ButtonRow)
+        row = app.screen.query_one("#session-picker-buttons", ButtonRow)
         assert row.is_dimmed("select_cursor")
-        assert row.is_dimmed("archive_cursor")
+        item = app.screen.query_one("#session-picker-item-buttons", ButtonRow)
+        assert item.is_dimmed("archive_cursor")
         await pilot.press("enter")
         await pilot.pause()
         assert session.resumed_session_ids == []
@@ -11012,15 +11009,19 @@ async def test_tui_app_tree_picker_buttons_name_its_actions() -> None:
 
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
-        row = screen.query_one(ButtonRow)
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
+        # The bottom row finishes with the entry; labelling it leaves the
+        # tree open, so Label… sits under the list.
         assert [button.label for button in row.buttons] == [
             "Close",
-            "Label…",
             "Branch with Summary",
             "Branch",
         ]
         assert row.highlighted.label == "Branch"
         assert not any(row.is_dimmed(button.value) for button in row.buttons)
+        item = screen.query_one("#tree-picker-item-buttons", ButtonRow)
+        assert [button.label for button in item.buttons] == ["Label…"]
+        assert not item.is_dimmed("edit_label")
 
 
 @pytest.mark.anyio
@@ -11031,7 +11032,7 @@ async def test_tui_app_tree_picker_branch_button_branches() -> None:
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
         await pilot.press("up")
-        row = screen.query_one(ButtonRow)
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
         await pilot.click(row.query(RowButton).last())
         await pilot.pause()
 
@@ -11061,8 +11062,8 @@ async def test_tui_app_tree_picker_summary_button_branches_with_summary() -> Non
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
         await pilot.press("up")
-        row = screen.query_one(ButtonRow)
-        await pilot.click(row.query(RowButton)[2])
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
+        await pilot.click(row.query(RowButton)[1])
         await pilot.pause()
 
         assert session.tree_branch_requests == [("left", True, None)]
@@ -11078,9 +11079,10 @@ async def test_tui_app_tree_picker_dims_its_buttons_with_no_entry() -> None:
         # Nothing is labeled, so the labeled-only view is empty.
         await pilot.press("ctrl+f")
         await pilot.pause()
-        row = screen.query_one(ButtonRow)
-        for value in ("edit_label", "select_with_summary", "select_cursor"):
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
+        for value in ("select_with_summary", "select_cursor"):
             assert row.is_dimmed(value)
+        assert screen.query_one("#tree-picker-item-buttons", ButtonRow).is_dimmed("edit_label")
         assert not row.is_dimmed("cancel")
 
         await pilot.press("enter")
@@ -11119,7 +11121,7 @@ async def test_tui_app_tree_picker_branch_clicked_twice_branches_once() -> None:
 
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
-        row = screen.query_one(ButtonRow)
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
         row.press_value("select_cursor")
         row.press_value("select_cursor")
         row.press_value("select_with_summary")
@@ -11144,7 +11146,7 @@ async def test_tui_app_tree_picker_filter_then_enter_does_not_branch_a_hidden_en
 
         assert session.tree_branch_requests == []
         assert app.screen is screen
-        assert screen.query_one(ButtonRow).is_dimmed("select_cursor")
+        assert screen.query_one("#tree-picker-buttons", ButtonRow).is_dimmed("select_cursor")
 
 
 @pytest.mark.anyio
@@ -11171,7 +11173,9 @@ async def test_tui_app_tree_picker_label_button_labels_the_entry() -> None:
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
         await pilot.press("up")
-        await pilot.click(screen.query_one(ButtonRow).query(RowButton)[1])
+        await pilot.click(
+            screen.query_one("#tree-picker-item-buttons", ButtonRow).query(RowButton)[0]
+        )
         await pilot.pause()
         assert isinstance(app.screen, ExtensionInputScreen)
         await pilot.press("x", "enter")
@@ -11198,7 +11202,7 @@ async def test_tui_app_tree_picker_waits_for_a_label_being_saved() -> None:
 
     async with app.run_test() as pilot:
         screen = await _open_tree(app, pilot)
-        row = screen.query_one(ButtonRow)
+        row = screen.query_one("#tree-picker-item-buttons", ButtonRow)
         await pilot.press("l")
         await pilot.pause()
         await pilot.press("x", "enter")
@@ -11246,7 +11250,7 @@ async def test_tui_app_tree_picker_label_failure_lets_label_again() -> None:
         await pilot.pause()
 
         assert not screen.saving_label
-        assert not screen.query_one(ButtonRow).is_dimmed("edit_label")
+        assert not screen.query_one("#tree-picker-item-buttons", ButtonRow).is_dimmed("edit_label")
         assert notices == ["Error: disk full"]
 
 
@@ -11262,8 +11266,8 @@ async def test_tui_app_tree_picker_label_button_dims_without_labels() -> None:
         app.notify = lambda message, **_: notices.append(message)  # type: ignore[method-assign,assignment,misc]
         app.push_screen(screen)
         await pilot.pause()
-        row = screen.query_one(ButtonRow)
-        assert row.is_dimmed("edit_label")
+        assert screen.query_one("#tree-picker-item-buttons", ButtonRow).is_dimmed("edit_label")
+        row = screen.query_one("#tree-picker-buttons", ButtonRow)
         assert not row.is_dimmed("select_cursor")
 
         await pilot.press("l")
@@ -12000,19 +12004,24 @@ async def test_tui_prompts_picker_edit_button_dismisses_with_edit() -> None:
         screen = PromptTemplatePickerScreen((template,))
         app.push_screen(screen, results.append)
         await pilot.pause()
-        row = screen.query_one(ButtonRow)
-        assert all(hasattr(screen, f"action_{b.value}") for b in row.buttons)
-        assert [b.label for b in row.buttons] == ["Cancel", "Edit", "Insert"]
+        row = screen.query_one("#prompt-template-picker-buttons", ButtonRow)
+        item = screen.query_one("#prompt-template-picker-item-buttons", ButtonRow)
+        for buttons in (row, item):
+            assert all(hasattr(screen, f"action_{b.value}") for b in buttons.buttons)
+        # Edit… is the template's own command, under the list; the dialog's
+        # buttons cancel or insert.
+        assert [b.label for b in row.buttons] == ["Cancel", "Insert"]
+        assert [b.label for b in item.buttons] == ["Edit…"]
 
         screen.query_one("#prompt-template-picker-search", Input).value = "zzz"
         await pilot.pause()
-        assert row.is_dimmed("edit_cursor")
+        assert item.is_dimmed("edit_cursor")
         assert row.is_dimmed("select_cursor")
 
         screen.query_one("#prompt-template-picker-search", Input).value = ""
         await pilot.pause()
-        assert not row.is_dimmed("edit_cursor")
-        await pilot.click(row.query(RowButton)[1])
+        assert not item.is_dimmed("edit_cursor")
+        await pilot.click(item.query(RowButton).first())
         await pilot.pause()
 
     assert results == [PromptTemplatePickerResult(action="edit", template=template)]
@@ -18202,25 +18211,6 @@ async def test_tui_app_extensions_screen_waits_while_a_dialog_covers_it(
         assert app.screen is above
         assert screen in app.screen_stack
         assert screen.changes == {"linter": False}
-        assert harness.commands == []
-
-
-@pytest.mark.anyio
-async def test_tui_app_extensions_screen_ignores_a_press_on_a_renamed_button(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app = _extensions_app(tmp_path, monkeypatch)
-    async with app.run_test() as pilot:
-        harness = await _open_extensions(monkeypatch, pilot, app)
-        await pilot.press("space")
-        row = harness.row()
-        stale = row.buttons[1]
-        row.set_label("apply", "Apply Now")
-        row.post_message(ButtonRow.Pressed(row, stale))
-        await app.workers.wait_for_complete()
-        await pilot.pause()
-
-        assert isinstance(app.screen, ExtensionsScreen)
         assert harness.commands == []
 
 

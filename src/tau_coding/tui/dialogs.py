@@ -9,6 +9,7 @@ starts on a safe default, and treats Escape as a Cancel with no effect.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import ClassVar, Literal, cast
 
@@ -16,6 +17,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.css.scalar import Scalar, Unit
+from textual.dom import NoScreen
 from textual.events import Click, Event, Key, Resize
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
@@ -162,7 +164,8 @@ class ButtonRow(Horizontal, can_focus=True):
     value. A dimmed button cannot be pressed, and the mark passes over it. A
     row with neither a default nor a destructive button, such as a lone
     `Close`, draws no default until it has the focus: Enter belongs to the
-    dialog's rows then.
+    dialog's rows then. While another row of the dialog has the focus, such as
+    `item_buttons`, this row draws no default either: there is one at a time.
     Pressing a button posts `ButtonRow.Pressed`; a dialog whose button values
     are action names can leave the message to `ButtonActions`.
     """
@@ -173,6 +176,10 @@ class ButtonRow(Horizontal, can_focus=True):
         width: 1fr;
         margin-top: 1;
         align-horizontal: right;
+    }
+    ButtonRow.-item {
+        margin-top: 0;
+        align-horizontal: left;
     }
     ButtonRow > .row-button {
         width: auto;
@@ -211,12 +218,14 @@ class ButtonRow(Horizontal, can_focus=True):
             """The row the button is in."""
             return self.row
 
-    def __init__(self, buttons: Sequence[DialogButton], *, id: str | None = None) -> None:
+    def __init__(
+        self, buttons: Sequence[DialogButton], *, id: str | None = None, classes: str | None = None
+    ) -> None:
         if not buttons:
             raise ValueError("A button row holds at least one button")
         if len({button.value for button in buttons}) != len(buttons):
             raise ValueError("Each button in a row needs its own value")
-        super().__init__(id=id)
+        super().__init__(id=id, classes=classes)
         self.buttons = tuple(buttons)
         #: The button drawn as the default, which Enter presses from elsewhere.
         self.default_index = _start_index(self.buttons)
@@ -226,6 +235,9 @@ class ButtonRow(Horizontal, can_focus=True):
         #: The button the row presses: the focused one, else the default.
         self.index = self.default_index
         self._dimmed: set[str] = set()
+        # Whether another row of the dialog has the focus, and with it the
+        # highlight: a dialog draws one default at a time.
+        self._yielded = False
 
     def compose(self) -> ComposeResult:
         """Compose one widget per button."""
@@ -244,11 +256,21 @@ class ButtonRow(Horizontal, can_focus=True):
         if self.buttons[self.index].value in self._dimmed:
             self.move(-1)
         self._show_state(focused=True)
+        self._tell_others(yielded=True)
 
     def on_blur(self) -> None:
         """Take the mark away, and let Enter press the default again."""
         self.index = self.default_index
         self._show_state(focused=False)
+        self._tell_others(yielded=False)
+
+    def _tell_others(self, *, yielded: bool) -> None:
+        """Have the dialog's other rows give up their default, or take it back."""
+        with suppress(NoScreen):
+            for row in self.screen.query(ButtonRow):
+                if row is not self:
+                    row._yielded = yielded
+                    row._show_state()
 
     def take_key(self, key: str) -> bool:
         """Act on one of `ROW_KEYS` while the row has the focus.
@@ -280,13 +302,6 @@ class ButtonRow(Horizontal, can_focus=True):
             if self.buttons[index].value not in self._dimmed:
                 self.index = index
                 break
-        self._show_state()
-
-    def set_label(self, value: str, label: str) -> None:
-        """Rename the button whose value is `value`."""
-        self.buttons = tuple(
-            DialogButton(label, b.value, b.role) if b.value == value else b for b in self.buttons
-        )
         self._show_state()
 
     def set_dimmed(self, value: str, dimmed: bool = True) -> None:
@@ -327,12 +342,30 @@ class ButtonRow(Horizontal, can_focus=True):
             widget.update(_button_text(button.label, marked))
             # As in CUA, the drawn default follows the focus along the row, so
             # the highlighted button is always the one Enter presses.
-            default = (
-                self.index if has_focus else self.default_index if self._draws_default else None
-            )
+            if has_focus:
+                default: int | None = self.index
+            elif self._draws_default and not self._yielded:
+                default = self.default_index
+            else:
+                default = None
             widget.set_class(widget.index == default, "-highlight")
             widget.set_class(marked, "-focus")
             widget.set_class(button.value in self._dimmed, "-dimmed")
+
+
+def item_buttons(*buttons: DialogButton, id: str) -> ButtonRow:
+    """A row of commands on a list's highlighted item, to sit just under the list.
+
+    A dialog's bottom row is for the dialog as a whole: its cancel button and
+    the default, which commits with the highlighted item. A command on the
+    item alone, such as archiving a session or editing a template, belongs
+    beside the item instead, in this row. Its buttons are plain, so it draws
+    no default until it has the focus, and it is its own stop in the Tab
+    order, between the list and the dialog's buttons.
+    """
+    if any(button.role != "plain" for button in buttons):
+        raise ValueError("An item's commands are plain buttons")
+    return ButtonRow(buttons, id=id, classes="-item")
 
 
 class RowKeys:

@@ -194,12 +194,18 @@ async def test_backend_open_auto_refreshes_and_renders_clickable_models() -> Non
         assert model_list.border_title == "Models — focused"
         assert action_menu.border_title == "Actions"
         buttons = screen.query_one(ButtonRow)
-        assert [b.label for b in buttons.buttons] == ["Close", "Load"]
+        assert [b.label for b in buttons.buttons] == ["Close"]
+        assert screen.query_one("#local-backend-footer", Static).render().plain == (
+            "Enter loads the model · Tab moves to the next section"
+        )
 
         await pilot.press("tab")
         assert action_menu.has_focus
         assert action_menu.border_title == "Actions — focused"
-        assert [b.label for b in buttons.buttons] == ["Close", "Refresh"]
+        assert [b.label for b in buttons.buttons] == ["Close"]
+        assert screen.query_one("#local-backend-footer", Static).render().plain == (
+            "Enter refreshes · Tab moves to the next section"
+        )
         await pilot.press("shift+tab")
         assert model_list.has_focus
 
@@ -845,7 +851,7 @@ async def _open_panel(app, pilot, registry, **kwargs) -> LocalBackendScreen:
     return screen
 
 
-async def test_the_default_button_follows_the_highlighted_row() -> None:
+async def test_the_help_names_what_enter_does_on_the_highlighted_row() -> None:
     registry, _ = _model_registry(
         LocalModel("ready", state="loaded"),
         LocalModel("cold", state="unloaded"),
@@ -856,26 +862,26 @@ async def test_the_default_button_follows_the_highlighted_row() -> None:
     async with app.run_test(size=(100, 50)) as pilot:
         screen = await _open_panel(app, pilot, registry)
         row = screen.query_one(ButtonRow)
+        footer = screen.query_one("#local-backend-footer", Static)
         models = screen.query_one("#local-model-list", ListView)
-        expected = [("Open", False), ("Load", False), ("Load", True)]
-        for index, (label, dimmed) in enumerate(expected):
+        expected = ["Enter opens the model · ", "Enter loads the model · ", ""]
+        for index, enter in enumerate(expected):
             models.index = index
             await pilot.pause()
-            assert [b.label for b in row.buttons] == ["Close", label]
-            assert row.is_dimmed("activate") is dimmed
+            assert [b.label for b in row.buttons] == ["Close"]
+            assert footer.render().plain == f"{enter}Tab moves to the next section"
 
         await pilot.press("tab")
         actions = screen.query_one("#local-action-menu", ListView)
-        labels = []
+        helps = []
         for index in range(len(actions.children)):
             actions.index = index
             await pilot.pause()
-            labels.append(row.buttons[1].label)
-        assert labels == ["Refresh", "Reset…"]
-        assert not row.is_dimmed("activate")
-        assert screen.query_one("#local-backend-footer", Static).render().plain == (
-            "Tab moves to the next section"
-        )
+            helps.append(footer.render().plain)
+        assert helps == [
+            "Enter refreshes · Tab moves to the next section",
+            "Enter resets the server · Tab moves to the next section",
+        ]
 
     await registry.aclose()
 
@@ -926,9 +932,8 @@ async def test_open_pressed_twice_opens_one_choice() -> None:
 
     async with app.run_test(size=(100, 50)) as pilot:
         screen = await _open_panel(app, pilot, registry)
-        row = screen.query_one(ButtonRow)
-        row.press_value("activate")
-        row.press_value("activate")
+        screen.action_activate()
+        screen.action_activate()
         await pilot.pause()
         await pilot.pause()
         assert isinstance(app.screen, ChoiceDialog)
@@ -937,26 +942,13 @@ async def test_open_pressed_twice_opens_one_choice() -> None:
     await registry.aclose()
 
 
-async def test_clicking_close_closes_and_a_renamed_press_is_dropped() -> None:
-    registry, calls = _model_registry(
-        LocalModel("cold", state="unloaded"), LocalModel("ready", state="loaded")
-    )
+async def test_clicking_close_closes() -> None:
+    registry, calls = _model_registry(LocalModel("cold", state="unloaded"))
     app = _Host()
 
     async with app.run_test(size=(100, 50)) as pilot:
         screen = await _open_panel(app, pilot, registry)
         row = screen.query_one(ButtonRow)
-        models = screen.query_one("#local-model-list", ListView)
-        models.index = 0
-        await pilot.pause()
-        load = row.buttons[1]
-        assert load.label == "Load"
-        models.index = 1
-        await pilot.pause()
-        row.post_message(ButtonRow.Pressed(row, load))
-        await pilot.pause()
-        assert calls == ["refresh"]
-        assert app.screen is screen
 
         await pilot.click(row.query(RowButton).first())
         await pilot.pause()
