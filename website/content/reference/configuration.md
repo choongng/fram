@@ -568,7 +568,6 @@ The built-in frontend reads optional settings from `~/.tau/tui.json`:
     "cancel": "escape",
     "command_palette": "ctrl+k",
     "session_picker": "ctrl+r",
-    "queue_follow_up": "alt+enter",
     "insert_newline": "ctrl+j",
     "accept_completion": "tab",
     "completion_next": "down",

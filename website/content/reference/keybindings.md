@@ -15,7 +15,7 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 | `Ctrl+J` | Insert a newline |
 | `Esc` | Cancel the active run |
 | `Enter` (while running) | Queue text as steering for the current run |
-| `Alt+Enter` | Queue a follow-up that waits until the run would stop |
+| `/queue <prompt>` | Queue a follow-up that waits until the run would stop (a command, not a key) |
 | `Up` (empty prompt, running) | Edit the most recently queued follow-up |
 
 ## Navigation & pickers
@@ -62,18 +62,18 @@ the foot of a dialog names the keys its buttons do not show.
 | `Esc` | Press the cancel button: `Cancel`, so nothing changes; `Close`, keeping what you did; or `Back` one step in the login flow |
 | `Space` | Change the highlighted row in place: switch a setting or an extension, tick a model's `Starred` box |
 | `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; on the buttons, move between them |
-| `Alt+Enter` | The highlighted row's second action: archive or unarchive a session, show a skill in full, star or unstar a model (`Ctrl+Enter` too, in terminals that tell it apart from Enter) |
 | `Ctrl+S` | Save or submit what you have written; apply the extensions screen; `Done` in the Models dialog |
 | `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
 | `Tab` | Move to the next field or section, and last to the buttons, where `▸` marks the button `Enter` or `Space` presses; `Shift+Tab` goes back. In an alert, the next button. Tab never chooses a row |
-| `F2` | Switch a list to its other view: archived sessions, starred models |
+| `Ctrl+F` (in the session picker) | Switch between active and archived sessions |
+| `F2` (in `/model`) | Show only the starred models, or all of them |
 | `F1` (in `/skills`) | Show the highlighted skill's description |
 | `Ctrl+O` | Show or hide tool calls in the session tree |
 
 In the session picker's archived view, `Enter` restores the session and resumes
-it; `Alt+Enter` only restores it. The extensions screen and the Models dialog
-hold your changes until `Apply` or `Done`, and `Esc` throws them away. In the
-settings list a click on a switch's or a choice's value changes it.
+it; the `Unarchive` button only restores it. The extensions screen and the
+Models dialog hold your changes until `Apply` or `Done`, and `Esc` throws them
+away. In the settings list a click on a switch's or a choice's value changes it.
 
 The session tree follows a remapped `toggle_tool_results` key.
 

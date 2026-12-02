@@ -83,10 +83,9 @@ your skill list, competing with your skill names, or being disabled by
 Tau lists loaded user and project skills in the system prompt so the model knows they exist and
 can read the full file (via the `read` tool) when relevant. Run **`/skills`** to search names and
 descriptions, then select one to insert its invocation into the prompt for further instructions.
-In the picker, **F1** opens the complete header description and **Alt+Enter** displays the
-full `SKILL.md` in the transcript for inspection without adding it to model context
-(**Ctrl+Enter** too, in terminals that tell it apart from Enter). Or invoke one
-explicitly:
+In the picker, **F1** opens the complete header description and the **Show Full**
+button (reached with **Tab**) displays the full `SKILL.md` in the transcript for
+inspection without adding it to model context. Or invoke one explicitly:
 
 ```text
 /skill:security-review check the changes on this branch

@@ -54,9 +54,10 @@ While the agent is working you don't have to wait:
 - **Esc** cancels the active run. Cancellation is treated as an intentional stop,
   not an error.
 - **Enter** (while running) queues your text as **steering** — extra guidance
-  applied to the current run.
-- **Alt+Enter** queues a **follow-up** — a prompt that waits until the current
-  run would otherwise finish.
+  applied to the current run at its next turn.
+- `/queue <prompt>` queues a **follow-up** instead — a prompt that waits until
+  the current run would otherwise finish. Unlike Pi, Tau gives this no key:
+  Alt combinations are lost to many terminals and tmux setups.
 - Press **Up** on an empty prompt while running to pull the most recently queued
   follow-up back into the prompt for editing.
 
@@ -136,18 +137,18 @@ own. Tab never chooses anything itself.
 **Enter** commits or opens: it runs the highlighted row's action, or opens what
 the row leads to. It never changes a value in place. A value changes with
 **Space**, which switches or ticks the highlighted row, with **Left** and
-**Right**, which choose among its values, or with a click on it. **Alt+Enter**
-is a row's second action, such as archiving a session or starring a model. In
-the session picker's archived view (**F2**), **Enter** restores the highlighted
-session and resumes it; **Alt+Enter** only restores it.
+**Right**, which choose among its values, or with a click on it. A row's other
+actions, such as archiving a session, are buttons, reached with **Tab**. In the
+session picker's archived view (**Ctrl+F**), **Enter** restores the highlighted
+session and resumes it; the **Unarchive** button only restores it.
 
 The extensions screen and the Models dialog are forms: they hold your changes
 until **Apply** or **Done**, and **Esc** throws them away.
 
 The line at a dialog's foot names the keys its buttons do not show, such as
-`Alt+Enter archives · F2 shows archived`. A key whose help ends with `…`, such
-as `L labels…`, asks for more before it acts. When Tau asks before deleting
-something, the highlight starts on **Cancel**. The full list is under [Keyboard
+`Ctrl+F shows archived`. A key whose help ends with `…`, such as `L labels…`,
+asks for more before it acts. When Tau asks before deleting something, the
+highlight starts on **Cancel**. The full list is under [Keyboard
 shortcuts](/reference/keybindings/#dialogs).
 
 ### The settings list
@@ -340,8 +341,7 @@ model and `●` the active one. Type to search the list.
   **Done** (**Ctrl+S**) keeps the active model. Either applies the stars and
   defaults you changed; **Cancel** (**Esc**) throws them away. Done and Ctrl+S
   do nothing until something changes.
-- **Alt+Enter** stars or unstars the highlighted model. **F2** shows only the
-  starred models, and all models again.
+- **F2** shows only the starred models, and all models again.
 - **Tab** moves into the pane and back. There **Up** and **Down** move between
   its two controls: **Space** ticks `Starred`, and **Left** and **Right** choose
   the model's `Default thinking` level, the level a session uses when it starts

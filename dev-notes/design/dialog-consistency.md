@@ -100,24 +100,28 @@ A key means the same thing in every dialog. These are reserved:
 | --------- | -------------------------------------------------------------- |
 | Esc       | Cancel, close or go back, by the dialog's kind (rule 1)        |
 | Enter     | Press the default button: commit, or open (rule 8)             |
-| Alt+Enter | The highlighted row's second action                            |
 | Space     | Change the highlighted row in place: switch, tick or star      |
 | ←/→       | Choose among the highlighted row's values (rule 8)             |
 | Ctrl+S    | Save: an editor's default button, the Models dialog's `Done`   |
 | Ctrl+D    | Close the login flow from any step                             |
 | Tab       | Move to the next field, section or the button row              |
-| F2        | Switch a list to its other view: archived sessions, starred    |
+| Ctrl+F    | Switch the session picker between active and archived          |
 | Ctrl+O    | Show or hide tool calls (as in the transcript)                 |
 | Ctrl+T    | Show or hide thinking (as in the transcript)                   |
 
-Alt+Enter is the second action on a row: archive or unarchive a session, show a
-skill in full in the transcript. On the main screen Alt+Enter is the other way
-to send a prompt (queue it as a follow-up), so in a list it is the other thing
-to do with a row. Ctrl+Enter did this job, but many terminals send Ctrl+Enter as
-plain Enter, so a user trying to archive a session would resume it instead.
-Ctrl+Enter stays as an alias where the terminal tells them apart. Over a dialog
-with no second action Alt+Enter does nothing: it never sends the prompt hidden
-behind the dialog, as it used to.
+No key Tau gives is an F-key or an Alt combination. Many laptops do not send
+F-keys without Fn, and tmux, window managers and terminals take Alt combinations
+for themselves, so a key built on either may never reach Tau. (Ctrl+Enter is out
+for a like reason: many terminals send it as plain Enter.) A row's second
+action, such as archiving a session or showing a skill in full, is a button,
+which Tab reaches (rule 7); it used to be Alt+Enter. The session picker's other
+view moves from F2 to Ctrl+F, which it takes before the search field's own
+Ctrl+F. The Alt word moves in the prompt stay, unshown, as aliases of the Ctrl
+ones.
+
+This departs from Pi, whose Alt+Enter queues a follow-up. In Tau, Enter while
+the agent runs steers it, and `/queue <prompt>` queues a follow-up; there is no
+key for it. Ctrl+Q was considered and refused, since in many programs it quits.
 
 Ctrl+O and Ctrl+T are the defaults of the configurable `toggle_tool_results` and
 `toggle_thinking` keybindings; dialogs read the configured key, not the default.
@@ -139,11 +143,11 @@ session tree, are fine as long as they do not take a reserved key.
 A dialog has one help line for the keys its buttons do not show, written the
 same way everywhere; an alert, whose buttons are all it has, has none:
 
-    12 starred · Alt+Enter stars · Ctrl+S applies · F2 shows all models
+    12 starred · Ctrl+S applies · Ctrl+F shows archived
 
 - Each entry is a key and a verb in the third person (`selects`, `closes`).
-- Keys are written as `Esc`, `Enter`, `Tab`, `Space`, `Ctrl+S`, `F2`, `↑/↓`.
-  Arrow keys are left out unless they do something other than move.
+- Keys are written as `Esc`, `Enter`, `Tab`, `Space`, `Ctrl+S`, `↑/↓`. Arrow
+  keys are left out unless they do something other than move.
 - Entries are separated by ` · `.
 - A status, such as `No matching skills` or `12 starred`, comes first, as its
   own entry, in sentence case.
@@ -186,8 +190,8 @@ Every dialog ends with a row of buttons at the bottom right, as an alert does
   editor Enter types a new line, so Ctrl+S presses it there.
 - The **cancel** button is named for the dialog's kind (`Cancel`, `Close` or
   `Back`, rule 1), and Escape presses it.
-- Any other button sits between them, and has a key of its own, which the help
-  line shows (`Alt+Enter archives`, `Ctrl+S` for Done).
+- Any other button sits between them. Tab reaches it, and a key of its own,
+  where it has one, is in the help line (`Ctrl+S` for Done).
 
 Buttons are named for what they do (`Save`, `Resume`, `Apply`, `Use Model`),
 never `OK`. In a list the default button names what Enter does to the
@@ -234,8 +238,7 @@ own keys:
 - **←/→** choose among the row's values, as for the thinking level. In a list of
   two columns, like the session picker's projects and sessions, they move
   between the columns instead.
-- **Alt+Enter** is a row's second action (rule 3), which may change it in place:
-  archive or unarchive a session, star or unstar a model.
+- A row's second action, such as archiving a session, is a button (rule 3).
 
 Two things keep Enter where it is. An inline edit, like the settings list's text
 rows, is a one-field form inside the row, and Enter finishes it. A drop-down
@@ -331,8 +334,7 @@ Models
 │                                │  Cost      $5 in · $25 out
 └────────────────────────────────┘
                                  Cancel   Done   Use Model
-12 starred · Alt+Enter stars · Ctrl+S applies · Tab moves to details ·
-F2 shows starred only
+12 starred · Ctrl+S applies · Tab moves to details · F2 shows starred only
 ```
 
 - **The list** holds every model of every usable provider, as `/model` did. `★`
@@ -350,8 +352,8 @@ F2 shows starred only
   thinking level. A model with one thinking level, or none, shows the level and
   offers no choice.
 - **Starring from the list.** The search field has the focus, and model names
-  have spaces, so Space types a space there. Alt+Enter, the row's second action
-  (rule 8), stars or unstars the highlighted model instead.
+  have spaces, so Space types a space there. Tab moves into the pane, where
+  Space ticks `Starred`, and Shift+Tab comes back.
 - **Buttons.** `Use Model` switches to the highlighted model and applies what
   was changed; it is dimmed on an unavailable model. `Done` (Ctrl+S) applies
   what was changed and keeps the active model. `Cancel` (Escape) throws the
@@ -423,8 +425,8 @@ help line.
 | `PromptTemplateEditorScreen` | Editor | Cancel · Save                   |                                          |
 | `SidebarFileEditor`          | Panel  | Close · Save                    |                                          |
 | `SessionPickerScreen`        | Panel  | Close · Archive · Resume        | Archived view: Enter resumes, not        |
-|                              |        |                                 | unarchives; Alt+Enter and the button,    |
-|                              |        |                                 | `Unarchive` there, unarchive. On a       |
+|                              |        |                                 | unarchives; the button, `Unarchive`      |
+|                              |        |                                 | there, unarchives. On a                  |
 |                              |        |                                 | project row the default reads `Open`     |
 |                              |        |                                 | and moves to its sessions                |
 | `SkillPickerScreen`          | Picker | Cancel · Show Full · Insert     |                                          |
@@ -554,7 +556,7 @@ Where the second round departed from the note above:
 - **Space and ←/→ do one thing each.** In the Models dialog's pane Space acts
   only on `Starred` and ←/→ only on `Default thinking`, so no key changes the
   other control. In the starred view an unstarred row stays until the view
-  changes, so a second Alt+Enter cannot reach a different model.
+  changes, so starring again cannot reach a different model.
 - **`Done` is dimmed until something changes**, and Ctrl+S then does nothing,
   rather than closing a dialog with nothing to apply.
 - **Changes apply after the dialog closes.** The note had the dialog apply them

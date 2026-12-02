@@ -159,6 +159,8 @@ class CommandResult:
     reload_requested: bool = False
     new_session_requested: bool = False
     compact_summary: str | None = None
+    #: A prompt to send once the agent would otherwise stop, as `/queue` asks.
+    follow_up_prompt: str | None = None
     export_requested: bool = False
     export_destination: Path | None = None
     export_format: str | None = None
@@ -397,6 +399,15 @@ def create_default_command_registry() -> CommandRegistry:
     )
     registry.register(
         SlashCommand(
+            name="queue",
+            args=CommandArgs(params=(CommandParam("prompt", required=True, rest=True),)),
+            description="Send a prompt once the agent finishes, instead of steering it now.",
+            handler=_queue_command,
+            search_terms=("follow-up", "follow up", "later"),
+        )
+    )
+    registry.register(
+        SlashCommand(
             name="compact",
             args=CommandArgs(params=(CommandParam("instructions", rest=True),)),
             description="Summarize and compact active context.",
@@ -622,6 +633,10 @@ def _exit_command(context: CommandContext) -> CommandResult:
 
 def _new_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, new_session_requested=True)
+
+
+def _queue_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, follow_up_prompt=context.text_value("prompt") or "")
 
 
 def _compact_command(context: CommandContext) -> CommandResult:
@@ -1193,8 +1208,11 @@ def _format_count_delta(delta: int) -> str | None:
 
 
 def _parse_command(text: str) -> tuple[str, str]:
-    command, separator, args = text[1:].partition(" ")
-    return _normalize_name(command), args.strip() if separator else ""
+    # The name ends at any whitespace, so `/queue` and a new line starts a
+    # multi-line prompt rather than naming a command `queue\n…`.
+    command = text[1:]
+    end = next((i for i, char in enumerate(command) if char.isspace()), len(command))
+    return _normalize_name(command[:end]), command[end:].strip()
 
 
 def _validated_session_name(value: str) -> str:

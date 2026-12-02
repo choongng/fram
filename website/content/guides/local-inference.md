@@ -202,8 +202,8 @@ search succeeding does not prove the server can download a gated model.
 ## Starred llama.cpp models
 
 Loaded or sleeping llama.cpp models can be starred and unstarred in the Models
-dialog (`/model`, then **Alt+Enter**), then selected there or cycled with
-**Ctrl+P** like other starred models. Tau persists only
+dialog (`/model`, then `Starred` in the model's pane), then selected there or
+cycled with **Ctrl+P** like other starred models. Tau persists only
 `{provider: "llama.cpp", model: "<exact-id>"}`; the dynamic provider definition,
 endpoint, credentials, and metadata stay out of `providers.json`.
 

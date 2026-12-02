@@ -173,10 +173,10 @@ or forwards it. The independent llama.cpp process separately needs its own token
 to download gated repositories after their terms are accepted.
 
 Loaded/sleeping models can be starred in the Models dialog (`/model`, then
-Alt+Enter), and Ctrl+P cycles through the starred ones. Only the exact
-`llama.cpp` provider/model pair is persisted. If unloaded later, the reference
-stays visible as unavailable and cannot synthesize availability or trigger a
-load/download; remove it or explicitly manage it through `/local`.
+`Starred` in the model's pane), and Ctrl+P cycles through the starred ones. Only
+the exact `llama.cpp` provider/model pair is persisted. If unloaded later, the
+reference stays visible as unavailable and cannot synthesize availability or
+trigger a load/download; remove it or explicitly manage it through `/local`.
 
 ## Status, refresh, doctor, and reset
 

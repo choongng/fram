@@ -5,6 +5,12 @@ portable `tau_agent` harness emits provider-neutral events; the TUI renders them
 and owns interaction. Ctrl+P cycles forward through starred models; Shift+Ctrl+P
 cycles backward.
 
+## Steering and `/queue`
+
+Enter while the agent runs sends the prompt as steering: it joins the run at its
+next turn. `/queue <prompt>` sends it as a follow-up instead, once the run would
+otherwise stop. There is no key for a follow-up.
+
 ## `/system`
 
 `/system` displays the effective prompt as read-only transcript Markdown and
@@ -27,11 +33,10 @@ without persisted timing still count toward token usage but not these metrics.
 ## `/model` and starred models
 
 `/model` opens the Models dialog: the model list, with a pane for the
-highlighted model beside it. Alt+Enter stars or unstars the highlighted model,
-F2 shows only the starred ones, and Ctrl+P cycles through them. In the pane,
-Space ticks `Starred` and ←/→ choose the model's default thinking level. Changes
-wait until Done (Ctrl+S) or Use Model (Enter) applies them; Escape discards
-them.
+highlighted model beside it. F2 shows only the starred models, and Ctrl+P cycles
+through them. Tab moves into the pane, where Space ticks `Starred` and ←/→
+choose the model's default thinking level. Changes wait until Done (Ctrl+S) or
+Use Model (Enter) applies them; Escape discards them.
 
 The dialog opens from cached/bundled choices immediately, then starts remote
 catalog refresh only after the first screen refresh and updates the open list.
@@ -86,16 +91,15 @@ The resume picker uses one Finder-style browser with contiguous project and
 recent-session columns. Project rows show compact folder names without session
 counts, while the session-column header shows the selected project's full path.
 Its shell opens immediately, then the current project and other project indexes
-load in the background. Press Left to
-select the project column, Up/Down to choose a project, and Right to return to
-its sessions. Enter resumes the selected session. Ctrl+Enter archives the
-highlighted session, or the whole project when the project column is active.
-Choose the Archived tab to review hidden sessions and projects; F2 opens that
-tab. Enter restores
-the highlighted session, or every session in the highlighted project. Restored
-items appear in the Active tab. Archiving and restoring never delete session
-files or project directories. Search filters names and models within the
-selected project.
+load in the background. Press Left to select the project column, Up/Down to
+choose a project, and Right to return to its sessions. Enter resumes the
+selected session. The Archive button (reached with Tab) archives the highlighted
+session, or the whole project when the project column is active. Choose the
+Archived tab to review hidden sessions and projects; Ctrl+F switches between the
+tabs. Enter restores the highlighted session, or every session in the
+highlighted project. Restored items appear in the Active tab. Archiving and
+restoring never delete session files or project directories. Search filters
+names and models within the selected project.
 
 ## `/local`
 

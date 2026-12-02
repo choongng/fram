@@ -22,6 +22,7 @@ any other, so a command shown without arguments refuses one.
 | `/new` | Start a new session |
 | `/session` | Show session info and stats (model, cwd, tools, skills, context) |
 | `/system` | Show the active system prompt grouped by source without adding it to context or session history |
+| `/queue <prompt>` | Send the prompt once the agent finishes, as a follow-up, instead of steering the run now. Text on the lines after `/queue` is part of the prompt. In print mode the prompt is sent at once. |
 | `/compact [instructions]` | Summarize and compact the active context |
 | `/autocompact [tokens\|percent%\|off]` | Show or set the automatic compaction threshold for this session |
 | `/autocompact timed [on\|off]` | Show or set timed compaction: compact before an idle session's prompt cache lapses |

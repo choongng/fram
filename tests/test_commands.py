@@ -163,6 +163,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "name",
         "new",
         "prompts",
+        "queue",
         "quit",
         "reasoning-guard",
         "reload",
@@ -253,6 +254,21 @@ def test_compact_command_accepts_optional_instructions(tmp_path: Path) -> None:
 
     assert default.compact_summary == ""
     assert requested.compact_summary == "Summary of prior work."
+
+
+def test_queue_command_asks_to_send_its_prompt_as_a_follow_up(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = FakeSession(tmp_path)
+
+    queued = registry.execute(session, "/queue  then run the tests ")
+    lines = registry.execute(session, "/queue\nfirst this\n\nthen that")
+    bare = registry.execute(session, "/queue")
+
+    assert queued.follow_up_prompt == "then run the tests"
+    # A new line ends the command's name, as a space does.
+    assert lines.follow_up_prompt == "first this\n\nthen that"
+    assert bare.follow_up_prompt is None
+    assert bare.message is not None and "/queue <prompt>" in bare.message
 
 
 def test_skills_command_requests_picker(tmp_path: Path) -> None:

@@ -427,6 +427,8 @@ class FakeSession:
             return CommandResult(handled=True, skills_picker_requested=True)
         if text == "/new":
             return CommandResult(handled=True, new_session_requested=True)
+        if text.startswith("/queue "):
+            return CommandResult(handled=True, follow_up_prompt=text.removeprefix("/queue "))
         if text == "/compact":
             return CommandResult(handled=True, compact_summary="")
         if text.startswith("/compact "):
@@ -4307,11 +4309,11 @@ async def test_second_prompt_before_first_frame_queues_instead_of_cancelling() -
     async with app.run_test(size=(120, 30)) as pilot:
         prompt = app.query_one("#prompt", PromptInput)
         prompt.text = "first"
-        first = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        first = asyncio.create_task(app._submit_prompt_from_editor())
         while not _texts(app, "user"):
             await asyncio.sleep(0)
         prompt.text = "second"
-        second = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        second = asyncio.create_task(app._submit_prompt_from_editor())
         # The second submission is held, not left waiting for the first to start.
         await asyncio.wait_for(second, timeout=5)
         assert session.prompt_texts == []
@@ -4486,11 +4488,14 @@ class _GappedRunSession(FakeSession):
 async def _submit_from_editor(
     app: TauTuiApp, text: str, streaming_behavior: Literal["steer", "follow_up"] = "steer"
 ) -> None:
-    """Submit ``text`` like Enter does, failing if the handler waits on a run."""
+    """Submit ``text`` like Enter does, failing if the handler waits on a run.
+
+    A follow-up is typed as `/queue <text>`.
+    """
+    if streaming_behavior == "follow_up":
+        text = f"/queue {text}"
     app.query_one("#prompt", PromptInput).text = text
-    await asyncio.wait_for(
-        app._submit_prompt_from_editor(streaming_behavior=streaming_behavior), timeout=5
-    )
+    await asyncio.wait_for(app._submit_prompt_from_editor(), timeout=5)
 
 
 async def _pause_until(pilot: Any, condition: Any) -> None:
@@ -4758,7 +4763,7 @@ async def test_agent_stopping_during_input_hooks_does_not_run_a_turn_in_the_key_
         await _submit_from_editor(app, "first")
         await asyncio.wait_for(session.in_agent_run.wait(), timeout=5)
         app.query_one("#prompt", PromptInput).text = "second"
-        handler = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        handler = asyncio.create_task(app._submit_prompt_from_editor())
         session.before_turn = lambda text: handler_done_at_turn_start.update({text: handler.done()})
         await asyncio.wait_for(session.in_hook.wait(), timeout=5)
 
@@ -4789,7 +4794,7 @@ async def _hold_prompt_refused_after_input_hooks(
     await _submit_from_editor(app, "first")
     await asyncio.wait_for(session.in_agent_run.wait(), timeout=5)
     app.query_one("#prompt", PromptInput).text = "second"
-    handler = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+    handler = asyncio.create_task(app._submit_prompt_from_editor())
     await asyncio.wait_for(session.in_hook.wait(), timeout=5)
     session.agent_run_gate.set()
     await asyncio.wait_for(session.in_gap.wait(), timeout=5)
@@ -5687,7 +5692,6 @@ async def test_tui_app_footer_hints_update_while_running() -> None:
 
         assert _visible_footer_bindings(app) == {
             "Steer": "enter",
-            "Follow-up": "alt+enter",
             "Cancel": "escape",
             "Thinking": "ctrl+t",
             "Tools": "ctrl+o",
@@ -7748,8 +7752,7 @@ async def test_tui_app_skills_picker_previews_description_and_shows_content_in_t
         await pilot.pause()
         assert app.screen is picker
 
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _press_by_keyboard(pilot, "show_in_transcript")
 
         assert app.screen is not picker
         assert app.state.items[-1].role == "status"
@@ -10336,12 +10339,33 @@ async def test_tui_app_session_picker_archives_selected_session() -> None:
         assert search.has_focus
         search.value = "session"
         await pilot.pause()
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _press_by_keyboard(pilot, "archive_cursor")
 
         assert manager.archived_session_ids == ["session-1"]
         assert search.value == "session"
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
+
+
+async def _press_by_keyboard(pilot: Any, value: str) -> None:
+    """Press the top dialog's button `value` as a keyboard user does.
+
+    Tab moves onto the button row, → moves the mark to the button, and Enter
+    presses it.
+    """
+    screen = pilot.app.screen
+    row = screen.query_one(ButtonRow)
+    for _ in range(len(screen.focus_chain)):
+        if row.has_focus:
+            break
+        await pilot.press("tab")
+    assert row.has_focus
+    for _ in range(len(row.buttons)):
+        if row.highlighted.value == value:
+            break
+        await pilot.press("right")
+    assert row.highlighted.value == value
+    await pilot.press("enter")
+    await pilot.pause()
 
 
 def _two_session_records() -> list[CodingSessionRecord]:
@@ -10357,29 +10381,6 @@ def _two_session_records() -> list[CodingSessionRecord]:
         )
         for n in (1, 2)
     ]
-
-
-@pytest.mark.anyio
-async def test_tui_app_rebound_follow_up_key_does_not_archive() -> None:
-    session = FakeSession()
-    manager = _FakeSessionManager(_two_session_records())
-    session.session_manager = manager
-    settings = TuiSettings(keybindings=TuiKeybindings(queue_follow_up="ctrl+q"))
-    app = TauTuiApp(session, tui_settings=settings)
-
-    async with app.run_test() as pilot:
-        await pilot.press("ctrl+r")
-        assert isinstance(app.screen, SessionPickerScreen)
-        await pilot.press("ctrl+q")
-        await pilot.pause()
-        assert manager.archived_session_ids == []
-
-        await pilot.press("alt+enter")
-        await pilot.pause()
-        # Exactly one archive, though the screen and its search input both
-        # know the key.
-        assert manager.archived_session_ids == ["session-1"]
-        assert session.prompt_texts == []
 
 
 @pytest.mark.anyio
@@ -10410,8 +10411,8 @@ async def test_tui_app_session_picker_archives_selected_project() -> None:
     async with app.run_test() as pilot:
         await pilot.press("ctrl+r")
         assert isinstance(app.screen, SessionPickerScreen)
-        await pilot.press("left", "down", "ctrl+enter")
-        await pilot.pause()
+        await pilot.press("left", "down")
+        await _press_by_keyboard(pilot, "archive_cursor")
 
         assert manager.archived_project_cwds == [first.cwd]
         project_options = app.screen.query_one("#session-picker-project-list", OptionList)
@@ -10427,20 +10428,20 @@ async def test_tui_app_session_picker_archived_tab_restores_session_and_project(
         await pilot.press("ctrl+r")
         await pilot.pause()
         assert isinstance(app.screen, SessionPickerScreen)
-        await pilot.press("f2")
+        await pilot.press("ctrl+f")
         assert app.screen.showing_archived is True
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 1
         row = app.screen.query_one(ButtonRow)
         assert [button.label for button in row.buttons] == ["Close", "Unarchive", "Resume"]
         help_text = str(app.screen.query_one("#session-picker-help", Static).render())
-        assert help_text == "← selects project · Alt+Enter unarchives · F2 shows active"
+        assert help_text == "← selects project · Ctrl+F shows active"
 
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _press_by_keyboard(pilot, "archive_cursor")
         assert manager.restored_session_ids == ["archived-session"]
 
-        await pilot.press("left", "down", "alt+enter")
-        await pilot.pause()
+        app.screen.query_one("#session-picker-search", Input).focus()
+        await pilot.press("left", "down")
+        await _press_by_keyboard(pilot, "archive_cursor")
         assert manager.restored_project_cwds == [archived_project.cwd]
         assert app.screen.query_one("#session-picker-list", OptionList).option_count == 0
         assert session.resumed_session_ids == []
@@ -10454,7 +10455,7 @@ async def test_tui_app_session_picker_archived_tab_enter_resumes() -> None:
     async with app.run_test() as pilot:
         await pilot.press("ctrl+r")
         await pilot.pause()
-        await pilot.press("f2")
+        await pilot.press("ctrl+f")
         await pilot.press("enter")
         await pilot.pause()
 
@@ -10472,7 +10473,7 @@ async def test_tui_app_session_picker_unarchive_button_unarchives() -> None:
     async with app.run_test() as pilot:
         await pilot.press("ctrl+r")
         await pilot.pause()
-        await pilot.press("f2")
+        await pilot.press("ctrl+f")
         row = app.screen.query_one(ButtonRow)
         await pilot.click(row.query(RowButton)[1])
         await pilot.pause()
@@ -10496,17 +10497,15 @@ async def test_tui_app_session_picker_default_button_follows_the_row() -> None:
         assert row.highlighted.label == "Resume"
         assert [button.label for button in row.buttons] == ["Close", "Archive", "Resume"]
         help_text = str(screen.query_one("#session-picker-help", Static).render())
-        assert help_text == "← selects project · Alt+Enter archives · F2 shows archived"
+        assert help_text == "← selects project · Ctrl+F shows archived"
 
         await pilot.press("left")
         assert row.highlighted.label == "Open"
         help_text = str(screen.query_one("#session-picker-help", Static).render())
-        assert help_text == (
-            "↑/↓ selects project · → opens sessions · Alt+Enter archives · F2 shows archived"
-        )
+        assert help_text == ("↑/↓ selects project · → opens sessions · Ctrl+F shows archived")
 
         # Open, like Enter and →, moves to the highlighted project's sessions.
-        await pilot.press("f2", "down")
+        await pilot.press("ctrl+f", "down")
         assert screen.project_cwds[screen.selected_project_index] == archived_project.cwd
         await pilot.click(row.query(RowButton).last())
         await pilot.pause()
@@ -10760,7 +10759,7 @@ async def test_tui_app_session_picker_search_with_no_matches_shows_help_text() -
         assert session_list.option_count == 0
         help_text = app.screen.query_one("#session-picker-help", Static)
         assert str(help_text.render()) == (
-            "No matching sessions · ← selects project · F2 shows archived"
+            "No matching sessions · ← selects project · Ctrl+F shows archived"
         )
         row = app.screen.query_one(ButtonRow)
         assert row.is_dimmed("select_cursor")
@@ -13478,6 +13477,22 @@ async def test_tui_tab_over_a_picker_moves_on_and_never_chooses() -> None:
         assert app.focused is screen.query_one("#theme-picker-list")
 
 
+async def _star_by_keyboard(pilot: Any) -> None:
+    """Star or unstar the highlighted model as the keyboard does.
+
+    Tab moves from the list to the pane's `Starred` box, Space ticks it, and
+    Shift+Tab goes back to the list.
+    """
+    screen = pilot.app.screen
+    assert isinstance(screen, ModelsScreen)
+    await pilot.press("tab")
+    assert isinstance(screen.focused, ModelDetailPane)
+    assert screen.control == 0  # the Starred box
+    await pilot.press("space", "shift+tab")
+    await pilot.pause()
+    assert screen.focused is screen.query_one("#models-search", Input)
+
+
 @pytest.mark.anyio
 async def test_tui_model_opens_the_models_dialog() -> None:
     session = FakeSession()
@@ -13499,8 +13514,7 @@ async def test_tui_model_opens_the_models_dialog() -> None:
             "    local:local-model",
         ]
         assert _models_help(screen) == (
-            "0 starred · Alt+Enter stars · Ctrl+S applies · Tab moves to details"
-            " · F2 shows starred only"
+            "0 starred · Ctrl+S applies · Tab moves to details · F2 shows starred only"
         )
         name = screen.query_one("#models-detail-name", Static)
         assert str(name.render()) == "fake-model"
@@ -13649,10 +13663,9 @@ async def test_tui_models_dialog_holds_stars_until_done() -> None:
     app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _star_by_keyboard(pilot)
         assert _model_rows(screen)[0] == "★ ● openai:fake-model"
-        assert _models_help(screen).startswith("1 starred · Alt+Enter unstars")
+        assert _models_help(screen).startswith("1 starred · Ctrl+S applies")
         assert session.scoped_model_choices == ()
         assert not screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
 
@@ -13672,8 +13685,8 @@ async def test_tui_models_dialog_star_key_pressed_twice_leaves_nothing_to_apply(
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("alt+enter", "alt+enter")
-        await pilot.pause()
+        await _star_by_keyboard(pilot)
+        await _star_by_keyboard(pilot)
         assert _model_rows(screen)[0] == "  ● openai:fake-model"
         assert screen.outcome().changes == 0
         assert screen.query_one("#models-buttons", ButtonRow).is_dimmed("done")
@@ -13689,7 +13702,7 @@ async def test_tui_models_dialog_cancel_throws_the_changes_away() -> None:
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
         await _open_models(pilot, app)
-        await pilot.press("alt+enter")
+        await _star_by_keyboard(pilot)
         await pilot.press("escape")
         await pilot.pause()
         await pilot.pause()
@@ -13721,7 +13734,9 @@ async def test_tui_models_dialog_applies_stars_against_the_current_list() -> Non
     app._notify = fake_notify  # type: ignore[method-assign]
     async with app.run_test() as pilot:
         await _open_models(pilot, app)
-        await pilot.press("alt+enter", "down", "alt+enter")
+        await _star_by_keyboard(pilot)
+        await pilot.press("down")
+        await _star_by_keyboard(pilot)
         # Starred elsewhere while the dialog was open: Done must not unstar it.
         session.scoped_model_choices = (fake,)
         await pilot.press("ctrl+s", "ctrl+s")
@@ -13742,8 +13757,8 @@ async def test_tui_models_dialog_drops_changes_held_for_models_a_refresh_removed
     other = ModelChoice("openai", "other-model")
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
-        await pilot.press("down", "alt+enter")
-        await pilot.pause()
+        await pilot.press("down")
+        await _star_by_keyboard(pilot)
         screen.held_defaults[other] = "off"
         assert screen.outcome().changes == 2
         screen.update_choices((fake,), ())
@@ -13880,8 +13895,7 @@ async def test_tui_models_dialog_works_when_the_settings_cannot_be_read() -> Non
         assert thinking.has_class("-dimmed")
         assert not screen.query_one("#models-star", Static).has_class("-dimmed")
         # Starring follows the session's own say.
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _star_by_keyboard(pilot)
         assert screen.outcome().changes == 1
         await pilot.press("tab", "down", "right")
         await pilot.pause()
@@ -13983,8 +13997,7 @@ async def test_tui_models_dialog_f2_shows_starred_models_only() -> None:
         assert _model_rows(screen) == ["★   openai:other-model"]
         assert _models_help(screen).endswith("F2 shows all models")
         # Unstarred in the starred view, the row stays until the view changes.
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _star_by_keyboard(pilot)
         assert _model_rows(screen) == ["    openai:other-model"]
         await pilot.press("f2")
         await pilot.pause()
@@ -14034,8 +14047,7 @@ async def test_tui_models_dialog_dims_what_the_session_cannot_save() -> None:
     async with app.run_test() as pilot:
         screen = await _open_models(pilot, app)
         assert screen.query_one("#models-star", Static).has_class("-dimmed")
-        await pilot.press("alt+enter")
-        await pilot.pause()
+        await _star_by_keyboard(pilot)
         assert screen.outcome().changes == 0
         await pilot.press("down")
         await pilot.pause()
@@ -14079,7 +14091,10 @@ async def test_tui_models_dialog_alerts_naming_refused_changes() -> None:
     app = TauTuiApp(session)
     async with app.run_test() as pilot:
         await _open_models(pilot, app)
-        await pilot.press("alt+enter", "down", "alt+enter", "ctrl+s")
+        await _star_by_keyboard(pilot)
+        await pilot.press("down")
+        await _star_by_keyboard(pilot)
+        await pilot.press("ctrl+s")
         await pilot.pause()
         await pilot.pause()
         alert = app.screen
@@ -14496,7 +14511,7 @@ async def test_tui_app_queues_steering_prompt_while_running() -> None:
 
 
 @pytest.mark.anyio
-async def test_tui_app_queues_follow_up_prompt_from_keybinding() -> None:
+async def test_tui_app_queues_a_follow_up_prompt_with_the_queue_command() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
     notifications: list[str] = []
@@ -14511,9 +14526,9 @@ async def test_tui_app_queues_follow_up_prompt_from_keybinding() -> None:
         app.state.running = True
         session.is_running = True
         prompt = app.query_one("#prompt", TextArea)
-        prompt.text = "after this\nwith extra detail"
+        prompt.text = "/queue after this\nwith extra detail"
 
-        await pilot.press("alt+enter")
+        await pilot.press("enter")
         await pilot.pause()
 
         queued_messages = app.query_one("#queued-messages")
@@ -17071,7 +17086,7 @@ async def test_component_key_interceptor_failure_degrades_to_typing() -> None:
 async def test_component_key_interceptor_preempts_priority_binding() -> None:
     """A key bound with priority=True on the app (down) is still interceptable.
 
-    down/up/tab/alt+enter are app-level priority bindings, which Textual checks
+    down/up/tab are app-level priority bindings, which Textual checks
     before forwarding a key to the focused widget. The interceptor now runs in
     TauTuiApp.on_event, ahead of that priority check, so it can own those keys.
     """
@@ -18253,7 +18268,7 @@ async def test_tui_app_session_picker_archived_enter_twice_resumes_once() -> Non
         gate, calls = _gated_unarchive(app)
         await pilot.press("ctrl+r")
         await pilot.pause()
-        await pilot.press("f2", "enter", "enter")
+        await pilot.press("ctrl+f", "enter", "enter")
         await pilot.pause()
         gate.set()
         await pilot.pause()
@@ -18275,7 +18290,7 @@ async def test_tui_app_session_picker_restore_under_another_screen_resumes_nothi
         await pilot.pause()
         picker = app.screen
         assert isinstance(picker, SessionPickerScreen)
-        await pilot.press("f2", "enter")
+        await pilot.press("ctrl+f", "enter")
         await pilot.pause()
         on_top = ChoiceDialog(
             "Something else",

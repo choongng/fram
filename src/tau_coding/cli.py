@@ -1889,7 +1889,10 @@ async def run_print_mode(
             typer.echo(_format_terminal_command_result(result))
             return result.ok
         command = await resolve_command_message(session.handle_command(prompt))
-        if command.handled:
+        if command.follow_up_prompt is not None:
+            # Nothing runs yet in print mode, so a queued prompt is sent now.
+            prompt = command.follow_up_prompt
+        elif command.handled:
             message = command.message
             if command.local_requested:
                 message = (

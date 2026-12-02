@@ -219,9 +219,6 @@ SIDEBAR_MIN_WIDTH = 96
 SIDEBAR_MIN_HEIGHT = 38
 ACTIVITY_TICK_SECONDS = 0.15
 TOAST_REMOVAL_POLL_SECONDS = 0.05
-#: Keys for a dialog row's second action, such as archiving a session. Many
-#: terminals send Ctrl+Enter as plain Enter, so Alt+Enter is the one shown.
-SECOND_ACTION_KEYS = frozenset({"alt+enter", "ctrl+enter"})
 # Shown while the model thinks with thinking hidden, over the transcript's blank
 # placeholder row (see `ThinkingPlaceholder`), so the reply takes its place.
 HIDDEN_THINKING_NOTICE = "Thinking… Press Ctrl+T to show thinking tokens."
@@ -635,8 +632,6 @@ class CompletionActionTarget(Protocol):
 
     async def action_submit_prompt(self) -> None: ...
 
-    async def action_submit_follow_up(self) -> None: ...
-
 
 class SessionCompletionRecord(Protocol):
     """Session metadata needed to render resume picker completions."""
@@ -837,10 +832,6 @@ class PromptInput(TextArea):
         line.stylize(self.shell_mode_style, start if line_index == 0 else 0)
         return line
 
-    async def action_submit_follow_up(self) -> None:
-        """Submit the prompt as an app-level follow-up."""
-        await self._completion_target().action_submit_follow_up()
-
     async def action_submit_prompt(self) -> None:
         """Submit the prompt through the app-level action."""
         await self._completion_target().action_submit_prompt()
@@ -957,11 +948,7 @@ class PromptInput(TextArea):
         bindings), so there is no interceptor splice here.
         """
         keybindings = self.tui_keybindings
-        if event.key == keybindings.queue_follow_up:
-            event.stop()
-            event.prevent_default()
-            await self._completion_target().action_submit_follow_up()
-        elif event.key == "enter":
+        if event.key == "enter":
             event.stop()
             event.prevent_default()
             await self._completion_target().action_submit_prompt()
@@ -1408,23 +1395,18 @@ class SessionPickerSearchInput(Input):
         Binding("escape", "cancel", "Close", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
-        Binding("f2", "show_archived", "Archived", show=False, priority=True),
+        Binding("ctrl+f", "show_archived", "Archived", show=False, priority=True),
     ]
 
     def _picker(self) -> SessionPickerScreen:
         return cast(SessionPickerScreen, self.screen)
 
     async def _on_key(self, event: Key) -> None:
-        """Route the archive shortcut before Textual's default input handling."""
-        if event.key in {*SECOND_ACTION_KEYS, "f2"} and isinstance(
-            self.screen, SessionPickerScreen
-        ):
+        """Switch views before Ctrl+F deletes a word, as it does in an input."""
+        if event.key == "ctrl+f" and isinstance(self.screen, SessionPickerScreen):
             event.stop()
             event.prevent_default()
-            if event.key == "f2":
-                self.screen.action_show_archived()
-            else:
-                self.screen.action_archive_cursor()
+            self.screen.action_show_archived()
             return
         await super()._on_key(event)
 
@@ -1445,10 +1427,6 @@ class SessionPickerSearchInput(Input):
                 self.screen.action_focus_projects()
             else:
                 self.screen.action_focus_sessions()
-        elif event.key in SECOND_ACTION_KEYS and isinstance(self.screen, SessionPickerScreen):
-            event.stop()
-            event.prevent_default()
-            self.screen.action_archive_cursor()
         elif event.key == "escape":
             event.stop()
             event.prevent_default()
@@ -1826,8 +1804,7 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
         Binding("left", "focus_projects", "Projects", show=False),
         Binding("right", "focus_sessions", "Sessions", show=False),
         Binding("enter", "select_cursor", "Select", show=False),
-        Binding("alt+enter,ctrl+enter", "archive_cursor", "Archive", show=False, priority=True),
-        Binding("f2", "show_archived", "Archived", show=False, priority=True),
+        Binding("ctrl+f", "show_archived", "Archived", show=False, priority=True),
     ]
 
     CSS = """
@@ -2287,8 +2264,7 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
         self._update_help()
 
     def _update_help(self) -> None:
-        archive = ("Alt+Enter", "unarchives" if self.showing_archived else "archives")
-        other_view = ("F2", "shows active" if self.showing_archived else "shows archived")
+        other_view = ("Ctrl+F", "shows active" if self.showing_archived else "shows archived")
         if self.loading_other_projects and not self.current_project_loaded:
             text = key_help(status="Loading sessions…")
         elif self.loading_other_projects:
@@ -2298,11 +2274,9 @@ class SessionPickerScreen(FitsTerminal, ButtonActions, ModalScreen[str | None]):
         elif not self.visible_records and self.active_column == "sessions":
             text = key_help(("←", "selects project"), other_view, status="No matching sessions")
         elif self.active_column == "projects":
-            text = key_help(
-                ("↑/↓", "selects project"), ("→", "opens sessions"), archive, other_view
-            )
+            text = key_help(("↑/↓", "selects project"), ("→", "opens sessions"), other_view)
         else:
-            text = key_help(("←", "selects project"), archive, other_view)
+            text = key_help(("←", "selects project"), other_view)
         self.query_one("#session-picker-help", Static).update(text)
         self._update_buttons()
 
@@ -2354,10 +2328,6 @@ class SkillPickerSearchInput(Input):
             event.stop()
             event.prevent_default()
             self.action_show_description()
-        elif event.key in SECOND_ACTION_KEYS:
-            event.stop()
-            event.prevent_default()
-            self.action_show_in_transcript()
 
     def action_cursor_up(self) -> None:
         self._picker().action_cursor_up()
@@ -2370,9 +2340,6 @@ class SkillPickerSearchInput(Input):
 
     def action_show_description(self) -> None:
         self._picker().action_show_description()
-
-    def action_show_in_transcript(self) -> None:
-        self._picker().action_show_in_transcript()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2396,9 +2363,6 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
         Binding("down", "cursor_down", "Down", show=False, priority=True),
         Binding("enter", "select_cursor", "Insert", show=False, priority=True),
         Binding("f1", "show_description", "Description", show=False, priority=True),
-        Binding(
-            "alt+enter,ctrl+enter", "show_in_transcript", "Transcript", show=False, priority=True
-        ),
     ]
 
     def __init__(self, skills: Sequence[Skill], *, theme: TuiTheme) -> None:
@@ -2517,7 +2481,7 @@ class SkillPickerScreen(FitsTerminal, ButtonActions, ModalScreen[SkillPickerResu
         elif not self.visible_skills:
             help_text = key_help(status="No matching skills")
         else:
-            help_text = key_help(("F1", "describes"), ("Alt+Enter", "shows full skill"))
+            help_text = key_help(("F1", "describes"))
         self.query_one("#skill-picker-help", Static).update(help_text)
 
 
@@ -3808,7 +3772,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         Binding("enter", "use_model", "Use Model", show=False, priority=True),
         Binding("ctrl+s", "done", "Done", show=False, priority=True),
         Binding("f2", "toggle_starred_view", "Starred", show=False, priority=True),
-        Binding("alt+enter,ctrl+enter", "star_cursor", "Star", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
     ]
@@ -4095,8 +4058,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
                 entries.append(("Space", star_verb))
             else:
                 entries.append(("←/→", "chooses the default"))
-        else:
-            entries.append(("Alt+Enter", star_verb))
         entries.append(("Ctrl+S", "applies"))
         entries.append(("Tab", self._tab_hint()))
         entries.append(("F2", "shows all models" if self.starred_only else "shows starred only"))
@@ -4211,11 +4172,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
             return
         self.starred_only = not self.starred_only
         self._refresh_list(keep=self.highlighted_choice)
-
-    def action_star_cursor(self) -> None:
-        """Star or unstar the highlighted model, until Done or Use Model."""
-        if self._on_top() and (choice := self.highlighted_choice) is not None:
-            self._toggle_star(choice)
 
     def action_tick_control(self) -> None:
         """Tick or untick `Starred`, when the pane has it selected."""
@@ -6089,7 +6045,7 @@ class TauTuiApp(RowKeys, App[None]):
 
         Ports Pi's ``onTerminalInput``: a registered interceptor sees a key at
         the earliest point in key processing — before tau's app-level priority
-        bindings (``down``/``up``/``tab``/``alt+enter`` in ``_app_bindings``)
+        bindings (``down``/``up``/``tab`` in ``_app_bindings``)
         and before the focused widget. Textual's ``App.on_event`` runs
         ``_check_bindings(key, priority=True)`` ahead of forwarding a key to the
         focused widget, so a focused extension widget would otherwise never
@@ -6318,38 +6274,10 @@ class TauTuiApp(RowKeys, App[None]):
                 self.action_accept_completion()
                 if prompt.text != text_before_completion:
                     return
-        await self._submit_prompt_from_editor(streaming_behavior="steer")
+        await self._submit_prompt_from_editor()
 
-    async def action_submit_follow_up(self) -> None:
-        """Queue the prompt as a follow-up, or take a dialog row's second action.
-
-        The follow-up key is Alt+Enter by default, which is also a dialog's
-        second-action key, and as a priority binding it reaches the app before
-        the dialog does, so the app passes it on. Over a dialog it never sends
-        the prompt hidden behind it. A follow-up key rebound away from the
-        second-action keys does nothing over a dialog, so it cannot archive.
-        """
-        screen = self.screen
-        if not isinstance(screen, ModalScreen):
-            await self._submit_prompt_from_editor(streaming_behavior="follow_up")
-            return
-        follow_up_keys = {
-            key.strip() for key in self.tui_settings.keybindings.queue_follow_up.split(",")
-        }
-        if not follow_up_keys & SECOND_ACTION_KEYS:
-            return
-        if isinstance(screen, SessionPickerScreen):
-            screen.action_archive_cursor()
-        elif isinstance(screen, SkillPickerScreen):
-            screen.action_show_in_transcript()
-        elif isinstance(screen, ModelsScreen):
-            screen.action_star_cursor()
-
-    async def _submit_prompt_from_editor(
-        self,
-        *,
-        streaming_behavior: Literal["steer", "follow_up"],
-    ) -> None:
+    async def _submit_prompt_from_editor(self) -> None:
+        """Send the prompt, steering a running agent; `/queue` sends it later."""
         prompt = self.query_one("#prompt", PromptInput)
         raw_text = prompt.text_for_submission()
 
@@ -6391,7 +6319,12 @@ class TauTuiApp(RowKeys, App[None]):
             return
 
         command = await self.client.handle_command(text)
-        if command.handled:
+        # Steering joins the run at its next turn; `/queue <prompt>` holds the
+        # prompt until the agent would otherwise stop.
+        streaming_behavior: Literal["steer", "follow_up"] = "steer"
+        if command.follow_up_prompt is not None:
+            streaming_behavior = "follow_up"
+        elif command.handled:
             if command.model_picker_requested:
                 self._open_models_dialog()
                 return
@@ -6526,7 +6459,10 @@ class TauTuiApp(RowKeys, App[None]):
                 self.exit()
             return
 
+        # As typed, so recalling `/queue …` from history queues it again.
         self._remember_prompt(text)
+        if command.follow_up_prompt is not None:
+            text = command.follow_up_prompt
         if (
             self._active_prompt_run_id is None
             and not self._has_held_prompts()
@@ -10497,12 +10433,6 @@ def _app_bindings(keybindings: TuiKeybindings) -> list[Binding]:
             priority=True,
         ),
         Binding(
-            keybindings.queue_follow_up,
-            "submit_follow_up",
-            "Follow-up",
-            priority=True,
-        ),
-        Binding(
             keybindings.completion_next,
             "completion_next",
             "Next completion",
@@ -10561,7 +10491,6 @@ def _prompt_bindings(
     if mode == "running":
         bindings = [
             Binding("enter", "submit_prompt", "Steer", priority=True),
-            Binding(keybindings.queue_follow_up, "submit_follow_up", "Follow-up", priority=True),
             Binding(keybindings.cancel, "cancel", "Cancel", priority=True),
             Binding(
                 keybindings.toggle_thinking,
@@ -10616,7 +10545,6 @@ def _hidden_prompt_bindings(
     candidates = (
         (keybindings.command_palette, "open_command_palette"),
         (keybindings.session_picker, "open_session_picker"),
-        (keybindings.queue_follow_up, "submit_follow_up"),
         (keybindings.insert_newline, "insert_newline"),
         (keybindings.thinking_cycle, "cycle_thinking"),
         (keybindings.model_cycle, "cycle_model"),
