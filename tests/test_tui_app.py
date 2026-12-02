@@ -8004,10 +8004,13 @@ async def test_local_modals_receive_app_level_arrow_navigation() -> None:
         await pilot.press("up")
         assert model_list.has_focus
         assert model_list.index == 1
-        # Tab switches section; it does not run the highlighted row.
+        # Tab moves to the next section, then the buttons; it does not run the
+        # highlighted row.
         await pilot.press("tab")
         assert action_menu.has_focus
         assert isinstance(app.screen, LocalBackendScreen)
+        await pilot.press("tab")
+        assert isinstance(app.focused, ButtonRow)
         await pilot.press("tab")
         assert model_list.has_focus
 
@@ -13437,6 +13440,45 @@ async def _open_models(pilot: Any, app: TauTuiApp) -> ModelsScreen:
 
 
 @pytest.mark.anyio
+async def test_tui_tab_reaches_a_dialogs_buttons_and_enter_presses_the_focused_one() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        screen = await _open_models(pilot, app)
+        await pilot.press("tab", "tab")
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert app.focused is row
+        assert row.highlighted.label == "Use Model"
+        # ← moves the mark, passing over the dimmed Done, and not the list's
+        # cursor; Enter presses the marked button, not the default.
+        await pilot.press("left")
+        assert row.highlighted.label == "Cancel"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is not screen
+        assert len(app.screen_stack) == 1
+
+
+@pytest.mark.anyio
+async def test_tui_tab_over_a_picker_moves_on_and_never_chooses() -> None:
+    app = TauTuiApp(FakeSession())
+    async with app.run_test() as pilot:
+        app.push_screen(
+            ThemePickerScreen(
+                current_theme="tau-dark", theme=TAU_DARK_THEME, theme_names=("tau-dark",)
+            )
+        )
+        await pilot.pause()
+        screen = app.screen
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.screen is screen
+        assert isinstance(app.focused, ButtonRow)
+        await pilot.press("tab")
+        assert app.focused is screen.query_one("#theme-picker-list")
+
+
+@pytest.mark.anyio
 async def test_tui_model_opens_the_models_dialog() -> None:
     session = FakeSession()
     app = TauTuiApp(session)
@@ -13722,7 +13764,7 @@ async def test_tui_models_dialog_pane_stars_and_sets_the_default_then_uses_the_m
         pane = screen.query_one("#models-detail", ModelDetailPane)
         assert pane.has_focus
         assert _models_help(screen) == (
-            "0 starred · Space stars · Ctrl+S applies · Tab moves to the list"
+            "0 starred · Space stars · Ctrl+S applies · Tab moves to the buttons"
             " · F2 shows starred only"
         )
         star = screen.query_one("#models-star", Static)

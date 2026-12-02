@@ -126,6 +126,13 @@ asks you for something, so nothing changes; Close in a panel or viewer, keeping
 what you did there; and Back in the login flow, which goes back one step, while
 **Ctrl+D** closes the flow.
 
+**Tab** moves through a dialog's fields and sections and then onto its buttons,
+and **Shift+Tab** goes back. On the buttons a pointer marks one, `▸Cancel`, and
+it is drawn as the default; **Left** and **Right** move the mark and **Enter**
+or **Space** presses that button, so every button can be reached without a
+mouse. When the focus leaves the buttons, the default goes back to the dialog's
+own. Tab never chooses anything itself.
+
 **Enter** commits or opens: it runs the highlighted row's action, or opens what
 the row leads to. It never changes a value in place. A value changes with
 **Space**, which switches or ticks the highlighted row, with **Left** and
@@ -181,16 +188,15 @@ The full list is in the [Slash commands reference](/reference/slash-commands/). 
 still requires confirmation; a recommended backend is only a marker. Tau's
 built-in `llama.cpp` backend automatically probes its one effective
 saved/environment/default endpoint; **Configure** accepts another URL and an
-optional secret key. It renders models and backend actions as separate
-arrow-key navigable sections. Only the focused section shows a `focused` marker,
-accent border, and highlighted row; Tab switches sections directly. Enter
-selects from the focused section and Escape closes. Expensive
-load/download operations require a separate confirmation with model details,
-and active downloads show a full-width block bar with router-reported byte
-progress, including after reopening `/local`. The actions section exposes
-Hugging Face search/download, explicit active-download
-cancellation, status, refresh, Doctor, and reset; the model section owns load,
-use, and unload.
+optional secret key. It renders models and backend actions as separate arrow-key
+navigable sections. Only the focused section shows a `focused` marker, accent
+border, and highlighted row; Tab moves to the next section and then to the
+buttons. Enter selects from the focused section and Escape closes. Expensive
+load/download operations require a separate confirmation with model details, and
+active downloads show a full-width block bar with router-reported byte progress,
+including after reopening `/local`. The actions section exposes Hugging Face
+search/download, explicit active-download cancellation, status, refresh, Doctor,
+and reset; the model section owns load, use, and unload.
 
 Configure, refresh, status, Doctor, and reset work asynchronously, show
 structured progress/diagnostics, and are cancelled when the screen closes. A

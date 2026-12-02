@@ -65,6 +65,8 @@ from tau_coding.tui.dialogs import (
     ChoiceDialog,
     DialogButton,
     FitsTerminal,
+    RowButton,
+    RowKeys,
     confirm_buttons,
 )
 from tau_coding.tui.local_backends import (
@@ -428,3 +430,51 @@ async def test_fits_terminal_gives_a_short_part_all_it_needs() -> None:
         # and the other 14 for the long one, not an even 9 each.
         assert screen.query_one("#short").region.height == 4
         assert screen.query_one("#long").region.height == 14
+
+
+def _keyed_app(screen: Screen[Any]) -> App[None]:
+    class KeyedApp(RowKeys, App[None]):
+        CSS = TauTuiApp.CSS
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_theme(_textual_theme_for_tau_theme(TAU_DARK_THEME.name))
+            self.theme = TAU_DARK_THEME.name
+
+        def on_mount(self) -> None:
+            self.push_screen(screen)
+
+    return KeyedApp()
+
+
+@pytest.mark.parametrize("name", sorted(_DIALOGS))
+async def test_the_keyboard_reaches_every_part_and_every_button(name: str) -> None:
+    """Tab visits each part of a dialog and its buttons; ←/→ mark each button."""
+    screen = _DIALOGS[name]()
+    app = _keyed_app(screen)
+    app.copy_to_clipboard = lambda text: None  # type: ignore[method-assign]
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        chain = list(screen.focus_chain)
+        assert row in chain
+        reached = {app.focused}
+        for _ in range(len(chain) + 1):
+            if isinstance(screen, ChoiceDialog):
+                break  # an alert's only stop is its row, where Tab moves the mark
+            await pilot.press("tab")
+            reached.add(app.focused)
+        assert set(chain) <= reached, (chain, reached)
+
+        row.focus()
+        await pilot.pause()
+        pressable = {i for i, b in enumerate(row.buttons) if not row.is_dimmed(b.value)}
+        marked = set()
+        for _ in row.buttons:
+            marked.add(row.index)
+            await pilot.press("right")
+        assert marked >= pressable
+        assert all(
+            button.has_class("-focus") == (button.index == row.index)
+            for button in row.query(RowButton)
+        )

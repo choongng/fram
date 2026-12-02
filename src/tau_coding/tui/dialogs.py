@@ -12,11 +12,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Literal, cast
 
-from textual.app import ComposeResult
+from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.css.scalar import Scalar, Unit
-from textual.events import Click, Key, Resize
+from textual.events import Click, Event, Key, Resize
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
@@ -109,11 +109,31 @@ def _start_index(buttons: Sequence[DialogButton]) -> int:
     return 0
 
 
+#: What marks the button that has the keyboard focus, either side of its label.
+#: They take the place of the spaces that pad every label, so a button keeps its
+#: width as the focus moves.
+FOCUS_MARK = "▸"
+
+#: Keys a focused button row takes before any binding of its dialog: Enter and
+#: Space press the focused button, and ←/→ move the focus along the row.
+ROW_KEYS = frozenset({"enter", "space", "left", "right"})
+
+
+def _button_text(label: str, focused: bool) -> str:
+    # One pointer on the left; the space on the right keeps the label centred.
+    mark = FOCUS_MARK if focused else " "
+    return f"{mark}{label} "
+
+
 class RowButton(Static):
     """One button in a `ButtonRow`; clicking it presses it."""
 
     def __init__(self, button: DialogButton, index: int) -> None:
-        super().__init__(f" {button.label} ", markup=False, classes=f"row-button -{button.role}")
+        super().__init__(
+            _button_text(button.label, False),
+            markup=False,
+            classes=f"row-button -{button.role}",
+        )
         # Only its place: the row holds the button, so a rename is in one place.
         self.index = index
 
@@ -125,16 +145,23 @@ class RowButton(Static):
             row.press(self.index)
 
 
-class ButtonRow(Horizontal):
+class ButtonRow(Horizontal, can_focus=True):
     """A dialog's buttons, in one row at the bottom right.
 
     Buttons are given in reading order with the default last, so it sits
-    rightmost. The highlighted button is what Enter presses; it starts on the
-    default (or Cancel, when the confirmed action is destructive). Each button
-    has its own value. A dimmed button cannot be pressed, and the highlight
-    passes over it. Pressing a button posts `ButtonRow.Pressed`;
-    a dialog whose button values are action names can leave the message to
-    `ButtonActions`.
+    rightmost. The default (or Cancel, when the confirmed action is
+    destructive) is drawn highlighted: it is what Enter presses while the focus
+    is elsewhere in the dialog. While the row has the focus, the highlight
+    moves with the mark, as Windows' Common User Access has it, so the
+    highlighted button is always the one Enter presses. The row is one stop of
+    the dialog's Tab order. While it has the focus, the focused button is
+    marked ``▸Label``, ←/→ move that mark and Enter or Space press the marked
+    button; a dialog's app routes those keys here with `RowKeys`. The mark
+    starts on the default (or, while the default is dimmed, the button before
+    it) and goes back to it when the focus leaves. Each button has its own
+    value. A dimmed button cannot be pressed, and the mark passes over it.
+    Pressing a button posts `ButtonRow.Pressed`; a dialog whose button values
+    are action names can leave the message to `ButtonActions`.
     """
 
     DEFAULT_CSS = """
@@ -156,6 +183,9 @@ class ButtonRow(Horizontal):
     ButtonRow > .row-button.-highlight {
         background: $tau-highlight-background;
         color: $tau-highlight-text;
+        text-style: bold;
+    }
+    ButtonRow:focus > .row-button.-focus {
         text-style: bold;
     }
     ButtonRow > .row-button.-dimmed {
@@ -185,7 +215,10 @@ class ButtonRow(Horizontal):
             raise ValueError("Each button in a row needs its own value")
         super().__init__(id=id)
         self.buttons = tuple(buttons)
-        self.index = _start_index(self.buttons)
+        #: The button drawn as the default, which Enter presses from elsewhere.
+        self.default_index = _start_index(self.buttons)
+        #: The button the row presses: the focused one, else the default.
+        self.index = self.default_index
         self._dimmed: set[str] = set()
 
     def compose(self) -> ComposeResult:
@@ -196,6 +229,33 @@ class ButtonRow(Horizontal):
     def on_mount(self) -> None:
         """Show where Enter starts."""
         self._show_state()
+
+    def on_focus(self) -> None:
+        """Mark the focused button: the default, or the next one that can be pressed.
+
+        This runs before Textual sets `has_focus`, so the state is passed in.
+        """
+        if self.buttons[self.index].value in self._dimmed:
+            self.move(-1)
+        self._show_state(focused=True)
+
+    def on_blur(self) -> None:
+        """Take the mark away, and let Enter press the default again."""
+        self.index = self.default_index
+        self._show_state(focused=False)
+
+    def take_key(self, key: str) -> bool:
+        """Act on one of `ROW_KEYS` while the row has the focus.
+
+        Returns whether the key was the row's.
+        """
+        if key not in ROW_KEYS:
+            return False
+        if key in ("left", "right"):
+            self.move(-1 if key == "left" else 1)
+        else:
+            self.press()
+        return True
 
     @property
     def highlighted(self) -> DialogButton:
@@ -221,9 +281,7 @@ class ButtonRow(Horizontal):
         self.buttons = tuple(
             DialogButton(label, b.value, b.role) if b.value == value else b for b in self.buttons
         )
-        for widget in self.query(RowButton):
-            if self.buttons[widget.index].value == value:
-                widget.update(f" {label} ")
+        self._show_state()
 
     def set_dimmed(self, value: str, dimmed: bool = True) -> None:
         """Dim the button whose value is `value`, or bring it back."""
@@ -255,10 +313,37 @@ class ButtonRow(Horizontal):
                 return self.press(index)
         return False
 
-    def _show_state(self) -> None:
+    def _show_state(self, *, focused: bool | None = None) -> None:
+        has_focus = self.has_focus if focused is None else focused
         for widget in self.query(RowButton):
-            widget.set_class(widget.index == self.index, "-highlight")
-            widget.set_class(self.buttons[widget.index].value in self._dimmed, "-dimmed")
+            button = self.buttons[widget.index]
+            marked = has_focus and widget.index == self.index
+            widget.update(_button_text(button.label, marked))
+            # As in CUA, the drawn default follows the focus along the row, so
+            # the highlighted button is always the one Enter presses.
+            default = self.index if has_focus else self.default_index
+            widget.set_class(widget.index == default, "-highlight")
+            widget.set_class(marked, "-focus")
+            widget.set_class(button.value in self._dimmed, "-dimmed")
+
+
+class RowKeys:
+    """Give a focused `ButtonRow` its keys before any dialog binding.
+
+    Mixed into an `App` ahead of it. Dialogs bind Enter, and lists bind ←/→,
+    as priority bindings, which Textual checks before the focused widget; so
+    the app hands `ROW_KEYS` to a focused row first.
+    """
+
+    async def on_event(self, event: Event) -> None:
+        """Route a key to the focused button row, else dispatch it as usual."""
+        if isinstance(event, Key) and not event.is_forwarded:
+            focused = cast("App[object]", self).focused
+            if isinstance(focused, ButtonRow) and focused.take_key(event.key):
+                event.stop()
+                event.prevent_default()
+                return
+        await super().on_event(event)  # type: ignore[misc]
 
 
 class ButtonActions:
@@ -519,7 +604,10 @@ __all__ = [
     "ButtonRow",
     "ChoiceDialog",
     "DialogButton",
+    "FOCUS_MARK",
+    "ROW_KEYS",
     "RowButton",
+    "RowKeys",
     "confirm_buttons",
     "fits_alert",
     "key_help",

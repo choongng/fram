@@ -127,8 +127,10 @@ async def test_the_dialog_shows_its_parts() -> None:
             "Reset local backend?"
         )
         buttons = list(screen.query(RowButton))
-        assert [str(b.render()).strip() for b in buttons] == ["Cancel", "Reset"]
+        # The alert's row has the focus, and the mark starts on the default.
+        assert [str(b.render()).strip() for b in buttons] == ["▸Cancel", "Reset"]
         assert buttons[0].has_class("-highlight")
+        assert buttons[0].has_class("-focus")
         assert buttons[1].has_class("-destructive")
         # The buttons say what Enter and Escape do, so an alert has no help line.
         assert not screen.query("#choice-dialog-help")
@@ -214,6 +216,25 @@ async def test_a_row_starts_on_its_default_button() -> None:
 
 
 @pytest.mark.anyio
+async def test_the_default_highlight_follows_the_focus_along_the_row() -> None:
+    async def move(host: _RowHost, pilot: Pilot[None]) -> None:
+        host.row.focus()
+        await pilot.pause()
+        await pilot.press("left")
+        await pilot.pause()
+        widgets = list(host.query(RowButton))
+        # One button is drawn as the default: the marked one Enter presses.
+        assert [w.has_class("-highlight") for w in widgets] == [False, True, False]
+        assert str(widgets[1].render()).startswith("▸")
+
+        host.row.blur()
+        await pilot.pause()
+        assert [w.has_class("-highlight") for w in widgets] == [False, False, True]
+
+    assert await _press_in_row(move) == []
+
+
+@pytest.mark.anyio
 async def test_clicking_a_row_button_runs_its_action() -> None:
     async def click(host: _RowHost, pilot: Pilot[None]) -> None:
         await pilot.click("RowButton.-plain")
@@ -241,7 +262,7 @@ async def test_a_dimmed_button_cannot_be_pressed() -> None:
 async def test_a_button_can_be_renamed() -> None:
     async def rename(host: _RowHost, pilot: Pilot[None]) -> None:
         host.row.set_label("save", "Save As")
-        assert str(host.query(RowButton)[2].render()).strip() == "Save As"
+        assert str(host.query(RowButton)[2].render()).strip() == "▸Save As"
         assert host.row.highlighted.label == "Save As"
         host.row.press()
 

@@ -874,7 +874,7 @@ async def test_the_default_button_follows_the_highlighted_row() -> None:
         assert labels == ["Refresh", "Reset…"]
         assert not row.is_dimmed("activate")
         assert screen.query_one("#local-backend-footer", Static).render().plain == (
-            "Tab switches section"
+            "Tab moves to the next section"
         )
 
     await registry.aclose()

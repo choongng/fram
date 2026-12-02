@@ -106,13 +106,13 @@ effective saved/environment/default endpoint. The built-in `llama.cpp` backend
 provides endpoint/API-key fields plus separate arrow-key navigable model and
 action sections. Only the focused section has a `focused` marker, accent border,
 and selection highlight. Up/Down moves continuously across section boundaries;
-Tab switches sections directly. Enter selects from the focused section and
-Escape closes. Loading and downloading open a
-separate confirmation with model details before work begins. Downloading shows a
+Tab moves to the next section and then to the buttons. Enter selects from the
+focused section and Escape closes. Loading and downloading open a separate
+confirmation with model details before work begins. Downloading shows a
 full-width block bar and router-reported byte counts, including after reopening
-`/local` during a transfer. The actions section exposes
-Hugging Face search/download, explicit active-download cancellation, status,
-refresh, Doctor, and reset.
+`/local` during a transfer. The actions section exposes Hugging Face
+search/download, explicit active-download cancellation, status, refresh, Doctor,
+and reset.
 
 Configuration fields are structured text, secret, or choice values. Secret input
 is not echoed into diagnostics or session history. Backends perform async

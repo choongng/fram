@@ -358,6 +358,20 @@ class SettingRowView(Vertical):
         screen.highlight(self.row.key)
 
 
+class SettingsList(VerticalScroll, can_focus=True, inherit_bindings=False):
+    """The settings rows: one stop of the dialog's Tab order.
+
+    It takes no keys of its own: the screen moves the highlight and changes
+    values, so ←/→ choose a value rather than scroll. While a row is edited in
+    place the edit keeps the focus, even when a click lands on the list.
+    """
+
+    def allow_focus(self) -> bool:
+        """Whether the list may take the focus: not while a row is edited."""
+        screen = self.screen
+        return not (isinstance(screen, SettingsScreen) and screen.editing is not None)
+
+
 class SettingValue(Label):
     """A row's value, on the right. Clicking a switch's or a choice's changes it."""
 
@@ -512,7 +526,7 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
             if self.note:
                 # What a setting's command said, such as the idle plan.
                 yield Static(self.note, id="settings-note", markup=False)
-            with VerticalScroll(id="settings-list", can_focus=False):
+            with SettingsList(id="settings-list"):
                 section = None
                 for row in self.rows:
                     if row.section != section:
@@ -774,5 +788,6 @@ class SettingsScreen(ButtonActions, ModalScreen[None]):
         widget = self.row_view(key)
         await widget.query("#settings-input").remove()
         widget.query_one(".setting-value", Label).display = True
+        self.query_one(SettingsList).focus()
         self.refresh_values()
         self._update_buttons()

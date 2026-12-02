@@ -53,19 +53,19 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 ## Dialogs
 
 These keys mean the same thing in every dialog. Every dialog ends in a row of
-buttons, and every button can be clicked; the help line at the foot of a dialog
-names the keys its buttons do not show.
+buttons, and every button can be clicked or reached with `Tab`; the help line at
+the foot of a dialog names the keys its buttons do not show.
 
 | Key | Action |
 | --- | --- |
 | `Enter` | Press the default (rightmost) button: commit, run the highlighted row's action, or open what it leads to. It never changes a value. In the settings list it also finishes an inline edit |
 | `Esc` | Press the cancel button: `Cancel`, so nothing changes; `Close`, keeping what you did; or `Back` one step in the login flow |
 | `Space` | Change the highlighted row in place: switch a setting or an extension, tick a model's `Starred` box |
-| `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; in an alert, move between the buttons |
+| `←` / `→` | Choose among the highlighted row's values (a setting's choices, a model's default thinking level); in the session picker, move between projects and sessions; on the buttons, move between them |
 | `Alt+Enter` | The highlighted row's second action: archive or unarchive a session, show a skill in full, star or unstar a model (`Ctrl+Enter` too, in terminals that tell it apart from Enter) |
 | `Ctrl+S` | Save or submit what you have written; apply the extensions screen; `Done` in the Models dialog |
 | `Ctrl+D` | Close the login flow from any step (always Ctrl+D, even if `quit` is remapped) |
-| `Tab` | Move to the next field or section (the Models dialog's list and pane, the local backend panel's models and actions); in an alert, the next button |
+| `Tab` | Move to the next field or section, and last to the buttons, where `▸` marks the button `Enter` or `Space` presses; `Shift+Tab` goes back. In an alert, the next button. Tab never chooses a row |
 | `F2` | Switch a list to its other view: archived sessions, starred models |
 | `F1` (in `/skills`) | Show the highlighted skill's description |
 | `Ctrl+O` | Show or hide tool calls in the session tree |

@@ -779,3 +779,62 @@ async def test_settings_a_refusal_dims_the_default_at_once() -> None:
         await screen.action_activate()
         assert "gated" in screen._unavailable
         assert _buttons(screen).is_dimmed("activate")
+
+
+def _marks(screen: SettingsScreen) -> list[str]:
+    return [str(button.render()).strip() for button in _buttons(screen).query(RowButton)]
+
+
+@pytest.mark.anyio
+async def test_settings_tab_reaches_close_and_enter_presses_it() -> None:
+    app = TauTuiApp(SettingsSession())
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert _marks(screen) == ["Close", "▸Open"]  # marked as the focus arrives
+
+        await pilot.press("tab")  # back to the list: the mark goes
+        await pilot.pause()
+        assert _marks(screen) == ["Close", "Open"]
+
+        await pilot.press("tab", "left")
+        await pilot.pause()
+        assert _marks(screen) == ["▸Close", "Open"]
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, SettingsScreen)
+
+
+@pytest.mark.anyio
+async def test_settings_tab_passes_over_a_dimmed_default() -> None:
+    app = TauTuiApp(SettingsSession())
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        screen.highlight("keepalive")  # a switch: Edit… is dimmed
+        await pilot.press("tab")
+        await pilot.pause()
+        assert _marks(screen) == ["▸Close", "Edit…"]
+        await pilot.press("space")
+        await pilot.pause()
+        assert not isinstance(app.screen, SettingsScreen)
+
+
+@pytest.mark.anyio
+async def test_settings_tab_reaches_cancel_during_an_edit() -> None:
+    session = SettingsSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 60)) as pilot:
+        screen = await _open(app, pilot)
+        screen.highlight("auto-compact")
+        await pilot.press("enter", "tab", "left")
+        await pilot.pause()
+        assert _marks(screen) == ["▸Cancel", "Apply"]
+        await pilot.press("enter")
+        await pilot.pause()
+        assert screen.editing is None
+        assert app.screen is screen
+        assert session.auto_compact_token_threshold == 200000

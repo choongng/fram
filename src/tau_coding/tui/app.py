@@ -167,6 +167,7 @@ from tau_coding.tui.dialogs import (
     ChoiceDialog,
     DialogButton,
     FitsTerminal,
+    RowKeys,
     confirm_buttons,
     key_help,
 )
@@ -3808,7 +3809,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         Binding("ctrl+s", "done", "Done", show=False, priority=True),
         Binding("f2", "toggle_starred_view", "Starred", show=False, priority=True),
         Binding("alt+enter,ctrl+enter", "star_cursor", "Star", show=False, priority=True),
-        Binding("tab,shift+tab", "switch_section", "Details", show=False, priority=True),
         Binding("up", "cursor_up", "Up", show=False, priority=True),
         Binding("down", "cursor_down", "Down", show=False, priority=True),
     ]
@@ -4001,6 +4001,18 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
     def _pane_focused(self) -> bool:
         return isinstance(self.focused, ModelDetailPane)
 
+    def _tab_hint(self) -> str:
+        """Where Tab goes next: the list, then details, then the buttons."""
+        if self._pane_focused():
+            return "moves to the buttons"
+        if isinstance(self.focused, ButtonRow):
+            return "moves to the list"
+        return "moves to details"
+
+    def on_descendant_focus(self) -> None:
+        """Say where Tab goes from the part that has the focus now."""
+        self.show_details()
+
     def show_details(self) -> None:
         """Show the highlighted model in the pane, with the dims, help and buttons."""
         with suppress(NoMatches):
@@ -4086,7 +4098,7 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
         else:
             entries.append(("Alt+Enter", star_verb))
         entries.append(("Ctrl+S", "applies"))
-        entries.append(("Tab", "moves to the list" if self._pane_focused() else "moves to details"))
+        entries.append(("Tab", self._tab_hint()))
         entries.append(("F2", "shows all models" if self.starred_only else "shows starred only"))
         self.query_one("#models-help", Static).update(key_help(*entries, status=statuses))
 
@@ -4192,17 +4204,6 @@ class ModelsScreen(FitsTerminal, ButtonActions, ModalScreen[ModelsOutcome | None
     def _select_control(self, index: int) -> None:
         self.control = index
         self.show_details()
-
-    def action_switch_section(self) -> None:
-        """Move between the list and the highlighted model's pane."""
-        if not self._on_top():
-            return
-        if self._pane_focused():
-            self.query_one("#models-search", Input).focus()
-        elif self.highlighted_choice is None:
-            self._notify("No model is highlighted.", severity="warning")
-        else:
-            self.query_one("#models-detail", ModelDetailPane).focus()
 
     def action_toggle_starred_view(self) -> None:
         """Show only the starred models, or all models again."""
@@ -4707,7 +4708,7 @@ def _collect_garbage_while_idle() -> None:
     gc.freeze()
 
 
-class TauTuiApp(App[None]):
+class TauTuiApp(RowKeys, App[None]):
     """Interactive Textual frontend for a coding session, held as a `SessionClient`."""
 
     TITLE = BRANDING.product_name
@@ -8087,40 +8088,17 @@ class TauTuiApp(App[None]):
             self._notify("Interrupted current operation.")
 
     def action_accept_completion(self) -> None:
-        """Accept the currently selected prompt completion."""
-        if isinstance(self.screen, ModelsScreen):
-            self.screen.action_switch_section()
-            return
-        if isinstance(self.screen, ToolsReferenceScreen):
-            self.screen.action_open_selected()
-            return
-        if isinstance(self.screen, ExtensionsScreen):
-            return
-        if isinstance(self.screen, SettingsScreen):
-            return
-        if isinstance(self.screen, LocalBackendScreen):
-            self.screen.action_toggle_section()
-            return
+        """Accept the currently selected prompt completion.
+
+        Over a dialog Tab is not a completion: it moves to the dialog's next
+        part (its fields, lists and panes, then its buttons), and in an alert to
+        the next button.
+        """
         if isinstance(self.screen, ChoiceDialog):
-            # Tab moves between an alert's buttons; Enter chooses.
             self.screen.action_cursor_down()
             return
-        if isinstance(
-            self.screen,
-            SessionPickerScreen
-            | PromptTemplatePickerScreen
-            | SkillPickerScreen
-            | TreePickerScreen
-            | LoginMethodPickerScreen
-            | LoginProviderPickerScreen
-            | ThemePickerScreen
-            | ExtensionSelectScreen
-            | LocalBackendPickerScreen
-            | LocalChoiceConfirmScreen
-            | LocalSearchResultsScreen
-            | ProjectTrustScreen,
-        ):
-            self.screen.action_select_cursor()
+        if self.screen is not self.screen_stack[0]:
+            self.screen.focus_next()
             return
         prompt = self.query_one("#prompt", PromptInput)
         item = self._completion_state.selected

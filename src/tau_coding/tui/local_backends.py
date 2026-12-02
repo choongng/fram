@@ -224,7 +224,7 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
     Enter, or the default button, runs the highlighted row: it opens a
     loaded model's choices, loads one that is not, or runs an action. The
     button is named after what it does and dimmed where the row can do
-    nothing. Tab moves between the models and the actions.
+    nothing. Tab moves from the models to the actions to the buttons.
     """
 
     FIT_HEIGHTS: ClassVar[Mapping[str, int]] = {
@@ -241,8 +241,8 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
         Binding("enter", "activate", "Open", show=False, priority=True),
-        Binding("tab", "toggle_section", "Switch section", show=False),
-        Binding("shift+tab", "toggle_section", "Switch section", show=False),
+        Binding("tab", "toggle_section", "Next section", show=False),
+        Binding("shift+tab", "toggle_section(-1)", "Previous section", show=False),
     ]
 
     def __init__(
@@ -265,6 +265,9 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         self.status: LocalBackendStatus | None = None
         self._selected_model_id: str | None = None
         self._model_items: tuple[str, ...] = ()
+        # The list the buttons act on: the focused one, or the last one focused
+        # while the focus is on the buttons.
+        self._models_section = True
         self._action_items: tuple[tuple[str, str], ...] = ()
         self._worker: asyncio.Task[None] | None = None
         self._active_action: LocalAction | None = None
@@ -295,7 +298,7 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             )
             progress_bar.styles.width = "100%"
             yield progress_bar
-            yield Static(key_help(("Tab", "switches section")), id="local-backend-footer")
+            yield Static(key_help(("Tab", "moves to the next section")), id="local-backend-footer")
             yield ButtonRow(
                 (
                     DialogButton("Close", CANCEL, "cancel"),
@@ -378,7 +381,9 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
                 self._start_operation("refresh")
 
     def on_descendant_focus(self, event: DescendantFocus) -> None:
-        if event.widget.id in {"local-model-list", "local-action-menu"}:
+        if event.widget.id in {"local-model-list", "local-action-menu"} or isinstance(
+            event.widget, ButtonRow
+        ):
             self._update_section_focus()
 
     def on_key(self, event: Key) -> None:
@@ -482,32 +487,33 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         self._focused_list().action_cursor_down()
         self._sync_selected_model()
 
-    def action_toggle_section(self) -> None:
+    def action_toggle_section(self, step: int = 1) -> None:
+        """Move to the next section, or the previous for a negative `step`."""
         if not self._on_top():
             return
-        models = self.query_one("#local-model-list", ListView)
-        actions = self.query_one("#local-action-menu", ListView)
-        if models.has_focus and self._action_items:
-            actions.focus()
-        elif self._model_items:
-            models.focus()
+        if step > 0:
+            self.focus_next()
+        else:
+            self.focus_previous()
         self._update_section_focus()
 
     def _update_section_focus(self) -> None:
         models = self.query_one("#local-model-list", ListView)
         actions = self.query_one("#local-action-menu", ListView)
         models_focused = models.has_focus
+        actions_focused = actions.has_focus
         models.set_class(not models_focused, "local-section-inactive")
-        actions.set_class(models_focused, "local-section-inactive")
+        actions.set_class(not actions_focused, "local-section-inactive")
         models.border_title = "Models — focused" if models_focused else "Models"
-        actions.border_title = "Actions" if models_focused else "Actions — focused"
+        actions.border_title = "Actions — focused" if actions_focused else "Actions"
         self._update_buttons()
 
     def _focused_list(self) -> ListView:
         models = self.query_one("#local-model-list", ListView)
-        if models.has_focus:
-            return models
-        return self.query_one("#local-action-menu", ListView)
+        actions = self.query_one("#local-action-menu", ListView)
+        if models.has_focus or actions.has_focus:
+            self._models_section = models.has_focus
+        return models if self._models_section else actions
 
     def _activate_action(self, index: int) -> None:
         if not 0 <= index < len(self._action_items):

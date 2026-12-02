@@ -105,7 +105,7 @@ A key means the same thing in every dialog. These are reserved:
 | ←/→       | Choose among the highlighted row's values (rule 8)             |
 | Ctrl+S    | Save: an editor's default button, the Models dialog's `Done`   |
 | Ctrl+D    | Close the login flow from any step                             |
-| Tab       | Move to the next field or section (in an alert, button)        |
+| Tab       | Move to the next field, section or the button row              |
 | F2        | Switch a list to its other view: archived sessions, starred    |
 | Ctrl+O    | Show or hide tool calls (as in the transcript)                 |
 | Ctrl+T    | Show or hide thinking (as in the transcript)                   |
@@ -203,11 +203,22 @@ a detail pane: the session tree's `Label…` and `Branch with Summary` as well a
 shows (archived sessions, timestamps, tool calls) have none; they stay in the
 help line.
 
-Every button can be clicked. Outside an alert the keyboard does not move onto
-the buttons: Enter and Escape reach the two that matter, Tab moves between the
-fields and sections, and the buttons show which key does what. In an alert there
-is nothing else to move between, so the arrow keys and Tab move the highlight
-across the buttons.
+Every button can be clicked, and every button can be reached from the keyboard.
+The button row is the last stop in a dialog's Tab order, after its fields and
+sections, and Shift+Tab goes back. While the row has the focus, ←/→ move a mark
+across the buttons, passing over dimmed ones, and Enter or Space presses the
+marked one. The mark is a pointer on the left, `▸Cancel`, and the default's
+highlight moves with it, as in Windows' Common User Access: while the row has
+the focus there is one highlighted button, and it is the one Enter presses. (At
+first the highlight stayed on the default, so two buttons looked chosen and the
+highlighted one was not what Enter pressed.) When the focus leaves the row the
+mark and the highlight go back to the default, which Enter presses from anywhere
+else in the dialog. In an alert the row is all there is, so it has the focus
+from the start and Tab moves the mark as ← and → do.
+
+Tab never presses or chooses anything. In a picker it used to choose the
+highlighted row, as completing a prompt does; now it only moves on, as it does
+everywhere else in the dialog.
 
 `ButtonRow` in `tau_coding.tui.dialogs` draws every row, the alert's included.
 
