@@ -179,7 +179,7 @@ from tau_coding.tui.local_backends import LocalBackendScreen, LocalConfirmScreen
 from tau_coding.tui.state import ChatItem, TuiState
 from tau_coding.tui.terminal_notification import TerminalNotificationController
 from tau_coding.tui.terminal_title import TerminalTitleController
-from tau_coding.tui.themes import terminal_default_color
+from tau_coding.tui.themes import available_tui_theme_names, terminal_default_color
 from tau_coding.tui.widgets import (
     TRANSCRIPT_WINDOW_ITEMS,
     TRANSCRIPT_WINDOW_OVERSCAN_ITEMS,
@@ -9510,7 +9510,6 @@ async def test_tui_app_tab_completion_then_enter_submits() -> None:
     (
         ("/skill:review", CompletionKind.SKILL),
         ("/example", CompletionKind.PROMPT_TEMPLATE),
-        ("/model fake-model", CompletionKind.ARGUMENT),
     ),
 )
 async def test_tui_app_enter_submits_exact_non_file_completion_kinds(
@@ -9543,6 +9542,128 @@ async def test_tui_app_enter_submits_exact_non_file_completion_kinds(
 
         assert prompt.value == ""
         assert session.prompt_texts == [raw_text]
+
+
+@pytest.mark.anyio
+async def test_tui_app_empty_argument_word_offers_values_and_enter_submits() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        await pilot.press(*"/theme", "space")
+        await pilot.pause()
+
+        # The caret sits on an empty word, and the themes stay offered.
+        assert [item.replacement for item in app._completion_state.items][:1] == [
+            available_tui_theme_names()[0]
+        ]
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # Enter submits what was typed rather than the first theme.
+        assert isinstance(app.screen, ThemePickerScreen)
+        assert prompt.value == ""
+
+
+@pytest.mark.anyio
+async def test_tui_app_tab_accepts_a_value_offered_for_an_empty_word() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        await pilot.press(*"/keepalive", "space")
+        await pilot.pause()
+        await pilot.press("tab")
+        await pilot.pause()
+
+        assert prompt.value == "/keepalive on"
+        assert not app._completion_state.items
+
+
+@pytest.mark.anyio
+async def test_tui_app_enter_accepts_a_value_chosen_for_an_empty_word() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await pilot.press(*"/keepalive", "space")
+        await pilot.pause()
+        assert prompt._footer_mode == "file_completion"
+
+        await pilot.press("down")
+        await pilot.pause()
+        assert prompt._footer_mode == "completion"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert prompt.value == "/keepalive off"
+        assert not app._completion_state.items
+
+
+@pytest.mark.anyio
+async def test_tui_app_enter_submits_a_value_that_differs_only_in_case() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await pilot.press(*"/keepalive ON", "enter")
+        await pilot.pause()
+
+        assert prompt.value == ""
+
+
+@pytest.mark.anyio
+async def test_tui_app_completion_follows_the_caret_within_a_word() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await pilot.press(*"/autocompact", "space", *"12", "left", "left")
+        await pilot.pause()
+        assert [item.display for item in app._completion_state.items] == ["timed", "off"]
+
+        await pilot.press("right", "right")
+        await pilot.pause()
+        assert app._completion_state.items == ()
+        assert app._completion_state.hint is not None
+        await pilot.press("left", "left", "enter")
+        await pilot.pause()
+        assert prompt.value == ""
+
+
+@pytest.mark.anyio
+async def test_tui_app_hint_returns_when_the_caret_does() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        await pilot.press(*"/autocompact", "space", *"12")
+        await pilot.pause()
+        await pilot.press("home")
+        await pilot.pause()
+        assert app._completion_state.hint is None
+
+        await pilot.press("end")
+        await pilot.pause()
+        assert app._completion_state.hint is not None
+
+
+@pytest.mark.anyio
+async def test_tui_app_shows_a_hint_for_a_value_it_cannot_complete() -> None:
+    app = TauTuiApp(FakeSession())
+
+    async with app.run_test() as pilot:
+        await pilot.press(*"/autocompact", "space", *"12")
+        await pilot.pause()
+
+        assert app._completion_state.items == ()
+        assert app._completion_state.hint is not None
+        assert app._completion_state.hint.startswith("[tokens|percent%|off]")
+        assert app.query_one("#autocomplete").display
+
+        await pilot.press("home")
+        await pilot.pause()
+        assert app._completion_state.hint is None
 
 
 @pytest.mark.anyio

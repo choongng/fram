@@ -142,6 +142,7 @@ from tau_coding.skills import Skill
 from tau_coding.system_prompt import SystemPromptInspection
 from tau_coding.tui.adapter import TuiEventAdapter
 from tau_coding.tui.autocomplete import (
+    ChoiceSource,
     CompletionFiles,
     CompletionItem,
     CompletionKind,
@@ -5363,7 +5364,11 @@ class TauTuiApp(App[None]):
             return
         if selected is not None and selected in state.items:
             # Keep the highlight on the entry the user had reached.
-            state = CompletionState(items=state.items, selected_index=state.items.index(selected))
+            state = replace(
+                state,
+                selected_index=state.items.index(selected),
+                chosen=self._completion_state.chosen,
+            )
         self._completion_state = state
         self._completion_awaits_files = False
         self._refresh_completions()
@@ -5376,11 +5381,30 @@ class TauTuiApp(App[None]):
         self.call_later(self._close_completions_if_caret_left_token)
 
     def _close_completions_if_caret_left_token(self) -> None:
-        if not self._completion_state.items:
+        prompt = self.query_one("#prompt", PromptInput)
+        cursor = prompt.cursor_position
+        state = self._completion_state
+        selected = state.selected
+        if state.hint is not None or (
+            _is_command_argument_text(prompt.text)
+            and (selected is None or selected.kind is CompletionKind.ARGUMENT)
+        ):
+            # A command's arguments complete by the word the caret is in and
+            # the text before the caret, so follow the caret both ways.
+            rebuilt = self._build_completion_state(prompt.text, cursor=cursor)
+            if (rebuilt.items, rebuilt.hint, rebuilt.typed) != (
+                state.items,
+                state.hint,
+                state.typed,
+            ):
+                self._completion_state = rebuilt
+                self._refresh_completions()
             return
-        item = self._completion_state.items[0]
-        cursor = self.query_one("#prompt", PromptInput).cursor_position
-        if item.start < cursor <= item.end:
+        if not state.items:
+            return
+        item = state.items[0]
+        # An empty word (`/theme ` with the caret after the space) still counts.
+        if item.start <= cursor <= item.end:
             return
         self._completion_state = CompletionState()
         self._refresh_completions()
@@ -5388,12 +5412,18 @@ class TauTuiApp(App[None]):
     async def action_submit_prompt(self) -> None:
         """Accept a changing non-file completion, or submit the current prompt text."""
         selected = self._completion_state.selected
-        if selected is not None and selected.kind is not CompletionKind.FILE_REFERENCE:
+        if selected is not None and self._completion_state.enter_accepts:
             prompt = self.query_one("#prompt", PromptInput)
             text_before_completion = prompt.text
-            self.action_accept_completion()
-            if prompt.text != text_before_completion:
-                return
+            typed = text_before_completion[selected.start : selected.end]
+            # `/keepalive ON` is already a value; only its case differs.
+            if not (
+                selected.kind is CompletionKind.ARGUMENT
+                and typed.casefold() == selected.replacement.casefold()
+            ):
+                self.action_accept_completion()
+                if prompt.text != text_before_completion:
+                    return
         await self._submit_prompt_from_editor(streaming_behavior="steer")
 
     async def action_submit_follow_up(self) -> None:
@@ -8626,8 +8656,9 @@ class TauTuiApp(App[None]):
 
     def _refresh_completions(self) -> None:
         suggestions = self.query_one("#autocomplete", Static)
-        suggestions.display = bool(self._completion_state.items)
-        if not self._completion_state.items:
+        state = self._completion_state
+        suggestions.display = bool(state.items or state.hint)
+        if not (state.items or state.hint):
             suggestions.update(
                 render_completion_suggestions(
                     CompletionState(),
@@ -8647,7 +8678,7 @@ class TauTuiApp(App[None]):
         the list changes its own content, which lays the screen out again, so
         re-place only when the prompt or pane actually moved.
         """
-        if not self._completion_state.items:
+        if not (self._completion_state.items or self._completion_state.hint):
             return
         if self._completion_anchor_now() != self._completion_anchor:
             self._place_completions(self.query_one("#autocomplete", Static))
@@ -8657,7 +8688,7 @@ class TauTuiApp(App[None]):
 
     def _place_completions(self, suggestions: Static) -> None:
         """Render the visible completions and float them just above the prompt."""
-        if not self._completion_state.items:
+        if not (self._completion_state.items or self._completion_state.hint):
             return
         prompt_row = self.query_one("#prompt-row")
         pane = self.query_one("#main-pane")
@@ -8665,10 +8696,14 @@ class TauTuiApp(App[None]):
         width = max(prompt_row.region.width, 1)
         # Border and horizontal padding take two columns on each side.
         content_width = max(width - 4, 1)
-        visible = _visible_completion_state(
-            self._completion_state,
-            max_lines=self._completion_line_budget(),
-            width=content_width,
+        visible = (
+            _visible_completion_state(
+                self._completion_state,
+                max_lines=self._completion_line_budget(),
+                width=content_width,
+            )
+            if self._completion_state.items
+            else self._completion_state
         )
         rendered = render_completion_suggestions(visible, theme=self.tui_settings.resolved_theme)
         # Size the box from the real rendering: the windowing estimate measures
@@ -8735,18 +8770,29 @@ class TauTuiApp(App[None]):
             command_registry=registry,
             skills=self.session_state.skills,
             prompt_templates=self.session_state.prompt_templates,
-            model_names=self.session_state.available_models,
-            provider_names=(
-                *self.session_state.available_providers,
-                *LOGIN_PROVIDER_ALIASES,
-            ),
-            thinking_levels=self.session_state.available_thinking_levels or (),
-            theme_names=available_tui_theme_names(),
-            session_options=(
-                _session_options(self.session_state) if text.startswith("/resume ") else ()
-            ),
+            choices=self._completion_choices(),
             files=self._completion_files(),
         )
+
+    def _completion_choices(self) -> dict[str, ChoiceSource]:
+        """The named lists command arguments complete from, built on demand."""
+        state = self.session_state
+
+        def named(values: Sequence[str], description: str) -> tuple[CompletionOption, ...]:
+            return tuple(CompletionOption(value, description) for value in values)
+
+        return {
+            "models": lambda: named(sorted(state.available_models), "Switch model"),
+            "providers": lambda: named(
+                sorted({*state.available_providers, *LOGIN_PROVIDER_ALIASES}), "Provider"
+            ),
+            "themes": lambda: named(available_tui_theme_names(), "Set TUI theme"),
+            "sessions": lambda: _session_options(state),
+            "extensions": lambda: tuple(
+                CompletionOption(choice.name, "on" if choice.enabled else "off")
+                for choice in state.available_extensions
+            ),
+        }
 
     def _completion_files(self) -> CompletionFiles:
         """Return the files completion offers: those of the session's workspace."""
@@ -9327,14 +9373,19 @@ def _queued_message_preview(message: str) -> str:
     return lines[0] if lines else ""
 
 
+def _is_command_argument_text(text: str) -> bool:
+    """Whether `text` is a slash command with something after its name."""
+    return text.startswith("/") and " " in text.split("\n", 1)[0]
+
+
 def _prompt_footer_mode(
     completion_state: CompletionState,
     *,
     working: bool,
 ) -> Literal["normal", "completion", "file_completion", "running"]:
-    selected = completion_state.selected
-    if selected is not None:
-        if selected.kind is CompletionKind.FILE_REFERENCE:
+    if completion_state.selected is not None:
+        # Enter submits rather than accepts: show Tab alone.
+        if not completion_state.enter_accepts:
             return "file_completion"
         return "completion"
     if working:

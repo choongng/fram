@@ -5,8 +5,17 @@ from rich.console import Console
 from tau_coding.commands import create_default_command_registry
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.skills import Skill
-from tau_coding.tui.autocomplete import CompletionOption, build_completion_state
+from tau_coding.tui.autocomplete import (
+    ChoiceSource,
+    CompletionOption,
+    CompletionState,
+    build_completion_state,
+)
 from tau_coding.tui.widgets import render_completion_suggestions
+
+
+def _named(name: str, *values: str) -> dict[str, ChoiceSource]:
+    return {name: lambda: tuple(CompletionOption(value) for value in values)}
 
 
 def test_command_completion_for_slash_lists_every_registered_command() -> None:
@@ -18,7 +27,7 @@ def test_command_completion_for_slash_lists_every_registered_command() -> None:
         prompt_templates=(),
     )
 
-    assert [item.display for item in state.items] == [
+    assert [item.replacement for item in state.items] == [
         f"/{command.name}" if command.name != "skill" else "/skill:"
         for command in registry.list_commands()
     ]
@@ -118,7 +127,7 @@ def test_command_completion_prioritizes_direct_matches_over_search_terms() -> No
         prompt_templates=(),
     )
 
-    assert [item.display for item in state.items[:2]] == ["/resume", "/new"]
+    assert [item.replacement for item in state.items[:2]] == ["/resume", "/new"]
     assert state.selected is not None
     assert state.selected.apply("/res") == "/resume"
 
@@ -270,7 +279,10 @@ def test_builtin_command_argument_completion_wins_over_completed_command_hide() 
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        model_names=("fake-model",),
+        choices=_named(
+            "models",
+            "fake-model",
+        ),
     )
 
     assert [item.display for item in state.items] == ["fake-model"]
@@ -288,7 +300,10 @@ def test_builtin_command_argument_completion_wins_over_custom_prompt_name() -> N
                 content="Choose a model.",
             ),
         ),
-        model_names=("fake-model",),
+        choices=_named(
+            "models",
+            "fake-model",
+        ),
     )
 
     assert [item.display for item in state.items] == ["fake-model"]
@@ -328,10 +343,11 @@ def test_completion_selection_wraps() -> None:
 def test_model_argument_completion_preserves_existing_text() -> None:
     state = build_completion_state(
         "/model fak continue",
+        cursor=len("/model fak"),
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        model_names=("fake-model", "other-model"),
+        choices=_named("models", "fake-model", "other-model"),
     )
 
     assert [item.display for item in state.items] == ["fake-model"]
@@ -345,7 +361,7 @@ def test_provider_argument_completion_is_not_available() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        provider_names=("openai", "local"),
+        choices=_named("providers", "openai", "local"),
     )
 
     assert state.items == ()
@@ -357,7 +373,7 @@ def test_login_argument_completion_uses_available_providers() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        provider_names=("openai", "openrouter", "anthropic"),
+        choices=_named("providers", "openai", "openrouter", "anthropic"),
     )
 
     assert [item.display for item in state.items] == ["openai", "openrouter"]
@@ -369,7 +385,7 @@ def test_login_argument_completion_includes_anthropic_auth_aliases() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        provider_names=("anthropic", "anthropic-api", "anthropic-subscription"),
+        choices=_named("providers", "anthropic", "anthropic-api", "anthropic-subscription"),
     )
 
     assert [item.display for item in state.items] == [
@@ -384,7 +400,7 @@ def test_logout_argument_completion_uses_available_providers() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        provider_names=("openai", "openrouter", "anthropic"),
+        choices=_named("providers", "openai", "openrouter", "anthropic"),
     )
 
     assert [item.display for item in state.items] == ["openai", "openrouter"]
@@ -396,7 +412,6 @@ def test_thinking_argument_completion_uses_available_modes() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        thinking_levels=("off", "minimal", "low", "medium", "high", "xhigh"),
     )
 
     assert state.items == ()
@@ -408,7 +423,7 @@ def test_theme_argument_completion_uses_theme_names() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        theme_names=("tau-dark", "tau-light", "high-contrast"),
+        choices=_named("themes", "tau-dark", "tau-light", "high-contrast"),
     )
 
     assert [item.display for item in state.items] == ["tau-dark", "tau-light"]
@@ -422,7 +437,7 @@ def test_resume_argument_completion_uses_session_ids() -> None:
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        session_ids=("session-1", "other"),
+        choices=_named("sessions", "session-1", "other"),
     )
 
     assert [item.display for item in state.items] == ["session-1"]
@@ -436,10 +451,12 @@ def test_resume_argument_completion_uses_session_options_with_descriptions() -> 
         command_registry=create_default_command_registry(),
         skills=(),
         prompt_templates=(),
-        session_options=(
-            CompletionOption(value="session-2", description="Newer - qwen - /repo"),
-            CompletionOption(value="session-1", description="Older - gpt - /repo"),
-        ),
+        choices={
+            "sessions": lambda: (
+                CompletionOption(value="session-2", description="Newer - qwen - /repo"),
+                CompletionOption(value="session-1", description="Older - gpt - /repo"),
+            )
+        },
     )
 
     assert [item.display for item in state.items] == ["session-2", "session-1"]
@@ -828,3 +845,133 @@ def test_shell_path_completion_adds_trailing_slash_for_directories(tmp_path: Pat
     assert directory_state.selected is not None
     assert directory_state.selected.apply("!cat sr") == "!cat src/"
     assert [item.display for item in child_state.items] == ["src/main.py"]
+
+
+def _complete(
+    text: str,
+    *,
+    cursor: int | None = None,
+    choices: dict[str, ChoiceSource] | None = None,
+) -> CompletionState:
+    return build_completion_state(
+        text,
+        cursor=cursor,
+        command_registry=create_default_command_registry(),
+        skills=(),
+        prompt_templates=(),
+        choices=choices,
+    )
+
+
+def test_command_list_shows_each_command_usage() -> None:
+    displays = {item.replacement: item.display for item in _complete("/").items}
+    assert displays["/autocompact"] == "/autocompact [tokens|percent%|off] …"
+    assert displays["/extensions"] == "/extensions on|off …"
+    assert displays["/tree"] == "/tree"
+
+
+def test_an_empty_argument_word_offers_the_declared_values() -> None:
+    state = _complete("/keepalive ")
+    assert [item.display for item in state.items] == ["on", "off"]
+    assert state.selected is not None
+    assert (state.selected.start, state.selected.end) == (11, 11)
+    assert [item.display for item in _complete("/keepalive o").items] == ["on", "off"]
+    assert [item.display for item in _complete("/keepalive of").items] == ["off"]
+
+
+def test_subcommands_are_offered_and_then_their_own_arguments() -> None:
+    state = _complete("/autocompact ")
+    assert [item.display for item in state.items] == ["timed", "off"]
+    assert state.items[0].description == "[on|off]"
+    assert [item.display for item in _complete("/autocompact timed ").items] == ["on", "off"]
+    assert _complete("/autocompact timed on ").items == ()
+
+
+def test_a_value_with_nothing_to_complete_shows_a_hint() -> None:
+    state = _complete("/autocompact 12")
+    assert state.items == ()
+    assert state.hint == "[tokens|percent%|off]  Compact when the context reaches this size."
+    guard = _complete("/reasoning-guard 4")
+    assert guard.hint is not None and guard.hint.startswith("[on|off|chars]")
+
+
+def test_the_word_under_the_cursor_is_completed() -> None:
+    text = "/extensions on alpha be"
+    choices = _named("extensions", "alpha", "beta")
+    assert [item.display for item in _complete(text, choices=choices).items] == ["beta"]
+    typo = "/extensions on alpXX be"
+    state = _complete(typo, cursor=len("/extensions on al"), choices=choices)
+    assert [item.display for item in state.items] == ["alpha"]
+    assert state.selected is not None
+    assert state.selected.apply(typo) == "/extensions on alpha be"
+
+
+def test_a_word_that_is_already_the_value_gets_nothing() -> None:
+    assert _complete("/keepalive off") == CompletionState()
+    assert _complete("/keepalive OFF") == CompletionState()
+    assert [item.display for item in _complete("/keepalive o").items] == ["on", "off"]
+
+
+def test_options_complete_their_names_and_values() -> None:
+    assert [item.display for item in _complete("/export -").items] == ["--format"]
+    assert [item.display for item in _complete("/export --format ").items] == ["html", "jsonl"]
+    assert _complete("/export --format html ").hint == "[destination]"
+
+
+def test_free_text_after_its_first_word_gets_nothing() -> None:
+    state = _complete("/compact keep the tests")
+    assert state.items == ()
+    assert state.hint is None
+
+
+def test_tab_at_a_word_start_replaces_the_word() -> None:
+    text = "/keepalive xon"
+    state = _complete(text, cursor=len("/keepalive "))
+    assert [item.display for item in state.items] == ["on", "off"]
+    assert state.selected is not None
+    assert state.selected.apply(text) == "/keepalive on"
+
+
+def test_the_prefix_is_the_text_before_the_caret() -> None:
+    state = _complete("/keepalive ox", cursor=len("/keepalive o"))
+    assert [item.display for item in state.items] == ["on", "off"]
+
+
+def test_options_read_as_parse_args_reads_them() -> None:
+    inline = _complete("/export --format=h")
+    assert [item.display for item in inline.items] == ["html"]
+    assert inline.selected is not None
+    assert inline.selected.apply("/export --format=h") == "/export --format=html"
+    assert [item.display for item in _complete("/export --FORMAT ").items] == ["html", "jsonl"]
+    assert _complete("/export -x ") == _complete("/export --nope ") == CompletionState()
+    assert _complete("/export --format --format ") == CompletionState()
+
+
+def test_a_list_of_values_does_not_offer_one_already_given() -> None:
+    choices = _named("extensions", "alpha", "beta")
+    state = _complete("/extensions on alpha ", choices=choices)
+    assert [item.display for item in state.items] == ["beta"]
+
+
+def test_enter_submits_an_empty_word_until_a_value_is_chosen() -> None:
+    state = _complete("/keepalive ")
+    assert not state.enter_accepts
+    assert state.select_next().enter_accepts
+    assert _complete("/keepalive o").enter_accepts
+
+
+def test_a_value_with_nothing_typed_before_the_caret_is_a_suggestion() -> None:
+    at_start = _complete("/keepalive off", cursor=len("/keepalive "))
+    assert [item.display for item in at_start.items] == ["on", "off"]
+    assert not at_start.enter_accepts
+    assert not _complete("/export -").enter_accepts
+    assert _complete("/export --").enter_accepts
+
+
+def test_the_name_of_an_inline_option_keeps_its_value() -> None:
+    text = "/export --fo=html"
+    state = _complete(text, cursor=len("/export --fo"))
+    assert state.selected is not None
+    assert state.selected.apply(text) == "/export --format=html"
+    assert _complete("/export --format=html") == CompletionState()
+    assert _complete("/export --format=html", cursor=len("/export --fo")) == CompletionState()

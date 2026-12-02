@@ -167,7 +167,9 @@ completion whose word is empty, so `/theme ` (with the space) offers nothing
 even now; it has to allow an empty word right after the command. And Enter
 accepts a selected completion that changes the text, which with the guard fixed
 would turn `/keepalive ` and Enter into `/keepalive on`. While the word under
-the cursor is empty, Enter submits and Tab accepts.
+the cursor is empty, Enter submits and Tab accepts, until a value is chosen with
+Up or Down; then Enter accepts it. A value typed in another case (`ON`) is
+submitted as it is.
 
 The six special cases in `_command_argument_completions` go away.
 
