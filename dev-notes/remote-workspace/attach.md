@@ -1,10 +1,9 @@
 # Attaching to an executor the host did not start
 
-The other half of step 4 of the remote-workspace plan
-(`dev-notes/design/remote-workspace.md`, section 8, and RW8). A remote
-workspace's `tau-exec` runs in a sandbox the host never forks: the host reaches
-it over a link a bridge carries. Until now the launcher could only make a socket
-pair and start the daemon itself.
+An executor in a remote workspace runs where the host never forks it: the host
+reaches it over a link something else carries. This is the launcher's half of
+reaching one; see [hostile-executor](hostile-executor.md) for the host's. Until
+now the launcher could only make a socket pair and start the daemon itself.
 
 ## What was added
 
@@ -47,7 +46,7 @@ uv run pytest tests/test_exec_attach.py
 ## Still open
 
 - A dropped connection counts as the executor's end, and `stop` is then called:
-  nothing resumes a link yet (RW8, step 6).
+  nothing resumes a link yet.
 - The session records any `LocalProcessWorkspace` it owns as `local_process`
-  placement, which it would remake by launching a daemon. The `nomad` placement
-  (step 9) records its own.
+  placement, which it would remake by launching a daemon. A remote placement
+  would record its own.

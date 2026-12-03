@@ -1,11 +1,10 @@
 # A host facing an executor it does not trust
 
-Step 4 of the remote-workspace plan (`dev-notes/design/remote-workspace.md`,
-section 8). Until now every executor Fram talked to was one it had started on
-its own machine, as the same user. A remote workspace's `tau-exec` runs inside
-the sandbox, beside the workload, so it can be the workload's: whatever it says
-and sends is the workload's word. This step makes the host's side of the
-connection safe to point at such a peer before any remote placement exists.
+Until now every executor Fram talked to was one it had started on its own
+machine, as the same user. A remote workspace's `tau-exec` runs inside the
+sandbox, beside the workload, so it can be the workload's: whatever it says and
+sends is the workload's word. This makes the host's side of the connection safe
+to point at such a peer before any remote placement exists.
 
 ## What was added
 
