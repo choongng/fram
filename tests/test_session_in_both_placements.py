@@ -116,7 +116,9 @@ async def test_the_builtin_tools_act_on_the_directory(tmp_path: Path, placement:
         "call-2", {"path": "notes.txt", "edits": [{"oldText": "alpha", "newText": "beta"}]}
     )
     read = await _tool(session, "read").execute("call-3", {"path": "notes.txt"})
-    ran = await _tool(session, "bash").execute("call-4", {"command": "cat notes.txt; exit 2"})
+    ran = await _tool(session, "bash").execute(
+        "call-4", {"description": "Testing", "command": "cat notes.txt; exit 2"}
+    )
     typed = await session.run_terminal_command("ls", add_to_context=False)
 
     assert wrote.text == f"Successfully wrote to {tmp_path}/notes.txt."
@@ -150,7 +152,9 @@ async def test_bash_sees_the_environment_an_extension_set_after_the_executor_sta
     await session.emit_pending_session_start()
     command = "echo ${TAU_FROM_SETUP-unset} ${TAU_FROM_START-unset}"
 
-    ran = await _tool(session, "bash").execute("call-1", {"command": command})
+    ran = await _tool(session, "bash").execute(
+        "call-1", {"description": "Testing", "command": command}
+    )
 
     assert ran.text.split() == ["set-up", "started"]
     typed = await session.run_terminal_command(command, add_to_context=False)
@@ -236,7 +240,9 @@ async def test_a_turn_runs_the_models_tool_calls(tmp_path: Path, placement: str)
     provider = FakeProvider(
         _calls(
             ToolCall(id="c1", name="write", arguments={"path": "a.txt", "content": "one\n"}),
-            ToolCall(id="c2", name="bash", arguments={"command": "cat a.txt"}),
+            ToolCall(
+                id="c2", name="bash", arguments={"description": "Testing", "command": "cat a.txt"}
+            ),
             ToolCall(id="c3", name="read", arguments={"path": "missing.txt"}),
         )
     )
@@ -422,7 +428,9 @@ async def test_a_restart_is_told_to_the_extensions_and_the_user(
     session.extension_runtime.set_ui_bridge(StderrUiBridge())
     dead = await _kill(workspace)
 
-    ran = await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "echo ok"}), 20)
+    ran = await asyncio.wait_for(
+        _tool(session, "bash").execute("c1", {"description": "Testing", "command": "echo ok"}), 20
+    )
     assert ran.text.strip() == "ok"
     event = await probe.heard()
 
@@ -440,7 +448,9 @@ async def test_a_restart_from_a_call_in_a_thread_does_not_deadlock(tmp_path: Pat
     loop = asyncio.get_running_loop()
 
     def in_a_thread() -> str:
-        call = _tool(session, "bash").execute("c1", {"command": "echo ok"})
+        call = _tool(session, "bash").execute(
+            "c1", {"description": "Testing", "command": "echo ok"}
+        )
         return asyncio.run_coroutine_threadsafe(call, loop).result(timeout=20).text
 
     assert (await asyncio.to_thread(in_a_thread)).strip() == "ok"
@@ -462,7 +472,9 @@ async def test_a_restart_just_before_the_close_reaches_the_extensions_first(
     flag.touch()
     await _kill(workspace)
 
-    await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "true"}), 20)
+    await asyncio.wait_for(
+        _tool(session, "bash").execute("c1", {"description": "Testing", "command": "true"}), 20
+    )
     asyncio.get_running_loop().call_later(0.2, probe.release.set)
     await asyncio.wait_for(session.aclose(), 20)
 
@@ -477,7 +489,9 @@ async def test_a_restart_just_before_a_reload_reaches_the_old_extensions_first(
     session, workspace, probe = await _listening(tmp_path)
     await _kill(workspace)
 
-    await asyncio.wait_for(_tool(session, "bash").execute("c1", {"command": "true"}), 20)
+    await asyncio.wait_for(
+        _tool(session, "bash").execute("c1", {"description": "Testing", "command": "true"}), 20
+    )
     asyncio.get_running_loop().call_later(0.2, probe.release.set)
     await asyncio.wait_for(session.reload(), 20)
 
@@ -548,7 +562,11 @@ async def test_a_daemon_killed_under_a_turn_fails_that_call_and_is_replaced(
     command = "echo $$ > started; exec sleep 30"
     provider = FakeProvider(
         [
-            *_calls(ToolCall(id="c1", name="bash", arguments={"command": command})),
+            *_calls(
+                ToolCall(
+                    id="c1", name="bash", arguments={"description": "Testing", "command": command}
+                )
+            ),
             *_calls(ToolCall(id="c2", name="read", arguments={"path": "started"})),
         ]
     )
@@ -616,7 +634,11 @@ async def test_a_long_session_leaves_no_process_or_descriptor_behind(tmp_path: P
                 name="edit",
                 arguments={"path": f"f{n}.txt", "edits": [{"oldText": "x", "newText": "y"}]},
             ),
-            ToolCall(id=f"b{n}", name="bash", arguments={"command": f"cat f{n}.txt"}),
+            ToolCall(
+                id=f"b{n}",
+                name="bash",
+                arguments={"description": "Testing", "command": f"cat f{n}.txt"},
+            ),
             ToolCall(id=f"r{n}", name="read", arguments={"path": f"f{n}.txt"}),
         )
     ]
@@ -662,9 +684,21 @@ _REPLAY = (
     ToolCall(id="call-5", name="read", arguments={"path": "src/a.py", "offset": 2, "limit": 1}),
     ToolCall(id="call-6", name="read", arguments={"path": "missing.txt"}),
     ToolCall(id="call-7", name="read", arguments={"path": "src"}),
-    ToolCall(id="call-8", name="bash", arguments={"command": "printf 'out\\n'; echo err >&2"}),
-    ToolCall(id="call-9", name="bash", arguments={"command": "echo before; exit 3"}),
-    ToolCall(id="call-10", name="bash", arguments={"command": "echo made > b.txt && ls src"}),
+    ToolCall(
+        id="call-8",
+        name="bash",
+        arguments={"description": "Testing", "command": "printf 'out\\n'; echo err >&2"},
+    ),
+    ToolCall(
+        id="call-9",
+        name="bash",
+        arguments={"description": "Testing", "command": "echo before; exit 3"},
+    ),
+    ToolCall(
+        id="call-10",
+        name="bash",
+        arguments={"description": "Testing", "command": "echo made > b.txt && ls src"},
+    ),
     ToolCall(id="call-11", name="history", arguments={"tool": "write"}),
 )
 

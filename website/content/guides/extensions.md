@@ -605,10 +605,12 @@ returns a `tau_exec.ToolOutcome`. `ctx` is a `ToolCallContext`:
   command and streams its output, standard error merged in, to the `output`
   sink; give `stderr` a sink to have standard error apart.
   `run(workspace, spec)` returns `(output, status)` and
-  `run_split(workspace, spec)` returns `(stdout, stderr, status)`. An `ExecSpec`
-  has a `command` for the shell or an `argv`, and may set `cwd`, `env`
-  (variables added), `unset` (names removed first; one in both is set), `stdin`,
-  a `timeout`, `contained=True` (kill what the command left in its process group
+  `run_split(workspace, spec)` returns `(stdout, stderr, status)`. Each keeps at
+  most 64 MiB of a stream: past that the command is killed and the call raises
+  `OutputStreamError`, as `run_kept` below does too. An `ExecSpec` has a
+  `command` for the shell or an `argv`, and may set `cwd`, `env` (variables
+  added), `unset` (names removed first; one in both is set), `stdin`, a
+  `timeout`, `contained=True` (kill what the command left in its process group
   when it exits) and `scratch=True` (a fresh `TMPDIR`, removed when the command
   ends). These names, with `ListSink`, `Process`, `Sink` and `ExecStatus`,
   import from `tau_coding.extensions`, as does `Workspace`, the type of
@@ -1120,7 +1122,7 @@ Observation events mirror the canonical agent/session stream. Handlers receive
 | `auto_retry_end` | `success`, `attempt`, `final_error` |
 | `provider_retry` | `attempt`, `max_attempts`, `delay_seconds`, `message`; a provider's own transport retry, transient and not persisted |
 | `prompt_cache_miss` | `provider`, `model`, `prompt_tokens`; a large prompt was fully reprocessed by a provider and model that reported a cache hit earlier in the session |
-| `workspace_restarted` | `ended`, `pid`, `restarts`, `reload_problems`; the workspace's `tau-exec` process died and a new one was started in its place. Never sent for an in-process or remote workspace |
+| `workspace_restarted` | `ended`, `pid`, `restarts`, `reload_problems`; the workspace's `tau-exec` died and a new one was started in its place. `pid` is the new process's ID, or null for an executor that is not a process of this host's. Never sent for an in-process workspace |
 
 `message_update.assistant_message_event` is the provider-neutral incremental
 stream. Its nested `type` is one of `text_start`, `text_delta`, `text_end`,

@@ -215,7 +215,9 @@ def test_where_the_executor_kept_a_copy_is_not_written_to_the_transcript() -> No
 async def test_an_oversized_bash_output_is_kept_by_the_workspace_and_saved_by_the_loop(
     tmp_path: Path,
 ) -> None:
-    call = ToolCall(id="call-9", name="bash", arguments={"command": "seq 1 100000"})
+    call = ToolCall(
+        id="call-9", name="bash", arguments={"description": "Testing", "command": "seq 1 100000"}
+    )
     provider = FakeProvider([_turn_calling(call), _done()])
     session = await CodingSession.load(_session_config(tmp_path, provider))
 
@@ -234,7 +236,9 @@ async def test_an_oversized_bash_output_is_kept_by_the_workspace_and_saved_by_th
 
 @pytest.mark.anyio
 async def test_a_small_bash_output_is_saved_by_the_loop_alone(tmp_path: Path) -> None:
-    call = ToolCall(id="call-9", name="bash", arguments={"command": "printf hello"})
+    call = ToolCall(
+        id="call-9", name="bash", arguments={"description": "Testing", "command": "printf hello"}
+    )
     provider = FakeProvider([_turn_calling(call), _done()])
     session = await CodingSession.load(_session_config(tmp_path, provider))
 

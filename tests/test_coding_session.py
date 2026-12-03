@@ -1482,7 +1482,7 @@ async def test_agent_bash_tool_uses_configured_shell_command_prefix(tmp_path: Pa
     )
     bash_tool = next(tool for tool in session.tools if tool.name == "bash")
 
-    result = await bash_tool.execute("call-1", {"command": "greet"})
+    result = await bash_tool.execute("call-1", {"description": "Testing", "command": "greet"})
 
     assert result.text == "agent-alias"
     assert isinstance(result.details, dict)
@@ -1655,7 +1655,11 @@ async def test_tree_choices_label_structured_tool_calls_without_exposing_thinkin
             content=[
                 ThinkingContent(thinking="Inspect the project before answering."),
                 ToolCall(id="call-1", name="read", arguments={"path": "README.md"}),
-                ToolCall(id="call-2", name="bash", arguments={"command": "git status"}),
+                ToolCall(
+                    id="call-2",
+                    name="bash",
+                    arguments={"description": "Testing", "command": "git status"},
+                ),
             ]
         ),
     )

@@ -133,19 +133,22 @@ def bash_tool_spec(
         ),
         parameters={
             "type": "object",
+            # `description` comes first: a model tends to write arguments in
+            # the order they are listed, and one that writes `command` first
+            # often ends the call without the label.
             "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Bash command to execute"
-                    if runs_bash
-                    else "Shell command to execute",
-                },
                 "description": {
                     "type": "string",
                     "description": (
                         "Brief present-participle summary of the command's purpose, such as "
                         "'Running tests' or 'Validating and committing changes'"
                     ),
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Bash command to execute"
+                    if runs_bash
+                    else "Shell command to execute",
                 },
                 "timeout": {"type": "number", "description": _timeout_text(default_timeout)},
             },
@@ -159,11 +162,15 @@ def bash_tool(
     *,
     shell_command_prefix: str | None = None,
     default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
+    asks_for_description: bool = True,
 ) -> ToolExecute:
     """Return the function that runs one `bash` call.
 
     `shell_command_prefix`, when given, is put on a line of its own before
     every command. A call that names no timeout gets `default_timeout`.
+    With `asks_for_description`, a call that gives no `description` still
+    runs, and its result ends with `MISSING_DESCRIPTION_NOTE`. Pass False
+    where a person, not a model, writes the calls.
     """
     prefix = shell_command_prefix.strip() if shell_command_prefix else None
     if default_timeout is not None and default_timeout <= 0:
@@ -199,6 +206,11 @@ def bash_tool(
         )
         if note:
             text = append_status_block(text, note)
+        description = arguments.get("description")
+        if asks_for_description and not (isinstance(description, str) and description.strip()):
+            # A model copies its own earlier calls, so one call without a
+            # description is usually followed by a session of them.
+            text = append_status_block(text, MISSING_DESCRIPTION_NOTE)
 
         return ToolOutcome(
             content=[TextPart(text)],
@@ -214,6 +226,13 @@ def bash_tool(
         )
 
     return bash
+
+
+#: Put after the output of a model's call that gave no `description`.
+MISSING_DESCRIPTION_NOTE = (
+    "Note: this call had no `description`. Give every bash call a brief "
+    "present-participle `description`, such as 'Running tests'."
+)
 
 
 def end_note(
@@ -294,6 +313,7 @@ class _TextSink:
 
 __all__ = [
     "DEFAULT_BASH_TIMEOUT_SECONDS",
+    "MISSING_DESCRIPTION_NOTE",
     "NO_OUTPUT",
     "bash_tool",
     "bash_tool_spec",

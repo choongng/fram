@@ -5426,6 +5426,8 @@ class CodingSession:
             default_timeout=None,
             hints=self.model_hints,
             env=lambda: self.tool_env,
+            # The user wrote the command, so there is no model to remind.
+            asks_for_description=False,
         )
         result = self._buffer_result(
             await bash_tool.execute("terminal-command", {"command": normalized_command}),

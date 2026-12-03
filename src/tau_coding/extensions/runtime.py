@@ -924,6 +924,20 @@ class ExtensionRuntime:
         executor = remote.executor
         for extension_name, source_id, tools in loaded:
             for name in tools:
+                if name not in specs:
+                    # The executor process named a tool it does not describe.
+                    self._load_diagnostics.append(
+                        ResourceDiagnostic(
+                            kind="extension",
+                            name=extension_name,
+                            message=(
+                                f"tool `{name}` was reported loaded but the executor"
+                                " process does not describe it; ignoring it"
+                            ),
+                            severity="error",
+                        )
+                    )
+                    continue
                 if self._tool_name_taken(extension_name, name):
                     continue
                 self._tools[name] = RegisteredExtensionTool(

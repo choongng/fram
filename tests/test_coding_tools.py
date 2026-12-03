@@ -35,6 +35,7 @@ from tau_coding.tools import (
     ToolInputError,
 )
 from tau_exec import EditResult, FileChunk, FileStat, LocalWorkspace, TextEdit, ToolSpec
+from tau_exec.bash_tool import MISSING_DESCRIPTION_NOTE
 from tau_exec.edit_tool import EDIT_TOOL_SPEC, prepare_edit_arguments
 from tau_exec.image_processing import DEFAULT_MAX_SOURCE_IMAGE_BYTES
 from tau_exec.line_anchors import anchor_hash
@@ -86,7 +87,9 @@ def test_bash_tool_schema_offers_optional_display_description(tmp_path: Path) ->
     assert properties["description"]["type"] == "string"
     assert "present-participle summary" in properties["description"]["description"]
     assert definition.parameters["required"] == ["command"]
-    assert argument_problems(definition.parameters, {"command": "ls"}) == []
+    assert (
+        argument_problems(definition.parameters, {"description": "Testing", "command": "ls"}) == []
+    )
 
 
 def test_edit_tool_prepares_legacy_arguments_to_fit_its_schema() -> None:
@@ -397,16 +400,28 @@ async def test_edit_tool_requires_unique_matches(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_bash_tool_tolerates_missing_display_description(tmp_path: Path) -> None:
+async def test_bash_tool_runs_a_call_without_a_description_and_asks_for_one(
+    tmp_path: Path,
+) -> None:
     tool = create_bash_tool(cwd=tmp_path)
 
     result = await tool.execute("test-call", {"command": "printf hello"})
 
-    assert result.text
-    assert result.text == "hello"
+    assert result.text == f"hello\n\n{MISSING_DESCRIPTION_NOTE}"
     assert result.details is not None
     assert result.details["exit_code"] == 0
     assert result.details["timed_out"] is False
+
+
+@pytest.mark.anyio
+async def test_bash_tool_asks_for_no_description_where_a_person_writes_the_calls(
+    tmp_path: Path,
+) -> None:
+    tool = create_bash_tool(cwd=tmp_path, asks_for_description=False)
+
+    result = await tool.execute("test-call", {"command": "printf hello"})
+
+    assert result.text == "hello"
 
 
 @pytest.mark.anyio
@@ -427,7 +442,7 @@ async def test_bash_tool_disconnects_stdin_from_commands(
     monkeypatch.setattr(asyncio, "create_subprocess_shell", recording_create_subprocess_shell)
     tool = create_bash_tool(cwd=tmp_path)
 
-    result = await tool.execute("test-call", {"command": "cat"})
+    result = await tool.execute("test-call", {"description": "Testing", "command": "cat"})
 
     assert result.text == "(no output)"
     assert subprocess_options["stdin"] == asyncio.subprocess.DEVNULL
@@ -443,7 +458,7 @@ async def test_the_tool_set_applies_shell_command_prefix(
     )
     bash_tool = next(tool for tool in tools if tool.name == "bash")
 
-    result = await bash_tool.execute("test-call", {"command": "greet"})
+    result = await bash_tool.execute("test-call", {"description": "Testing", "command": "greet"})
 
     assert result.text
     assert result.text == "coding-tool-alias"
@@ -462,7 +477,7 @@ async def test_bash_tool_applies_opt_in_shell_command_prefix(tmp_path: Path) -> 
     prefix = f"shopt -s expand_aliases\neval \"$(grep '^alias ' {shlex.quote(str(rc_path))})\""
     tool = create_bash_tool(cwd=tmp_path, shell_command_prefix=prefix)
 
-    result = await tool.execute("test-call", {"command": "greet"})
+    result = await tool.execute("test-call", {"description": "Testing", "command": "greet"})
 
     assert result.text
     assert result.text == "alias-output"
@@ -480,7 +495,10 @@ async def test_bash_tool_runs_bash_so_bashisms_work(tmp_path: Path) -> None:
 
     result = await tool.execute(
         "test-call",
-        {"command": 'false | true; echo "${PIPESTATUS[0]}"; [[ a == a ]] && echo ok'},
+        {
+            "description": "Testing",
+            "command": 'false | true; echo "${PIPESTATUS[0]}"; [[ a == a ]] && echo ok',
+        },
     )
 
     assert result.text.strip() == "1\nok"
@@ -496,7 +514,9 @@ async def test_bash_tool_falls_back_to_sh_and_says_so_without_bash(
     monkeypatch.setattr(tau_exec.local_process.shutil, "which", lambda name: None)
     definition = create_bash_tool(cwd=tmp_path)
 
-    result = await definition.execute("test-call", {"command": "printf ok"})
+    result = await definition.execute(
+        "test-call", {"description": "Testing", "command": "printf ok"}
+    )
 
     assert result.text == "ok"
     assert "not bash" in definition.description
@@ -632,7 +652,7 @@ async def test_bash_tool_returns_long_output_whole_for_the_session_to_buffer(
     workspace = LocalWorkspace(tmp_path, state_dir=tmp_path / "state")
     tool = create_bash_tool(workspace=workspace)
 
-    result = await tool.execute("test-call", {"command": "seq 1 100000"})
+    result = await tool.execute("test-call", {"description": "Testing", "command": "seq 1 100000"})
 
     assert result.text.splitlines() == [str(n) for n in range(1, 100_001)]
 
@@ -649,7 +669,11 @@ async def test_a_bash_tool_built_on_its_own_leaves_no_copy_of_a_large_output_beh
     tool = create_bash_tool(cwd=project)
 
     result = await tool.execute(
-        "test-call", {"command": f"{shlex.quote(sys.executable)} -c \"print('x' * 200000)\""}
+        "test-call",
+        {
+            "description": "Testing",
+            "command": f"{shlex.quote(sys.executable)} -c \"print('x' * 200000)\"",
+        },
     )
 
     # Nothing closes the workspace such a tool makes, so it must write nothing
@@ -673,7 +697,11 @@ async def test_bash_tool_returns_partial_output_when_an_escaped_child_holds_the_
     token = FakeCancellationToken()
 
     task = asyncio.create_task(
-        tool.execute("test-call", {"command": "echo p; setsid sleep 3 & sleep 30"}, signal=token)
+        tool.execute(
+            "test-call",
+            {"description": "Testing", "command": "echo p; setsid sleep 3 & sleep 30"},
+            signal=token,
+        )
     )
     await asyncio.sleep(0.3)
     token.cancel()

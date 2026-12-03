@@ -596,7 +596,9 @@ def details_without_duration(details: object) -> dict[str, object]:
 async def test_bash_returns_both_streams_and_the_exit_code(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path)
 
-    result = await tool.execute("call", {"command": "echo out; echo err >&2; pwd; exit 3"})
+    result = await tool.execute(
+        "call", {"description": "Testing", "command": "echo out; echo err >&2; pwd; exit 3"}
+    )
 
     assert result.text == f"out\nerr\n{tmp_path}\n\n\nCommand exited with code 3"
     assert details_without_duration(result.details) == {
@@ -613,8 +615,8 @@ async def test_bash_returns_both_streams_and_the_exit_code(tmp_path: Path) -> No
 async def test_bash_says_when_a_command_printed_nothing(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path, default_timeout=None)
 
-    quiet = await tool.execute("call", {"command": "true"})
-    failed = await tool.execute("call", {"command": "false"})
+    quiet = await tool.execute("call", {"description": "Testing", "command": "true"})
+    failed = await tool.execute("call", {"description": "Testing", "command": "false"})
 
     assert quiet.text == NO_OUTPUT
     assert details_without_duration(quiet.details) == {
@@ -632,7 +634,9 @@ async def test_bash_says_when_a_command_printed_nothing(tmp_path: Path) -> None:
 async def test_bash_replaces_bytes_that_are_not_text(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path)
 
-    result = await tool.execute("call", {"command": "printf 'a\\377b\\303'; printf '\\251c'"})
+    result = await tool.execute(
+        "call", {"description": "Testing", "command": "printf 'a\\377b\\303'; printf '\\251c'"}
+    )
 
     # An invalid byte is replaced; a character split across two writes is not.
     assert result.text == "a�béc"
@@ -642,7 +646,9 @@ async def test_bash_replaces_bytes_that_are_not_text(tmp_path: Path) -> None:
 async def test_bash_reports_a_timeout_with_the_output_so_far(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path)
 
-    result = await tool.execute("call", {"command": "echo started; sleep 30", "timeout": 0.3})
+    result = await tool.execute(
+        "call", {"description": "Testing", "command": "echo started; sleep 30", "timeout": 0.3}
+    )
 
     assert result.text == "started\n\n\nCommand timed out after 0.3 seconds"
     assert details_without_duration(result.details) == {
@@ -659,7 +665,7 @@ async def test_bash_reports_a_timeout_with_the_output_so_far(tmp_path: Path) -> 
 async def test_bash_says_when_the_timeout_was_the_default(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path, default_timeout=0.3)
 
-    result = await tool.execute("call", {"command": "sleep 30"})
+    result = await tool.execute("call", {"description": "Testing", "command": "sleep 30"})
 
     assert result.text == (
         "(no output)\n\nCommand timed out after 0.3 seconds (the default; pass a larger "
@@ -673,7 +679,9 @@ async def test_bash_returns_what_a_cancelled_command_printed(tmp_path: Path) -> 
     token = Token()
 
     running = asyncio.ensure_future(
-        tool.execute("call", {"command": "echo $GREETING; sleep 30"}, token)
+        tool.execute(
+            "call", {"description": "Testing", "command": "echo $GREETING; sleep 30"}, token
+        )
     )
     await asyncio.sleep(0.4)
     token.cancelled = True
@@ -693,9 +701,12 @@ async def test_bash_returns_what_a_cancelled_command_printed(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ({"command": "true", "timeout": 0}, "timeout must be greater than 0"),
-        ({"command": "true", "timeout": "5"}, "timeout must be a number"),
-        ({"command": 5}, "command must be a string"),
+        (
+            {"description": "Testing", "command": "true", "timeout": 0},
+            "timeout must be greater than 0",
+        ),
+        ({"description": "Testing", "command": "true", "timeout": "5"}, "timeout must be a number"),
+        ({"description": "Testing", "command": 5}, "command must be a string"),
     ],
 )
 async def test_bash_refuses_arguments_it_cannot_honour(
@@ -713,7 +724,9 @@ async def test_bash_does_not_start_a_command_already_cancelled(tmp_path: Path) -
     tool = create_bash_tool(cwd=tmp_path)
 
     with pytest.raises(ToolInputError) as error:
-        await tool.execute("call", {"command": "touch ran"}, Token(cancelled=True))
+        await tool.execute(
+            "call", {"description": "Testing", "command": "touch ran"}, Token(cancelled=True)
+        )
 
     assert str(error.value) == "Command cancelled"
     assert not (tmp_path / "ran").exists()
