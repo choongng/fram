@@ -3,6 +3,7 @@
 # ruff: noqa: F401 - this module intentionally defines the public facade
 
 from tau_ai.anthropic import AnthropicProvider
+from tau_ai.cache_refresh import PromptCacheRefresher
 from tau_ai.env import (
     DEFAULT_ANTHROPIC_BASE_URL,
     DEFAULT_OPENAI_COMPATIBLE_MAX_RETRIES,

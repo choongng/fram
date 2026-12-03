@@ -137,6 +137,127 @@ class AnthropicProvider:
             raw, api="anthropic-messages", provider="anthropic", model=model
         )
 
+    async def refresh_prompt_cache(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[AgentMessage],
+        tools: list[AgentTool],
+        cache_ttl: str,
+    ) -> Usage | None:
+        """Resend a request so it reads its cached prefix, and stop there.
+
+        The payload is the one :meth:`stream_response` sent for the same
+        arguments when its breakpoints asked for ``cache_ttl`` (the reply's
+        ``usage.cache_ttl``), so it reads the cache entries that request wrote,
+        which restarts their lifetime. The TTL is taken as given rather than
+        worked out again, since the rule that picked it depends on the time.
+        The connection is closed at ``message_start``, which carries the usage,
+        so the reply costs a token or two of output. Not retried: None when the
+        request fails, and the cache is then left to lapse. None, unsent, when
+        this provider caches nothing.
+
+        Thinking is replayed as the provider's state now says. When another
+        request on this provider has changed that since, the payload differs:
+        the refresh fails or writes part of the prefix anew, and the cache is
+        not kept whole.
+        """
+        if self._config.cache_retention == CACHE_RETENTION_NONE:
+            return None
+        try:
+            url, headers = await self._endpoint(messages)
+            payload = self._payload(
+                model=model,
+                system=system,
+                messages=messages,
+                tools=tools,
+                cache_ttl=cache_ttl,
+                thinking_disabled=self._thinking_replay_disabled,
+            )
+            async with self._get_client().stream(
+                "POST", url, json=payload, headers=headers
+            ) as response:
+                if response.status_code >= 400:
+                    return None
+                async for line in response.aiter_lines():
+                    event = _parse_sse_line(line)
+                    if event is None:
+                        continue
+                    chunk = _loads_object(event)
+                    if chunk is None or chunk.get("type") == "error":
+                        return None
+                    if chunk.get("type") == "message_start":
+                        message = chunk.get("message")
+                        if not isinstance(message, Mapping) or not isinstance(
+                            message.get("usage"), Mapping
+                        ):
+                            return None
+                        usage = _usage_from_message_start(message.get("usage"))
+                        usage.cache_ttl = cache_ttl
+                        return usage
+        except Exception:  # noqa: BLE001 - a failed refresh only lets the cache lapse
+            return None
+        return None
+
+    async def _endpoint(self, messages: list[AgentMessage]) -> tuple[str, dict[str, str]]:
+        """Return the messages URL and the headers of one request."""
+        api_key = self._config.api_key
+        base_url = self._config.base_url
+        auth_headers: dict[str, str] = {}
+        if self._config.credential_resolver is not None:
+            auth = await self._config.credential_resolver()
+            api_key = auth.api_key
+            if auth.base_url is not None:
+                base_url = auth.base_url.rstrip("/")
+                if not base_url.endswith("/v1"):
+                    base_url = f"{base_url}/v1"
+            auth_headers.update(auth.headers or {})
+        headers = {
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+            **(dict(self._config.headers or {})),
+            **auth_headers,
+        }
+        if (
+            self._config.provider_name == "github-copilot"
+            and self._config.supports_images
+            and messages_have_images(messages)
+        ):
+            headers["Copilot-Vision-Request"] = "true"
+        if self._config.bearer_auth:
+            headers.setdefault("Authorization", f"Bearer {api_key}")
+        else:
+            headers["x-api-key"] = api_key
+        return f"{base_url.rstrip('/')}/messages", headers
+
+    def _payload(
+        self,
+        *,
+        model: str,
+        system: str,
+        messages: list[AgentMessage],
+        tools: list[AgentTool],
+        cache_ttl: str | None,
+        thinking_disabled: bool,
+    ) -> dict[str, JSONValue]:
+        return _build_messages_payload(
+            model=model,
+            system=system,
+            oauth_system_prompt=self._config.oauth_system_prompt,
+            messages=messages,
+            tools=tools,
+            max_tokens=self._config.max_tokens,
+            thinking_budget_tokens=self._config.thinking_budget_tokens,
+            thinking_effort=self._config.thinking_effort,
+            thinking_mode=self._config.thinking_mode,
+            supports_images=self._config.supports_images,
+            cache_retention=self._config.cache_retention,
+            cache_control_on_tools=self._config.cache_control_on_tools,
+            thinking_disabled=thinking_disabled,
+            cache_ttl=cache_ttl,
+        )
+
     def _stream_provider_events(
         self,
         *,
@@ -162,50 +283,15 @@ class AnthropicProvider:
 
         async def iterator() -> AsyncIterator[ProviderEvent]:
             client = self._get_client()
-            api_key = self._config.api_key
-            base_url = self._config.base_url
-            auth_headers: dict[str, str] = {}
-            if self._config.credential_resolver is not None:
-                auth = await self._config.credential_resolver()
-                api_key = auth.api_key
-                if auth.base_url is not None:
-                    base_url = auth.base_url.rstrip("/")
-                    if not base_url.endswith("/v1"):
-                        base_url = f"{base_url}/v1"
-                auth_headers.update(auth.headers or {})
-            payload = _build_messages_payload(
+            url, headers = await self._endpoint(messages)
+            payload = self._payload(
                 model=model,
                 system=system,
-                oauth_system_prompt=self._config.oauth_system_prompt,
                 messages=messages,
                 tools=tools,
-                max_tokens=self._config.max_tokens,
-                thinking_budget_tokens=self._config.thinking_budget_tokens,
-                thinking_effort=self._config.thinking_effort,
-                thinking_mode=self._config.thinking_mode,
-                supports_images=self._config.supports_images,
-                cache_retention=self._config.cache_retention,
-                cache_control_on_tools=self._config.cache_control_on_tools,
-                thinking_disabled=self._thinking_replay_disabled,
                 cache_ttl=cache_ttl,
+                thinking_disabled=self._thinking_replay_disabled,
             )
-            headers = {
-                "anthropic-version": ANTHROPIC_VERSION,
-                "content-type": "application/json",
-                **(dict(self._config.headers or {})),
-                **auth_headers,
-            }
-            if (
-                self._config.provider_name == "github-copilot"
-                and self._config.supports_images
-                and messages_have_images(messages)
-            ):
-                headers["Copilot-Vision-Request"] = "true"
-            if self._config.bearer_auth:
-                headers.setdefault("Authorization", f"Bearer {api_key}")
-            else:
-                headers["x-api-key"] = api_key
-            url = f"{base_url.rstrip('/')}/messages"
 
             attempt = 0
             while True:
@@ -231,21 +317,13 @@ class AnthropicProvider:
                                 # the session continues and later requests do
                                 # not repeat the rejection.
                                 self._thinking_replay_disabled = True
-                                payload = _build_messages_payload(
+                                payload = self._payload(
                                     model=model,
                                     system=system,
-                                    oauth_system_prompt=self._config.oauth_system_prompt,
                                     messages=messages,
                                     tools=tools,
-                                    max_tokens=self._config.max_tokens,
-                                    thinking_budget_tokens=self._config.thinking_budget_tokens,
-                                    thinking_effort=self._config.thinking_effort,
-                                    thinking_mode=self._config.thinking_mode,
-                                    supports_images=self._config.supports_images,
-                                    cache_retention=self._config.cache_retention,
-                                    cache_control_on_tools=self._config.cache_control_on_tools,
-                                    thinking_disabled=True,
                                     cache_ttl=cache_ttl,
+                                    thinking_disabled=True,
                                 )
                                 continue
                             if self._should_retry(attempt, status_code=response.status_code):
