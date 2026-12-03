@@ -37,6 +37,40 @@ class ModelCostTier:
 
 
 @dataclass(frozen=True, slots=True)
+class IdleCacheSettings:
+    """What a long-lived session does before its prompt cache expires (opt-in).
+
+    None is unset, so a layer that sets one key leaves the others to the layer
+    under it (`over`). The session applies the defaults: keepalive and timed
+    compaction off, the count from the prices, the fraction 0.6.
+    """
+
+    keepalive: bool | None = None
+    keepalive_count: int | None = None
+    timed_compact: bool | None = None
+    timed_compact_fraction: float | None = None
+
+    def over(self, base: IdleCacheSettings | None) -> IdleCacheSettings:
+        """These settings, with what they leave unset taken from ``base``."""
+        if base is None:
+            return self
+        return IdleCacheSettings(
+            keepalive=self.keepalive if self.keepalive is not None else base.keepalive,
+            keepalive_count=(
+                self.keepalive_count if self.keepalive_count is not None else base.keepalive_count
+            ),
+            timed_compact=(
+                self.timed_compact if self.timed_compact is not None else base.timed_compact
+            ),
+            timed_compact_fraction=(
+                self.timed_compact_fraction
+                if self.timed_compact_fraction is not None
+                else base.timed_compact_fraction
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ModelCatalogMetadata:
     """Provider-catalog metadata for a single model."""
 
@@ -52,6 +86,7 @@ class ModelCatalogMetadata:
     headers: dict[str, str] = field(default_factory=dict)
     compat: dict[str, JSONValue] = field(default_factory=dict)
     thinking_level_map: ThinkingLevelMap = field(default_factory=dict)
+    idle_cache: IdleCacheSettings | None = None
 
 
 def model_cost_for_input_tokens(

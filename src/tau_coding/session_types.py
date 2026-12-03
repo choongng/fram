@@ -13,6 +13,19 @@ from typing import Literal
 from tau_agent.messages import AssistantMessage
 from tau_coding.branding import BRANDING
 
+#: A session setting that `clear_setting` can return to the value the session
+#: started with: a launch flag or environment variable, else the model's or
+#: Tau's default.
+SessionSetting = Literal["auto-compact", "timed-compaction", "keepalive", "reasoning-guard"]
+
+#: Every `SessionSetting`, in the order the settings list shows them.
+SESSION_SETTINGS: tuple[SessionSetting, ...] = (
+    "auto-compact",
+    "timed-compaction",
+    "keepalive",
+    "reasoning-guard",
+)
+
 TREE_RUNNING_MESSAGE = (
     f"{BRANDING.product_name} is still working. Press Escape to interrupt before using /tree."
 )
@@ -24,6 +37,18 @@ class ModelChoice:
 
     provider_name: str
     model: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSettingsInfo:
+    """What the user has saved of a model, and what they may save."""
+
+    #: Whether the model may be added to or removed from the scoped list.
+    can_star: bool
+    #: Whether a default thinking level may be saved for the model.
+    can_set_thinking_default: bool
+    #: The saved default thinking level, None when none is saved.
+    thinking_default: str | None
 
 
 @dataclass(frozen=True, slots=True)

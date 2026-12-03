@@ -35,6 +35,7 @@ from tau_coding.commands import (
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_installer import ExtensionInstallError, install_extension
 from tau_coding.extensions import StderrUiBridge
+from tau_coding.idle_cache import CACHE_KEEPALIVE_ENV, TIMED_COMPACT_ENV
 from tau_coding.model_probe import run_probe
 from tau_coding.model_profiles import format_profile, profiles_json, read_model_profiles
 from tau_coding.models_dev_store import (
@@ -424,7 +425,8 @@ def main(
         int | None,
         typer.Option(
             "--auto-compact-threshold",
-            help="Automatically compact TUI context above this rough token estimate.",
+            min=1,
+            help="Automatically compact context above this rough token estimate.",
         ),
     ] = None,
     reasoning_guard: Annotated[
@@ -434,6 +436,27 @@ def main(
             help=(
                 "Reasoning loop cut, thinking budget and tool-argument loop cut: "
                 "on, off or characters per turn."
+            ),
+        ),
+    ] = None,
+    cache_keepalive: Annotated[
+        bool | None,
+        typer.Option(
+            "--cache-keepalive/--no-cache-keepalive",
+            help=(
+                "Keep an idle session's 1-hour prompt cache warm by resending its last "
+                "request before it expires. Default: the model's catalog setting."
+            ),
+        ),
+    ] = None,
+    timed_compact: Annotated[
+        bool | None,
+        typer.Option(
+            "--timed-compact/--no-timed-compact",
+            help=(
+                "Compact an idle session while its prompt cache is still warm, when the "
+                "context is near the auto-compact threshold. Default: the model's catalog "
+                "setting."
             ),
         ),
     ] = None,
@@ -571,6 +594,16 @@ def main(
         # Print, RPC and the TUI each build their session; all read this at startup.
         environ[REASONING_GUARD_ENV] = reasoning_guard
     print_requested = print_mode or (mode is not None and not rpc_requested)
+    for flag, value, env in (
+        ("--cache-keepalive/--no-cache-keepalive", cache_keepalive, CACHE_KEEPALIVE_ENV),
+        ("--timed-compact/--no-timed-compact", timed_compact, TIMED_COMPACT_ENV),
+    ):
+        if value is None:
+            continue
+        if print_requested:
+            # A print run exits when its run ends: there is no idle to act on.
+            raise typer.BadParameter(f"{flag} is not supported in print mode")
+        environ[env] = "on" if value else "off"
     effective_output = mode or PrintOutputMode.text
     if max_turns is not None and not print_requested:
         raise typer.BadParameter("--max-turns is only supported in print mode")
@@ -710,6 +743,7 @@ def main(
                     thinking_level_override=thinking_level_override,
                     run=partial(run_serve, options=serve_options),
                     workspace_placement=workspace_placement,
+                    auto_compact_token_threshold=auto_compact_threshold,
                 ),
                 model,
                 cwd or Path.cwd(),
@@ -737,6 +771,7 @@ def main(
                     run_openai_rpc_mode,
                     thinking_level_override=thinking_level_override,
                     workspace_placement=workspace_placement,
+                    auto_compact_token_threshold=auto_compact_threshold,
                 ),
                 model,
                 cwd or Path.cwd(),
@@ -821,6 +856,7 @@ def main(
             run_openai_print_mode,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_threshold,
             workspace_placement=workspace_placement,
         )
         if session is not None:
@@ -1383,6 +1419,7 @@ async def run_openai_rpc_mode(
     thinking_level_override: ThinkingLevel | None = None,
     run: Callable[[CodingSession], Awaitable[None]] | None = None,
     workspace_placement: WorkspacePlacement | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> None:
     """Run a persistent Pi-compatible JSONL RPC session.
 
@@ -1461,6 +1498,7 @@ async def run_openai_rpc_mode(
             requested_model=selected_model if explicit_selection else None,
             session_provider_name=record.provider_name,
             thinking_level_override=thinking_level_override,
+            auto_compact_token_threshold=auto_compact_token_threshold,
             cwd=record.cwd,
             storage=jsonl_session_storage(record.path),
             session_id=record.id,
@@ -1531,6 +1569,7 @@ async def run_openai_print_mode(
     thinking_level_override: ThinkingLevel | None = None,
     max_turns: int | None = None,
     workspace_placement: WorkspacePlacement | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> bool:
     """Run a new or resumed print-mode turn using the configured provider.
 
@@ -1672,6 +1711,7 @@ async def run_openai_print_mode(
             inference_provider_mode=runtime_inference_mode,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_token_threshold,
         )
     finally:
         # This remains the ownership path for the compatibility provider
@@ -1777,6 +1817,7 @@ async def run_print_mode(
     startup_model_override: bool = False,
     thinking_level_override: ThinkingLevel | None = None,
     max_turns: int | None = None,
+    auto_compact_token_threshold: int | None = None,
 ) -> bool:
     """Run one non-interactive prompt and print streamed events.
 
@@ -1789,6 +1830,7 @@ async def run_print_mode(
             model=model,
             thinking_level_override=thinking_level_override,
             max_turns=max_turns,
+            auto_compact_token_threshold=auto_compact_token_threshold,
             cwd=cwd,
             storage=storage or _MemorySessionStorage(),
             resource_paths=resource_paths,

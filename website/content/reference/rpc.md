@@ -53,6 +53,16 @@ applies).
 {"id":"g","type":"set_reasoning_guard","value":20000}
 ```
 
+`set_cache_keepalive` and `set_timed_compaction` are Tau extensions that switch
+[keepalive and timed
+compaction](/guides/context/#keeping-the-prompt-cache-over-an-idle) for the
+running session. Each takes a boolean `enabled`. The response and `get_state`
+report `cacheKeepaliveEnabled` and `timedCompactionEnabled`.
+
+```json
+{"id":"k","type":"set_cache_keepalive","enabled":true}
+```
+
 `steer` and `follow_up` queue a message with the run in progress. A run that is
 ending, or was aborted, reads its queue no more. A message sent then is held and
 gets a run of its own as soon as the current one has settled, with the usual

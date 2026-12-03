@@ -26,6 +26,7 @@ from tau_agent.types import JSONValue
 from tau_coding.paths import TauPaths
 from tau_coding.provider_catalog import (
     AuthMethod,
+    IdleCacheSettings,
     ModelCatalogMetadata,
     ModelCostTier,
     ModelInput,
@@ -49,6 +50,7 @@ _NonEmptyString = Annotated[
 _NonEmptyStringTuple = Annotated[tuple[_NonEmptyString, ...], Field(min_length=1)]
 _PositiveInt = Annotated[StrictInt, Field(gt=0)]
 _NonNegativeFloat = Annotated[float, Field(ge=0)]
+_UnitFraction = Annotated[float, Field(gt=0, le=1)]
 
 
 class CatalogError(ValueError):
@@ -69,6 +71,15 @@ class _CatalogCostTier(BaseModel):
     cacheWrite1h: _NonNegativeFloat | None = None
 
 
+class _CatalogIdleCache(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    keepalive: StrictBool | None = None
+    keepalive_count: _PositiveInt | None = None
+    timed_compact: StrictBool | None = None
+    timed_compact_fraction: _UnitFraction | None = None
+
+
 class _CatalogModelMetadata(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -85,6 +96,7 @@ class _CatalogModelMetadata(BaseModel):
     compat: dict[_NonEmptyString, Any] = {}
     thinking_level_map: dict[ThinkingLevel, _NonEmptyString] = {}
     unsupported_thinking_levels: tuple[ThinkingLevel, ...] = ()
+    idle_cache: _CatalogIdleCache | None = None
 
 
 class _CatalogProvider(BaseModel):
@@ -418,7 +430,7 @@ def _merge_model_metadata(base: dict[str, Any], overlay: dict[str, Any]) -> dict
         base_metadata = merged.get(model)
         if isinstance(base_metadata, dict) and isinstance(overlay_metadata, dict):
             next_metadata = {**base_metadata, **overlay_metadata}
-            for key in ("cost", "headers", "compat", "thinking_level_map"):
+            for key in ("cost", "headers", "compat", "thinking_level_map", "idle_cache"):
                 base_mapping = base_metadata.get(key)
                 overlay_mapping = overlay_metadata.get(key)
                 if isinstance(base_mapping, dict) and isinstance(overlay_mapping, dict):
@@ -559,6 +571,18 @@ def _model_metadata_from_provider(metadata: _CatalogModelMetadata) -> ModelCatal
         headers=dict(metadata.headers),
         compat=_json_object(metadata.compat, "model_metadata.compat"),
         thinking_level_map=thinking_level_map,
+        idle_cache=_idle_cache_settings(metadata.idle_cache),
+    )
+
+
+def _idle_cache_settings(idle_cache: _CatalogIdleCache | None) -> IdleCacheSettings | None:
+    if idle_cache is None:
+        return None
+    return IdleCacheSettings(
+        keepalive=idle_cache.keepalive,
+        keepalive_count=idle_cache.keepalive_count,
+        timed_compact=idle_cache.timed_compact,
+        timed_compact_fraction=idle_cache.timed_compact_fraction,
     )
 
 
@@ -700,7 +724,19 @@ def _raw_model_metadata_from_entry(metadata: ModelCatalogMetadata) -> dict[str, 
         raw["thinking_level_map"] = thinking_level_map
     if unsupported:
         raw["unsupported_thinking_levels"] = unsupported
+    if metadata.idle_cache is not None:
+        raw["idle_cache"] = _raw_idle_cache(metadata.idle_cache)
     return raw
+
+
+def _raw_idle_cache(idle_cache: IdleCacheSettings) -> dict[str, Any]:
+    fields = {
+        "keepalive": idle_cache.keepalive,
+        "keepalive_count": idle_cache.keepalive_count,
+        "timed_compact": idle_cache.timed_compact,
+        "timed_compact_fraction": idle_cache.timed_compact_fraction,
+    }
+    return {key: value for key, value in fields.items() if value is not None}
 
 
 def _catalog_to_toml(raw: dict[str, Any]) -> str:

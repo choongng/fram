@@ -45,6 +45,7 @@ from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -85,6 +86,7 @@ OPTIONAL_CALLS: frozenset[str] = frozenset(
         "unarchive_project",
         "unarchive_session",
         "set_label",
+        "set_thinking_default",
         "set_thinking_level",
         "toggle_scoped_model",
         "tree_choices",
@@ -99,6 +101,10 @@ class ModelInfo:
     The answer of `SessionClient.describe_models`. A frontend that lists
     models with their limits and prices has it from here: the provider
     settings it would otherwise read are on the session's machine.
+
+    `thinking_default`, `can_star` and `can_set_thinking_default` are what
+    the user saved and may save. Only `describe_models` fills them; in
+    `SessionSnapshot.model_info` they keep their defaults.
     """
 
     provider_name: str
@@ -111,6 +117,15 @@ class ModelInfo:
     context_window: int
     max_tokens: int
     cost: Mapping[str, float]
+    #: The thinking levels the model offers, empty when it has none.
+    thinking_levels: tuple[str, ...] = ()
+    #: The saved level a switch to the model starts at, over the current one;
+    #: None when none is saved.
+    thinking_default: str | None = None
+    #: Whether `toggle_scoped_model` may add or remove the model.
+    can_star: bool = False
+    #: Whether `set_thinking_default` may save a default for the model.
+    can_set_thinking_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +145,8 @@ class SessionSnapshot:
     thinking_level: str | None = None
     #: `None` when the session does not say which levels its model has.
     available_thinking_levels: tuple[str, ...] | None = None
+    #: The level clearing the thinking level returns to, `None` without levels.
+    default_thinking_level: str | None = None
     available_models: tuple[str, ...] = ()
     available_providers: tuple[str, ...] = ()
     available_model_choices: tuple[ModelChoice, ...] = ()
@@ -155,6 +172,13 @@ class SessionSnapshot:
     has_provider_context_usage: bool = False
     auto_compact_token_threshold: int | None = None
     auto_compaction_enabled: bool = True
+    #: Whether an idle session keeps its 1-hour prompt cache warm.
+    cache_keepalive_enabled: bool = False
+    #: Whether an idle session compacts before its prompt cache lapses.
+    timed_compaction_enabled: bool = False
+    #: The settings changed since the session started; the rest have the value
+    #: the session started with.
+    changed_settings: tuple[SessionSetting, ...] = ()
     context_window_tokens: int = 0
     #: The model's window where something declares it, `None` when it is a guess.
     declared_context_window_tokens: int | None = None
@@ -463,6 +487,14 @@ class SessionClient(Protocol):
 
     async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None: ...
 
+    async def set_cache_keepalive(self, enabled: bool) -> None: ...
+
+    async def set_timed_compaction(self, enabled: bool) -> None: ...
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        """Return `setting` to the value the session started with."""
+        ...
+
     async def export(
         self, destination: Path | None = None, *, format: str | None = None
     ) -> Path: ...
@@ -526,6 +558,15 @@ class SessionClient(Protocol):
     async def refresh_model_catalogs(self) -> None: ...
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]: ...
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        """Save the thinking level a switch to `choice` starts at; None clears it.
+
+        The model is not made active. A level the model does not offer is
+        refused, as is a model whose `ModelInfo.can_set_thinking_default` is
+        false.
+        """
+        ...
 
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None: ...
 

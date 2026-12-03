@@ -93,6 +93,8 @@ async def test_the_first_client_drives_and_the_second_watches(tmp_path: Path) ->
         {"type": "set_auto_compaction", "enabled": False},
         {"type": "set_auto_compaction_threshold", "threshold": "off"},
         {"type": "set_reasoning_guard", "value": "off"},
+        {"type": "set_cache_keepalive", "enabled": True},
+        {"type": "set_timed_compaction", "enabled": True},
         {"type": "bash", "command": "true"},
         {"type": "new_session"},
         {"type": "switch_session", "sessionPath": "x"},

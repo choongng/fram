@@ -61,7 +61,9 @@ from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
+    ModelSettingsInfo,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -84,6 +86,7 @@ _SESSION_CALLS: tuple[str, ...] = (
     "refresh_model_catalogs",
     "run_terminal_command",
     "set_label",
+    "set_thinking_default",
     "toggle_scoped_model",
     "tree_choices",
 )
@@ -163,11 +166,18 @@ def _session_file(session: Any) -> Path | None:
     return storage.path if isinstance(storage, JsonlSessionStorage) else None
 
 
-def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
+def model_info(
+    session: Any,
+    choice: ModelChoice | None = None,
+    settings: ModelSettingsInfo | None = None,
+) -> ModelInfo:
     """Say what the session's configuration holds of a model, the selected one by default.
 
     Where the configuration is silent the answer is what a Pi client is told
     of a model nothing describes: text in, completions API, no prices.
+    `settings`, the session's `describe_model_settings` answer for the
+    model, fills what the user saved and may save; without it those fields
+    keep their defaults.
     """
     selected = choice or ModelChoice(provider_name=session.provider_name, model=session.model)
     provider_config = getattr(session, "provider_config", None)
@@ -202,6 +212,14 @@ def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
         else None
     )
     cost = metadata.cost if metadata is not None else {}
+    active = selected == ModelChoice(provider_name=session.provider_name, model=session.model)
+    thinking_levels = (
+        provider_thinking_levels(provider, model=selected.model)
+        if provider is not None
+        else tuple(getattr(session, "available_thinking_levels", ()))
+        if active
+        else ()
+    )
     return ModelInfo(
         provider_name=selected.provider_name,
         model=selected.model,
@@ -228,6 +246,10 @@ def model_info(session: Any, choice: ModelChoice | None = None) -> ModelInfo:
             "cacheRead": cost.get("cacheRead", 0.0),
             "cacheWrite": cost.get("cacheWrite", 0.0),
         },
+        thinking_levels=tuple(thinking_levels),
+        thinking_default=settings.thinking_default if settings is not None else None,
+        can_star=settings is not None and settings.can_star,
+        can_set_thinking_default=settings is not None and settings.can_set_thinking_default,
     )
 
 
@@ -242,6 +264,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "model": lambda s: s.model,
     "thinking_level": _thinking_level,
     "available_thinking_levels": lambda s: _optional_tuple(s, "available_thinking_levels"),
+    "default_thinking_level": lambda s: getattr(s, "default_thinking_level", None),
     "available_models": lambda s: tuple(s.available_models),
     "available_providers": lambda s: tuple(s.available_providers),
     "available_model_choices": _model_choices,
@@ -263,6 +286,9 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "has_provider_context_usage": lambda s: s.has_provider_context_usage,
     "auto_compact_token_threshold": lambda s: s.auto_compact_token_threshold,
     "auto_compaction_enabled": lambda s: bool(getattr(s, "auto_compaction_enabled", True)),
+    "cache_keepalive_enabled": lambda s: bool(getattr(s, "cache_keepalive_enabled", False)),
+    "timed_compaction_enabled": lambda s: bool(getattr(s, "timed_compaction_enabled", False)),
+    "changed_settings": lambda s: tuple(getattr(s, "changed_settings", ())),
     "context_window_tokens": lambda s: s.context_window_tokens,
     "declared_context_window_tokens": lambda s: getattr(s, "declared_context_window_tokens", None),
     "reasoning_guard_enabled": lambda s: bool(
@@ -359,6 +385,10 @@ class LocalSessionClient:
         self._session = session
         self._attached: list[_Attached] = []
         self._name_publisher: asyncio.Task[None] | None = None
+        self._stop_idle_listener: Callable[[], None] | None = None
+
+    async def _after_idle_compaction(self) -> None:
+        await self.publish(transcript=True)
 
     @property
     def session(self) -> Any:
@@ -392,6 +422,12 @@ class LocalSessionClient:
     async def attach(self, events: Sink[SessionEvent]) -> SessionAttachment:
         snapshot = self.snapshot()
         self._attached.append(_Attached(events, snapshot))
+        # A timed compaction replaces the transcript while no run is going on.
+        # Listened for from the first attach: a client made only to read
+        # something is never closed.
+        listen = getattr(self._session, "add_idle_compaction_listener", None)
+        if self._stop_idle_listener is None and callable(listen):
+            self._stop_idle_listener = listen(self._after_idle_compaction)
         return SessionAttachment(snapshot=snapshot, messages=tuple(self._session.messages))
 
     async def detach(self, events: Sink[SessionEvent]) -> None:
@@ -687,6 +723,18 @@ class LocalSessionClient:
         self._session.set_reasoning_guard(setting)
         await self.publish()
 
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        self._session.set_cache_keepalive(enabled)
+        await self.publish()
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        self._session.set_timed_compaction(enabled)
+        await self.publish()
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        self._session.clear_setting(setting)
+        await self.publish()
+
     async def export(
         self,
         destination: Path | None = None,
@@ -725,7 +773,13 @@ class LocalSessionClient:
             await self.publish()
 
     async def describe_models(self, choices: Sequence[ModelChoice]) -> tuple[ModelInfo, ...]:
-        return tuple(model_info(self._session, choice) for choice in choices)
+        describe = getattr(self._session, "describe_model_settings", None)
+        if not callable(describe):
+            return tuple(model_info(self._session, choice) for choice in choices)
+        return tuple(
+            model_info(self._session, choice, settings)
+            for choice, settings in zip(choices, describe(choices), strict=True)
+        )
 
     async def set_provider(self, provider_name: str, *, persist_default: bool = True) -> None:
         try:
@@ -806,6 +860,15 @@ class LocalSessionClient:
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
         try:
             return tuple(self._session.toggle_scoped_model(choice))
+        finally:
+            await self.publish()
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        save = getattr(self._session, "set_thinking_default", None)
+        if save is None:
+            raise NotImplementedError("This session cannot save thinking defaults")
+        try:
+            save(choice, level)
         finally:
             await self.publish()
 
@@ -910,6 +973,9 @@ class LocalSessionClient:
         return bool(await asyncio.to_thread(method, argument))
 
     async def aclose(self) -> None:
+        if self._stop_idle_listener is not None:
+            self._stop_idle_listener()
+            self._stop_idle_listener = None
         if self._name_publisher is not None:
             self._name_publisher.cancel()
             await asyncio.wait({self._name_publisher})

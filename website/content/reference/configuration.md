@@ -345,6 +345,30 @@ rate; entries may add an optional `cacheWrite1h` rate for Anthropic's 1-hour
 TTL cache writes, which Anthropic bills higher. When `cacheWrite1h` is absent,
 1-hour writes fall back to the `cacheWrite` rate.
 
+### Idle prompt cache
+
+A model's `idle_cache` table turns on, for that model, the features that act
+before an idle session's 1-hour prompt cache expires (see [Managing
+context](/guides/context/#keeping-the-prompt-cache-over-an-idle)):
+
+```toml
+[providers.model_metadata."claude-opus-4-7"]
+idle_cache = { keepalive = true, timed_compact = true }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keepalive` | `false` | Resend the last request before the cache expires |
+| `keepalive_count` | `floor(cacheWrite1h / cacheRead)` | Keepalives at most, in a row |
+| `timed_compact` | `false` | Compact before the cache lapses, if the context is big enough |
+| `timed_compact_fraction` | `0.6` | The share of the auto-compact threshold that is big enough |
+
+The count's default comes from the cost tier that fits the last request. With no
+count and no `cacheWrite1h` price, keepalive does nothing, and `/session` says
+so. `--cache-keepalive`, `--timed-compact` and the session's own `/keepalive`
+and `/autocompact timed` override the two switches; the count and fraction are
+set here only.
+
 ### Provider preferences
 
 Provider preferences live in `~/.tau/providers.json`:
@@ -621,3 +645,5 @@ Resource discovery order (later overrides earlier) is documented in
 `/session` reports a rough context estimate and breakdown. Auto-compaction
 triggers near the model's context window minus a reserve; override per run with
 `--auto-compact-threshold`. Details in [Managing context](/guides/context/).
+Keepalive and timed compaction, which act over an idle, are off unless a model's
+[`idle_cache`](#idle-prompt-cache) table or a flag turns them on.

@@ -35,7 +35,7 @@ from tau_coding.session_client import (
 )
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
-from tau_coding.session_types import ExtensionChoice, ModelChoice
+from tau_coding.session_types import ExtensionChoice, ModelChoice, SessionSetting
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import ProjectContextFile
 
@@ -219,6 +219,24 @@ class SessionState:
     @property
     def auto_compaction_enabled(self) -> bool:
         return cast("bool", self._read("auto_compaction_enabled"))
+
+    @property
+    def cache_keepalive_enabled(self) -> bool:
+        return cast("bool", self._read("cache_keepalive_enabled"))
+
+    @property
+    def timed_compaction_enabled(self) -> bool:
+        return cast("bool", self._read("timed_compaction_enabled"))
+
+    @property
+    def changed_settings(self) -> tuple[SessionSetting, ...]:
+        """The settings changed since the session started."""
+        return cast("tuple[SessionSetting, ...]", self._read("changed_settings"))
+
+    @property
+    def default_thinking_level(self) -> str | None:
+        """The level clearing the thinking level returns to."""
+        return cast("str | None", self._read("default_thinking_level"))
 
     @property
     def context_window_tokens(self) -> int:

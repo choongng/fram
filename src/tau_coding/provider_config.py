@@ -34,6 +34,7 @@ from tau_coding.oauth_registry import get_oauth_provider
 from tau_coding.paths import TauPaths
 from tau_coding.provider_catalog import (
     BUILTIN_PROVIDER_CATALOG,
+    IdleCacheSettings,
     ModelCatalogMetadata,
     ModelCostTier,
     ProviderApi,
@@ -83,6 +84,7 @@ class ProviderModelMetadata:
     headers: dict[str, str] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
     thinking_level_map: dict[ThinkingLevel, str | None] = field(default_factory=dict)
+    idle_cache: IdleCacheSettings | None = None
 
     def to_json(self) -> dict[str, Any]:
         """Serialize this model metadata to JSON-compatible data."""
@@ -109,6 +111,16 @@ class ProviderModelMetadata:
             "headers": dict(self.headers),
             "compat": dict(self.compat),
             "thinking_level_map": dict(self.thinking_level_map),
+            "idle_cache": (
+                None
+                if self.idle_cache is None
+                else {
+                    "keepalive": self.idle_cache.keepalive,
+                    "keepalive_count": self.idle_cache.keepalive_count,
+                    "timed_compact": self.idle_cache.timed_compact,
+                    "timed_compact_fraction": self.idle_cache.timed_compact_fraction,
+                }
+            ),
         }
 
 
@@ -506,6 +518,7 @@ def _provider_model_metadata_from_catalog(
             headers=dict(metadata.headers),
             compat=dict(metadata.compat),
             thinking_level_map=dict(metadata.thinking_level_map),
+            idle_cache=metadata.idle_cache,
         )
         for model, metadata in model_metadata.items()
     }
@@ -575,11 +588,14 @@ def save_provider_thinking_level(
     *,
     provider_name: str,
     model: str,
-    thinking_level: ThinkingLevel,
+    thinking_level: ThinkingLevel | None,
     paths: TauPaths | None = None,
     fallback_settings: ProviderSettings | None = None,
 ) -> ProviderSettings:
-    """Reload settings, persist one provider/model thinking preference, and return them."""
+    """Reload settings, persist one provider/model thinking preference, and return them.
+
+    None clears the preference.
+    """
     settings = _load_provider_settings_for_write(paths, fallback_settings=fallback_settings)
     updated = set_provider_thinking_level(
         settings,
@@ -701,23 +717,27 @@ def set_provider_thinking_level(
     *,
     provider_name: str,
     model: str,
-    thinking_level: ThinkingLevel,
+    thinking_level: ThinkingLevel | None,
 ) -> ProviderSettings:
-    """Return settings with a remembered thinking level for one provider/model."""
+    """Return settings with a remembered thinking level for one provider/model.
+
+    None forgets the level, so the model falls back to its provider's default.
+    """
     provider = settings.get_provider(provider_name)
     validate_provider_model(provider, model)
-    normalized = normalize_thinking_level(thinking_level)
-    available = provider_thinking_levels(provider, model=model)
-    if normalized not in available:
-        modes = ", ".join(available) or "none"
-        raise ProviderConfigError(
-            f"Thinking mode {normalized} is not available for "
-            f"{provider_name}:{model}. Available modes: {modes}"
-        )
-    updated_provider = replace(
-        provider,
-        thinking_defaults={**provider.thinking_defaults, model: normalized},
-    )
+    if thinking_level is None:
+        defaults = {key: level for key, level in provider.thinking_defaults.items() if key != model}
+    else:
+        normalized = normalize_thinking_level(thinking_level)
+        available = provider_thinking_levels(provider, model=model)
+        if normalized not in available:
+            modes = ", ".join(available) or "none"
+            raise ProviderConfigError(
+                f"Thinking mode {normalized} is not available for "
+                f"{provider_name}:{model}. Available modes: {modes}"
+            )
+        defaults = {**provider.thinking_defaults, model: normalized}
+    updated_provider = replace(provider, thinking_defaults=defaults)
     providers = tuple(
         updated_provider if item.name == provider_name else item for item in settings.providers
     )
@@ -1087,6 +1107,11 @@ def _merge_provider_model_metadata(
             headers={**base.headers, **metadata.headers},
             compat={**base.compat, **metadata.compat},
             thinking_level_map={**base.thinking_level_map, **metadata.thinking_level_map},
+            idle_cache=(
+                base.idle_cache
+                if metadata.idle_cache is None
+                else metadata.idle_cache.over(base.idle_cache)
+            ),
         )
     return merged
 
@@ -1243,6 +1268,7 @@ def _catalog_model_metadata_from_provider(
             headers=dict(metadata.headers),
             compat=dict(metadata.compat),
             thinking_level_map=dict(metadata.thinking_level_map),
+            idle_cache=metadata.idle_cache,
         )
         for model, metadata in metadata_by_model.items()
     }
@@ -2715,8 +2741,36 @@ def _model_metadata_dict(
                 item.get("thinking_level_map", {}),
                 f"{field_name}.{model}.thinking_level_map",
             ),
+            idle_cache=_optional_idle_cache(
+                item.get("idle_cache"), f"{field_name}.{model}.idle_cache"
+            ),
         )
     return items
+
+
+def _optional_idle_cache(value: object, field_name: str) -> IdleCacheSettings | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ProviderConfigError(f"Provider field must be an object: {field_name}")
+    allowed = {"keepalive", "keepalive_count", "timed_compact", "timed_compact_fraction"}
+    if set(value) - allowed:
+        raise ProviderConfigError(f"Provider idle_cache has unknown fields: {field_name}")
+    fraction = value.get("timed_compact_fraction")
+    if fraction is not None and (
+        not isinstance(fraction, int | float) or isinstance(fraction, bool) or not 0 < fraction <= 1
+    ):
+        raise ProviderConfigError(
+            f"Provider field must be a number in (0, 1]: {field_name}.timed_compact_fraction"
+        )
+    return IdleCacheSettings(
+        keepalive=_optional_bool(value.get("keepalive"), f"{field_name}.keepalive"),
+        keepalive_count=_optional_positive_int(
+            value.get("keepalive_count"), f"{field_name}.keepalive_count"
+        ),
+        timed_compact=_optional_bool(value.get("timed_compact"), f"{field_name}.timed_compact"),
+        timed_compact_fraction=None if fraction is None else float(fraction),
+    )
 
 
 def _cost_tiers(value: object, field_name: str) -> tuple[ModelCostTier, ...]:

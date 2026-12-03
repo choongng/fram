@@ -1,3 +1,4 @@
+import os
 import re
 from functools import partial
 from pathlib import Path
@@ -2554,3 +2555,38 @@ def test_attach_followed_by_words_is_a_prompt() -> None:
     assert cli._attach_requested(["attach", "--socket", "/tmp/s.sock"])
     assert not cli._attach_requested(["attach"])
     assert not cli._attach_requested(["attach", "the", "file"])
+
+
+def test_idle_cache_flags_reach_the_session_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # setenv first, so monkeypatch restores what the CLI sets.
+    for name in ("TAU_CACHE_KEEPALIVE", "TAU_TIMED_COMPACT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    seen: list[tuple[str | None, str | None]] = []
+
+    async def fake_run_openai_rpc_mode(*args: object, **kwargs: object) -> None:
+        seen.append((os.environ.get("TAU_CACHE_KEEPALIVE"), os.environ.get("TAU_TIMED_COMPACT")))
+
+    monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_run_openai_rpc_mode)
+
+    result = CliRunner().invoke(app, ["--mode", "rpc", "--cache-keepalive", "--no-timed-compact"])
+
+    assert result.exit_code == 0
+    assert seen == [("on", "off")]
+
+
+@pytest.mark.parametrize(
+    ("given", "flag"),
+    [
+        ("--cache-keepalive", "--cache-keepalive/--no-cache-keepalive"),
+        ("--no-timed-compact", "--timed-compact/--no-timed-compact"),
+    ],
+)
+def test_idle_cache_flags_are_refused_in_print_mode(given: str, flag: str) -> None:
+    result = CliRunner().invoke(app, ["-p", given, "hello"])
+
+    assert result.exit_code == 2
+    output = " ".join(_strip_ansi(result.output).replace("│", " ").split())
+    assert f"{flag} is not supported in print mode" in output

@@ -6,6 +6,9 @@ description: Every in-session slash command in the Tau TUI.
 Type these inside the interactive [TUI](/guides/tui/). Open the searchable
 command palette with **Ctrl+K**.
 
+A built-in command checks its arguments against the forms shown here and refuses
+any other, so a command shown without arguments refuses one.
+
 | Command | Description |
 | --- | --- |
 | `/quit` | Exit the session |
@@ -15,6 +18,8 @@ command palette with **Ctrl+K**.
 | `/system` | Show the active system prompt grouped by source without adding it to context or session history |
 | `/compact [instructions]` | Summarize and compact the active context |
 | `/autocompact [tokens\|percent%\|off]` | Show or set the automatic compaction threshold for this session |
+| `/autocompact timed [on\|off]` | Show or set timed compaction: compact before an idle session's prompt cache lapses |
+| `/keepalive [on\|off]` | Show or set prompt-cache keepalive for this session, and what will happen while it waits |
 | `/export [--format html\|jsonl] [dest]` | Export the current session |
 | `/resume [session-id]` | Resume a previous session, or open the picker |
 | `/tree` | Branch from an earlier point in the session tree |

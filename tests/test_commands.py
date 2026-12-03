@@ -5,7 +5,6 @@ import pytest
 
 from coding_tool_helpers import local_coding_tools
 from tau_coding.commands import (
-    EXTENSIONS_USAGE,
     CommandRegistry,
     SlashCommand,
     create_default_command_registry,
@@ -156,6 +155,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "export",
         "extensions",
         "hotkeys",
+        "keepalive",
         "local",
         "login",
         "logout",
@@ -184,7 +184,10 @@ def test_local_command_requests_host_action(tmp_path: Path) -> None:
     session = FakeSession(tmp_path)
 
     assert registry.execute(session, "/local").local_requested is True
-    assert registry.execute(session, "/local extra").message == "Usage: /local"
+    assert (
+        registry.execute(session, "/local extra").message
+        == "Unexpected argument 'extra'.\nUsage: /local"
+    )
 
 
 def test_sidebar_command_requests_host_action(tmp_path: Path) -> None:
@@ -195,7 +198,10 @@ def test_sidebar_command_requests_host_action(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.sidebar_toggle_requested is True
-    assert registry.execute(session, "/sidebar extra").message == "Usage: /sidebar"
+    assert (
+        registry.execute(session, "/sidebar extra").message
+        == "Unexpected argument 'extra'.\nUsage: /sidebar"
+    )
 
 
 def test_prompts_command_requests_picker(tmp_path: Path) -> None:
@@ -203,7 +209,10 @@ def test_prompts_command_requests_picker(tmp_path: Path) -> None:
     session = FakeSession(tmp_path)
 
     assert registry.execute(session, "/prompts").prompts_picker_requested is True
-    assert registry.execute(session, "/prompts extra").message == "Usage: /prompts"
+    assert (
+        registry.execute(session, "/prompts extra").message
+        == "Unexpected argument 'extra'.\nUsage: /prompts"
+    )
 
 
 def test_system_command_returns_active_prompt(tmp_path: Path) -> None:
@@ -218,7 +227,10 @@ def test_system_command_returns_active_prompt(tmp_path: Path) -> None:
         "**Source:** `active Tau session`\n\n"
         "You are Tau.\nFollow project instructions."
     )
-    assert registry.execute(session, "/system extra").message == "Usage: /system"
+    assert (
+        registry.execute(session, "/system extra").message
+        == "Unexpected argument 'extra'.\nUsage: /system"
+    )
 
 
 def test_quit_and_new_return_control_flags(tmp_path: Path) -> None:
@@ -251,7 +263,10 @@ def test_skills_command_requests_picker(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.skills_picker_requested is True
-    assert registry.execute(session, "/skills extra").message == "Usage: /skills"
+    assert (
+        registry.execute(session, "/skills extra").message
+        == "Unexpected argument 'extra'.\nUsage: /skills"
+    )
 
 
 def test_tree_command_requests_picker(tmp_path: Path) -> None:
@@ -263,7 +278,7 @@ def test_tree_command_requests_picker(tmp_path: Path) -> None:
 
     assert result.handled is True
     assert result.tree_picker_requested is True
-    assert with_args.message == "Usage: /tree"
+    assert with_args.message == "Unexpected argument 'root'.\nUsage: /tree"
 
 
 def test_export_command_requests_default_export(tmp_path: Path) -> None:
@@ -692,7 +707,10 @@ def test_extensions_switches_some_off_and_others_on_in_one_reload(tmp_path: Path
 def test_extensions_needs_a_state_before_each_name(tmp_path: Path, text: str) -> None:
     session = _extension_session(tmp_path)
     result = create_default_command_registry().execute(session, text)
-    assert result.message == EXTENSIONS_USAGE
+    assert result.message is not None
+    assert result.message.endswith(
+        "Usage: /extensions\n       /extensions on <name...>\n       /extensions off <name...>"
+    )
     assert session.extension_switches is None
 
 
@@ -715,3 +733,62 @@ def test_extension_choices_format_for_print_mode() -> None:
         (ExtensionChoice("linter", "user", "/x/linter.py", False),)
     ) == ("Extensions (/extensions on|off <name> to switch):\n  off  linter  (user: /x/linter.py)")
     assert format_extension_choices(()).startswith("No extensions to switch")
+
+
+class _IdleSession(FakeSession):
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__(tmp_path)
+        self.cache_keepalive_enabled = False
+        self.timed_compaction_enabled = False
+        self.auto_compaction_enabled = True
+
+    def set_cache_keepalive(self, enabled: bool) -> None:
+        self.cache_keepalive_enabled = enabled
+
+    def set_timed_compaction(self, enabled: bool) -> None:
+        self.timed_compaction_enabled = enabled
+
+    def describe_idle_cache(self) -> str | None:
+        return "Prompt cache: warm until 14:05; then lapses."
+
+
+def test_keepalive_shows_and_sets_the_switch(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = _IdleSession(tmp_path)
+
+    shown = registry.execute(session, "/keepalive")
+    turned_on = registry.execute(session, "/keepalive on")
+    refused = registry.execute(session, "/keepalive maybe")
+
+    assert shown.message == (
+        "Prompt-cache keepalive: off\nPrompt cache: warm until 14:05; then lapses."
+    )
+    assert turned_on.message is not None and turned_on.message.startswith(
+        "Prompt-cache keepalive: on"
+    )
+    assert refused.message == (
+        '"state" must be one of "on", "off", got "maybe".\nUsage: /keepalive [on|off]'
+    )
+    assert session.cache_keepalive_enabled is True
+
+
+def test_autocompact_timed_sets_timed_compaction(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = _IdleSession(tmp_path)
+
+    on = registry.execute(session, "/autocompact timed on")
+    assert session.timed_compaction_enabled is True
+    assert on.message is not None and on.message.startswith("Timed compaction: on")
+    session.auto_compaction_enabled = False
+    assert "does nothing" in (registry.execute(session, "/autocompact timed").message or "")
+    off = registry.execute(session, "/autocompact timed off")
+    assert off.message == "Timed compaction: off"
+    # The threshold is untouched.
+    assert session.auto_compact_token_threshold == 200
+
+
+def test_session_states_the_idle_plan(tmp_path: Path) -> None:
+    result = create_default_command_registry().execute(_IdleSession(tmp_path), "/session")
+
+    assert result.message is not None
+    assert "Prompt cache: warm until 14:05; then lapses." in result.message

@@ -88,6 +88,7 @@ from tau_agent.messages import AgentMessage, AssistantMessage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
+from tau_coding.command_args import args_from_json, args_to_json
 from tau_coding.commands import CommandContext, CommandRegistry, CommandResult, SlashCommand
 from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
@@ -116,6 +117,7 @@ from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
     QueuePromptResult,
+    SessionSetting,
     SessionTreeBranchResult,
     SessionTreeChoice,
     TerminalCommandResult,
@@ -176,6 +178,9 @@ class CommandInfo:
     usage: str
     aliases: tuple[str, ...] = ()
     search_terms: tuple[str, ...] = ()
+    #: The declared arguments, as `args_to_json` writes them; None for a
+    #: command that parses its own.
+    args: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,11 +278,12 @@ def snapshot_to_json(snapshot: SessionSnapshot) -> Json:
                 if value is None
                 else tuple(
                     CommandInfo(
-                        command.name,
-                        command.description,
-                        command.usage,
-                        tuple(command.aliases),
-                        tuple(command.search_terms),
+                        name=command.name,
+                        description=command.description,
+                        usage=command.usage,
+                        aliases=tuple(command.aliases),
+                        search_terms=tuple(command.search_terms),
+                        args=None if command.args is None else args_to_json(command.args),
                     )
                     for command in value.list_commands()
                 )
@@ -348,6 +354,7 @@ def _registry(commands: Sequence[CommandInfo]) -> CommandRegistry:
                 name=command.name,
                 description=command.description,
                 usage=command.usage,
+                args=None if command.args is None else args_from_json(command.args),
                 handler=_handled_by_the_session,
                 aliases=tuple(command.aliases),
                 search_terms=tuple(command.search_terms),
@@ -525,6 +532,12 @@ class SessionCalls(Protocol):
 
     async def set_reasoning_guard(self, enabled: bool, chars: int | None) -> None: ...
 
+    async def set_cache_keepalive(self, enabled: bool) -> None: ...
+
+    async def set_timed_compaction(self, enabled: bool) -> None: ...
+
+    async def clear_setting(self, setting: SessionSetting) -> None: ...
+
     async def export(self, destination: str | None, format: str | None) -> str:
         """Answers with the path written, on the session's machine."""
         ...
@@ -556,6 +569,8 @@ class SessionCalls(Protocol):
     async def refresh_model_catalogs(self) -> None: ...
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]: ...
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None: ...
 
     async def cycle_scoped_model(self, reverse: bool) -> None: ...
 
@@ -676,6 +691,9 @@ _SESSION_METHODS = (
     "set_auto_compaction_enabled",
     "set_auto_compact_token_threshold",
     "set_reasoning_guard",
+    "set_cache_keepalive",
+    "set_timed_compaction",
+    "clear_setting",
     "export",
     "set_session_name",
     "select_model",
@@ -689,6 +707,7 @@ _SESSION_METHODS = (
     "forget_login",
     "refresh_model_catalogs",
     "toggle_scoped_model",
+    "set_thinking_default",
     "cycle_scoped_model",
     "set_thinking_level",
     "cycle_thinking_level",
@@ -1076,6 +1095,15 @@ class SessionServer:
     async def set_reasoning_guard(self, enabled: bool, chars: int | None) -> None:
         await self._client.set_reasoning_guard(ReasoningGuardSetting(enabled=enabled, chars=chars))
 
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        await self._client.set_cache_keepalive(enabled)
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        await self._client.set_timed_compaction(enabled)
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        await self._client.clear_setting(setting)
+
     async def export(self, destination: str | None, format: str | None) -> str:
         written = await self._client.export(
             None if destination is None else Path(destination), format=format
@@ -1117,6 +1145,9 @@ class SessionServer:
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
         return list(await self._client.toggle_scoped_model(choice))
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        await self._client.set_thinking_default(choice, level)
 
     async def cycle_scoped_model(self, reverse: bool) -> None:
         await self._client.cycle_scoped_model(reverse=reverse)
@@ -1554,6 +1585,15 @@ class RemoteSessionClient:
     async def set_reasoning_guard(self, setting: ReasoningGuardSetting) -> None:
         await self._calls.set_reasoning_guard(setting.enabled, setting.chars)
 
+    async def set_cache_keepalive(self, enabled: bool) -> None:
+        await self._calls.set_cache_keepalive(enabled)
+
+    async def set_timed_compaction(self, enabled: bool) -> None:
+        await self._calls.set_timed_compaction(enabled)
+
+    async def clear_setting(self, setting: SessionSetting) -> None:
+        await self._calls.clear_setting(setting)
+
     async def export(self, destination: Path | None = None, *, format: str | None = None) -> Path:
         written = await self._calls.export(
             None if destination is None else str(destination), format
@@ -1609,6 +1649,14 @@ class RemoteSessionClient:
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
         return tuple(await self._calls.toggle_scoped_model(choice))
+
+    async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None:
+        try:
+            await self._calls.set_thinking_default(choice, level)
+        except RemoteError as exc:
+            if exc.code != "no_such_method":
+                raise
+            raise NotImplementedError("This server cannot save thinking defaults") from exc
 
     async def cycle_scoped_model(self, *, reverse: bool = False) -> None:
         await self._calls.cycle_scoped_model(reverse)

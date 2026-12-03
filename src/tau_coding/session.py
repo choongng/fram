@@ -66,6 +66,7 @@ from tau_ai.loop_cuts import cutting_looping_tool_arguments
 from tau_ai.model_catalog import ModelCatalogProvider, RuntimeModel, RuntimeModelCatalog
 from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
 from tau_ai.model_profile import ModelProfile, ProfileKey
+from tau_ai.model_profile import prompt_tokens as request_prompt_tokens
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
 from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSessions, ChildSpec
@@ -130,6 +131,17 @@ from tau_coding.history_index import (
     render_index,
     uncaptioned,
 )
+from tau_coding.idle_cache import (
+    CACHE_KEEPALIVE_ENV,
+    DEFAULT_TIMED_COMPACT_FRACTION,
+    KEEPALIVE_NAMESPACE,
+    TIMED_COMPACT_ENV,
+    IdleCacheAnchor,
+    IdleCachePolicy,
+    IdleCacheTimer,
+    keepalive_count_for_rates,
+    startup_switch,
+)
 from tau_coding.model_profiles import ModelProfileStore, context_chars_per_token
 from tau_coding.models_dev_store import ModelsDevRefreshResult, refresh_models_dev_catalog
 from tau_coding.oauth import account_id_from_access_token
@@ -152,6 +164,7 @@ from tau_coding.prompt_templates import (
     expand_prompt_template_command,
     read_prompt_templates,
 )
+from tau_coding.provider_catalog import IdleCacheSettings
 from tau_coding.provider_config import (
     OpenAICodexProviderConfig,
     OpenAICompatibleProviderConfig,
@@ -231,10 +244,10 @@ from tau_coding.session_recall import (
     with_compaction_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
+from tau_coding.session_types import SESSION_SETTINGS, ExtensionChoice, SessionSetting
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE as TREE_RUNNING_MESSAGE,
 )
-from tau_coding.session_types import ExtensionChoice
 from tau_coding.session_types import (
     ManualCompactionResult as ManualCompactionResult,
 )
@@ -243,6 +256,9 @@ from tau_coding.session_types import (
 )
 from tau_coding.session_types import (
     ModelSelectionResult as ModelSelectionResult,
+)
+from tau_coding.session_types import (
+    ModelSettingsInfo as ModelSettingsInfo,
 )
 from tau_coding.session_types import (
     QueuePromptResult as QueuePromptResult,
@@ -605,6 +621,10 @@ class CodingSessionConfig:
     owns_initial_provider: bool = False
     auto_compact_token_threshold: int | None = None
     auto_compact_enabled: bool = True
+    #: Whether an idle session keeps its 1-hour prompt cache warm. None takes
+    #: the model's `idle_cache` setting. See `tau_coding.idle_cache`.
+    cache_keepalive: bool | None = None
+    timed_compaction: bool | None = None
     #: None reads the setting from the environment.
     reasoning_guard: ReasoningGuardSetting | None = None
     #: Seconds a model's `bash` call gets when it names no timeout. None leaves
@@ -638,6 +658,12 @@ class CodingSessionConfig:
     remembered default.
     """
     index_on_first_persist: bool = False
+    """Add the session to the resume index when its first message is saved.
+
+    A session's header (its model, thinking level and so on) can be written
+    before any message; it is not resumable until there is a message to
+    resume.
+    """
     shell_command_prefix: str | None = None
     workspace_placement: WorkspacePlacement = "in_process"
     """Where the workspace this session makes for itself runs.
@@ -778,6 +804,12 @@ class CodingSession:
         self._resource_paths = resource_paths_with_cwd(config.resource_paths, config.cwd)
         self._auto_compact_token_threshold = config.auto_compact_token_threshold
         self._auto_compact_enabled = config.auto_compact_enabled
+        # The settings as the session started, which `clear_setting` returns
+        # to, and those changed since.
+        self._launch_config = config
+        self._changed_settings: set[SessionSetting] = set()
+        self._idle_cache = IdleCacheTimer(self)
+        self._idle_compaction_listeners: list[Callable[[], Awaitable[None]]] = []
         self._reasoning_guard = (
             config.reasoning_guard
             if config.reasoning_guard is not None
@@ -1721,6 +1753,7 @@ class CodingSession:
         """Set or clear the bookmark on an existing session entry."""
         if self._harness.is_running:
             raise RuntimeError(TREE_RUNNING_MESSAGE)
+        await self._idle_cache.wait_for_commit()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         entries = await self._read_session_entries()
         if target_id not in {entry.id for entry in entries}:
@@ -1747,6 +1780,7 @@ class CodingSession:
         """Move the active leaf to a previous entry, preserving existing history."""
         if self._harness.is_running:
             raise RuntimeError(TREE_RUNNING_MESSAGE)
+        await self._idle_cache.disarm()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         entries = await self._read_session_entries()
         by_id = {entry.id: entry for entry in entries}
@@ -1822,6 +1856,27 @@ class CodingSession:
         if self._preview_thinking is not None and self._preview_thinking_choice == choice:
             return self._preview_thinking
         return self._thinking_level
+
+    @property
+    def default_thinking_level(self) -> ThinkingLevel | None:
+        """The level the active model starts at; None when it has no levels.
+
+        Its saved default, else the level the session started with, else the
+        provider's default for it: what clearing the thinking level returns to.
+        """
+        levels = self.available_thinking_levels
+        if not levels:
+            return None
+        fallback = self._launch_config.thinking_level
+        provider = self._selected_provider_config()
+        level = (
+            fallback
+            if provider is None
+            else _preferred_thinking_level_for_model(provider, model=self.model, fallback=fallback)
+        )
+        if level in levels:
+            return level
+        return next((choice for choice in levels if choice != UPSTREAM_THINKING_LEVEL), levels[0])
 
     @property
     def available_thinking_levels(self) -> tuple[ThinkingLevel, ...]:
@@ -2084,11 +2139,14 @@ class CodingSession:
         """Set the reasoning guard for this session, from its next request on."""
         self._reasoning_guard = setting
         self._config = replace(self._config, reasoning_guard=setting)
+        self._changed_settings.add("reasoning-guard")
 
     def set_auto_compaction_enabled(self, enabled: bool) -> None:
         """Enable or disable automatic compaction for future turns."""
         self._auto_compact_enabled = enabled
         self._config = replace(self._config, auto_compact_enabled=enabled)
+        self._changed_settings.add("auto-compact")
+        self._rearm_idle_cache()  # timed compaction follows auto-compaction
 
     def set_auto_compact_token_threshold(self, threshold: int) -> None:
         """Set the automatic compaction threshold for future turns and enable it.
@@ -2102,6 +2160,44 @@ class CodingSession:
         self._config = replace(
             self._config, auto_compact_token_threshold=threshold, auto_compact_enabled=True
         )
+        self._changed_settings.add("auto-compact")
+        self._rearm_idle_cache()  # the size timed compaction waits for
+
+    @property
+    def changed_settings(self) -> tuple[SessionSetting, ...]:
+        """The settings changed since the session started, which `clear_setting` undoes."""
+        return tuple(key for key in SESSION_SETTINGS if key in self._changed_settings)
+
+    def clear_setting(self, setting: SessionSetting) -> None:
+        """Return `setting` to the value the session started with.
+
+        That is a launch flag's or environment variable's value, else the
+        model's or Tau's default, read again from now on.
+        """
+        launch = self._launch_config
+        if setting == "auto-compact":
+            self._auto_compact_token_threshold = launch.auto_compact_token_threshold
+            self._auto_compact_enabled = launch.auto_compact_enabled
+            self._config = replace(
+                self._config,
+                auto_compact_token_threshold=launch.auto_compact_token_threshold,
+                auto_compact_enabled=launch.auto_compact_enabled,
+            )
+        elif setting == "timed-compaction":
+            self._config = replace(self._config, timed_compaction=launch.timed_compaction)
+        elif setting == "keepalive":
+            self._config = replace(self._config, cache_keepalive=launch.cache_keepalive)
+        elif setting == "reasoning-guard":
+            self._config = replace(self._config, reasoning_guard=launch.reasoning_guard)
+            self._reasoning_guard = (
+                launch.reasoning_guard
+                if launch.reasoning_guard is not None
+                else startup_reasoning_guard()
+            )
+        else:
+            raise ValueError(f"Unknown setting: {setting}")
+        self._changed_settings.discard(setting)
+        self._rearm_idle_cache()
 
     @property
     def auto_compaction_enabled(self) -> bool:
@@ -2374,10 +2470,11 @@ class CodingSession:
                 disabled.discard(name)
             else:
                 disabled.add(name)
+        # Found afresh either way: another process may have switched them.
+        self._extension_choices = None
         if disabled == before:
             return ()
         write_disabled_extensions(home, disabled)
-        self._extension_choices = None
         return tuple(sorted(before ^ disabled))
 
     @property
@@ -2389,6 +2486,258 @@ class CodingSession:
         stats = calculate_session_stats(self._state.entries, pricing=self._pricing_for_response)
         self._session_stats_cache = (self._state, self._config, stats)
         return stats
+
+    def _idle_cache_settings(self) -> IdleCacheSettings | None:
+        """The active model's `idle_cache` setting from the catalog, if any."""
+        provider = _provider_config_for_name(self._config, self.provider_name)
+        if provider is None or not hasattr(provider, "model_metadata"):
+            return None
+        metadata = provider.model_metadata.get(self.model)
+        return None if metadata is None else metadata.idle_cache
+
+    @property
+    def cache_keepalive_enabled(self) -> bool:
+        """Whether the session keeps its prompt cache warm while it waits.
+
+        Set for the session (`set_cache_keepalive`), else on the command line,
+        else per model in the catalog; off without any of them.
+        """
+        if self._config.cache_keepalive is not None:
+            return self._config.cache_keepalive
+        started = startup_switch(CACHE_KEEPALIVE_ENV)
+        if started is not None:
+            return started
+        settings = self._idle_cache_settings()
+        return settings is not None and settings.keepalive is True
+
+    def set_cache_keepalive(self, enabled: bool) -> None:
+        """Turn keepalive on or off for this session, from this idle on."""
+        self._config = replace(self._config, cache_keepalive=enabled)
+        self._changed_settings.add("keepalive")
+        self._rearm_idle_cache()
+
+    def set_timed_compaction(self, enabled: bool) -> None:
+        """Turn timed compaction on or off for this session, from this idle on."""
+        self._config = replace(self._config, timed_compaction=enabled)
+        self._changed_settings.add("timed-compaction")
+        self._rearm_idle_cache()
+
+    def _rearm_idle_cache(self) -> None:
+        # A waiting timer reads the new settings when its action is due; this
+        # starts one only where the old settings left none. During a run,
+        # the run arms it when it settles.
+        if not self._harness.is_running:
+            self._idle_cache.resume()
+
+    @property
+    def timed_compaction_enabled(self) -> bool:
+        """Whether the session compacts before its prompt cache lapses while it waits.
+
+        A form of auto-compaction: with that off, timed compaction does nothing
+        whatever this says.
+        """
+        if self._config.timed_compaction is not None:
+            return self._config.timed_compaction
+        started = startup_switch(TIMED_COMPACT_ENV)
+        if started is not None:
+            return started
+        settings = self._idle_cache_settings()
+        return settings is not None and settings.timed_compact is True
+
+    def _last_cached_reply(self) -> tuple[int, AssistantMessage] | None:
+        """The last reply and its index, when its request wrote the 1-hour cache.
+
+        Only then is there an entry a keepalive can read: a 1-hour request is
+        not served from a 5-minute entry, and other providers record no cache
+        lifetime at all.
+        """
+        if _cache_refresher(self._harness.config.provider) is None:
+            return None
+        messages = self._harness.messages
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, AssistantMessage):
+                continue
+            usage = message.usage
+            if (
+                usage.cache_ttl != "1h"
+                or usage.cache_read + usage.cache_write == 0
+                or message.model != self.model
+            ):
+                return None
+            return index, message
+        return None
+
+    def idle_cache_policy(self) -> IdleCachePolicy:
+        """What the session will do over an idle, as its settings resolve now.
+
+        The keepalive count is the catalog's, else `floor(cacheWrite1h /
+        cacheRead)` of the cost tier that fits the last request; with neither,
+        keepalive is unavailable.
+        """
+        settings = self._idle_cache_settings()
+        fraction: float | None = None
+        if self.timed_compaction_enabled and self.auto_compact_token_threshold is not None:
+            fraction = (
+                settings.timed_compact_fraction
+                if settings is not None and settings.timed_compact_fraction is not None
+                else DEFAULT_TIMED_COMPACT_FRACTION
+            )
+        if not self.cache_keepalive_enabled:
+            return IdleCachePolicy(timed_compact_fraction=fraction)
+        count = settings.keepalive_count if settings is not None else None
+        if count is None:
+            last = self._last_cached_reply()
+            if last is not None:
+                message = last[1]
+                count = keepalive_count_for_rates(
+                    self._pricing_for_response(
+                        message.provider, message.model, request_prompt_tokens(message.usage)
+                    )
+                )
+        return IdleCachePolicy(keepalive_count=count or 0, timed_compact_fraction=fraction)
+
+    def idle_cache_anchor(self) -> IdleCacheAnchor | None:
+        """The last request that touched the cache, if an idle action can act on it."""
+        last = self._last_cached_reply()
+        if last is None:
+            return None
+        message = last[1]
+        duration = message.timing.total_duration_ms if message.timing is not None else 0
+        return IdleCacheAnchor(key=message, touched_ms=message.timestamp - duration)
+
+    def idle_compaction_due(self) -> bool:
+        """Whether the context is big enough for timed compaction to compact it.
+
+        At least the policy's fraction of the auto-compact threshold, and with
+        something before the recent entries a compaction keeps.
+        """
+        fraction = self.idle_cache_policy().timed_compact_fraction
+        threshold = self.auto_compact_token_threshold
+        if fraction is None or threshold is None or len(self._state.context_entry_ids) < 2:
+            return False
+        return self.context_token_estimate >= fraction * threshold
+
+    def add_idle_compaction_listener(
+        self, listener: Callable[[], Awaitable[None]]
+    ) -> Callable[[], None]:
+        """Call `listener` after a timed compaction; returns a function to remove it.
+
+        A timed compaction happens while no run is going on, so it reaches no
+        run's events: a host that shows the transcript, or must follow a
+        compaction with something, hears of it here.
+        """
+        self._idle_compaction_listeners.append(listener)
+
+        def remove() -> None:
+            with suppress(ValueError):
+                self._idle_compaction_listeners.remove(listener)
+
+        return remove
+
+    async def compact_idle(self) -> bool:
+        """Compact while the prompt cache is warm, before the session lets it lapse.
+
+        The same compaction a prompt would start once the context is over the
+        threshold, done sooner, while its summary request still reads the
+        cache. True if it compacted.
+        """
+        if self._harness.is_running or not self.idle_compaction_due():
+            return False
+        plan = self._recent_preserving_compaction_plan()
+        if plan is None:
+            return False
+        start = CompactionStartEvent(reason="threshold")
+        await self._extension_runtime.emit_event(start)
+        try:
+            try:
+                await self._compact_with_plan(plan, on_commit=self._idle_cache.committing)
+            finally:
+                self._idle_cache.committed()
+        except asyncio.CancelledError:
+            await self._extension_runtime.emit_event(
+                CompactionEndEvent(
+                    reason="threshold",
+                    aborted=True,
+                    will_retry=False,
+                    error_message="Timed compaction was cancelled",
+                )
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - nothing awaits the timer
+            _logger.exception("timed compaction failed")
+            await self._extension_runtime.emit_event(
+                CompactionEndEvent(
+                    reason="threshold", aborted=True, will_retry=False, error_message=str(exc)
+                )
+            )
+            return False
+        await self._extension_runtime.emit_event(
+            CompactionEndEvent(reason="threshold", will_retry=False, error_message=None)
+        )
+        for listener in tuple(self._idle_compaction_listeners):
+            try:
+                await listener()
+            except Exception:  # noqa: BLE001 - one listener must not stop the rest
+                _logger.exception("idle compaction listener failed")
+        return True
+
+    async def refresh_idle_cache(self, anchor: IdleCacheAnchor) -> Usage | None:
+        """Resend the request that produced the anchor's reply, to read its cache.
+
+        The request is the one the agent loop sent, so its prefix matches the
+        cached entry; the provider stops reading at the usage. The usage is
+        recorded in the session so the statistics count its cost.
+        """
+        last = self._last_cached_reply()
+        refresh = _cache_refresher(self._harness.config.provider)
+        if last is None or last[1] is not anchor.key or refresh is None:
+            return None
+        index, message = last
+        usage = await refresh(
+            model=self._harness.config.model,
+            system=self._harness.config.system,
+            messages=provider_context(list(self._harness.messages[:index])),
+            tools=list(self._harness.config.tools),
+            cache_ttl="1h",  # _last_cached_reply only returns replies written at 1h
+        )
+        if usage is None:
+            return None
+        current = self._last_cached_reply()
+        if current is None or current[1] is not message:
+            return usage  # the conversation moved on while it was sent
+        await self.append_custom_entry(
+            KEEPALIVE_NAMESPACE,
+            {
+                "provider": message.provider,
+                "model": message.model,
+                "usage": usage.model_dump(mode="json"),
+            },
+        )
+        return usage
+
+    def describe_idle_cache(self) -> str | None:
+        """What the session will do with its prompt cache while it waits.
+
+        None during a run, and where there is no cache to keep and neither
+        switch is on.
+        """
+        if self._harness.is_running:
+            return None
+        plan = self._idle_cache.describe()
+        if plan is None:
+            if self.cache_keepalive_enabled or self.timed_compaction_enabled:
+                return (
+                    "Prompt cache: no 1-hour cache entry to keep, so nothing happens "
+                    "while the session waits."
+                )
+            return None
+        if self.cache_keepalive_enabled and self.idle_cache_policy().keepalive_count == 0:
+            plan += (
+                " No keepalives: the model has no keepalive_count or cacheWrite1h price"
+                " in the catalog."
+            )
+        return plan
 
     def _pricing_for_response(
         self,
@@ -2475,6 +2824,7 @@ class CodingSession:
         replayed root-to-leaf path (off-path custom entries would be invisible
         to `SessionState` after resume).
         """
+        await self._idle_cache.wait_for_commit()
         entry = CustomEntry(parent_id=self._last_parent_id, namespace=namespace, data=data)
         await self._append_session_entry(entry)
         self._last_parent_id = entry.id
@@ -2898,6 +3248,9 @@ class CodingSession:
                 # An explicit preference can change even when the runtime does not.
                 self._persist_default_model_choice()
             return ModelSelectionResult(choice, changed=False)
+        # Only a real change stops the idle timer: the cache belongs to the
+        # model being left.
+        await self._idle_cache.disarm()
 
         built = await self._build_model_provider(choice, thinking_level=None, observe_headers=True)
         candidate = built.provider
@@ -3092,15 +3445,63 @@ class CodingSession:
         """Return whether a provider/model pair is in the scoped model list."""
         return choice in self.scoped_model_choices
 
-    def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
-        """Add or remove a model from the persisted scoped model list."""
+    def describe_model_settings(
+        self, choices: Sequence[ModelChoice]
+    ) -> tuple[ModelSettingsInfo, ...]:
+        """What the user has saved of each of `choices`, and what they may save."""
+        available = frozenset(self.available_model_choices)
+        scoped = frozenset(self.scoped_model_choices)
+        durable_settings = self._durable_settings_for_write()
+        described: list[ModelSettingsInfo] = []
+        for choice in choices:
+            try:
+                saved = (
+                    durable_settings.get_provider(choice.provider_name)
+                    if durable_settings is not None
+                    else None
+                )
+            except ProviderConfigError:
+                saved = None
+            described.append(
+                ModelSettingsInfo(
+                    can_star=_succeeds(
+                        self._scoped_toggle, choice, available=available, scoped=scoped
+                    ),
+                    can_set_thinking_default=_succeeds(self._thinking_default_provider, choice),
+                    thinking_default=(
+                        saved.thinking_defaults.get(choice.model) if saved is not None else None
+                    ),
+                )
+            )
+        return tuple(described)
+
+    def _durable_settings_for_write(self) -> ProviderSettings | None:
+        return cast(
+            "ProviderSettings | None",
+            getattr(self, "_durable_provider_settings", self._provider_settings),
+        )
+
+    def _scoped_toggle(
+        self,
+        choice: ModelChoice,
+        *,
+        available: frozenset[ModelChoice] | None = None,
+        scoped: frozenset[ModelChoice] | None = None,
+    ) -> Callable[..., ProviderSettings]:
+        """The writer that would toggle `choice`; raises when it cannot be starred.
+
+        `available` and `scoped`, when given, stand for the session's
+        available and scoped model choices, so a caller asking of many
+        models works them out once.
+        """
         if self._provider_settings is None:
             raise ProviderConfigError("Provider settings are not available for this session")
         if not self._saves_provider_settings():
             raise ProviderConfigError("This session does not save provider settings")
-        available = set(self.available_model_choices)
-        existing = choice in self.scoped_model_choices
-        durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
+        if available is None:
+            available = frozenset(self.available_model_choices)
+        existing = choice in (scoped if scoped is not None else self.scoped_model_choices)
+        durable_settings = self._durable_settings_for_write()
         effective = self._provider_registry.effective(choice.provider_name)
         if effective is not None and isinstance(effective.definition, DynamicProvider):
             if not (
@@ -3114,23 +3515,78 @@ class CodingSession:
                 raise ProviderConfigError(
                     f"Model is unavailable: {choice.provider_name}:{choice.model}"
                 )
-            toggle = toggle_saved_stable_scoped_model
-        else:
-            if choice not in available:
-                raise ProviderConfigError(
-                    f"Model is not available: {choice.provider_name}:{choice.model}"
-                )
-            durable_provider = (
-                durable_settings.get_provider(choice.provider_name)
-                if durable_settings is not None
-                else None
+            return toggle_saved_stable_scoped_model
+        if choice not in available:
+            raise ProviderConfigError(
+                f"Model is not available: {choice.provider_name}:{choice.model}"
             )
-            toggle = (
-                toggle_saved_scoped_model
-                if durable_provider is not None and choice.model in durable_provider.models
-                else toggle_saved_stable_scoped_model
-            )
+        durable_provider = (
+            durable_settings.get_provider(choice.provider_name)
+            if durable_settings is not None
+            else None
+        )
+        return (
+            toggle_saved_scoped_model
+            if durable_provider is not None and choice.model in durable_provider.models
+            else toggle_saved_stable_scoped_model
+        )
 
+    def _thinking_default_provider(self, choice: ModelChoice) -> ProviderConfig:
+        """The saved provider `set_thinking_default` would write `choice`'s default to.
+
+        Raises when there is none: the session saves no provider settings,
+        the provider is dynamic, or the saved provider does not list the
+        model or gives it no thinking levels.
+        """
+        if self._provider_settings is None:
+            raise ProviderConfigError("Provider settings are not available for this session")
+        if not self._saves_provider_settings():
+            raise ProviderConfigError("This session does not save provider settings")
+        effective = self._provider_registry.effective(choice.provider_name)
+        if effective is not None and isinstance(effective.definition, DynamicProvider):
+            raise ProviderConfigError(
+                f"Dynamic provider {choice.provider_name} has no saved thinking defaults"
+            )
+        durable_settings = self._durable_settings_for_write()
+        if durable_settings is None:
+            raise ProviderConfigError("Provider settings are not available for this session")
+        provider = durable_settings.get_provider(choice.provider_name)
+        if choice.model not in provider.models:
+            raise ProviderConfigError(
+                f"Model is not saved in the provider settings: "
+                f"{choice.provider_name}:{choice.model}"
+            )
+        if not provider_thinking_levels(provider, model=choice.model):
+            raise ProviderConfigError(
+                f"{choice.provider_name}:{choice.model} has no thinking levels"
+            )
+        return provider
+
+    def set_thinking_default(self, choice: ModelChoice, level: ThinkingLevel | None) -> None:
+        """Save `choice`'s default thinking level without making it active; None clears it.
+
+        Refused where `_thinking_default_provider` finds no saved provider
+        for it, and for a level the model does not offer.
+        """
+        self._thinking_default_provider(choice)
+        durable_settings = self._durable_settings_for_write()
+        updated_settings = save_provider_thinking_level(
+            provider_name=choice.provider_name,
+            model=choice.model,
+            thinking_level=level,
+            paths=self._resource_paths.home_paths,
+            fallback_settings=durable_settings,
+        )
+        if hasattr(self, "_durable_provider_settings"):
+            self._durable_provider_settings = updated_settings
+            self._apply_runtime_model_catalogs()
+        else:  # narrowly supports lightweight host/test session doubles
+            self._provider_settings = updated_settings
+
+    def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
+        """Add or remove a model from the persisted scoped model list."""
+        toggle = self._scoped_toggle(choice)
+        durable_settings = getattr(self, "_durable_provider_settings", self._provider_settings)
         updated_settings = toggle(
             provider_name=choice.provider_name,
             model=choice.model,
@@ -3388,6 +3844,9 @@ class CodingSession:
             )
         if normalized == self._thinking_level:
             return f"Thinking mode: {normalized}"
+        # The next request is sent with other thinking settings: the cached
+        # prefix no longer matches it, so keeping it warm buys nothing.
+        await self._idle_cache.disarm()
 
         previous = self._thinking_level
         self._thinking_level = normalized
@@ -3814,7 +4273,7 @@ class CodingSession:
     async def reload(self) -> CodingReloadSummary:
         """Stage and atomically publish a complete replacement snapshot."""
         self._require_idle("reload")
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         self._extension_choices = None
         before_skills = _skill_signatures(self._skills)
         before_prompt_templates = _prompt_template_signatures(self._prompt_templates)
@@ -4313,6 +4772,8 @@ class CodingSession:
                 runtime_provider_config=runtime_provider_config,
                 auto_compact_token_threshold=self._auto_compact_token_threshold,
                 auto_compact_enabled=self._auto_compact_enabled,
+                cache_keepalive=self._config.cache_keepalive,
+                timed_compaction=self._config.timed_compaction,
                 reasoning_guard=self._reasoning_guard,
                 thinking_level=self._thinking_level,
                 thinking_level_override=self._config.thinking_level_override,
@@ -4531,7 +4992,7 @@ class CodingSession:
         (transcript persistence, parent ids) mutates here, not on the discarded
         replacement instance.
         """
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         old_runtime = self._extension_runtime
         # What `remove_tools` took belongs to this session, not another one.
         # Two sessions with no id are not known to be one.
@@ -4700,7 +5161,7 @@ class CodingSession:
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:
         """Compact older context while preserving a real recent-entry boundary."""
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._flush_pending_message_writes(context=self._diagnostic_context())
         plan = self._recent_preserving_compaction_plan()
         if plan is None:
@@ -4818,6 +5279,10 @@ class CodingSession:
         self._stop_observing_queued_requests()
         self._stop_observing_restarts()
         error: BaseException | None = None
+        try:
+            await self._idle_cache.close()
+        except BaseException as exc:
+            error = exc
         try:
             await self._stop_auto_naming()
         except BaseException as exc:
@@ -4972,6 +5437,7 @@ class CodingSession:
             exit_code = raw_exit_code if isinstance(raw_exit_code, int) else None
 
         if add_to_context:
+            await self._idle_cache.wait_for_commit()
             await self._flush_pending_message_writes(context=self._diagnostic_context())
             context_message = UserMessage(
                 content=_terminal_command_context_message(
@@ -5033,7 +5499,7 @@ class CodingSession:
             )
 
         self._settle_hooks_abandoned = False
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._flush_pending_message_writes(context=context)
         await self._commit_preview()
         await self._refresh_runtime_model_limits()
@@ -5179,6 +5645,7 @@ class CodingSession:
             finally:
                 if events is not None:
                     settled_event = await self._settle_run()
+                    self._idle_cache.arm()
                 if first_run and first_user_text is not None:
                     if run_completed:
                         self._start_auto_naming(first_user_text, context=context)
@@ -5287,7 +5754,7 @@ class CodingSession:
         self._settle_hooks_abandoned = False
         await self._flush_pending_message_writes(context=context)
         await self._refresh_runtime_model_limits()
-        await self._stop_auto_naming()
+        await self._stop_background_requests()
         await self._try_auto_compact(context=context, phase="auto_compact_before_continue")
         # id() values can be reused once earlier message objects are freed.
         self._ended_message_ids.clear()
@@ -5340,6 +5807,7 @@ class CodingSession:
             finally:
                 if events is not None:
                     settled_event = await self._settle_run()
+                    self._idle_cache.arm()
         if settled_event is not None:
             yield settled_event
 
@@ -5520,6 +5988,7 @@ class CodingSession:
         if pending.entry.id not in durable_ids:
             await self._append_session_entry(pending.entry)
         self._last_parent_id = pending.entry.id
+        self._index_on_first_message()
 
         await self._refresh_persisted_state(leaf_id=self._last_parent_id)
         self._persisted_message_ids.add(message_id)
@@ -5639,11 +6108,6 @@ class CodingSession:
         self._pending_initial_entries = ()
         self._prepared_entries.clear()
         self._config = replace(self._config, defer_authoritative_writes=False)
-        try:
-            if self._config.index_on_first_persist:
-                self._index_current_session()
-        except Exception as exc:  # index is a rebuildable cache, not authority
-            self._record_session_index_diagnostic(exc)
 
     async def _append_session_entry(self, entry: SessionEntry) -> None:
         """Append one durable entry after flushing deferred session metadata."""
@@ -5676,11 +6140,6 @@ class CodingSession:
         if not self._pending_initial_entries:
             return
         await self._write_pending_initial_entries()
-        if self._config.index_on_first_persist:
-            try:
-                self._index_current_session()
-            except Exception as exc:
-                self._record_session_index_diagnostic(exc)
 
     async def _write_pending_initial_entries(self) -> None:
         durable_ids = {entry.id for entry in await self._config.storage.read_all()}
@@ -5712,6 +6171,17 @@ class CodingSession:
                 severity="warning",
             ),
         )
+
+    def _index_on_first_message(self) -> None:
+        """Make a session that was waiting for a message resumable."""
+        if not self._config.index_on_first_persist:
+            return
+        try:
+            self._index_current_session()
+        except Exception as exc:  # index is a rebuildable cache, not authority
+            self._record_session_index_diagnostic(exc)
+            return
+        self._config = replace(self._config, index_on_first_persist=False)
 
     def _index_current_session(self) -> None:
         if self._config.session_id is None or self._config.session_manager is None:
@@ -5798,6 +6268,16 @@ class CodingSession:
             manager=self._config.session_manager,
             context=context,
         )
+
+    async def _stop_background_requests(self) -> None:
+        """Stop what the session sends on its own while it waits.
+
+        The idle prompt-cache timer and a naming request still going: a run, a
+        compaction, a reload or a session switch is about to change what they
+        were sent for.
+        """
+        await self._idle_cache.disarm()
+        await self._stop_auto_naming()
 
     async def _stop_auto_naming(self) -> None:
         """Stop a naming request that is still going and use the fallback name."""
@@ -6000,8 +6480,17 @@ class CodingSession:
         plan = self._recent_preserving_compaction_plan()
         if plan is None:
             return False
+        await self._compact_with_plan(plan)
+        return True
+
+    async def _compact_with_plan(
+        self, plan: CompactionPlan, *, on_commit: Callable[[], None] | None = None
+    ) -> None:
+        """Summarize `plan`'s range and commit it; `on_commit` runs between the two."""
         tokens_before = self.context_token_estimate
         generated = await self._generate_compaction_summary(plan)
+        if on_commit is not None:
+            on_commit()
         await self._append_compaction(
             generated.text,
             first_kept_entry_id=plan.first_kept_entry_id,
@@ -6012,7 +6501,7 @@ class CodingSession:
             response_provider=generated.response_provider,
             index=generated.index,
         )
-        return True
+        return None
 
     async def _generate_compaction_summary(
         self,
@@ -7399,6 +7888,15 @@ class _BuiltProvider:
     image_support: bool | None = None
 
 
+def _succeeds(attempt: Callable[..., object], *arguments: object, **options: object) -> bool:
+    """Whether `attempt(*arguments, **options)` runs without a `ProviderConfigError`."""
+    try:
+        attempt(*arguments, **options)
+    except ProviderConfigError:
+        return False
+    return True
+
+
 def _coerced_thinking_level(
     provider: ProviderConfig,
     *,
@@ -7790,3 +8288,14 @@ def _append_session_entry_sync(storage: SessionStorage, entry: SessionEntry) -> 
             file.write(entry_to_json_line(entry))
         return
     raise RuntimeError("Session storage does not support synchronous initialization")
+
+
+def _cache_refresher(provider: object) -> Callable[..., Awaitable[Usage | None]] | None:
+    """The provider's `refresh_prompt_cache`, if it has one.
+
+    Looked up as an attribute, not with `isinstance`: the wrappers a session
+    puts around its provider forward attributes through `__getattr__`, which
+    a runtime protocol check does not see.
+    """
+    refresh = getattr(provider, "refresh_prompt_cache", None)
+    return refresh if callable(refresh) else None

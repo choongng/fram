@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -17,11 +18,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import tau_coding.session_wire as session_wire
 from conftest import isolate_home
+from model_default_helpers import model_default_session
 from pi_event_helpers import assistant_done, assistant_start
 from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding.catalog_loader import save_user_catalog_entries, user_catalog_path
+from tau_coding.command_args import CommandArgs
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.local_session_client import LocalSessionClient
@@ -37,6 +40,7 @@ from tau_coding.provider_login import (
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_client import (
+    ModelInfo,
     SessionClient,
     SessionEvent,
     SessionStateChanged,
@@ -120,9 +124,11 @@ async def test_a_snapshot_travels_with_its_tools_and_commands_as_data(
     assert [tool.parameters for tool in received.tools] == [
         dict(tool.parameters) for tool in sent.tools
     ]
-    assert [(c.name, c.aliases, c.usage) for c in received.command_registry.list_commands()] == [
-        (c.name, c.aliases, c.usage) for c in sent.command_registry.list_commands()
-    ]
+    assert [
+        (c.name, c.aliases, c.usage, c.args) for c in received.command_registry.list_commands()
+    ] == [(c.name, c.aliases, c.usage, c.args) for c in sent.command_registry.list_commands()]
+    autocompact = received.command_registry.get("autocompact")
+    assert autocompact is not None and "timed" in (autocompact.args or CommandArgs()).subcommands
     assert received.cwd == sent.cwd
     assert isinstance(received.cwd, Path)
     assert received.capabilities == sent.capabilities
@@ -1079,3 +1085,73 @@ async def test_a_question_whose_frontends_link_is_lost_goes_to_the_frontend_befo
         await acceptor.aclose()
         await shared.aclose()
         await no_stray_tasks()
+
+
+@pytest.mark.anyio
+async def test_a_models_thinking_default_is_described_and_saved_over_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, tau_paths = await model_default_session(tmp_path, monkeypatch)
+    reasoner = ModelChoice("openai", "reasoner")
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.set_thinking_default(reasoner, "high")
+        (info,) = await remote.describe_models([reasoner])
+        assert (info.thinking_levels, info.thinking_default) == (
+            ("default", "low", "high"),
+            "high",
+        )
+        assert (info.can_star, info.can_set_thinking_default) == (True, True)
+        assert load_provider_settings(tau_paths).get_provider("openai").thinking_defaults == {
+            "reasoner": "high"
+        }
+
+        # A `ProviderConfigError` there arrives as the `ValueError` it is.
+        with pytest.raises(ValueError, match="not available"):
+            await remote.set_thinking_default(reasoner, "medium")
+
+        await remote.set_thinking_default(reasoner, None)
+        (info,) = await remote.describe_models([reasoner])
+        assert info.thinking_default is None
+        assert session.model == "plain"
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_session_that_cannot_save_thinking_defaults_says_so_over_the_wire(
+    tmp_path: Path,
+) -> None:
+    async with served(LocalSessionClient(_Session(tmp_path))) as remote:
+        with pytest.raises(NotImplementedError, match="cannot save thinking defaults"):
+            await remote.set_thinking_default(ModelChoice("acme", "large"), "high")
+
+
+def test_a_model_described_by_a_build_before_thinking_defaults_still_decodes() -> None:
+    info = ModelInfo(
+        provider_name="acme",
+        model="large",
+        name="Large",
+        api="openai-completions",
+        base_url="",
+        reasoning=False,
+        input=("text",),
+        context_window=1000,
+        max_tokens=100,
+        cost={},
+    )
+    old = [
+        {
+            key: value
+            for key, value in json.loads(session_wire._dump(ModelInfo, info)).items()
+            if key
+            not in {"thinking_levels", "thinking_default", "can_star", "can_set_thinking_default"}
+        }
+    ]
+
+    (decoded,) = session_wire._load(tuple[ModelInfo, ...], json.dumps(old))
+
+    assert decoded == info
+    assert (decoded.thinking_levels, decoded.thinking_default, decoded.can_star) == (
+        (),
+        None,
+        False,
+    )
