@@ -37,7 +37,7 @@ top-level `oldText`/`newText` pair, and `edits` as a JSON string.
 
 ## What the checker covers
 
-It covers the JSON Schema keywords Tau's tools use:
+It covers the JSON Schema keywords Tau's tools and slash commands use:
 
 - `type`: one name or a list of names. The names are `string`, `integer`,
   `number`, `boolean`, `array`, `object` and `null`. `true` is not an integer or
@@ -48,10 +48,22 @@ It covers the JSON Schema keywords Tau's tools use:
   checks each undeclared key against it.
 - `enum`: the value must equal one of the options. `true` does not equal `1`.
 - `items`: one schema, checked against each element. The list form is ignored.
+- `anyOf`: the value must fit one branch, and a `true` branch fits anything.
+  When none fits, the error lists the branches, except for a non-string value
+  that only one branch's type takes: then that branch's own problem is named,
+  such as "must be at least 1".
+- `minimum`: a number must not be less than it.
+- `pattern`: a string must match it, unanchored as in JSON Schema. A pattern
+  that does not compile checks nothing.
 
-Any other keyword (`anyOf`, `oneOf`, `$ref`, `pattern`, `minimum`, `minItems`,
-`format` and the rest) is ignored, so a schema that uses one is only checked for
-the keywords above. An unknown `type` name is ignored too.
+No built-in tool declares the last three; slash commands' argument schemas do.
+Any other keyword (`oneOf`, `$ref`, `minItems`, `format` and the rest) is
+ignored, so a schema that uses one is only checked for the keywords above. An
+unknown `type` name is ignored too.
+
+Two more helpers serve those commands: `value_problems(schema, value, name)`
+checks one value, and `describe_schema(schema)` names the values a schema
+accepts, by its `title`, its `enum` values, its `anyOf` branches or its type.
 
 An optional argument sent as `null` counts as not sent: models often fill unused
 optional arguments with `null`, and tools read a missing argument and `null` the

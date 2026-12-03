@@ -59,6 +59,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 from tau_wire.call_times import CallTimes
@@ -369,6 +370,37 @@ class CreditTaker(Protocol):
     def wake(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class CallRate:
+    """How fast a peer may call: `burst` at once, then `per_second` on average."""
+
+    per_second: float
+    burst: int
+
+    def __post_init__(self) -> None:
+        if not self.per_second > 0 or self.burst < 1:
+            raise ValueError("a call rate is a positive rate and a burst of at least one")
+
+
+class _Bucket:
+    """A token bucket: one token a call, refilled at the rate's pace."""
+
+    def __init__(self, rate: CallRate) -> None:
+        self._rate = rate
+        self._tokens = float(rate.burst)
+        self._at = time.monotonic()
+
+    def take(self) -> bool:
+        now = time.monotonic()
+        rate = self._rate
+        self._tokens = min(rate.burst, self._tokens + (now - self._at) * rate.per_second)
+        self._at = now
+        if self._tokens < 1:
+            return False
+        self._tokens -= 1
+        return True
+
+
 class Connection:
     """One side of a conversation over a link.
 
@@ -381,6 +413,12 @@ class Connection:
     are meant to read its errors, as a tool executor's are, turns it off, and
     the peer is sent what the exception said, as `str` gives it. The type's
     name travels beside the message and not in it, and is in the log here.
+
+    Two caps are for a peer that is not trusted, and are off unless given.
+    `max_stream_bytes` is the most the sinks of one of this side's calls take,
+    together, while it runs (see `tau_wire.streams`). `call_rate` is how fast the
+    peer may call this side; a call over it is refused as ``overloaded``, and
+    the connection stays up.
     """
 
     def __init__(
@@ -395,6 +433,8 @@ class Connection:
         max_outbound_calls: int = DEFAULT_MAX_OUTBOUND_CALLS,
         max_exports: int = DEFAULT_MAX_EXPORTS,
         stream_window: int = 256 * 1024,
+        max_stream_bytes: int | None = None,
+        call_rate: CallRate | None = None,
         cancel_grace: float = DEFAULT_CANCEL_GRACE,
         close_grace: float = DEFAULT_CLOSE_GRACE,
         ack_delay: float = ACK_DELAY_SECONDS,
@@ -422,6 +462,9 @@ class Connection:
         if bootstrap is not None:
             self.exports.set_bootstrap(bootstrap)
         self.stream_window = stream_window
+        self.max_stream_bytes = max_stream_bytes
+        """The most the sinks of one of this side's calls take together; None for no cap."""
+        self._call_bucket = None if call_rate is None else _Bucket(call_rate)
         self.cancel_grace = cancel_grace
         self.close_grace = close_grace
         self._senders: weakref.WeakValueDictionary[int, CreditTaker] = weakref.WeakValueDictionary()
@@ -1228,6 +1271,8 @@ class Connection:
         export = self.exports.get(frame.capability_id)
         if len(self._handlers) >= self._max_inbound_calls:
             refusal = RemoteError("overloaded", "too many calls in flight")
+        elif self._call_bucket is not None and not self._call_bucket.take():
+            refusal = RemoteError("overloaded", "too many calls too quickly")
         elif export is None:
             refusal = RemoteError("no_such_capability")
         elif (
@@ -1386,6 +1431,7 @@ def _read_error(payload: bytes, limits: Limits) -> BaseException:
 
 __all__ = [
     "BOOTSTRAP_ID",
+    "CallRate",
     "Connection",
     "InboundCall",
     "PendingCall",

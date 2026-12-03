@@ -42,6 +42,7 @@ from tau_wire.schema import (
 from tau_wire.streams import (
     MAX_WINDOW,
     SINK_INTERFACE,
+    CallStreams,
     RemoteSink,
     SinkReceiver,
     is_sink_type,
@@ -223,6 +224,8 @@ class MessageCodec:
         self.adopted: list[RemoteRef] = []
         self.exported: list[int] = []
         self.receivers: list[SinkReceiver] = []
+        # Set on a call's arguments: the stream cap its sinks share.
+        self.call_streams: CallStreams | None = None
 
     def encode_capability(self, value: object, declared: object) -> cbor2.CBORTag:
         connection = self.connection
@@ -291,6 +294,7 @@ class MessageCodec:
             cast(Any, value),
             lambda item: from_wire(item, item_type, MessageCodec(connection)),
             connection.stream_window,
+            self.call_streams,
         )
         receiver.capability_id = self.export(receiver, SINK_INTERFACE, lambda: receiver)
         self.receivers.append(receiver)
@@ -430,6 +434,7 @@ class Stub:
         bound = method.signature.bind(*args, **kwargs)
         bound.apply_defaults()
         codec = MessageCodec(ref.connection)
+        codec.call_streams = CallStreams()
         try:
             arguments = {
                 parameter.name: to_wire(bound.arguments[parameter.name], parameter.declared, codec)
@@ -441,7 +446,7 @@ class Stub:
             raise
         for receiver in codec.receivers:
             # A sink of the caller's that fails takes the call down with it.
-            receiver.carrier = pending
+            receiver.carried_by(pending)
         return StubCall(self._spec, method, pending)
 
 

@@ -13,6 +13,7 @@ import pytest
 
 from tau_wire import (
     PREAMBLE,
+    CallRate,
     Connection,
     Disconnected,
     Frame,
@@ -505,3 +506,29 @@ async def test_calls_in_flight_are_bounded_and_the_bound_is_said_locally() -> No
         release.set()
         await asyncio.gather(*held)
         assert await client.call(0, "hold", {}) is None
+
+
+async def test_calls_over_the_rate_are_refused_and_the_connection_stays_up() -> None:
+    async def echo(value: int) -> int:
+        return value
+
+    served = FunctionTarget(echo=echo)
+    async with connected(served=served, call_rate=CallRate(per_second=0.001, burst=3)) as (
+        client,
+        _,
+    ):
+        replies = await asyncio.gather(
+            *(client.call(0, "echo", {"value": n}) for n in range(5)), return_exceptions=True
+        )
+        assert replies[:3] == [0, 1, 2]
+        for refused in replies[3:]:
+            assert isinstance(refused, RemoteError) and refused.code == "overloaded"
+            assert "too quickly" in refused.message
+        assert not client.closed
+
+
+def test_a_call_rate_must_allow_some_calls() -> None:
+    with pytest.raises(ValueError):
+        CallRate(per_second=0, burst=1)
+    with pytest.raises(ValueError):
+        CallRate(per_second=1, burst=0)
