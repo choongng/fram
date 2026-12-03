@@ -29,7 +29,11 @@ from tau_coding.provider_config import (
     resolve_provider_selection,
     resolve_startup_thinking_level,
 )
-from tau_coding.provider_runtime import ClosableModelProvider, create_model_provider
+from tau_coding.provider_runtime import (
+    ClosableModelProvider,
+    create_model_provider,
+    outbound_huggingface_inference_provider,
+)
 from tau_coding.resources import ResourceDiagnostic
 from tau_coding.session import (
     CodingSession,
@@ -331,7 +335,10 @@ async def run_tui_app(
                 selection.provider,
                 # A live Codex default is validated by the staged session loader.
                 model=selection.model if selection.model in selection.provider.models else None,
-                inference_provider=inference_provider,
+                inference_provider=outbound_huggingface_inference_provider(
+                    inference_provider,
+                    inference_provider_mode,
+                ),
                 thinking_level=(
                     resolve_startup_thinking_level(
                         selection.provider,

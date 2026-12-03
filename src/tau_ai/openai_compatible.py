@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
+from dataclasses import replace
 from json import JSONDecodeError, dumps, loads
 from typing import Any, Protocol
 
@@ -101,6 +102,13 @@ class OpenAICompatibleProvider:
         if self._client is not None and self._owns_client:
             await self._client.aclose()
             self._client = None
+
+    def set_response_headers_observer(
+        self,
+        observer: Callable[[Mapping[str, str]], None] | None,
+    ) -> None:
+        """Replace the host callback that observes completed response headers."""
+        self._config = replace(self._config, response_headers_observer=observer)
 
     def stream_response(
         self,
@@ -193,11 +201,15 @@ class OpenAICompatibleProvider:
             cache_prompt=self._config.cache_prompt,
             id_slot=llama_slot_for_session(session_id, self._config.id_slot_count),
         )
+        is_openrouter = self._config.provider_name == "openrouter"
         return self._stream(
             model=model,
             url=f"{self._config.base_url.rstrip('/')}/chat/completions",
             payload=payload,
-            parser_factory=_ChatStreamParser,
+            parser_factory=lambda: _ChatStreamParser(
+                parse_openrouter_metadata=is_openrouter,
+            ),
+            request_headers=({"X-OpenRouter-Metadata": "enabled"} if is_openrouter else None),
             session_id=affinity_id,
             session_affinity_format=self._session_affinity_format(responses=False),
             has_images=(self._config.supports_images and messages_have_images(messages)),
@@ -245,6 +257,7 @@ class OpenAICompatibleProvider:
         url: str,
         payload: Mapping[str, JSONValue],
         parser_factory: Callable[[], _StreamParser],
+        request_headers: Mapping[str, str] | None = None,
         session_id: str | None = None,
         session_affinity_format: str | None = None,
         has_images: bool = False,
@@ -263,6 +276,8 @@ class OpenAICompatibleProvider:
             api_key = self._config.api_key
             request_url = url
             headers = dict(self._config.headers or {})
+            for key, value in (request_headers or {}).items():
+                _set_header(headers, key, value)
             if self._config.provider_name == "github-copilot" and has_images:
                 headers["Copilot-Vision-Request"] = "true"
             if self._config.credential_resolver is not None:
@@ -455,6 +470,34 @@ class OpenAICompatibleProvider:
         return status_code is None or _is_transient_status(status_code)
 
 
+def _set_header(headers: dict[str, str], name: str, value: str) -> None:
+    """Set one canonical header without leaving duplicates with different casing."""
+    for key in [key for key in headers if key.casefold() == name.casefold()]:
+        del headers[key]
+    headers[name] = value
+
+
+def _selected_openrouter_providers(metadata: object) -> set[str]:
+    """Return explicitly selected, nonempty providers from OpenRouter metadata."""
+    if not isinstance(metadata, Mapping):
+        return set()
+    endpoints = metadata.get("endpoints")
+    if not isinstance(endpoints, Mapping):
+        return set()
+    available = endpoints.get("available")
+    if not isinstance(available, list):
+        return set()
+
+    selected: set[str] = set()
+    for endpoint in available:
+        if not isinstance(endpoint, Mapping) or endpoint.get("selected") is not True:
+            continue
+        provider = endpoint.get("provider")
+        if isinstance(provider, str) and (normalized := provider.strip()):
+            selected.add(normalized)
+    return selected
+
+
 def _response_header_value(response: httpx.Response, header_name: str | None) -> str | None:
     """Return one normalized response metadata header when configured."""
     if header_name is None:
@@ -522,7 +565,7 @@ class _StreamParser(Protocol):
 class _ChatStreamParser:
     """Parser for OpenAI `/chat/completions` SSE chunks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, parse_openrouter_metadata: bool = False) -> None:
         self.emitted_content = False
         self.fatal = False
         # Read as the response starts: by then the request has left any queue,
@@ -535,6 +578,8 @@ class _ChatStreamParser:
         self._finish_reason: str | None = None
         self._loop_cut: AssistantMessageDiagnostic | None = None
         self._usage: Usage | None = None
+        self._parse_openrouter_metadata = parse_openrouter_metadata
+        self._selected_openrouter_providers: set[str] = set()
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
@@ -544,6 +589,11 @@ class _ChatStreamParser:
         if chunk is None:
             self.fatal = True
             return [ProviderErrorEvent(message="Provider returned invalid JSON chunk")], True
+
+        if self._parse_openrouter_metadata:
+            self._selected_openrouter_providers.update(
+                _selected_openrouter_providers(chunk.get("openrouter_metadata"))
+            )
 
         # The final usage chunk (from stream_options) carries usage at the top
         # level and often has empty choices.
@@ -617,6 +667,11 @@ class _ChatStreamParser:
                     content=content,
                     usage=self._usage or Usage(),
                     diagnostics=[self._loop_cut] if self._loop_cut is not None else None,
+                    response_provider=(
+                        next(iter(self._selected_openrouter_providers))
+                        if len(self._selected_openrouter_providers) == 1
+                        else None
+                    ),
                 ),
                 finish_reason=self._finish_reason,
             )

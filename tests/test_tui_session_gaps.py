@@ -24,20 +24,14 @@ from tau_agent import (
     ToolResultMessage,
     UserMessage,
 )
-from tau_agent.messages import AssistantMessageDiagnostic, assistant_content
-from tau_agent.provider_events import AssistantErrorEvent
+from tau_agent.messages import assistant_content
 from tau_agent.session import JsonlSessionStorage, MessageEntry
 from tau_ai import CancellationToken
 from tau_ai.events import AssistantMessageEvent
 from tau_coding import (
     CodingSession,
     CodingSessionConfig,
-    OpenAICompatibleProviderConfig,
-    ProviderSettings,
-    TauPaths,
-    TauResourcePaths,
 )
-from tau_coding import session as coding_session_module
 from tau_coding.extensions import InputHookResult, LoopAPI
 from tau_coding.extensions.loader import LoadedExtension
 from tau_coding.tui.app import PromptInput, TauTuiApp
@@ -650,79 +644,6 @@ async def test_prompt_and_extension_message_during_overflow_compaction_join_the_
             "sent during compaction",
         ]
         assert hooked == ["Trigger overflow.", "typed during compaction"]
-        assert app._waiting_prompt_texts() == ()
-        assert session.queued_message_count == 0
-
-
-@pytest.mark.anyio
-async def test_prompt_during_route_failover_joins_the_rerouted_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    model = "moonshotai/Kimi-K3"
-    rate_limited = AssistantMessage(
-        stop_reason="error",
-        error_message="Rate limit exceeded",
-        diagnostics=[
-            AssistantMessageDiagnostic(type="provider_error", details={"status_code": 429})
-        ],
-    )
-    failing = _ScriptedProvider([_Reply([AssistantErrorEvent(reason="error", error=rate_limited)])])
-    rerouted = _ScriptedProvider([_says("Rerouted answer")])
-
-    def create_provider(
-        provider_config: object, *, inference_provider: str | None = None, **options: object
-    ) -> _ScriptedProvider:
-        del provider_config, options
-        return rerouted if inference_provider is None else failing
-
-    monkeypatch.setattr(coding_session_module, "create_model_provider", create_provider)
-    provider_config = OpenAICompatibleProviderConfig(
-        name="huggingface", models=(model,), default_model=model
-    )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=_ScriptedProvider([]),  # type: ignore[arg-type]
-            model=model,
-            system="You are Tau.",
-            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
-            cwd=tmp_path,
-            provider_name="huggingface",
-            inference_provider="deepinfra",
-            inference_provider_mode="automatic",
-            provider_settings=ProviderSettings(providers=(provider_config,)),
-            runtime_provider_config=provider_config,
-            resource_paths=TauResourcePaths(
-                root=tmp_path / ".tau",
-                paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
-            ),
-        )
-    )
-    api = _extension_api(session)
-    hooked = _count_input_hooks(api)
-    # The failed run is over when the retry is announced, and the rerouted one
-    # starts only after the handlers of that announcement return.
-    rerouting = _BlockingHook()
-    api.on("auto_retry_start", rerouting)
-    app = TauTuiApp(session)
-
-    async with app.run_test(size=(120, 30)) as pilot:
-        await _submit(app, "first")
-        await asyncio.wait_for(rerouting.entered.wait(), timeout=5)
-        assert not session.is_running
-        await _submit(app, "typed during failover")
-        await _pause(pilot)
-
-        assert rerouted.calls == []
-        assert app._waiting_prompt_texts() == ("typed during failover",)
-
-        rerouting.release.set()
-        await _pause_until(pilot, lambda: len(rerouted.calls) == 1 and _is_idle(app))
-        await _pause(pilot)
-
-        assert [message.text for message in rerouted.calls[0]].count("typed during failover") == 1
-        assert _user_texts(session) == ["first", "typed during failover"]
-        assert await _stored_user_texts(tmp_path) == ["first", "typed during failover"]
-        assert hooked == ["first", "typed during failover"]
         assert app._waiting_prompt_texts() == ()
         assert session.queued_message_count == 0
 

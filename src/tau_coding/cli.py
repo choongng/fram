@@ -59,7 +59,11 @@ from tau_coding.provider_config import (
     save_provider_settings,
     upsert_openai_compatible_provider,
 )
-from tau_coding.provider_runtime import ClosableModelProvider, create_model_provider
+from tau_coding.provider_runtime import (
+    ClosableModelProvider,
+    create_model_provider,
+    outbound_huggingface_inference_provider,
+)
 from tau_coding.reasoning_guard import REASONING_GUARD_ENV, parse_reasoning_guard
 from tau_coding.rendering import PrintOutputMode, create_event_renderer
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
@@ -1435,7 +1439,10 @@ async def run_openai_rpc_mode(
         selection.provider,
         # The staged loader resolves saved live Codex defaults before activation.
         model=selection.model if selection.model in selection.provider.models else None,
-        inference_provider=inference_provider,
+        inference_provider=outbound_huggingface_inference_provider(
+            inference_provider,
+            inference_provider_mode,
+        ),
         thinking_level=(
             resolve_startup_thinking_level(
                 selection.provider,
@@ -1617,7 +1624,10 @@ async def run_openai_print_mode(
                 if static_selection.model in static_selection.provider.models
                 else None
             ),
-            inference_provider=runtime_inference,
+            inference_provider=outbound_huggingface_inference_provider(
+                runtime_inference,
+                runtime_inference_mode,
+            ),
             thinking_level=(
                 resolve_startup_thinking_level(
                     static_selection.provider,
