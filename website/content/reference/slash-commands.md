@@ -32,6 +32,7 @@ any other, so a command shown without arguments refuses one.
 | `/tree` | Branch from an earlier point in the session tree |
 | `/name <new name>` | Rename the current session and, in supported terminals, the terminal tab title |
 | `/model` | Refresh provider catalogs and open the [Models dialog](/guides/tui/#models-and-starring): choose the active model, star models for the Ctrl+P / Shift+Ctrl+P quick-cycle, and set each model's default thinking level |
+| `/model-probe [model]` | Ask a custom provider's server for the current or named model's [context window](/guides/providers-and-models/#context-windows-from-the-server), loading the model if it must, and save it to `~/.tau/catalog.toml` |
 | `/tools` | Browse active tools and open their full descriptions |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |
