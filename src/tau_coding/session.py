@@ -5240,6 +5240,16 @@ class CodingSession:
             replaced_entry_count=plan.replaced_entry_count,
         )
 
+    async def compact_if_due(self) -> bool:
+        """Compact now if the context is past the automatic threshold.
+
+        What `prompt` does before it starts a run, for a host that must know
+        whether it happened: a shared adapter instance follows a compaction
+        with the list of its open handles. True if it compacted.
+        """
+        await self._idle_cache.disarm()
+        return await self._maybe_auto_compact()
+
     async def compact(self, instructions: str | None = None) -> str:
         """Generate a manual compaction summary and rebuild active context."""
         result = await self.compact_detailed(instructions)
