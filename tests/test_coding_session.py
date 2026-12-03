@@ -77,7 +77,11 @@ from tau_coding import (
 from tau_coding import provider_config as provider_config_module
 from tau_coding import session as coding_session_module
 from tau_coding.codex_model_store import cached_codex_model_catalog, save_codex_model_catalog
-from tau_coding.context_window import DEFAULT_AUTO_COMPACT_TOKEN_CAP, estimate_context_tokens
+from tau_coding.context_window import (
+    DEFAULT_AUTO_COMPACT_TOKEN_CAP,
+    auto_compaction_threshold_for_context_window,
+    estimate_context_tokens,
+)
 from tau_coding.events import (
     AgentSettledEvent,
     PromptCacheMissEvent,
@@ -101,6 +105,7 @@ from tau_coding.session import (
     is_context_overflow_error,
     is_retryable_huggingface_route_error,
     parse_terminal_command,
+    stated_context_window,
 )
 from tau_coding.session_recall import split_compaction_index
 from tau_coding.thinking import ThinkingLevel
@@ -9559,6 +9564,59 @@ def test_llama_cpp_context_size_error_is_an_overflow() -> None:
     )
 
     assert is_context_overflow_error(message)
+
+
+def test_an_overflow_error_states_the_window_it_ran_into() -> None:
+    def error(text: str) -> AssistantMessage:
+        return AssistantMessage(stop_reason="error", error_message=text)
+
+    assert (
+        stated_context_window(
+            error(
+                "request (49241 tokens) exceeds the available context size (49152 tokens), "
+                "try increasing it"
+            )
+        )
+        == 49152
+    )
+    assert (
+        stated_context_window(error("This model's maximum context length is 32768 tokens."))
+        == 32768
+    )
+    assert stated_context_window(error("maximum context length was exceeded")) is None
+
+
+@pytest.mark.anyio
+async def test_an_overflow_that_states_a_smaller_window_sets_it_for_the_session(
+    tmp_path: Path,
+) -> None:
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    provider = FakeProvider(
+        [
+            [
+                assistant_error(
+                    message=(
+                        "request (49241 tokens) exceeds the available context size "
+                        "(49152 tokens), try increasing it"
+                    )
+                )
+            ],
+            [
+                assistant_start(model="fake"),
+                assistant_done(message=AssistantMessage(content="Answer")),
+            ],
+        ]
+    )
+    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    assert session.context_window_tokens > 49152
+
+    await _collect_session_events(session.prompt("Trigger overflow."))
+
+    assert session.context_window_tokens == 49152
+    assert session.context_window_source == "stated by the provider's overflow error"
+    assert session.auto_compact_token_threshold == auto_compaction_threshold_for_context_window(
+        49152
+    )
 
 
 @pytest.mark.anyio

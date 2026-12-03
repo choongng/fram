@@ -69,6 +69,8 @@ from tau_ai.model_profile import ModelProfile, ProfileKey
 from tau_ai.model_profile import prompt_tokens as request_prompt_tokens
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.branding import BRANDING
+from tau_coding.catalog_edit import save_served_window
+from tau_coding.catalog_loader import builtin_catalog
 from tau_coding.child_sessions import ChildHandle, ChildLaunch, ChildSessions, ChildSpec
 from tau_coding.codex_model_store import (
     cached_codex_model_catalog,
@@ -222,6 +224,11 @@ from tau_coding.resources import (
     resource_paths_with_cwd,
     resource_paths_with_project_trust,
 )
+from tau_coding.served_models import (
+    SERVED_MODELS_TIMEOUT_SECONDS,
+    load_served_model,
+    served_context_window,
+)
 from tau_coding.session_export import (
     default_session_export_artifact_path,
     export_session_artifact,
@@ -245,7 +252,12 @@ from tau_coding.session_recall import (
     with_compaction_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
-from tau_coding.session_types import SESSION_SETTINGS, ExtensionChoice, SessionSetting
+from tau_coding.session_types import (
+    SESSION_SETTINGS,
+    ExtensionChoice,
+    SessionSetting,
+    stated_context_window,
+)
 from tau_coding.session_types import (
     TREE_RUNNING_MESSAGE as TREE_RUNNING_MESSAGE,
 )
@@ -868,6 +880,14 @@ class CodingSession:
         self._runtime_model_limits: RuntimeModelLimits | None = None
         self._runtime_model_limits_key: tuple[str, str] | None = None
         self._model_limits_discovery_error: str | None = None
+        # Windows an overflow error stated, by provider and model: below what
+        # anything declared, so they win for the rest of the session.
+        self._stated_context_windows: dict[tuple[str, str], int] = {}
+        # Windows a custom provider's server reported after a first answer,
+        # for models the catalog had none for; and which models were asked.
+        self._served_context_windows: dict[tuple[str, str], int] = {}
+        self._served_windows_asked: set[tuple[str, str]] = set()
+        self._window_probe_running = False
         self._project_trust_resolution = project_trust_resolution
         # The project the resolution is about: the root of the workspace.
         self._project_trust_path = project_trust_path or CanonicalProjectPath(config.cwd)
@@ -2155,6 +2175,9 @@ class CodingSession:
 
     def _model_auto_compact_limit(self) -> int | None:
         """The selected model's own compaction limit, or None when nothing declares it."""
+        learned = self._learned_context_window()
+        if learned is not None:
+            return auto_compaction_threshold_for_context_window(learned[0])
         if self._runtime_model_limits_key == (self.provider_name, self.model):
             limits = self._runtime_model_limits
             if limits is not None:
@@ -2265,8 +2288,22 @@ class CodingSession:
         declared = self._declared_context_window()
         return None if declared is None else declared[0]
 
+    def _learned_context_window(self) -> tuple[int, str] | None:
+        """A window this session learned from the provider's server, if any."""
+        key = (self.provider_name, self.model)
+        stated = self._stated_context_windows.get(key)
+        if stated is not None:
+            return stated, "stated by the provider's overflow error"
+        served = self._served_context_windows.get(key)
+        if served is not None:
+            return served, "reported by the provider's server"
+        return None
+
     def _declared_context_window(self) -> tuple[int, str] | None:
         """The selected model's window and where it was declared, if anywhere."""
+        learned = self._learned_context_window()
+        if learned is not None:
+            return learned
         if self._runtime_model_limits_key == (self.provider_name, self.model):
             limits = self._runtime_model_limits
             if limits is not None:
@@ -4276,10 +4313,145 @@ class CodingSession:
         self._owned_providers.append(provider)
         self._activate_runtime_provider(provider, provider_config)
 
+    def _learn_stated_context_window(self, message: AssistantMessage) -> None:
+        """Keep the window an overflow error states, when it is below the one in use.
+
+        A server that does not report its window still states it when it
+        refuses a request, as llama.cpp does. Without this, compaction would
+        go on aiming at a window the server does not have.
+        """
+        stated = stated_context_window(message)
+        if stated is not None and stated < self.context_window_tokens:
+            self._stated_context_windows[(self.provider_name, self.model)] = stated
+            self._invalidate_context_usage_cache()
+
     def _invalidate_runtime_model_limits(self) -> None:
         self._runtime_model_limits = None
         self._runtime_model_limits_key = None
         self._model_limits_discovery_error = None
+
+    def _served_window_provider(self) -> OpenAICompatibleProviderConfig | None:
+        """The active provider, when its server is asked for windows.
+
+        Only a provider the built-in catalog does not define: a local or
+        custom server, whose window is whatever it was started with.
+        """
+        provider = self._selected_provider_config()
+        if not isinstance(provider, OpenAICompatibleProviderConfig):
+            return None
+        if environ.get("TAU_OFFLINE") is not None:
+            return None
+        if provider.name in {entry.name for entry in builtin_catalog()}:
+            return None
+        return provider
+
+    async def _learn_served_window_after_answer(self) -> None:
+        """Ask a custom provider's server for a window the catalog does not have.
+
+        Asked once per model, after its first successful answer: by then the
+        server has loaded the model, and a llama-swap host reports a window
+        only for a model it has loaded. A window it reports is used for the
+        rest of the session and saved to the user catalog, so the next session
+        has it from the start. Nothing here may fail the turn.
+        """
+        key = (self.provider_name, self.model)
+        if key in self._served_windows_asked:
+            return
+        self._served_windows_asked.add(key)
+        provider = self._served_window_provider()
+        if provider is None or self._declared_context_window() is not None:
+            return
+        try:
+            window = await served_context_window(
+                provider, self.model, credential_store=self._credential_store
+            )
+        except Exception as exc:  # any failure to ask is the server's, not the turn's
+            self._model_limits_discovery_error = str(exc)
+            return
+        if window is None:
+            return
+        self._served_context_windows[key] = window
+        self._invalidate_context_usage_cache()
+        try:
+            save_served_window(
+                provider.name, self.model, window, paths=self._resource_paths.home_paths
+            )
+        except Exception as exc:  # the window is still used; only saving it failed
+            self._model_limits_discovery_error = f"window {window} not saved: {exc}"
+
+    async def probe_model_window(self, model: str | None = None) -> str:
+        """Ask the provider's server for `model`'s window, loading it if it must.
+
+        For `/model-probe`. Unlike the ask after a first answer, this asks even
+        when the catalog has a window, and the answer replaces it: a server
+        restarted with a new `--ctx-size` is noticed only this way. A
+        llama-swap host reports a window only for a model it has loaded, so
+        when the first ask gives none, a one-token request loads the model and
+        the server is asked again. Returns what happened, for the user.
+        """
+        model = model or self.model
+        label = f"{self.provider_name}:{model}"
+        if environ.get("TAU_OFFLINE") is not None:
+            return f"Not probing {label}: TAU_OFFLINE is set."
+        provider = self._served_window_provider()
+        if provider is None:
+            return (
+                f"Not probing {label}: only a custom OpenAI-compatible provider's server "
+                "is asked; this provider's windows come from the catalog."
+            )
+        if self.is_running:
+            return (
+                f"Not probing {label} during a run: loading a model may unload the one answering."
+            )
+        if self._window_probe_running:
+            return f"Not probing {label}: a probe is already running."
+        self._window_probe_running = True
+        try:
+            return await self._probe_model_window(provider, model, label)
+        finally:
+            self._window_probe_running = False
+
+    async def _probe_model_window(
+        self, provider: OpenAICompatibleProviderConfig, model: str, label: str
+    ) -> str:
+        loaded = False
+        try:
+            window = await served_context_window(
+                provider,
+                model,
+                credential_store=self._credential_store,
+                timeout_seconds=SERVED_MODELS_TIMEOUT_SECONDS,
+            )
+            if window is None:
+                await load_served_model(provider, model, credential_store=self._credential_store)
+                loaded = True
+                window = await served_context_window(
+                    provider,
+                    model,
+                    credential_store=self._credential_store,
+                    timeout_seconds=SERVED_MODELS_TIMEOUT_SECONDS,
+                )
+        except Exception as exc:  # reported to the user, who asked
+            return f"Could not probe {label}: {exc}"
+        if window is None:
+            after = " after loading it" if loaded else ""
+            return f"{label}: the server reports no context window{after}."
+        before = provider.context_windows.get(model)
+        self._served_context_windows[(provider.name, model)] = window
+        # The server's answer now is newer than any window an earlier overflow stated.
+        self._stated_context_windows.pop((provider.name, model), None)
+        self._served_windows_asked.add((provider.name, model))
+        self._invalidate_context_usage_cache()
+        reported = f"{label} serves a {window:,}-token window"
+        if before is not None and before != window:
+            reported += f" (the catalog had {before:,})"
+        try:
+            path = save_served_window(
+                provider.name, model, window, paths=self._resource_paths.home_paths
+            )
+        except Exception as exc:  # the window is still used; only saving it failed
+            return f"{reported}; used for this session, but not saved: {exc}"
+        return f"{reported}; saved to {path}."
 
     async def _refresh_runtime_model_limits(self) -> None:
         key = (self.provider_name, self.model)
@@ -5615,8 +5787,15 @@ class CodingSession:
                     )
                     if is_context_overflow_error(event.message):
                         overflow_message = event.message
+                        self._learn_stated_context_window(event.message)
                     elif self._should_auto_failover_huggingface_route(event.message):
                         route_failure_message = event.message
+                elif (
+                    isinstance(event, MessageEndEvent)
+                    and isinstance(event.message, AssistantMessage)
+                    and event.message.stop_reason != "aborted"
+                ):
+                    await self._learn_served_window_after_answer()
                 if isinstance(event, AgentEndEvent):
                     yield SessionAgentEndEvent(
                         messages=event.messages,

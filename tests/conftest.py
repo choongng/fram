@@ -45,6 +45,23 @@ def skip_idle_garbage_collection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("tau_coding.tui.app._collect_garbage_while_idle", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def no_served_window_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a provider's server from being asked for windows over the network.
+
+    A test's provider may name a base URL that is real, such as the default
+    OpenAI one. Tests of what is learnt patch these again.
+    """
+
+    async def no_window(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    # A session asks a custom provider's server for its model's window, and
+    # `/model-probe` may load the model on it.
+    monkeypatch.setattr("tau_coding.session.served_context_window", no_window)
+    monkeypatch.setattr("tau_coding.session.load_served_model", no_window)
+
+
 def isolate_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Point home-directory lookups at the pytest temp directory."""
     monkeypatch.delenv("TAU_HOME", raising=False)

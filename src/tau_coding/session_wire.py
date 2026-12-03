@@ -527,6 +527,8 @@ class SessionCalls(Protocol):
         """Answers with a list of `ThemeFile`."""
         ...
 
+    async def probe_model_window(self, model: str | None) -> str: ...
+
     async def compact(self, instructions: str | None) -> str: ...
 
     async def compact_detailed(self, instructions: str | None) -> Json:
@@ -693,6 +695,7 @@ _SESSION_METHODS = (
     "read_resource_file",
     "save_resource_file",
     "read_theme_files",
+    "probe_model_window",
     "compact",
     "compact_detailed",
     "set_auto_compaction_enabled",
@@ -1099,6 +1102,9 @@ class SessionServer:
 
     async def read_theme_files(self) -> Json:
         return _dump(tuple[ThemeFile, ...], await self._client.read_theme_files())
+
+    async def probe_model_window(self, model: str | None) -> str:
+        return await self._client.probe_model_window(model)
 
     async def compact(self, instructions: str | None) -> str:
         return await self._client.compact(instructions)
@@ -1597,6 +1603,9 @@ class RemoteSessionClient:
     async def read_theme_files(self) -> tuple[ThemeFile, ...]:
         data = await self._calls.read_theme_files()
         return cast("tuple[ThemeFile, ...]", _load(tuple[ThemeFile, ...], data))
+
+    async def probe_model_window(self, model: str | None = None) -> str:
+        return await self._calls.probe_model_window(model)
 
     async def compact(self, instructions: str | None = None) -> str:
         return await self._calls.compact(instructions)

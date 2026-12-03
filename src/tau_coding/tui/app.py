@@ -6655,6 +6655,10 @@ class TauTuiApp(RowKeys, App[None]):
                     ),
                     exclusive=False,
                 )
+            if command.model_probe is not None:
+                self.run_worker(
+                    self._probe_model_window(text, command.model_probe), exclusive=False
+                )
             if command.tools_picker_requested:
                 self._open_tools_reference()
             if command.extensions_picker_requested:
@@ -8947,6 +8951,19 @@ class TauTuiApp(RowKeys, App[None]):
                 system_prompt_inspection.sources if system_prompt_inspection is not None else None
             ),
         )
+
+    async def _probe_model_window(self, command_text: str, model: str) -> None:
+        """Run `/model-probe` off the key handler: loading a model can take minutes."""
+        self._append_command_message(
+            command_text, f"Asking the server about {model}; loading it can take a few minutes."
+        )
+        self._refresh()
+        try:
+            message = await self.client.probe_model_window(model)
+        except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
+            message = f"Could not probe {model}: {exc}"
+        self._append_command_message(command_text, message)
+        self._refresh()
 
     def _show_command_message(self, command_text: str, message: str) -> None:
         self.push_screen(

@@ -160,6 +160,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "login",
         "logout",
         "model",
+        "model-probe",
         "name",
         "new",
         "prompts",
@@ -439,6 +440,18 @@ def test_model_command_rejects_unknown_model(tmp_path: Path) -> None:
     assert result.message is not None
     assert "Unknown model for provider openai: missing" in result.message
     assert session.model == "fake-model"
+
+
+def test_model_probe_asks_about_the_current_or_named_model(tmp_path: Path) -> None:
+    registry = create_default_command_registry()
+    session = FakeSession(tmp_path)
+
+    assert registry.execute(session, "/model-probe").model_probe == "fake-model"
+    assert registry.execute(session, "/model-probe other-model").model_probe == "other-model"
+    missing = registry.execute(session, "/model-probe missing")
+    assert missing.model_probe is None
+    assert missing.message is not None
+    assert "Unknown model for provider openai: missing" in missing.message
 
 
 def test_model_dialog_opens_even_if_provider_settings_cannot_reload(tmp_path: Path) -> None:

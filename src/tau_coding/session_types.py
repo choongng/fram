@@ -7,6 +7,7 @@ the session, can name them without importing the session itself.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -162,6 +163,24 @@ def is_context_overflow_error(message: AssistantMessage) -> bool:
         "context size",
     )
     return any(marker in normalized for marker in markers)
+
+
+_STATED_CONTEXT_SIZE = (
+    # llama.cpp: "request (49241 tokens) exceeds the available context size (49152 tokens)".
+    re.compile(r"available context size \((\d+) tokens\)"),
+    # vLLM and OpenAI: "This model's maximum context length is 32768 tokens".
+    re.compile(r"maximum context length is (\d+) tokens"),
+)
+
+
+def stated_context_window(message: AssistantMessage) -> int | None:
+    """Return the context window an overflow error states, if it states one."""
+    text = message.error_message or ""
+    for pattern in _STATED_CONTEXT_SIZE:
+        match = pattern.search(text)
+        if match is not None and int(match.group(1)) > 0:
+            return int(match.group(1))
+    return None
 
 
 def parse_terminal_command(text: str) -> TerminalCommandRequest | None:

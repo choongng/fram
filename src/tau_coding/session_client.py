@@ -488,6 +488,11 @@ class SessionClient(Protocol):
         """
         ...
 
+    async def probe_model_window(self, model: str | None = None) -> str:
+        """Ask the provider's server for `model`'s window, loading the model if
+        it must, save it to the catalog, and answer with what happened."""
+        ...
+
     async def compact(self, instructions: str | None = None) -> str: ...
 
     async def compact_detailed(self, instructions: str | None = None) -> ManualCompactionResult:

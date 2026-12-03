@@ -179,6 +179,8 @@ class CommandResult:
     model_picker_requested: bool = False
     model_selection_provider: str | None = None
     model_selection_model: str | None = None
+    #: The model `/model-probe` asks the provider's server about.
+    model_probe: str | None = None
     tools_picker_requested: bool = False
     extensions_picker_requested: bool = False
     skills_picker_requested: bool = False
@@ -545,6 +547,18 @@ def create_default_command_registry() -> CommandRegistry:
             description="Choose the active model, star models and set their default thinking.",
             handler=_model_command,
             search_terms=("star", "starred", "ctrl+p"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="model-probe",
+            args=CommandArgs(params=(CommandParam("model", rest=True, choices="models"),)),
+            description=(
+                "Ask the provider's server for a model's context window, loading the model "
+                "if it must, and save it to the catalog."
+            ),
+            handler=_model_probe_command,
+            search_terms=("context", "window", "ctx-size", "probe"),
         )
     )
     registry.register(
@@ -1022,6 +1036,19 @@ def _model_command(context: CommandContext) -> CommandResult:
         return CommandResult(handled=True, message=f"Current model: {model}")
 
     return CommandResult(handled=True, model_picker_requested=True)
+
+
+def _model_probe_command(context: CommandContext) -> CommandResult:
+    session = context.session
+    model = context.text_value("model") or session.model
+    available_models = set(session.available_models)
+    if available_models and model not in available_models:
+        return CommandResult(
+            handled=True,
+            message=f"Unknown model for provider {session.provider_name}: {model}\n"
+            f"Available models: {', '.join(sorted(available_models))}",
+        )
+    return CommandResult(handled=True, model_probe=model)
 
 
 def _thinking_command(context: CommandContext) -> CommandResult:

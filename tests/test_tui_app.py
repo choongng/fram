@@ -12106,6 +12106,35 @@ async def test_tui_app_reload_appends_command_output_to_transcript() -> None:
 
 
 @pytest.mark.anyio
+async def test_model_probe_runs_off_the_key_handler_and_reports_to_the_transcript() -> None:
+    loaded = asyncio.Event()
+
+    class ProbingSession(FakeSession):
+        def handle_command(self, text: str) -> CommandResult:
+            if text == "/model-probe":
+                return CommandResult(handled=True, model_probe="big")
+            return super().handle_command(text)
+
+        async def probe_model_window(self, model: str | None = None) -> str:
+            await loaded.wait()
+            return f"{model} serves a 98,304-token window"
+
+    app = TauTuiApp(ProbingSession())
+
+    async with app.run_test() as pilot:
+        # Submitting returns while the model is still loading.
+        await _submit_from_editor(app, "/model-probe")
+        await pilot.pause()
+        assert [item.text for item in app.state.items] == [
+            "/model-probe\nAsking the server about big; loading it can take a few minutes."
+        ]
+
+        loaded.set()
+        await _pause_until(pilot, lambda: len(app.state.items) == 2)
+        assert app.state.items[1].text == "/model-probe\nbig serves a 98,304-token window"
+
+
+@pytest.mark.anyio
 async def test_tui_app_system_appends_markdown_command_output_to_transcript() -> None:
     session = FakeSession()
     base_prompt = "You are Tau.\n"

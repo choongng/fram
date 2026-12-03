@@ -709,6 +709,12 @@ class LocalSessionClient:
         host = HostReader()
         return await read_theme_files([ResourceDir(host, directory) for directory in directories])
 
+    async def probe_model_window(self, model: str | None = None) -> str:
+        try:
+            return cast(str, await self._session.probe_model_window(model))
+        finally:
+            await self.publish()
+
     async def compact(self, instructions: str | None = None) -> str:
         try:
             return cast(str, await self._session.compact(instructions))
