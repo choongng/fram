@@ -57,6 +57,7 @@ from tau_coding.local_backends import (
     LocalSearchResult,
 )
 from tau_coding.paths import TauPaths
+from tau_coding.served_models import reported_context_window
 
 from .huggingface import (
     HuggingFaceSearchError,
@@ -1597,7 +1598,7 @@ def _parse_models(payload: Mapping[str, object]) -> tuple[ProviderModel, ...]:
         display = item.get("name", item.get("display_name"))
         display_name = display if isinstance(display, str) and display.strip() else model_id
         modalities = reported_input_modalities(item)
-        context_window = _reported_context_window(item)
+        context_window = reported_context_window(item)
         models.append(
             ProviderModel(
                 id=model_id,
@@ -1610,16 +1611,6 @@ def _parse_models(payload: Mapping[str, object]) -> tuple[ProviderModel, ...]:
             )
         )
     return tuple(models)
-
-
-def _reported_context_window(item: Mapping[str, object]) -> int | None:
-    # These names are accepted only when directly reported by a server. Tau
-    # never derives one from a model family, max tokens, or a 128K convention.
-    for key in ("context_window", "context_length"):
-        value = item.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
-    return None
 
 
 def _safe_model_compat(item: Mapping[str, object]) -> Mapping[str, JSONValue]:

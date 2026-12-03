@@ -490,6 +490,9 @@ from the id unless you fill in **Key variable**. Tau saves the API key, writes
 the provider metadata to `~/.tau/catalog.toml`, and makes the provider available
 immediately.
 
+The provider's context windows are learned from its server once it answers; see
+[Context windows from the server](#context-windows-from-the-server).
+
 ### Built-in llama.cpp backend
 
 Tau's first-class llama.cpp integration is configured through the provider-neutral
@@ -585,6 +588,36 @@ There is intentionally **no project-level** `.tau/catalog.toml`. Only the
 user-level `~/.tau/catalog.toml` is loaded, so cloning a repository cannot
 silently redirect a provider's `base_url` or credentials to an unexpected
 service.
+
+### Context windows from the server
+
+A local server's window is the one it was started with, so the same model on two
+hosts can have two windows. Tau learns it from the server rather than guessing
+from the model's name.
+
+When a custom provider's model has no window in the catalog, Tau asks the
+server's `/models` once, after the model's first successful answer: by then the
+server has loaded the model and can report the window it was started with. Tau
+uses that window for the rest of the session and saves it to
+`~/.tau/catalog.toml`, so later sessions start with it. A window the catalog
+already has is never asked for, so a deliberate value you set stays.
+
+That ask never notices a window that changed, such as a server restarted with a
+new `--ctx-size`. `/model-probe [model]` asks the server about the current
+model, or the one named, and saves the answer over the catalog's value. If the
+server reports no window, because the model is not loaded, Tau loads it with a
+one-token request and asks again. A large model can take minutes to load, and on
+a llama-swap host loading one may unload another, so the probe is refused while
+a run is going and while another probe is loading. In the TUI it runs in the
+background and reports in the transcript when it is done.
+
+When a request overflows and the server names its window in the error, as
+llama.cpp does ("exceeds the available context size (N tokens)"), a window below
+the one in use is used for the rest of the session, so compaction aims below it.
+It is not saved; a later `/model-probe` replaces it.
+
+With `TAU_OFFLINE` set, Tau asks no server for a window, and `/model-probe`
+refuses.
 
 Run the custom provider with:
 

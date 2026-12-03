@@ -197,11 +197,29 @@ def _load_effective_catalog(paths: TauPaths | None) -> tuple[ProviderCatalogEntr
     if not path.exists():
         filtered = _apply_model_tombstones(builtin_raw, base=_builtin_raw())
         return _entries_from_raw(filtered, source="effective built-in catalog")
-    overlay_raw = _parse_catalog_text(path.read_text(encoding="utf-8"), source=str(path))
-    _validate_catalog_root(overlay_raw, source=str(path))
+    return _entries_with_overlay(builtin_raw, path.read_text(encoding="utf-8"), source=str(path))
+
+
+def _entries_with_overlay(
+    builtin_raw: dict[str, Any], overlay_text: str, *, source: str
+) -> tuple[ProviderCatalogEntry, ...]:
+    overlay_raw = _parse_catalog_text(overlay_text, source=source)
+    _validate_catalog_root(overlay_raw, source=source)
     merged = _merge_raw_catalogs(builtin_raw, overlay_raw)
     filtered = _apply_model_tombstones(merged, base=_builtin_raw())
-    return _entries_from_raw(filtered, source=str(path))
+    return _entries_from_raw(filtered, source=source)
+
+
+def write_user_catalog_text(text: str, paths: TauPaths | None = None) -> Path:
+    """Replace the user catalog with `text`, once it loads as one.
+
+    Raises `CatalogError`, having written nothing, when `text` would not load.
+    """
+    path = user_catalog_path(paths)
+    _entries_with_overlay(_builtin_raw_with_cached_models(paths), text, source=str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text)
+    return path
 
 
 def save_user_catalog_entries(

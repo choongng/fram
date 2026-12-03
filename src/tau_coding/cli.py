@@ -1901,6 +1901,8 @@ async def run_print_mode(
                 )
             if command.sidebar_toggle_requested:
                 message = "The /sidebar command is interactive-only."
+            if command.model_probe is not None:
+                message = await session.probe_model_window(command.model_probe)
             if command.settings_requested and not message:
                 message = "The /settings command is interactive-only."
             if command.extensions_picker_requested:
