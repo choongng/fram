@@ -23,7 +23,7 @@ from tau_wire import (
 )
 from tau_wire.interface import MessageCodec
 from tau_wire.schema import EncodeError, to_wire
-from tau_wire.streams import SinkReceiver
+from tau_wire.streams import CallStreams, SinkReceiver
 from wire_support import connected, eventually
 
 pytestmark = pytest.mark.anyio
@@ -42,10 +42,12 @@ class Source(Protocol):
     async def forget(self, out: Sink[int]) -> None: ...
     async def maybe(self, out: Sink[str] | None = None) -> bool: ...
     async def stubborn(self, upto: int, out: Sink[int]) -> int: ...
+    async def pair(self, sizes: list[int], left: Sink[bytes], right: Sink[bytes]) -> None: ...
 
 
 SOURCE = interface(
-    Source, methods=("count", "blobs", "fail_after", "keep", "forget", "maybe", "stubborn")
+    Source,
+    methods=("count", "blobs", "fail_after", "keep", "forget", "maybe", "stubborn", "pair"),
 )
 
 
@@ -82,6 +84,12 @@ class LocalSource:
         except BaseException as error:
             self.errors.append(error)
             raise
+
+    async def pair(self, sizes: list[int], left: Sink[bytes], right: Sink[bytes]) -> None:
+        for index, size in enumerate(sizes):
+            await (left if index % 2 == 0 else right).put(b"p" * size)
+        await left.end()
+        await right.end()
 
     async def fail_after(self, items: int, out: Sink[int]) -> None:
         for value in range(items):
@@ -426,3 +434,88 @@ async def test_malformed_credit_ends_the_connection(body: object) -> None:
         client._send(Frame(Kind.CREDIT, 77, 0, encode_payload(body)))
         await asyncio.wait_for(server.wait_closed(), 10)
         assert isinstance(server.end_reason, ProtocolError)
+
+
+async def test_a_call_that_streams_past_its_cap_fails_and_its_earlier_items_arrive() -> None:
+    local = LocalSource()
+    out: Collector[bytes] = Collector()
+    async with connected(served=SOURCE.serve(local), max_stream_bytes=1000) as (client, server):
+        with pytest.raises(RemoteError, match="more than its limit of 1000 bytes") as caught:
+            await asyncio.wait_for(source_of(client).blobs([300, 300, 300, 300, 300], out), 10)
+        assert caught.value.code == "overloaded"
+        await out.ended.wait()
+        await eventually(lambda: not server._handlers)
+
+    # Each item costs its payload and a header, so three fit and the fourth does not.
+    assert [len(item) for item in out.items] == [300, 300, 300]
+    assert out.ends == ["the call streamed more than its limit of 1000 bytes"]
+
+
+async def test_the_stream_cap_charges_each_call_and_spares_a_stream_whose_call_is_over() -> None:
+    local = LocalSource()
+    async with connected(served=SOURCE.serve(local), max_stream_bytes=1000) as (client, _):
+        for _ in range(3):
+            out: Collector[bytes] = Collector()
+            await source_of(client).blobs([600], out)
+            await out.ended.wait()
+            assert out.ends == [None]
+
+        # Fed after the call that passed it returned: there is no call to charge.
+        kept: Collector[int] = Collector()
+        await source_of(client).keep(kept)
+        remote = local.kept[0]
+        for value in range(200):
+            await remote.put(value)
+        await remote.end()
+        await kept.ended.wait()
+        assert kept.items == list(range(200))
+        assert kept.ends == [None]
+
+
+async def test_the_stream_cap_counts_all_the_sinks_of_a_call_together() -> None:
+    left: Collector[bytes] = Collector()
+    right: Collector[bytes] = Collector()
+    async with connected(served=SOURCE.serve(LocalSource()), max_stream_bytes=1000) as (client, _):
+        with pytest.raises(RemoteError, match="more than its limit of 1000 bytes"):
+            await asyncio.wait_for(source_of(client).pair([300, 300, 300, 300], left, right), 10)
+        await left.ended.wait()
+        await right.ended.wait()
+
+    # Neither sink alone passed 1000 bytes; the fourth item took the pair over.
+    assert [len(item) for item in left.items] == [300, 300]
+    assert [len(item) for item in right.items] == [300]
+    assert right.ends == ["the call streamed more than its limit of 1000 bytes"]
+
+
+class Carrier:
+    """A call that has been sent, as far as a sink's receiver sees it."""
+
+    done = False
+
+    def __init__(self) -> None:
+        self.failures: list[Exception] = []
+
+    def fail(self, error: Exception) -> None:
+        self.failures.append(error)
+        self.done = True
+
+    def when_done(self, callback: object) -> None:
+        pass
+
+
+async def test_items_that_arrive_before_their_call_is_sent_are_counted() -> None:
+    async with connected(served=SOURCE.serve(LocalSource()), max_stream_bytes=1000) as (client, _):
+        codec = MessageCodec(client)
+        codec.call_streams = CallStreams()
+        out: Collector[bytes] = Collector()
+        to_wire(out, Sink[bytes], codec)
+        (receiver,) = codec.receivers
+        for sequence in range(4):
+            receiver.on_item(Frame(Kind.ITEM, 0, sequence, encode_payload(b"e" * 300)))
+
+        carrier = Carrier()
+        receiver.carried_by(carrier)  # type: ignore[arg-type]
+        assert [error.code for error in carrier.failures] == ["overloaded"]  # type: ignore[attr-defined]
+        await out.ended.wait()
+        assert len(out.items) == 3
+        codec.undo_exports()

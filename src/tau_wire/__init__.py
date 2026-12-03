@@ -8,6 +8,7 @@ nothing else of Tau's. Its one dependency outside the standard library is
 from tau_wire.bootstrap import Acceptor, Hello, Welcome, connect, source_version
 from tau_wire.call_times import CallTimes, MethodTimes
 from tau_wire.connection import (
+    CallRate,
     Connection,
     InboundCall,
     PendingCall,
@@ -77,6 +78,7 @@ __all__ = [
     "CallTimeout",
     "CallTimes",
     "Capability",
+    "CallRate",
     "Connection",
     "Disconnected",
     "EncodeError",

@@ -27,6 +27,19 @@ the call is over, and for a sink whose call had already returned or that was
 passed in a result, there is no call to stop: the rest of the stream is taken
 and dropped, with credit granted as before, so that a producer still running
 is not left waiting for room that will never come.
+
+A cap on what one call may stream
+---------------------------------
+
+A connection may cap the bytes the sinks passed in one call take, all of them
+together, while that call is in flight (`Connection(max_stream_bytes=...)`),
+for a peer that is not trusted to stop. Items are counted from the first,
+including any that arrive before the call has been sent. The item that passes
+the cap is dropped, and from there it goes as
+for a sink that failed: the call fails with ``overloaded``, the sink is ended
+with that message, and the peer gets no more credit until the call is over.
+The items before it are delivered. A sink passed in a result, or whose call is
+over, has no call to charge and no cap.
 """
 
 from __future__ import annotations
@@ -84,6 +97,20 @@ def is_sink_type(origin: object) -> bool:
 declare_sink_type(Sink)
 
 _END = object()
+_OVER = object()
+
+
+class CallStreams:
+    """What the sinks passed in one call have taken, counted together.
+
+    Made when the call's arguments are encoded, before it is sent, so items
+    that arrive before the call has its `PendingCall` are counted too.
+    """
+
+    __slots__ = ("carried",)
+
+    def __init__(self) -> None:
+        self.carried = 0
 
 
 class SinkReceiver:
@@ -102,6 +129,7 @@ class SinkReceiver:
         local: Sink[object],
         decode: Callable[[object], object],
         window: int,
+        budget: CallStreams | None = None,
     ) -> None:
         self.connection = connection
         self.local = local
@@ -110,11 +138,15 @@ class SinkReceiver:
         self.failure: Exception | None = None
         # The call this sink was an argument of, once that call is sent.
         self.carrier: PendingCall | None = None
+        # Shared by the sinks of one call; None for a sink passed in a result.
+        self._budget = budget
+        self._overflow: RemoteError | None = None
         self._stalled = False
         self._withheld = 0
         self._local_ended = False
         self._decode = decode
         self._credit = window
+        self._over = False
         self._next = 0
         self._ended = False
         self._queue: deque[object] = deque()
@@ -135,7 +167,45 @@ class SinkReceiver:
         item = self._decode(decode_payload(frame.payload, self.connection.limits))
         self._credit -= size
         self._next += 1
-        self._enqueue((item, size))
+        over = self._charge(size)
+        if over is None:
+            self._enqueue((item, size))
+        else:
+            # Failed here, in frame order, before the call's reply can be read;
+            # the sink is ended once the items before this one are delivered.
+            self._fail_carrier(over)
+            self._enqueue((_OVER, size))
+
+    def _charge(self, size: int) -> RemoteError | None:
+        """Count an item against its call's cap; the error for the one that passes it.
+
+        The cap is on all the call's sinks together, and holds from the call's
+        first item, whether or not the call has been sent yet.
+        """
+        limit = self.connection.max_stream_bytes
+        budget = self._budget
+        carrier = self.carrier
+        if limit is None or budget is None or self._over:
+            return None
+        if carrier is not None and carrier.done:
+            return None
+        budget.carried += size
+        if budget.carried <= limit:
+            return None
+        self._over = True
+        self._overflow = RemoteError(
+            "overloaded", f"the call streamed more than its limit of {limit} bytes"
+        )
+        return self._overflow
+
+    def carried_by(self, carrier: PendingCall) -> None:
+        """Note the call this sink was passed in, now that it has been sent.
+
+        A stream that passed the cap before then fails the call now.
+        """
+        self.carrier = carrier
+        if self._overflow is not None:
+            self._fail_carrier(self._overflow)
 
     def on_end(self, frame: Frame) -> None:
         if self._ended:
@@ -209,7 +279,12 @@ class SinkReceiver:
             if item is _END:
                 await self._end_local(size)
                 return
-            if self.failure is None:
+            if item is _OVER:
+                if self.failure is None:
+                    self.failure = self._overflow
+                    assert self.failure is not None
+                    await self._end_local(self.failure.message)
+            elif self.failure is None:
                 try:
                     await self.local.put(item)
                 except Exception as error:
@@ -337,6 +412,7 @@ __all__ = [
     "DEFAULT_WINDOW",
     "MAX_WINDOW",
     "SINK_INTERFACE",
+    "CallStreams",
     "RemoteSink",
     "Sink",
     "SinkReceiver",
