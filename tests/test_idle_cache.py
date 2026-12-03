@@ -1049,3 +1049,27 @@ async def test_the_wire_clears_a_setting(tmp_path: Path) -> None:
             assert state.default_thinking_level == session.default_thinking_level
     finally:
         await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_shared_instances_pass_their_cache_switches_to_the_sessions_they_open(
+    tmp_path: Path,
+) -> None:
+    from tau_agent.session import JsonlSessionStorage
+    from tau_coding.adapters.instances import CodingInstances
+
+    instances = CodingInstances(
+        FakeProvider([]), "fake", cache_keepalive=True, timed_compaction=False
+    )
+    session = await instances.open_session(
+        session_id="desk",
+        system=None,
+        tools=(),
+        storage=JsonlSessionStorage(tmp_path / "desk.jsonl"),
+        max_turns=None,
+    )
+    try:
+        assert session.cache_keepalive_enabled
+        assert not session.timed_compaction_enabled
+    finally:
+        await session.aclose()

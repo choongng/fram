@@ -822,3 +822,74 @@ def test_a_repeat_of_a_cut_read_is_asked_to_go_on_from_the_cut() -> None:
     problem = guards.problem(call)
 
     assert problem is not None and problem.endswith(REPEATED_CALL_STEP)
+
+
+async def _repeat_refusal(tmp_path: Path, text: str) -> str:
+    """The refusal of a third identical `read` whose result is `text`."""
+
+    async def execute(
+        tool_call_id: object, arguments: object, signal: object = None, on_update: object = None
+    ) -> AgentToolResult:
+        return AgentToolResult(content=[TextContent(text=text)])
+
+    read = AgentTool(
+        name="read",
+        label="read",
+        description="Read a file.",
+        parameters={"type": "object"},
+        execute_fn=execute,
+        output_window="head",
+    )
+    call = ToolCall(id="call", name="read", arguments={"path": "data.txt"})
+    turns: list[list[object]] = [
+        [
+            assistant_start(model="fake"),
+            assistant_done(
+                message=AssistantMessage(
+                    content=assistant_content(
+                        "Reading.", [call.model_copy(update={"id": f"call-{i}"})]
+                    ),
+                    stop_reason="toolUse",
+                )
+            ),
+        ]
+        for i in range(3)
+    ]
+    turns.append(
+        [assistant_start(model="fake"), assistant_done(message=AssistantMessage(content="Done"))]
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider(turns),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            tools=[read],
+        )
+    )
+    async for _ in session.prompt("Go."):
+        pass
+    refusal = [m for m in session.messages if m.role == "toolResult"][2].text
+    assert refusal.startswith("Not run: this `read` call ran 2 times")
+    return refusal
+
+
+@pytest.mark.anyio
+async def test_repeat_refusal_quotes_the_read_cut_continuation(tmp_path: Path) -> None:
+    # A refused re-read of a cut file quotes where to continue from, not the
+    # file's first line.
+    text = "\n".join(f"line {i}" for i in range(20_000))
+    refusal = await _repeat_refusal(tmp_path, text)
+    said = refusal.split("It said: ", 1)[1]
+    assert said.startswith("[Read cut: lines 1-")
+    assert "continue with offset=" in said
+    assert "line 0" not in said
+
+
+@pytest.mark.anyio
+async def test_repeat_refusal_head_is_first_line_for_an_uncut_result(tmp_path: Path) -> None:
+    refusal = await _repeat_refusal(tmp_path, "\nfirst line\nlater lines")
+    assert "It said: first line Running it again shows you the same output." in refusal
+    assert "answer now" in refusal
+    assert "Read cut" not in refusal
