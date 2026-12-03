@@ -152,6 +152,7 @@ from tau_coding.project_trust import (
     ProjectTrustCoordinator,
     ProjectTrustResolution,
     ProjectTrustStore,
+    ProtectedResourceSummary,
     TrustDefault,
     TrustOverride,
     TrustPrompt,
@@ -516,6 +517,20 @@ class SessionResources:
     discovered_skills: tuple[Skill, ...] = ()
 
 
+_NO_RESOURCES = SessionResources(
+    skills=(),
+    prompt_templates=(),
+    context_files=(),
+    custom_system_prompt=None,
+    custom_system_prompt_path=None,
+    append_system_prompt=None,
+    append_system_prompts=(),
+    append_system_prompt_paths=(),
+    diagnostics=(),
+)
+"""What a session that discovers nothing has, besides the context files it is given."""
+
+
 @dataclass(frozen=True, slots=True)
 class CompactionPlan:
     """Prepared active-context entries for a compaction run."""
@@ -702,6 +717,17 @@ class CodingSessionConfig:
     """
     extension_paths: tuple[Path, ...] = ()
     extensions_enabled: bool = True
+    discover_resources: bool = True
+    """Whether the session looks for resources of its own.
+
+    ``False`` makes a session that reads nothing it was not given: no built-in
+    extension and none from a resource directory (those named in
+    `extension_paths` still load), no context files, skills, prompt templates
+    or system prompt files, and no project trust decision, since there is
+    nothing of the project's to trust.
+    It is the seam a launch config's sessions use: everything such a session
+    has is written in the config (`dev-notes/design/launch-config.md`).
+    """
     project_extensions_enabled: bool = False
     extension_runtime: ExtensionRuntime | None = None
     project_trust_coordinator: ProjectTrustCoordinator | None = None
@@ -928,6 +954,9 @@ class CodingSession:
         extension_runtime = ExtensionRuntime(
             launch=config.child_launch,
             paths=runtime_paths,
+            # A session that discovers nothing loads no built-in either: only
+            # the extensions it was named.
+            built_in_extensions=None if config.discover_resources else (),
             credentials=injected_credentials or credential_store,
             environment=(
                 previous_runtime.provider_environment if previous_runtime is not None else None
@@ -949,16 +978,20 @@ class CodingSession:
         extension_runtime.load(
             unfiltered_resource_paths,
             extra_paths=config.extension_paths,
-            include_resource_dirs=config.extensions_enabled,
+            include_resource_dirs=config.extensions_enabled and config.discover_resources,
             include_project_dir=False,
         )
 
-        coordinator = config.project_trust_coordinator or ProjectTrustCoordinator(
-            ProjectTrustStore(unfiltered_resource_paths.home_paths)
+        coordinator = (
+            config.project_trust_coordinator
+            or ProjectTrustCoordinator(ProjectTrustStore(unfiltered_resource_paths.home_paths))
+            if config.discover_resources
+            else None
         )
         # The directory is still a host path here, and the workspace made for
         # it is rooted at its canonical spelling.
-        canonical_cwd = canonicalize_project_path(config.cwd, base=Path.cwd()).value
+        canonical_project = canonicalize_project_path(config.cwd, base=Path.cwd())
+        canonical_cwd = canonical_project.value
         config = replace(config, cwd=canonical_cwd)
         # The workspace holds the project, so it exists before anything of the
         # project's is looked at: first to decide trust, then to read it.
@@ -981,16 +1014,23 @@ class CodingSession:
             if owns_workspace
             else None
         )
-        summary, trust_resolution = await coordinator.resolve_workspace(
-            workspace,
-            override=config.trust_override,
-            default=config.trust_default,
-            interactive=config.trust_interactive,
-            prompt=config.trust_prompt,
-            extension_deciders=(extension_runtime.decide_project_trust,),
-            cache_result=False,
-            persist=not config.defer_authoritative_writes,
-        )
+        if coordinator is not None:
+            summary, trust_resolution = await coordinator.resolve_workspace(
+                workspace,
+                override=config.trust_override,
+                default=config.trust_default,
+                interactive=config.trust_interactive,
+                prompt=config.trust_prompt,
+                extension_deciders=(extension_runtime.decide_project_trust,),
+                cache_result=False,
+                persist=not config.defer_authoritative_writes,
+            )
+        else:
+            # Nothing of the project's is read, so there is nothing to trust.
+            summary = ProtectedResourceSummary(cwd=canonical_project, categories=(), counts={})
+            trust_resolution = ProjectTrustResolution(
+                trusted=False, source="empty", had_candidates=False
+            )
         resource_paths = resource_paths_with_project_trust(
             resource_paths_with_cwd(config.resource_paths, canonical_cwd),
             trusted=trust_resolution.trusted,
@@ -1018,15 +1058,19 @@ class CodingSession:
             workspace if isinstance(workspace, LocalProcessWorkspace) else None
         )
 
-        resources = await _load_session_resources(
-            resource_paths,
-            config.resources_workspace or workspace,
-            config.context_files,
-            skills_enabled=config.skills_enabled,
-            system_prompt_enabled=config.system is None,
-            custom_system_prompt_explicit=config.custom_system_prompt is not None,
-            extra_skill_dirs=extension_runtime.skill_dirs,
-            path_map=config.path_map,
+        resources = (
+            await _load_session_resources(
+                resource_paths,
+                config.resources_workspace or workspace,
+                config.context_files,
+                skills_enabled=config.skills_enabled,
+                system_prompt_enabled=config.system is None,
+                custom_system_prompt_explicit=config.custom_system_prompt is not None,
+                extra_skill_dirs=extension_runtime.skill_dirs,
+                path_map=config.path_map,
+            )
+            if config.discover_resources
+            else replace(_NO_RESOURCES, context_files=config.context_files)
         )
         if summary.categories:
             resources = replace(
@@ -4299,6 +4343,7 @@ class CodingSession:
         previous_ui = self._extension_runtime.ui
         staged_runtime = ExtensionRuntime(
             launch=self._config.child_launch,
+            built_in_extensions=None if self._config.discover_resources else (),
             durable_providers=(
                 self._provider_settings.providers if self._provider_settings else ()
             ),
@@ -4312,7 +4357,9 @@ class CodingSession:
         staged_runtime.load(
             unfiltered_paths,
             extra_paths=self._config.extension_paths,
-            include_resource_dirs=self._config.extensions_enabled,
+            include_resource_dirs=(
+                self._config.extensions_enabled and self._config.discover_resources
+            ),
             include_project_dir=False,
         )
 
@@ -4355,15 +4402,19 @@ class CodingSession:
             self._workspace if isinstance(self._workspace, LocalProcessWorkspace) else None
         )
 
-        resources = await _load_session_resources(
-            staged_paths,
-            self._config.resources_workspace or self._workspace,
-            self._config.context_files,
-            skills_enabled=self._config.skills_enabled,
-            system_prompt_enabled=self._config.system is None,
-            custom_system_prompt_explicit=self._config.custom_system_prompt is not None,
-            extra_skill_dirs=staged_runtime.skill_dirs,
-            path_map=self._config.path_map,
+        resources = (
+            await _load_session_resources(
+                staged_paths,
+                self._config.resources_workspace or self._workspace,
+                self._config.context_files,
+                skills_enabled=self._config.skills_enabled,
+                system_prompt_enabled=self._config.system is None,
+                custom_system_prompt_explicit=self._config.custom_system_prompt is not None,
+                extra_skill_dirs=staged_runtime.skill_dirs,
+                path_map=self._config.path_map,
+            )
+            if self._config.discover_resources
+            else replace(_NO_RESOURCES, context_files=self._config.context_files)
         )
         if trust_summary is not None and trust_summary.categories:
             assert staged_resolution is not None
