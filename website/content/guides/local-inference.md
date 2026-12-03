@@ -153,8 +153,8 @@ After the automatic probe or Refresh confirms a compatible router, `/local`
 lists loaded, sleeping, unloaded, loading, downloading, failed, and unknown
 server states in a dedicated model section. A separate actions section contains
 Hugging Face search/download, configuration, refresh, Doctor, and reset. Arrow
-keys move within and between both sections, while Tab switches sections
-directly. Only the focused section shows a `focused` marker, accent border, and
+keys move within and between both sections, while Tab moves to the next section
+and then to the buttons. Only the focused section shows a `focused` marker, accent border, and
 highlighted row, so Enter's target is explicit. Only loaded or sleeping models
 enter `/model`. Router models in the `unloaded` state are labelled **available to
 load**; press Enter on one to review a loading confirmation. Enter on a
@@ -199,18 +199,18 @@ The independently running llama.cpp server performs downloads, so that server
 process separately needs an authorized `HF_TOKEN` in its own environment. A Tau
 search succeeding does not prove the server can download a gated model.
 
-## Scoped llama.cpp models
+## Starred llama.cpp models
 
-Loaded or sleeping llama.cpp models can be added and removed through
-`/scoped-models`, then selected from `/model` or cycled like ordinary scoped
-models. Tau persists only `{provider: "llama.cpp", model: "<exact-id>"}`; the
-dynamic provider definition, endpoint, credentials, and metadata stay out of
-`providers.json`.
+Loaded or sleeping llama.cpp models can be starred and unstarred in the Models
+dialog (`/model`, then `Starred` in the model's pane), then selected there or
+cycled with **Ctrl+P** like other starred models. Tau persists only
+`{provider: "llama.cpp", model: "<exact-id>"}`; the dynamic provider definition,
+endpoint, credentials, and metadata stay out of `providers.json`.
 
-If another client unloads the model, its scoped row remains visible as
+If another client unloads the model, its starred row remains visible as
 **unavailable**. It is inert: selecting or cycling cannot synthesize a model,
-contact Hugging Face, or trigger router load/download. Remove it through
-`/scoped-models`, or load the model explicitly through `/local` and Refresh.
+contact Hugging Face, or trigger router load/download. Unstar it in the Models
+dialog, or load the model explicitly through `/local` and Refresh.
 
 ## Status and Doctor
 

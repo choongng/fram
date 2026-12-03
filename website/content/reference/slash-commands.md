@@ -4,7 +4,12 @@ description: Every in-session slash command in the Tau TUI.
 ---
 
 Type these inside the interactive [TUI](/guides/tui/). Open the searchable
-command palette with **Ctrl+K**.
+command palette with **Ctrl+K**. After a command and a space, completion offers
+the values it takes, or a hint where there is no fixed list.
+
+In the TUI, a setting's command given no value (`/keepalive`, `/autocompact`,
+`/autocompact timed`, `/reasoning-guard`) shows its status and opens the
+[settings list](/guides/tui/#the-settings-list) at that setting.
 
 A built-in command checks its arguments against the forms shown here and refuses
 any other, so a command shown without arguments refuses one.
@@ -12,10 +17,12 @@ any other, so a command shown without arguments refuses one.
 | Command | Description |
 | --- | --- |
 | `/quit` | Exit the session |
+| `/settings` | Open every session setting in one list; see [the settings list](/guides/tui/#the-settings-list) |
 | `/reasoning-guard [on\|off\|chars]` | Show or set the reasoning guard for this session: the loop cut and the per-turn reasoning budget, in characters. `off` also turns off the cut of tool-call arguments that repeat, which only chat-completions providers have. |
 | `/new` | Start a new session |
 | `/session` | Show session info and stats (model, cwd, tools, skills, context) |
 | `/system` | Show the active system prompt grouped by source without adding it to context or session history |
+| `/queue <prompt>` | Send the prompt once the agent finishes, as a follow-up, instead of steering the run now. Text on the lines after `/queue` is part of the prompt. In print mode the prompt is sent at once. |
 | `/compact [instructions]` | Summarize and compact the active context |
 | `/autocompact [tokens\|percent%\|off]` | Show or set the automatic compaction threshold for this session |
 | `/autocompact timed [on\|off]` | Show or set timed compaction: compact before an idle session's prompt cache lapses |
@@ -24,9 +31,8 @@ any other, so a command shown without arguments refuses one.
 | `/resume [session-id]` | Resume a previous session, or open the picker |
 | `/tree` | Branch from an earlier point in the session tree |
 | `/name <new name>` | Rename the current session and, in supported terminals, the terminal tab title |
-| `/model` | Refresh provider catalogs and open the model picker |
+| `/model` | Refresh provider catalogs and open the [Models dialog](/guides/tui/#models-and-starring): choose the active model, star models for the Ctrl+P / Shift+Ctrl+P quick-cycle, and set each model's default thinking level |
 | `/tools` | Browse active tools and open their full descriptions |
-| `/scoped-models` | Refresh provider catalogs and choose favorite models for the Ctrl+P / Shift+Ctrl+P quick-cycle |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |
 | `/local` | Choose and manage a registered local backend; interactive-only. Compatible llama.cpp routers add explicit load/unload, Hugging Face GGUF search, and server-side download actions with confirmation and reconciliation. |
@@ -38,6 +44,14 @@ any other, so a command shown without arguments refuses one.
 | `/hotkeys` | Show the keyboard shortcuts |
 | `/skills` | Open a searchable picker of loaded skills and insert a selection into the prompt |
 | `/skill:<name> [request]` | Expand a loaded skill into your prompt |
+
+> [!NOTE] No `/scoped-models`
+> Tau departs from Pi here. Pi edits the models Ctrl+P cycles through with a
+> separate `/scoped-models` command and calls them scoped models; Tau stars them
+> in the Models dialog (`/model`) and calls them starred. Tau's own
+> `scoped_models` key in `~/.tau/providers.json` keeps Pi's word, as do the
+> `toggle_scoped_model` and `cycle_scoped_model` session calls. Pi stores its
+> list as `enabledModels` in its `settings.json`, so nothing is shared.
 
 `/system` labels contiguous prompt sections with their origin, including Tau's
 built-in prompt, `SYSTEM.md` and `APPEND_SYSTEM.md` files, project instruction

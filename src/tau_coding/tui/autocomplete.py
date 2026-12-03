@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+from tau_coding.command_args import (
+    CommandArgs,
+    CommandParam,
+    enum_values,
+    param_usage,
+    usage_lines,
+)
 from tau_coding.commands import CommandRegistry, SlashCommand
 from tau_coding.paths import project_dirname
 from tau_coding.prompt_templates import PromptTemplate
@@ -133,12 +140,28 @@ class CompletionItem:
         return self.start + len(self.replacement)
 
 
+#: Returns the values of a named choice list (`CommandParam.choices`), built
+#: only when someone completes a parameter that names it.
+ChoiceSource = Callable[[], Sequence[CompletionOption]]
+
+
 @dataclass(frozen=True, slots=True)
 class CompletionState:
-    """Current autocomplete state for the prompt input."""
+    """Current autocomplete state for the prompt input.
+
+    `hint` describes the command argument under the cursor when there is
+    nothing to complete, such as a number. It is not an item, so it neither
+    takes Up and Down nor changes what Enter does.
+    """
 
     items: tuple[CompletionItem, ...] = ()
     selected_index: int = 0
+    hint: str | None = None
+    #: Whether the selection was moved with Up or Down since the state was built.
+    chosen: bool = False
+    #: Whether the word under the caret has text before the caret. When it has
+    #: none, an argument item is a suggestion until it is chosen.
+    typed: bool = True
 
     @property
     def selected(self) -> CompletionItem | None:
@@ -147,22 +170,36 @@ class CompletionState:
             return None
         return self.items[self.selected_index]
 
+    @property
+    def enter_accepts(self) -> bool:
+        """Whether Enter accepts the selected item rather than submitting.
+
+        A file reference is accepted with Tab only. An argument offered with
+        nothing typed before the caret is a suggestion until it is chosen with
+        Up or Down: Enter submits what was typed (`/keepalive ` shows its
+        status, and `/keepalive off` with the caret before `off` stays off).
+        """
+        selected = self.selected
+        if selected is None or selected.kind is CompletionKind.FILE_REFERENCE:
+            return False
+        if selected.kind is CompletionKind.ARGUMENT and not self.typed:
+            return self.chosen
+        return True
+
     def select_next(self) -> CompletionState:
         """Return a state with the next item selected."""
         if not self.items:
             return self
-        return CompletionState(
-            items=self.items,
-            selected_index=(self.selected_index + 1) % len(self.items),
+        return replace(
+            self, selected_index=(self.selected_index + 1) % len(self.items), chosen=True
         )
 
     def select_previous(self) -> CompletionState:
         """Return a state with the previous item selected."""
         if not self.items:
             return self
-        return CompletionState(
-            items=self.items,
-            selected_index=(self.selected_index - 1) % len(self.items),
+        return replace(
+            self, selected_index=(self.selected_index - 1) % len(self.items), chosen=True
         )
 
 
@@ -173,19 +210,16 @@ def build_completion_state(
     command_registry: CommandRegistry,
     skills: Sequence[Skill],
     prompt_templates: Sequence[PromptTemplate],
-    model_names: Sequence[str] = (),
-    provider_names: Sequence[str] = (),
-    thinking_levels: Sequence[str] = (),
-    theme_names: Sequence[str] = (),
-    session_ids: Sequence[str] = (),
-    session_options: Sequence[CompletionOption] = (),
+    choices: Mapping[str, ChoiceSource] | None = None,
     cwd: Path | None = None,
     files: CompletionFiles | None = None,
 ) -> CompletionState:
     """Build autocomplete suggestions for the current prompt text.
 
-    File and path completions come from `files`. A caller with only a directory
-    of this machine may pass it as `cwd`, and it is read on the spot.
+    A command's arguments complete from its declaration, with the named lists
+    its parameters use (models, themes) from `choices`. File and path
+    completions come from `files`. A caller with only a directory of this
+    machine may pass it as `cwd`, and it is read on the spot.
     """
     cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
     if files is None and cwd is not None:
@@ -216,18 +250,13 @@ def build_completion_state(
     if ":" in token:
         return CompletionState()
 
-    argument_completions = _command_argument_completions(
-        text=text,
-        token_end=token_end,
-        model_names=model_names,
-        provider_names=provider_names,
-        thinking_levels=thinking_levels,
-        theme_names=theme_names,
-        session_ids=session_ids,
-        session_options=session_options,
-    )
-    if argument_completions is not None:
-        return CompletionState(argument_completions)
+    command = command_registry.get(token.removeprefix("/").lower())
+    if has_argument_text and command is not None and command.args is not None:
+        if cursor <= token_end:
+            return CompletionState()
+        return _argument_completions(
+            text=text, cursor=cursor, start=token_end, args=command.args, choices=choices or {}
+        )
 
     if has_argument_text and _matches_prompt_template_command(token, prompt_templates):
         if files is not None:
@@ -564,7 +593,7 @@ def _command_alias_completions(
         if not name.startswith(prefix):
             continue
         replacement_name = name if name in (command.name, *command.aliases) else command.name
-        display = f"/{replacement_name}"
+        display = f"/{replacement_name}{_usage_tail(command)}"
         replacement = f"/{replacement_name}"
         if command.name == "skill" and replacement_name == command.name:
             display = "/skill:"
@@ -586,6 +615,22 @@ def _command_alias_completions(
     return suggestions
 
 
+def _usage_tail(command: SlashCommand) -> str:
+    """What follows the name in the command list: its arguments, in brief.
+
+    The first usage line's arguments, with `…` when subcommands add more:
+    `/autocompact [tokens|percent%|off] …`, `/extensions on|off …`.
+    """
+    if command.args is None:
+        return ""
+    words = usage_lines(command.name, command.args)[0].split()[1:]
+    if command.args.subcommands:
+        if not words:
+            words.append("|".join(command.args.subcommands))
+        words.append("…")
+    return "".join(f" {word}" for word in words)
+
+
 def _skill_completions(
     *, token: str, token_end: int, skills: Sequence[Skill]
 ) -> tuple[CompletionItem, ...]:
@@ -605,93 +650,167 @@ def _skill_completions(
     return tuple(suggestions)
 
 
-def _command_argument_completions(
+def _argument_completions(
     *,
     text: str,
-    token_end: int,
-    model_names: Sequence[str],
-    provider_names: Sequence[str],
-    thinking_levels: Sequence[str],
-    theme_names: Sequence[str],
-    session_ids: Sequence[str],
-    session_options: Sequence[CompletionOption],
-) -> tuple[CompletionItem, ...] | None:
-    if token_end >= len(text):
-        return None
+    cursor: int,
+    start: int,
+    args: CommandArgs,
+    choices: Mapping[str, ChoiceSource],
+) -> CompletionState:
+    """Complete the argument word under the cursor, by the command's declaration.
 
-    command_name = text[:token_end].removeprefix("/").lower()
-    if command_name in {"model", "scoped-models"}:
-        return _value_completions(
-            text=text,
-            start=token_end + 1,
-            options=_completion_options(model_names, description="Switch model"),
-            sort=True,
+    The words before it are walked the way `parse_args` reads them, to find
+    which subcommand, option or parameter the word belongs to.
+    """
+    words = _words(text, start)
+    # The word the caret is in or touches, from its start to its end: Tab
+    # replaces all of it, and the text before the caret is the prefix.
+    current = next((word for word in words if word[1] <= cursor <= word[2]), None)
+    before = [word for word in words if word[2] < cursor and word is not current]
+    word_start, word_end = (current[1], current[2]) if current else (cursor, cursor)
+    word = text[word_start:word_end]
+    prefix = text[word_start:cursor].lower()
+
+    declaration = args
+    params = list(args.params)
+    taken = 0
+    given: list[str] = []
+    option: CommandParam | None = None
+    for index, (prior, _, _) in enumerate(before):
+        is_option = prior.startswith("-") and len(prior) > 1 and bool(declaration.options)
+        if option is not None:
+            if is_option:
+                return CompletionState()  # `--format --format`: parse_args refuses it
+            option = None
+            continue
+        if index == taken and declaration.subcommands:
+            sub = _subcommand(declaration, prior)
+            if sub is not None:
+                declaration = sub
+                params = list(sub.params)
+                taken = index + 1
+                continue
+        if is_option:
+            name, has_value, _ = prior.partition("=")
+            found = _option(declaration, name[2:]) if name.startswith("--") else None
+            if found is None:
+                return CompletionState()  # an unknown option: parse_args refuses it
+            if not has_value:
+                option = found
+            continue
+        if not params:
+            return CompletionState()
+        if params[0].rest:
+            # Free text after its first word: nothing to complete or hint.
+            return CompletionState()
+        if params[0].many:
+            given.append(prior.lower())
+        else:
+            params.pop(0)
+
+    options: list[CompletionOption] = []
+    hint_param: CommandParam | None
+    inline = (
+        _option(declaration, word[2 : word.index("=")])
+        if word.startswith("--") and "=" in word and declaration.options
+        else None
+    )
+    if option is not None:
+        hint_param = option
+        options.extend(_param_options(option, choices))
+    elif inline is not None and cursor > word_start + word.index("="):
+        # `--format=h`: complete the value after the `=`.
+        word_start += word.index("=") + 1
+        prefix = text[word_start:cursor].lower()
+        hint_param = inline
+        options.extend(_param_options(inline, choices))
+    elif word.startswith("-") and declaration.options:
+        if "=" in word:
+            # The caret is in the name of `--format=html`: keep the value.
+            word_end = word_start + word.index("=")
+        hint_param = None
+        options.extend(
+            CompletionOption(f"--{opt.name}", opt.description or param_usage(opt))
+            for opt in declaration.options
         )
-    if command_name in {"login", "logout"}:
-        return _value_completions(
-            text=text,
-            start=token_end + 1,
-            options=_completion_options(provider_names, description="Switch provider"),
-            sort=True,
+    else:
+        if len(before) == taken and declaration.subcommands:
+            options.extend(
+                CompletionOption(name, " ".join(usage_lines(name, sub)[0].split()[1:]) or None)
+                for name, sub in declaration.subcommands.items()
+            )
+        hint_param = params[0] if params else None
+        if hint_param is not None:
+            options.extend(
+                entry
+                for entry in _param_options(hint_param, choices)
+                if entry.value.lower() not in given
+            )
+
+    items = tuple(
+        CompletionItem(
+            display=entry.value,
+            replacement=entry.value,
+            start=word_start,
+            end=word_end,
+            kind=CompletionKind.ARGUMENT,
+            description=entry.description,
         )
-    if command_name == "resume":
-        return _value_completions(
-            text=text,
-            start=token_end + 1,
-            options=(
-                session_options
-                if session_options
-                else _completion_options(session_ids, description="Resume session")
-            ),
-            sort=False,
-        )
-    if command_name == "theme":
-        return _value_completions(
-            text=text,
-            start=token_end + 1,
-            options=_completion_options(theme_names, description="Set TUI theme"),
-            sort=False,
-        )
+        for entry in options
+        if entry.value.lower().startswith(prefix)
+    )
+    if len(items) == 1 and items[0].replacement.casefold() == text[word_start:word_end].casefold():
+        # The word is already the one value that fits: nothing to complete.
+        return CompletionState()
+    if items or hint_param is None:
+        # Nothing typed before the caret (or a lone `-`, which `parse_args`
+        # reads as a value): the items are suggestions Enter does not take.
+        return CompletionState(items, typed=bool(prefix) and prefix != "-")
+    hint = param_usage(hint_param)
+    if hint_param.description:
+        hint = f"{hint}  {hint_param.description}"
+    return CompletionState(hint=hint)
+
+
+def _words(text: str, start: int) -> list[tuple[str, int, int]]:
+    """The words of `text` from `start`, each with its start and end offsets."""
+    words: list[tuple[str, int, int]] = []
+    index = start
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        end = index
+        while end < len(text) and not text[end].isspace():
+            end += 1
+        words.append((text[index:end], index, end))
+        index = end
+    return words
+
+
+def _subcommand(args: CommandArgs, word: str) -> CommandArgs | None:
+    for name, declaration in args.subcommands.items():
+        if name.lower() == word.lower():
+            return declaration
     return None
 
 
-def _value_completions(
-    *,
-    text: str,
-    start: int,
-    options: Sequence[CompletionOption],
-    sort: bool,
-) -> tuple[CompletionItem, ...]:
-    end = _argument_token_end(text, start)
-    prefix = text[start:end].lower()
-    ordered_options = sorted(options, key=lambda item: item.value) if sort else options
-    return tuple(
-        CompletionItem(
-            display=option.value,
-            replacement=option.value,
-            start=start,
-            end=end,
-            kind=CompletionKind.ARGUMENT,
-            description=option.description,
-        )
-        for option in ordered_options
-        if option.value.lower().startswith(prefix)
-    )
+def _option(args: CommandArgs, name: str) -> CommandParam | None:
+    return next((option for option in args.options if option.name.lower() == name.lower()), None)
 
 
-def _completion_options(
-    values: Sequence[str],
-    *,
-    description: str,
-) -> tuple[CompletionOption, ...]:
-    return tuple(CompletionOption(value=value, description=description) for value in values)
+def _param_options(
+    param: CommandParam, choices: Mapping[str, ChoiceSource]
+) -> list[CompletionOption]:
+    description = param.description or None
+    options = [CompletionOption(value, description) for value in enum_values(param.schema)]
+    source = choices.get(param.choices) if param.choices else None
+    if source is not None:
+        options.extend(source())
+    return options
 
 
 def _first_token_end(text: str) -> int:
     separator = text.find(" ")
-    return len(text) if separator == -1 else separator
-
-
-def _argument_token_end(text: str, start: int) -> int:
-    separator = text.find(" ", start)
     return len(text) if separator == -1 else separator

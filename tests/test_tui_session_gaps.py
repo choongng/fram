@@ -129,11 +129,14 @@ def _count_input_hooks(api: LoopAPI) -> list[str]:
 async def _submit(
     app: TauTuiApp, text: str, streaming_behavior: Literal["steer", "follow_up"] = "steer"
 ) -> None:
-    """Submit ``text`` like Enter does, failing if the handler waits on a run."""
+    """Submit ``text`` like Enter does, failing if the handler waits on a run.
+
+    A follow-up is typed as `/queue <text>`.
+    """
+    if streaming_behavior == "follow_up":
+        text = f"/queue {text}"
     app.query_one("#prompt", PromptInput).text = text
-    await asyncio.wait_for(
-        app._submit_prompt_from_editor(streaming_behavior=streaming_behavior), timeout=5
-    )
+    await asyncio.wait_for(app._submit_prompt_from_editor(), timeout=5)
 
 
 async def _pause_until(pilot: Any, condition: Callable[[], bool]) -> None:

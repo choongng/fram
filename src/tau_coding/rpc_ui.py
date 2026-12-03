@@ -127,11 +127,22 @@ class RpcUiBridge(NullUiBridge):
         message: str,
         *,
         timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
     ) -> bool:
-        """Ask the client to confirm; True only when it says so."""
+        """Ask the client to confirm; True only when it says so.
+
+        `confirmLabel` and `destructive` are Tau's additions to Pi's record,
+        sent only when set; a client that does not know them ignores them.
+        """
+        fields: UiRecord = {"title": title, "message": message}
+        if confirm_label:
+            fields["confirmLabel"] = confirm_label
+        if destructive:
+            fields["destructive"] = True
         return await self._ask(
             "confirm",
-            {"title": title, "message": message},
+            fields,
             timeout,
             default=False,
             parse=lambda response: response.get("confirmed") is True,

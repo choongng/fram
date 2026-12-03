@@ -133,7 +133,7 @@ metadata, and a timestamp. The file is versioned, locked, atomically replaced,
 and private. Dynamic provider definitions are not copied into `catalog.toml` or
 `providers.json`.
 
-## Router management and scoped models
+## Router management and starred models
 
 Refresh enables management only when `/props` identifies a router in Tau's
 tested llama.cpp build range, **b9688–b10595**. Unknown/incompatible routers
@@ -172,10 +172,11 @@ the environment or standard Hugging Face token files for search, but never saves
 or forwards it. The independent llama.cpp process separately needs its own token
 to download gated repositories after their terms are accepted.
 
-Loaded/sleeping models can be toggled through `/scoped-models`. Only the exact
-`llama.cpp` provider/model pair is persisted. If unloaded later, the reference
-stays visible as unavailable and cannot synthesize availability or trigger a
-load/download; remove it or explicitly manage it through `/local`.
+Loaded/sleeping models can be starred in the Models dialog (`/model`, then
+`Starred` in the model's pane), and Ctrl+P cycles through the starred ones. Only
+the exact `llama.cpp` provider/model pair is persisted. If unloaded later, the
+reference stays visible as unavailable and cannot synthesize availability or
+trigger a load/download; remove it or explicitly manage it through `/local`.
 
 ## Status, refresh, doctor, and reset
 

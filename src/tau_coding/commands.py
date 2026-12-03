@@ -159,6 +159,8 @@ class CommandResult:
     reload_requested: bool = False
     new_session_requested: bool = False
     compact_summary: str | None = None
+    #: A prompt to send once the agent would otherwise stop, as `/queue` asks.
+    follow_up_prompt: str | None = None
     export_requested: bool = False
     export_destination: Path | None = None
     export_format: str | None = None
@@ -179,9 +181,9 @@ class CommandResult:
     model_selection_model: str | None = None
     tools_picker_requested: bool = False
     extensions_picker_requested: bool = False
-    scoped_models_picker_requested: bool = False
     skills_picker_requested: bool = False
     theme_picker_requested: bool = False
+    settings_requested: bool = False
     thinking_level: str | None = None
     theme: str | None = None
     message: str | None = None
@@ -298,10 +300,6 @@ class CommandRegistry:
             return CommandResult(handled=False)
 
         command = self.get(name)
-        if command is None and name == "scoped" and args.lower() == "models":
-            command = self.get("scoped-models")
-            name = "scoped-models"
-            args = ""
         if command is None:
             return CommandResult(handled=False)
 
@@ -397,6 +395,15 @@ def create_default_command_registry() -> CommandRegistry:
             description="Start a new session.",
             handler=_new_command,
             search_terms=("clear", "reset"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="queue",
+            args=CommandArgs(params=(CommandParam("prompt", required=True, rest=True),)),
+            description="Send a prompt once the agent finishes, instead of steering it now.",
+            handler=_queue_command,
+            search_terms=("follow-up", "follow up", "later"),
         )
     )
     registry.register(
@@ -535,8 +542,9 @@ def create_default_command_registry() -> CommandRegistry:
         SlashCommand(
             name="model",
             args=CommandArgs(params=(CommandParam("model", rest=True, choices="models"),)),
-            description="Choose the active model.",
+            description="Choose the active model, star models and set their default thinking.",
             handler=_model_command,
+            search_terms=("star", "starred", "ctrl+p"),
         )
     )
     registry.register(
@@ -559,20 +567,20 @@ def create_default_command_registry() -> CommandRegistry:
     )
     registry.register(
         SlashCommand(
-            name="scoped-models",
-            args=CommandArgs(),
-            description="Choose models available to quick-cycle with Ctrl+P.",
-            handler=_scoped_models_command,
-            search_terms=("scope", "quick", "cycle", "ctrl+p"),
-        )
-    )
-    registry.register(
-        SlashCommand(
             name="theme",
             args=CommandArgs(params=(CommandParam("name", choices="themes"),)),
             description="Show or set the TUI theme.",
             handler=_theme_command,
             search_terms=("light", "dark", "contrast"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="settings",
+            args=CommandArgs(),
+            description="Show and change every setting in one list.",
+            handler=_settings_command,
+            search_terms=("preferences", "options", "config"),
         )
     )
     registry.register(
@@ -625,6 +633,10 @@ def _exit_command(context: CommandContext) -> CommandResult:
 
 def _new_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, new_session_requested=True)
+
+
+def _queue_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, follow_up_prompt=context.text_value("prompt") or "")
 
 
 def _compact_command(context: CommandContext) -> CommandResult:
@@ -807,7 +819,7 @@ def _hotkeys_command(context: CommandContext) -> CommandResult:
         "- Esc: cancel active run",
         "- Ctrl+K: open slash-command completions",
         "- Ctrl+R: open session picker",
-        "- Ctrl+P / Shift+Ctrl+P: cycle scoped models forward / backward",
+        "- Ctrl+P / Shift+Ctrl+P: cycle starred models forward / backward",
         "- Shift+Tab: cycle thinking mode",
         "- Ctrl+T: toggle thinking tokens",
         "- Ctrl+O: collapse or expand tool output",
@@ -1012,10 +1024,6 @@ def _model_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, model_picker_requested=True)
 
 
-def _scoped_models_command(context: CommandContext) -> CommandResult:
-    return CommandResult(handled=True, scoped_models_picker_requested=True)
-
-
 def _thinking_command(context: CommandContext) -> CommandResult:
     session = context.session
     available = tuple(session.available_thinking_levels)
@@ -1070,6 +1078,10 @@ def _thinking_status_lines(session: CommandSession) -> list[str]:
 def _thinking_unavailable_reason(session: CommandSession) -> str | None:
     reason = getattr(session, "thinking_unavailable_reason", None)
     return reason if isinstance(reason, str) and reason else None
+
+
+def _settings_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, settings_requested=True)
 
 
 def _theme_command(context: CommandContext) -> CommandResult:
@@ -1196,8 +1208,11 @@ def _format_count_delta(delta: int) -> str | None:
 
 
 def _parse_command(text: str) -> tuple[str, str]:
-    command, separator, args = text[1:].partition(" ")
-    return _normalize_name(command), args.strip() if separator else ""
+    # The name ends at any whitespace, so `/queue` and a new line starts a
+    # multi-line prompt rather than naming a command `queue\n…`.
+    command = text[1:]
+    end = next((i for i, char in enumerate(command) if char.isspace()), len(command))
+    return _normalize_name(command[:end]), command[end:].strip()
 
 
 def _validated_session_name(value: str) -> str:

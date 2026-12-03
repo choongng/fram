@@ -39,7 +39,21 @@ from tau_coding.resources import (
 )
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.tui.project_trust import ProjectTrustScreen, _ProjectTrustApp
-from tau_coding.tui.themes import TAU_DARK_THEME
+from tau_coding.tui.themes import (
+    TAU_DARK_THEME,
+    textual_theme_for_tui_theme,
+    theme_css_variables,
+)
+
+
+class _TauThemedApp(App[None]):
+    """A bare host with Tau's theme, whose CSS variables Tau's dialogs use."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        theme = textual_theme_for_tui_theme(TAU_DARK_THEME.name)
+        self.register_theme(theme)
+        self.theme = theme.name
 
 
 def _paths(tmp_path: Path) -> TauPaths:
@@ -390,7 +404,7 @@ async def test_tui_trust_modal_shows_boundary_parent_and_keyboard_cancel(
     request = ProjectTrustRequest(canonicalize_project_path(project), summary, None)
     results: list[object | None] = []
 
-    class Host(App[None]):
+    class Host(_TauThemedApp):
         def on_mount(self) -> None:
             self.push_screen(ProjectTrustScreen(request), results.append)
 
@@ -403,7 +417,7 @@ async def test_tui_trust_modal_shows_boundary_parent_and_keyboard_cancel(
         summary_copy = str(host.screen.query_one("#project-trust-summary", Static).content)
         parent_choice = host.screen.query_one("#trust-trust-parent", ListItem)
         assert "not a sandbox" in boundary
-        assert "Escape cancels" in help_text
+        assert help_text == "Enter selects · Esc cancels"
         assert displayed_path == str(project.resolve())
         assert "context (1)" in summary_copy
         assert str(project.parent.resolve()) in str(parent_choice.query_one(Static).content)
@@ -661,7 +675,7 @@ async def test_tui_trust_modal_all_choices_support_arrow_navigation(
     request = ProjectTrustRequest(canonicalize_project_path(project), summary, None)
     results: list[object | None] = []
 
-    class Host(App[None]):
+    class Host(_TauThemedApp):
         def on_mount(self) -> None:
             self.push_screen(ProjectTrustScreen(request), results.append)
 
@@ -693,7 +707,7 @@ async def test_tui_trust_modal_offers_only_the_requests_choices(tmp_path: Path) 
     )
     results: list[object | None] = []
 
-    class Host(App[None]):
+    class Host(_TauThemedApp):
         def on_mount(self) -> None:
             self.push_screen(ProjectTrustScreen(request), results.append)
 
@@ -726,15 +740,20 @@ async def test_standalone_trust_modal_uses_tau_dark_palette(tmp_path: Path) -> N
         highlighted_label = choice_list.query_one(ListItem).query_one(Label)
         help_text = str(host.screen.query_one("#project-trust-help", Static).content)
 
+        # The screen paints with the theme's variables, as Tau's own dialogs do,
+        # and the standalone app's variables are Tau Dark's.
+        variables = host.get_css_variables()
+        assert theme_css_variables(TAU_DARK_THEME).items() <= variables.items()
+
         assert host.theme == TAU_DARK_THEME.name
-        assert "Escape exits Tau" in help_text
-        assert dialog.styles.background == Color.parse(TAU_DARK_THEME.chrome_background)
-        assert dialog.styles.color == Color.parse(TAU_DARK_THEME.chrome_text)
-        assert choice_list.styles.background == Color.parse(TAU_DARK_THEME.transcript_background)
+        assert help_text == "Enter selects · Esc exits Tau"
+        assert dialog.styles.background == Color.parse(variables["tau-chrome-background"])
+        assert dialog.styles.color == Color.parse(variables["tau-chrome-text"])
+        assert choice_list.styles.background == Color.parse(variables["tau-transcript-background"])
         assert highlighted_label.styles.background == Color.parse(
-            TAU_DARK_THEME.highlight_background
+            variables["tau-highlight-background"]
         )
-        assert highlighted_label.styles.color == Color.parse(TAU_DARK_THEME.highlight_text)
+        assert highlighted_label.styles.color == Color.parse(variables["tau-highlight-text"])
 
 
 @pytest.mark.anyio

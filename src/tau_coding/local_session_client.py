@@ -28,7 +28,7 @@ from tau_agent.types import JSONValue
 from tau_coding import provider_login
 from tau_coding.commands import CommandResult, resolve_command_message
 from tau_coding.credentials import OAuthCredential
-from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement
+from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement, confirm_options
 from tau_coding.paths import TauPaths
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
@@ -338,8 +338,18 @@ class _FrontendUi(NullUiBridge):
     ) -> str | None:
         return await self._frontend.select(title, options, timeout=timeout)
 
-    async def confirm(self, title: str, message: str, *, timeout: float | None = None) -> bool:
-        return await self._frontend.confirm(title, message, timeout=timeout)
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        return await self._frontend.confirm(
+            title, message, timeout=timeout, **confirm_options(confirm_label, destructive)
+        )
 
     async def input(
         self, title: str, placeholder: str = "", *, timeout: float | None = None

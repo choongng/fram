@@ -97,9 +97,9 @@ hours; `tau update --models` forces revalidation. Set `TAU_OFFLINE=1` to disable
 catalog network access. User `catalog.toml` overrides still apply after the cache.
 
 `codex-models-store.json` contains only parsed model metadata and the active
-Codex account ID. Tau loads it at startup, then refreshes it when `/model` or
-`/scoped-models` opens; a snapshot from a different account is ignored. It never
-contains OAuth tokens.
+Codex account ID. Tau loads it at startup, then refreshes it when `/model`
+opens; a snapshot from a different account is ignored. It never contains OAuth
+tokens.
 
 ## System prompt files
 
@@ -165,7 +165,7 @@ Tau separates provider metadata from runtime preferences:
 - `src/tau_coding/data/catalog.toml` ships the built-in provider/model catalog.
 - `~/.tau/catalog.toml` optionally adds personal providers or overlays built-ins.
 - `~/.tau/providers.json` stores runtime preferences such as the default provider,
-  default model, scoped models, headers, and timeout/retry settings. Tau updates
+  default model, starred models, headers, and timeout/retry settings. Tau updates
   the default model automatically when a committed interactive `/model` selection
   finishes its preview at the next message.
 
@@ -173,7 +173,7 @@ The built-in llama.cpp backend stores only its normalized endpoint and safe
 server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`.
 Optional credentials remain in `credentials.json` or `LLAMA_API_KEY`; dynamic
 llama.cpp provider definitions are not written to `catalog.toml` or
-`providers.json`. Scoped llama.cpp entries in `providers.json` contain only the
+`providers.json`. Starred llama.cpp entries in `providers.json` contain only the
 stable `llama.cpp` provider ID and exact model ID; stale entries do not create
 availability or router work. For Hugging Face GGUF search, Tau reads `HF_TOKEN`
 or standard Hugging Face token files but never stores or forwards that token to
@@ -398,11 +398,12 @@ Provider preferences live in `~/.tau/providers.json`:
 - `headers` is optional (string→string). For example, Hugging Face organization
   billing can be configured with `"headers": { "X-HF-Bill-To": "my-org" }` on
   the `huggingface` provider preference. `thinking_defaults` remembers the
-  preferred thinking level per model for new sessions; Tau updates it when an
-  explicitly previewed thinking choice is committed by sending a message. Unsent
-  choices, model-driven compatibility coercions, and `--thinking` overrides do
-  not update it. Resumed sessions still use their session history. The built-in
-  `huggingface` preference also accepts
+  preferred thinking level per model for new sessions and for a switch to that
+  model. Tau updates it when an explicitly previewed thinking choice is
+  committed by sending a message, and you can set or clear it in the Models
+  dialog (`/model`). Unsent choices, model-driven compatibility coercions, and
+  `--thinking` overrides do not update it. Resumed sessions still use their
+  session history. The built-in `huggingface` preference also accepts
   `"inference_providers": { "zai-org/GLM-5.2": "deepinfra" }`. Each key must be
   a configured model and each value an explicit provider suffix advertised by
   Hugging Face—not the `fastest`, `cheapest`, or `preferred` routing policies.
@@ -442,9 +443,11 @@ Provider preferences live in `~/.tau/providers.json`:
   var named by `api_key_env`.
 - The selected model must be present in that provider's `models` list. Add
   custom or local model names to `models` before using them as defaults,
-  CLI/TUI selections, or scoped models.
-- `scoped_models` are favorites for the **Ctrl+P** / **Shift+Ctrl+P**
-  forward / backward quick-cycle.
+  CLI/TUI selections, or starred models.
+- `scoped_models` are the starred models, which **Ctrl+P** / **Shift+Ctrl+P**
+  cycle forward / backward. Star them in the Models dialog (`/model`). The key
+  keeps Pi's word, scoped, but it is Tau's own: Pi stores its list as
+  `enabledModels` in its `settings.json`, so nothing is shared.
 - `providers.json` uses `schema_version: 2` and stores preferences only. Provider
   capabilities—model lists, context windows, transports, metadata, and thinking
   support—always come from the current effective catalog.
@@ -468,7 +471,7 @@ Provider preferences live in `~/.tau/providers.json`:
   `thinkingFormat = "qwen-chat-template"` gets `enable_thinking: false` on every
   request.
 
-Writes after `/login`, `/model`, or scoped-model changes reload the file first,
+Writes after `/login`, `/model`, or starring changes reload the file first,
 apply only the requested change, write atomically, and keep a `.bak` backup.
 
 See the [Providers & models guide](/guides/providers-and-models/) for usage.
@@ -565,7 +568,6 @@ The built-in frontend reads optional settings from `~/.tau/tui.json`:
     "cancel": "escape",
     "command_palette": "ctrl+k",
     "session_picker": "ctrl+r",
-    "queue_follow_up": "alt+enter",
     "insert_newline": "ctrl+j",
     "accept_completion": "tab",
     "completion_next": "down",

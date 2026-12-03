@@ -1,9 +1,15 @@
 # Tau TUI
 
 Tau's interactive interface uses Textual behind an adapter boundary. The
-portable `tau_agent` harness emits provider-neutral events; the TUI renders
-them and owns interaction. Ctrl+P cycles forward through scoped models;
-Shift+Ctrl+P cycles backward.
+portable `tau_agent` harness emits provider-neutral events; the TUI renders them
+and owns interaction. Ctrl+P cycles forward through starred models; Shift+Ctrl+P
+cycles backward.
+
+## Steering and `/queue`
+
+Enter while the agent runs sends the prompt as steering: it joins the run at its
+next turn. `/queue <prompt>` sends it as a follow-up instead, once the run would
+otherwise stop. There is no key for a follow-up.
 
 ## `/system`
 
@@ -24,27 +30,35 @@ token-weighted. TTFT is the arithmetic mean of provider-wait time through Tau's
 first text, thinking, or tool-call output event. Older assistant messages
 without persisted timing still count toward token usage but not these metrics.
 
-## `/model` and `/scoped-models`
+## `/model` and starred models
 
-The pickers open from cached/bundled choices immediately, then start remote
-catalog refresh only after the first screen refresh and update the open list.
-The virtualized model list renders only visible rows and does not mount the
-entire catalog twice. Closing either picker cancels its owned catalog refresh;
-closing scoped models without changing the effective thinking level avoids
-refreshing the sidebar. A model selected from the picker updates the session
-after the modal has closed. This includes the
+`/model` opens the Models dialog: a tree of models, with a pane for the
+highlighted model beside it. The Starred group comes first, the models Ctrl+P
+cycles through, then a group for each provider; a starred model is in both.
+Search opens the groups with a match and hides the rest, and Enter on a group's
+header opens or closes it. Tab moves into the pane, where Space ticks `Starred`
+and ←/→ choose the model's default thinking level. Each change is saved as it is
+made. Use Model (Enter) switches to the highlighted model and closes; Close
+(Escape) keeps the active model.
+
+The dialog opens from cached/bundled choices immediately, then starts remote
+catalog refresh only after the first screen refresh and updates the open list.
+The virtualized model tree renders only visible rows and does not mount the
+entire catalog twice. Closing the dialog cancels its owned catalog refresh;
+closing it with nothing to apply avoids refreshing the sidebar. A model chosen
+in the dialog updates the session after the modal has closed. This includes the
 account-scoped OpenAI Codex model snapshot, so models discovered in an earlier
-session are available before a refresh. Both commands refresh the Codex catalog;
+session are available before a refresh. The dialog refreshes the Codex catalog;
 refresh failures leave the existing list usable. A missing active model after a
-catalog refresh does not prevent either picker from opening or interrupt the
-committed provider. Model selections and thinking
-changes in the TUI update immediately, but only the final selection is recorded
-in session history before the next accepted user message. At that commit point,
-Tau also remembers the selected model and any explicitly chosen thinking level
-for that provider/model pair. Unsent selections are lost on restart and leave
-saved defaults unchanged. Automatic thinking coercion during a model preview is
-never saved. Use `tau update --models` for forced public-catalog revalidation or
-`TAU_OFFLINE=1` to disable catalog network access.
+catalog refresh does not prevent the dialog from opening or interrupt the
+committed provider. Model selections and thinking changes in the TUI update
+immediately, but only the final selection is recorded in session history before
+the next accepted user message. At that commit point, Tau also remembers the
+selected model and any explicitly chosen thinking level for that provider/model
+pair. Unsent selections are lost on restart and leave saved defaults unchanged.
+Automatic thinking coercion during a model preview is never saved. Use
+`tau update --models` for forced public-catalog revalidation or `TAU_OFFLINE=1`
+to disable catalog network access.
 
 ## `/sidebar`
 
@@ -61,11 +75,12 @@ file in an editor in the main UI area. Skill rows open only their main
 `SKILL.md`, not supporting files from the skill directory. Editable rows use a
 highlighted, underlined hover state. Use the arrow keys to move the editing
 cursor. Press Ctrl+S to write changes to disk; Tau keeps the editor open and
-reports either success or the write error. Tau refuses to overwrite a file
-that changed on disk after you opened it, and keeps the current editor open if
-you click another file while it has unsaved changes. Save or close the current
-file first. Press Escape to restore the transcript. Run `/reload` afterward to
-apply changed resources to the active session.
+reports either success or the write error. Tau refuses to overwrite a file that
+changed on disk after you opened it, and keeps the current editor open if you
+click another file while it has unsaved changes. Save or close the current file
+first. Press Escape to restore the transcript; Tau asks first when the file has
+unsaved changes. Run `/reload` afterward to apply changed resources to the
+active session.
 
 ## `/tree`
 
@@ -79,16 +94,15 @@ The resume picker uses one Finder-style browser with contiguous project and
 recent-session columns. Project rows show compact folder names without session
 counts, while the session-column header shows the selected project's full path.
 Its shell opens immediately, then the current project and other project indexes
-load in the background. Press Left to
-select the project column, Up/Down to choose a project, and Right to return to
-its sessions. Enter resumes the selected session. Ctrl+Enter archives the
-highlighted session, or the whole project when the project column is active.
-Choose the Archived tab to review hidden sessions and projects; F2 opens that
-tab. Enter restores
-the highlighted session, or every session in the highlighted project. Restored
-items appear in the Active tab. Archiving and restoring never delete session
-files or project directories. Search filters names and models within the
-selected project.
+load in the background. Press Left to select the project column, Up/Down to
+choose a project, and Right to return to its sessions. Enter resumes the
+selected session. The Archive button (reached with Tab) archives the highlighted
+session, or the whole project when the project column is active. Choose the
+Archived tab to review hidden sessions and projects; Ctrl+F switches between the
+tabs. Enter restores the highlighted session, or every session in the
+highlighted project. Restored items appear in the Active tab. Archiving and
+restoring never delete session files or project directories. Search filters
+names and models within the selected project.
 
 ## `/local`
 
@@ -99,13 +113,13 @@ effective saved/environment/default endpoint. The built-in `llama.cpp` backend
 provides endpoint/API-key fields plus separate arrow-key navigable model and
 action sections. Only the focused section has a `focused` marker, accent border,
 and selection highlight. Up/Down moves continuously across section boundaries;
-Tab switches sections directly. Enter selects from the focused section and
-Escape closes. Loading and downloading open a
-separate confirmation with model details before work begins. Downloading shows a
+Tab moves to the next section and then to the buttons. Enter selects from the
+focused section and Escape closes. Loading and downloading open a separate
+confirmation with model details before work begins. Downloading shows a
 full-width block bar and router-reported byte counts, including after reopening
-`/local` during a transfer. The actions section exposes
-Hugging Face search/download, explicit active-download cancellation, status,
-refresh, Doctor, and reset.
+`/local` during a transfer. The actions section exposes Hugging Face
+search/download, explicit active-download cancellation, status, refresh, Doctor,
+and reset.
 
 Configuration fields are structured text, secret, or choice values. Secret input
 is not echoed into diagnostics or session history. Backends perform async

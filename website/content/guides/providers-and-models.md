@@ -9,15 +9,16 @@ OpenAI-compatible endpoints (including local models).
 
 ## The fastest setup: `/login`
 
-Start Tau and use `/login` to connect a provider. The provider picker includes
-a search field, which is especially useful for the longer API-key provider list:
+Start Tau and use `/login` to connect a provider. It opens one list, with a row
+for each way into each provider (its API key, or signing in with your account)
+and **Other (OpenAI-compatible)…** last. Type to search it:
 
 ```bash
 tau
 ```
 
 ```text
-/login              # choose a login method
+/login              # choose from the provider list
 /login openai       # save an OpenAI API key
 /login openai-codex # authenticate a Codex/ChatGPT subscription via OAuth
 /login anthropic-subscription # authenticate Claude Pro/Max via OAuth
@@ -35,7 +36,7 @@ and **NVIDIA NIM**.
 
 ### OAuth subscriptions
 
-Choose **Subscription / OAuth** in `/login` for:
+Choose a provider's **sign in with your account** row in `/login` for:
 
 | Tau provider | Login flow | Prerequisite |
 | --- | --- | --- |
@@ -49,12 +50,11 @@ shown verification URL on any device and enter the displayed code.
 
 Anthropic uses distinct direct-login aliases so the authentication method is
 unambiguous: `/login anthropic-subscription` starts OAuth, while
-`/login anthropic-api` saves an API key. The top-level `/login` picker still
-lists Anthropic under both **Subscription / OAuth** and **API key**. OAuth
-subscription requests use Anthropic's required
-Claude Code identity and may be billed as extra usage rather than consuming
-ordinary Claude plan limits. Check Anthropic's current account terms before
-using it.
+`/login anthropic-api` saves an API key. The `/login` list has a row for each:
+**Anthropic — API key** and **Anthropic — sign in with your account**. OAuth
+subscription requests use Anthropic's required Claude Code identity and may be
+billed as extra usage rather than consuming ordinary Claude plan limits. Check
+Anthropic's current account terms before using it.
 
 OAuth tokens refresh automatically. `/logout` removes Tau's local credential,
 but does not revoke the grant remotely; use the provider's account settings for
@@ -119,12 +119,12 @@ substantially smaller limits through its authenticated model catalog.
 Tau loads the last successful account-specific snapshot from
 `~/.tau/codex-models-store.json` when a session starts, so models discovered in a
 previous session are immediately available without opening a picker. It refreshes
-the authenticated catalog in the background when `/model` or `/scoped-models`
-opens. Since OpenAI filters the response by official-client version, Tau resolves
+the authenticated catalog in the background when `/model` opens. Since OpenAI
+filters the response by official-client version, Tau resolves
 the current stable `@openai/codex` release from the npm registry and caches that
 safe, non-secret version for four hours at `~/.tau/codex-version-store.json`.
 Failed lookups use the stale cached version or Tau's bundled fallback. A
-successful refresh replaces the Codex model picker inventory, so newly enabled
+successful refresh replaces the Models dialog's Codex list, so newly enabled
 and newly client-gated models appear without a Tau release. Models unavailable to
 the account are not copied from the separate public API catalog. Tau also uses
 reported context windows, compaction thresholds, input modalities, and reasoning
@@ -389,20 +389,23 @@ complete boundary.
 
 ## Choosing and switching models
 
-- **`/model`** — open the picker (lists models across configured providers;
-  choosing one can switch the active provider too).
+- **`/model`** — open the [Models dialog](/guides/tui/#models-and-starring)
+  (lists models across configured providers; choosing one can switch the active
+  provider too). Its pane also stars the model and sets its default thinking
+  level.
 - **`tau -m <model>`** or **`tau --provider <name> -m <model>`** — choose at
   launch.
-- **Ctrl+P** / **Shift+Ctrl+P** — cycle your *scoped* (favorite) models
-  forward / backward without opening the picker.
-  Build the list with `/scoped-models`, or press `Space` on a model in the
-  `/model` picker. In the `/scoped-models` modal, press `Tab` to switch to a
-  scoped-only view where `Enter` removes models from the list.
+- **Ctrl+P** / **Shift+Ctrl+P** — cycle your *starred* models forward / backward
+  without opening the dialog. Star a model by ticking `Starred` in its pane in
+  the `/model` dialog, which lists them first. Pi calls these scoped models and
+  edits them with `/scoped-models`, which Tau does not have. Tau's own
+  `scoped_models` key in `~/.tau/providers.json` keeps Pi's word; Pi stores its
+  list as `enabledModels` in its `settings.json`, so nothing is shared.
 
-Both pickers open from the current snapshot without waiting for provider settings
+The dialog opens from the current snapshot without waiting for provider settings
 to reload. A background refresh that omits the active model leaves its existing
 runtime working, but does not offer that model as a new selection. Even an empty
-catalog does not prevent the picker from opening when the active model is stale.
+catalog does not prevent the dialog from opening when the active model is stale.
 
 A `/model` (or Ctrl+P/Shift+Ctrl+P) selection applies immediately to the session
 and is previewed in the status bar until your next message, when Tau commits it.
@@ -462,11 +465,11 @@ Phase 1 established the contracts and registry mechanics. The `/local` host now
 provides the generic TUI flow for registered dynamic local backends. Dynamic
 providers still do not become durable catalog entries or automatic startup
 fallbacks: configure a backend, then choose its provider/model explicitly. The
-trusted built-in llama.cpp provider is the narrow scoped-model exception: Tau
+trusted built-in llama.cpp provider is the narrow starred-model exception: Tau
 may persist only its stable provider ID plus exact model ID. An unloaded/stale
 reference remains visible as unavailable and cannot trigger load or download.
-User and project dynamic providers cannot opt into durable references. See
-the [local backends guide](/guides/local-inference/) and
+User and project dynamic providers cannot opt into durable references. See the
+[local backends guide](/guides/local-inference/) and
 [Extensions](/guides/extensions/#dynamic-providers).
 
 ## Adding a custom / local provider
@@ -478,8 +481,14 @@ Ollama. The easiest interactive path is:
 /login custom
 ```
 
-Tau prompts for the provider details, saves the API key, writes the provider
-metadata to `~/.tau/catalog.toml`, and makes the provider available immediately.
+It is also the **Other (OpenAI-compatible)…** row at the end of the `/login`
+list. Tau asks for a name, the server's URL, its model ids (separated by commas)
+and an API key; ←/→ choose the default model among those listed. The name you
+type is shown in the UI, and the id used in commands is derived from it (shown
+under the field). The key is also read from an environment variable, derived
+from the id unless you fill in **Key variable**. Tau saves the API key, writes
+the provider metadata to `~/.tau/catalog.toml`, and makes the provider available
+immediately.
 
 ### Built-in llama.cpp backend
 

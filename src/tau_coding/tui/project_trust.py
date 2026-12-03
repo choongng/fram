@@ -13,6 +13,7 @@ from textual.widgets import Label, ListItem, ListView, Static
 
 from tau_coding.branding import BRANDING
 from tau_coding.project_trust import ProjectTrustRequest, TrustChoice
+from tau_coding.tui.dialogs import key_help
 from tau_coding.tui.themes import TAU_DARK_THEME, textual_theme_for_tui_theme
 
 _LABELS: tuple[tuple[TrustChoice, str], ...] = (
@@ -36,7 +37,7 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
     DEFAULT_CSS = """
     ProjectTrustScreen {
         align: center middle;
-        background: #000000 70%;
+        background: $background 70%;
     }
     #project-trust-dialog {
         width: 76;
@@ -44,9 +45,9 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
         height: auto;
         max-height: 90%;
         padding: 1 2;
-        background: #000000;
-        color: #d8dee9;
-        border: solid #4b5563;
+        background: $tau-chrome-background;
+        color: $tau-chrome-text;
+        border: solid $tau-border;
     }
     #project-trust-title {
         height: 1;
@@ -56,7 +57,7 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
     #project-trust-path-label,
     #project-trust-summary-label {
         height: 1;
-        color: #667085;
+        color: $tau-muted-text;
     }
     #project-trust-path,
     #project-trust-summary,
@@ -65,24 +66,24 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
         margin-bottom: 1;
     }
     #project-trust-boundary {
-        color: #667085;
+        color: $tau-muted-text;
     }
     #project-trust-list {
         height: auto;
         max-height: 7;
-        background: #000000;
-        color: #d8dee9;
-        border: solid #4b5563;
+        background: $tau-transcript-background;
+        color: $tau-chrome-text;
+        border: solid $tau-border;
     }
     #project-trust-list ListItem.-highlight,
     #project-trust-list ListItem.-highlight Label {
-        background: #a7f3f0;
-        color: #061a1a;
+        background: $tau-highlight-background;
+        color: $tau-highlight-text;
     }
     #project-trust-help {
         height: 1;
         margin-top: 1;
-        color: #667085;
+        color: $tau-muted-text;
     }
     """
 
@@ -127,7 +128,7 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
             )
             yield ListView(*choices, id="project-trust-list")
             yield Static(
-                f"↑/↓ choose · Enter selects · Escape {self.cancel_action}",
+                key_help(("Enter", "selects"), ("Esc", self.cancel_action)),
                 id="project-trust-help",
             )
 

@@ -6965,6 +6965,14 @@ async def test_session_toggles_and_cycles_scoped_models(
         {"provider": "local", "model": "llama"},
     ]
 
+    session.toggle_scoped_model(llama)
+    session.toggle_scoped_model(ModelChoice(provider_name="local", model="qwen"))
+    with pytest.raises(ProviderConfigError) as cycled:
+        session.cycle_scoped_model()
+    with pytest.raises(ProviderConfigError) as previewed:
+        session.preview_cycle_scoped_model()
+    assert str(cycled.value) == str(previewed.value) == "No starred models."
+
 
 @requires_posix_shell
 @pytest.mark.anyio

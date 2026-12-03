@@ -3363,6 +3363,8 @@ def render_completion_suggestions(
     theme: TuiTheme = TAU_DARK_THEME,
 ) -> RenderableType:
     """Render prompt completion suggestions in aligned command/description columns."""
+    if not state.items and state.hint:
+        return Text(state.hint, style=theme.completion_description)
     table = Table.grid(expand=True)
     table.add_column(no_wrap=True)
     table.add_column(ratio=1)

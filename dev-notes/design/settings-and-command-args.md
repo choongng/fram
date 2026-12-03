@@ -1,6 +1,6 @@
 # Declared command arguments and one settings screen
 
-Status: being built, in four phases (below).
+Status: built.
 
 In the TUI it is hard to tell which values a slash command takes. Each command's
 usage is a string written by hand, apart from the code that parses its
@@ -54,8 +54,10 @@ names, and the handler reads a later `on` or `off` in that list as switching
 state again. Its usage reads `/extensions on <name...>` and
 `/extensions off <name...>`.
 
-Two forms stay outside the declaration and are parsed before it: `/skill:<name>`
-and `/scoped models` as another way to write `/scoped-models`.
+Two forms stayed outside the declaration and were parsed before it:
+`/skill:<name>`, and `/scoped models` as another way to write `/scoped-models`.
+The Models dialog (`dialog-consistency.md`) has since removed both scoped-models
+forms, so only `/skill:<name>` remains.
 
 ### JSON Schema as the type language
 
@@ -167,7 +169,9 @@ completion whose word is empty, so `/theme ` (with the space) offers nothing
 even now; it has to allow an empty word right after the command. And Enter
 accepts a selected completion that changes the text, which with the guard fixed
 would turn `/keepalive ` and Enter into `/keepalive on`. While the word under
-the cursor is empty, Enter submits and Tab accepts.
+the cursor is empty, Enter submits and Tab accepts, until a value is chosen with
+Up or Down; then Enter accepts it. A value typed in another case (`ON`) is
+submitted as it is.
 
 The six special cases in `_command_argument_completions` go away.
 
@@ -185,19 +189,19 @@ its value on the right, and a line or two of explanation underneath:
         Compact before an idle session's prompt cache lapses, if the
         context is already near the threshold.
 
-Up and Down move between rows; section headings are skipped. What Enter does
-depends on the row:
+Up and Down move between rows; section headings are skipped. A click on a value
+changes it. Enter only edits a typed value or opens a screen:
 
-- **A switch** (`on` or `off`) changes at once. Space does too.
-- **A choice** (thinking level, theme) moves to the next value; Left and Right
-  move either way.
-- **A value typed in** (auto-compact threshold, reasoning guard) turns the value
-  into an input. Enter applies it and Escape abandons it. A value that does not
-  parse leaves the setting as it was, and the problem shows in red under the
-  row.
+- **A switch** (`on` or `off`) changes with Space.
+- **A choice** (thinking level) changes with Left and Right, which move either
+  way through its values.
+- **A value typed in** (auto-compact threshold, reasoning guard): Enter turns
+  the value into an input. Enter applies it and Escape abandons it. A value that
+  does not parse leaves the setting as it was, and the problem shows in red
+  under the row.
 - **A screen** opens the screen that setting needs, on top of the list. When it
   closes, the list shows the new value. These are the settings that need more
-  than one value: the model, the models in the Ctrl+P rotation, the extensions,
+  than one value: the model, the starred models Ctrl+P cycles, the extensions,
   the local backends, and adding a provider or an API endpoint.
 
 Escape closes the list.
@@ -216,34 +220,61 @@ from the session snapshot, and how it writes:
 - Theme, a screen: the theme picker, which handles many custom themes better
   than cycling, and sets the theme in the TUI's own process, where custom themes
   are registered.
-- Model, Ctrl+P rotation, extensions, local backends, adding a provider: the
-  screens their commands open today, opened by the TUI's own methods.
+- Model, starred models, extensions, local backends, adding a provider: the
+  screens their commands open today, opened by the TUI's own methods. The
+  starred-models row (once `Ctrl+P rotation`) opens the Models dialog showing
+  only starred models.
 
-A typed row parses its text with the same parse function its command uses. The
-writes go through the `SessionClient` setters, which already cross the wire for
-an attached TUI and are what RPC calls; a refusal arrives as an exception, and
-its message shows in red under the row. A row is greyed with its reason where
-the session lacks the capability.
+A typed row parses its text with the same parse function its command uses, and
+its input opens on the value in force (the reasoning guard's budget, not just
+`on`), so Enter on unchanged text changes nothing. The writes go through the
+`SessionClient` setters, which already cross the wire for an attached TUI and
+are what RPC calls; a refusal arrives as an exception, and its message shows in
+red under the row until the highlight moves on. A row the session cannot change
+(thinking level, where the session has no thinking controls or the model no
+levels) is greyed, with its reason shown under it from the start. Timed
+compaction that is on while auto-compact is off says that it does nothing.
 
 The rows do not run slash commands. A command's result is handled inline in the
 prompt's submit path, together with restoring the prompt text and routing the
 message, so running one from the list would need that path pulled apart first,
 and a refusal would come back as a message no row can tell from a status.
 
+### Delete returns a setting to its default
+
+Tau has no layered settings to read a default from, only one value per setting.
+So the session keeps the configuration it started with and the settings changed
+since (`changed_settings`), and `clear_setting(key)` puts a setting back as it
+started: from a launch flag or an environment variable, the catalog's idle-cache
+settings, or the built-in default. That covers auto-compact, timed compaction,
+keepalive and the reasoning guard, and crosses the wire like the setters. For
+the thinking level the snapshot carries `default_thinking_level`, the level the
+model starts at (its saved default, else the session's starting level, else the
+provider's), and Delete sets it. The theme has no Delete: it is the TUI's own,
+outside the session.
+
+A row at its default, unchanged in this session, shows its value dimmed and
+followed by `· default`. The marker is a label whose text changes rather than
+one shown and hidden, and the help line names `Delete clears` short enough to
+stay on one line, so moving the highlight lays nothing out again. Delete on a
+row at its default does nothing; inside an edit, Delete and Backspace edit the
+text. Backspace clears as well, since a Mac's Delete key sends it.
+
 ### Commands open the list
 
 `/settings` opens the list at the top. A setting's command given no arguments,
-such as `/keepalive`, `/autocompact` or `/reasoning-guard`, opens it at that
-setting's row in the TUI, after showing the command's status message in the
-transcript as today. The message carries what no row can (the idle plan, or that
-timed compaction is on but does nothing while auto-compact is off), and is still
-there when the list closes. The TUI keeps the table from command name to row, so
-`commands.py` names no rows, and other frontends see no change.
+such as `/keepalive`, `/autocompact`, `/autocompact timed` or
+`/reasoning-guard`, opens it at that setting's row in the TUI. The command's
+status message shows above the rows, in place of the output window it would
+otherwise open, and goes into the transcript too. The message carries what no
+row can (the idle plan, for one), and is still there when the list closes. The
+TUI keeps the table from command name to row, so `commands.py` names no rows,
+and other frontends see no change.
 
-Commands that open a task screen keep doing so: `/model`, `/scoped-models`,
-`/extensions`, `/login`, `/logout`, `/local` and `/theme` open their screens
-directly, since that is what someone typing them wants. The screens stay: they
-are what the rows open.
+Commands that open a task screen keep doing so: `/model`, `/extensions`,
+`/login`, `/logout`, `/local` and `/theme` open their screens directly (as
+`/scoped-models` did until the Models dialog replaced it), since that is what
+someone typing them wants. The screens stay: they are what the rows open.
 
 ### Where it lives
 

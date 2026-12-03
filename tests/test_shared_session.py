@@ -254,6 +254,37 @@ async def test_a_frontend_whose_dialog_cancels_itself_is_not_asked_again(
     assert [call[0] for call in second.calls] == ["confirm", "confirm"]
 
 
+class _Labelled(_RecordingFrontend):
+    """A frontend that knows the confirm keywords."""
+
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        self.calls.append(("confirm", title, confirm_label, destructive))
+        return True
+
+
+@pytest.mark.anyio
+async def test_a_confirms_label_and_destructive_reach_the_frontend_asked(
+    tmp_path: Path,
+) -> None:
+    session = _Session(tmp_path)
+    runtime = ExtensionRuntime()
+    session.extension_runtime = runtime  # type: ignore[attr-defined]
+    shared = SharedSession(LocalSessionClient(session))
+    frontend = _Labelled()
+    await shared.view().attach_frontend(frontend)
+
+    assert await runtime.ui.confirm("Delete?", "", confirm_label="Delete", destructive=True)
+    assert frontend.calls[-1] == ("confirm", "Delete?", "Delete", True)
+
+
 @pytest.mark.anyio
 async def test_a_question_keeps_its_time_limit_across_frontends(tmp_path: Path) -> None:
     session = _Session(tmp_path)

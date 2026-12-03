@@ -35,19 +35,18 @@ From inside the TUI:
 
 The `/resume` picker presents projects and recent sessions as contiguous
 Finder-style columns in one browser. The project column uses compact folder
-names without session counts; the selected project's full path appears above
-the session column. Its shell opens immediately, then the current project and
-other project indexes load in the background. Press
-**Left** to move to the project column, use **Up/Down** to choose another
-project, then press **Right** to return to its sessions. Press **Enter** (or
-click) to resume one. Press **Ctrl+Enter** to archive the highlighted session.
-When the project column is active, **Ctrl+Enter** archives that whole project.
-Choose
-the **Archived** tab above the picker to review archived projects and sessions.
-Press **F2** anywhere in the picker to open that tab; press **Enter** on an
-archived session to restore it, or on an archived project
-to restore all of its sessions. Restored items return to the **Active** tab.
-Archiving never deletes session files or project directories.
+names without session counts; the selected project's full path appears above the
+session column. Its shell opens immediately, then the current project and other
+project indexes load in the background. Press **Left** to move to the project
+column, use **Up/Down** to choose another project, then press **Right** to
+return to its sessions. Press **Enter** (or click) to resume one. The
+**Archive** button, reached with **Tab**, archives the highlighted session, or
+the whole project when the project column is active. Choose the **Archived** tab
+above the picker to review archived projects and sessions. Press **Ctrl+F**
+anywhere in the picker to switch tabs; press **Enter** on an archived session to
+restore it, or on an archived project to restore all of its sessions. Restored
+items return to the **Active** tab. Archiving never deletes session files or
+project directories.
 
 The search field filters session names and models within the selected project.
 
@@ -74,12 +73,14 @@ before the unindented main history continues.
 - **Enter** — continue from that point, preserving the existing branch.
 - **S** — ask the active model for a structured summary of the messages you're
   leaving behind before moving the active point.
-- **C** — provide custom focus instructions for that one summary.
+- **C** — provide custom focus instructions for that one summary, and submit
+  them with **Ctrl+S**.
 - **L** — create or edit a bookmark label on the highlighted entry. Submit an
   empty label to clear it.
 - **Ctrl+F** — toggle a view containing only labeled entries.
 - **Ctrl+L** — show or hide when each visible label was last changed.
-- **Ctrl+T** — show or hide tool-call rows.
+- **Ctrl+O** — show or hide tool-call rows. This is the transcript's tool-output
+  key, so it follows `toggle_tool_results` if you rebind it.
 
 Labels render as `[label]` before the entry. They are per-entry bookmarks and
 remain attached to their entry across branches; they do not rename the session.

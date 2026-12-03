@@ -9,17 +9,20 @@ from tau_coding.oauth_types import OAuthAuthInfo, OAuthDeviceCodeInfo, OAuthProm
 from tau_coding.provider_catalog import builtin_provider_entry
 from tau_coding.tui.app import OAuthLoginScreen, TauTuiApp
 from tau_coding.tui.config import TAU_DARK_THEME
+from tau_coding.tui.dialogs import ButtonRow
 
 LONG_URL = "https://claude.ai/oauth/authorize?" + "&".join(f"p{index}=value" for index in range(40))
 
 
 def _login_screen(url: str = LONG_URL) -> OAuthLoginScreen:
-    """Build an Anthropic login screen whose flow stops after showing `url`."""
+    """Build an Anthropic login screen whose flow shows `url` and waits for a pasted code."""
     provider = builtin_provider_entry("anthropic")
     assert provider is not None
 
     async def fake_login(callbacks):
         callbacks.on_auth(OAuthAuthInfo(url=url, instructions="Complete login in your browser."))
+        # As the real flows do: a pasted code races the browser's redirect.
+        await callbacks.on_manual_code_input()
         await asyncio.Event().wait()
 
     return OAuthLoginScreen(provider, theme=TAU_DARK_THEME, login=fake_login)
@@ -96,9 +99,14 @@ async def test_oauth_device_code_screen_leaves_the_clipboard_alone() -> None:
         await pilot.pause()
         await pilot.pause()
         help_text = str(screen.query_one("#login-help", Static).render())
+        code_shown = screen.query_one("#login-oauth-code", Input).display
+        submit_dimmed = screen.query_one(ButtonRow).is_dimmed("submit_code")
 
     assert copied == []
     assert "ABCD-1234" in help_text
+    # The code goes into the browser: nothing is typed here, so there is no field.
+    assert not code_shown
+    assert submit_dimmed
 
 
 @pytest.mark.anyio
@@ -130,16 +138,9 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
     provider = builtin_provider_entry("github-copilot")
     assert provider is not None
     screen = OAuthLoginScreen(provider, theme=TAU_DARK_THEME)
-    screen.compose()
 
-    # Exercise the prompt/input handshake inside a minimal Textual app context.
-    from textual.app import App
-
-    class TestApp(App[None]):
-        def on_mount(self) -> None:
-            self.push_screen(screen)
-
-    app = TestApp()
+    # Exercise the prompt/input handshake inside an app with Tau's CSS.
+    app = _themed_app(screen)
     async with app.run_test() as pilot:
         prompt_task = asyncio.create_task(
             screen._prompt_for_code(OAuthPrompt(message="Enterprise domain", allow_empty=True))
@@ -151,3 +152,19 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
 
         assert await prompt_task == ""
         assert str(screen.query_one("#login-help", Static).render()) == "Enterprise domain"
+        # Answered, the field goes until the flow asks for something else.
+        assert not screen.query_one("#login-oauth-code", Input).display
+
+
+@pytest.mark.anyio
+async def test_oauth_submit_code_is_dimmed_until_there_is_a_code() -> None:
+    screen = _login_screen()
+    app = _themed_app(screen)
+    app.copy_to_clipboard = lambda text: None  # type: ignore[method-assign]
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        row = screen.query_one(ButtonRow)
+        assert row.is_dimmed("submit_code")
+        screen.query_one("#login-oauth-code", Input).value = "abc"
+        await pilot.pause()
+        assert not row.is_dimmed("submit_code")

@@ -875,8 +875,12 @@ notes  = await tau.context.ui.editor("Release notes", "## Changes\n")
 
 - `select(title, options, *, timeout=None) -> str | None` — a picker;
   returns the chosen option, or `None` if cancelled.
-- `confirm(title, message, *, timeout=None) -> bool` — a yes/no dialog;
-  returns `True` only if confirmed.
+- `confirm(title, message, *, timeout=None, confirm_label=None, destructive=False) -> bool` —
+  a question with Cancel and a confirming button; returns `True` only if
+  confirmed. `confirm_label` names the confirming button for what it does
+  (`"Delete"`, `"Deploy"`); without it the button reads `OK`. `destructive=True`
+  says confirming removes or overwrites something: the TUI draws the button in
+  the error colour and starts on Cancel, so Enter does not confirm by accident.
 - `input(title, placeholder="", *, timeout=None) -> str | None` — a text
   prompt; returns the text (empty string on an empty submit), or `None` if
   cancelled.

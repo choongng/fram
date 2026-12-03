@@ -1147,7 +1147,9 @@ def test_extension_command_cannot_shadow_builtin(tmp_path: Path) -> None:
 
     command = registry.get("model")
     assert command is not None
-    assert command.description == "Choose the active model."
+    assert command.description == (
+        "Choose the active model, star models and set their default thinking."
+    )
     assert any("could not register command" in diag.message for diag in runtime.diagnostics)
 
 
@@ -2044,6 +2046,56 @@ class RecordingUiBridge:
 
     def set_editor_text(self, text: str) -> None:
         self.calls.append(("set_editor_text", (text,), {}))
+
+
+class _LabelledConfirmBridge(RecordingUiBridge):
+    """A bridge that knows the confirm keywords added after confirm itself."""
+
+    async def confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        timeout: float | None = None,
+        confirm_label: str | None = None,
+        destructive: bool = False,
+    ) -> bool:
+        self.calls.append(
+            (
+                "confirm",
+                (title, message),
+                {"confirm_label": confirm_label, "destructive": destructive},
+            )
+        )
+        return self._confirm_result
+
+
+async def test_context_confirm_passes_on_a_label_and_destructive() -> None:
+    from typing import cast
+
+    from tau_coding.extensions.api import LoopAPI
+
+    ui = _LabelledConfirmBridge(confirm_result=True)
+    runtime = ExtensionRuntime(ui=ui)
+    context = cast(LoopAPI, _register_inline_extension(runtime, "labelled")).context
+
+    assert await context.ui.confirm("Delete?", "gone", confirm_label="Delete", destructive=True)
+    assert ui.calls == [
+        ("confirm", ("Delete?", "gone"), {"confirm_label": "Delete", "destructive": True})
+    ]
+
+
+async def test_context_confirm_without_keywords_suits_a_bridge_that_predates_them() -> None:
+    from typing import cast
+
+    from tau_coding.extensions.api import LoopAPI
+
+    # RecordingUiBridge.confirm takes no confirm_label or destructive.
+    ui = RecordingUiBridge(confirm_result=True)
+    runtime = ExtensionRuntime(ui=ui)
+    context = cast(LoopAPI, _register_inline_extension(runtime, "plain")).context
+
+    assert await context.ui.confirm("Sure?", "really") is True
 
 
 async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:

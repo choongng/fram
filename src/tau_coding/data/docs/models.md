@@ -68,11 +68,11 @@ excluded from representations, diagnostics, snapshots, sessions, and exports.
 The contract is validated by a permanent second fake backend and a test-only
 Ollama adapter; Ollama is not a shipped Tau backend.
 
-Trusted built-in llama.cpp models may persist as scoped references containing
-only provider ID plus exact model ID. Loaded/sleeping references are selectable.
-An unloaded or missing reference remains visible as unavailable and inert: it
-cannot create dynamic metadata, perform network discovery, or trigger a router
-mutation. User/project dynamic providers cannot persist scoped references.
+Trusted built-in llama.cpp models may persist as starred models containing only
+provider ID plus exact model ID. Loaded/sleeping starred models are selectable.
+An unloaded or missing starred model remains visible as unavailable and inert:
+it cannot create dynamic metadata, perform network discovery, or trigger a
+router mutation. User/project dynamic providers cannot persist starred models.
 
 ## Existing custom providers
 
@@ -142,29 +142,27 @@ Tau thinking levels match Pi: `off`, `minimal`, `low`, `medium`, `high`,
 Empty or toggle-only reasoning options produce no generated override, matching
 Pi. Provider/manual behavior remains in effect for those models.
 
-Tau also refreshes catalogs like Pi. Opening `/model` or `/scoped-models` does
-not reload provider settings first: the pickers show the current snapshot
-immediately and refresh in the background. A refreshed catalog that drops the
-active model (including an empty catalog) updates the picker without replacing
-the already running provider. The missing model cannot be selected again until
-it reappears. A pending TUI preview is not used when rebuilding the committed
-runtime. `tau update --models` forces a
-refresh. Results are ETag-revalidated, throttled to four hours, and cached at
-`~/.tau/models-store.json`; a cache applies only when newer than the bundled
-snapshot. Since Tau has no hosted catalog service, it fetches models.dev and
-NVIDIA directly and transforms them locally.
+Tau also refreshes catalogs like Pi. Opening `/model` does not reload provider
+settings first: the Models dialog shows the current snapshot immediately and
+refreshes in the background. A refreshed catalog that drops the active model
+(including an empty catalog) updates the dialog without replacing the already
+running provider. The missing model cannot be selected again until it reappears.
+A pending TUI preview is not used when rebuilding the committed runtime.
+`tau update --models` forces a refresh. Results are ETag-revalidated, throttled
+to four hours, and cached at `~/.tau/models-store.json`; a cache applies only
+when newer than the bundled snapshot. Since Tau has no hosted catalog service,
+it fetches models.dev and NVIDIA directly and transforms them locally.
 
 The `openai-codex` provider is different: its inventory is account-specific.
 When Codex OAuth is configured, Tau loads the last successful account-matched
 snapshot from `~/.tau/codex-models-store.json` at startup. This makes a model
 that was discovered in an earlier session available immediately. Opening
-`/model` or `/scoped-models` refreshes the authenticated Codex `/models` catalog
-in the background. Because that endpoint filters models by official-client
-version, Tau first resolves the current stable `@openai/codex` release from the
-npm registry. The version lookup is ETag-revalidated, throttled to four hours,
-and cached at `~/.tau/codex-version-store.json`; a stale cached or bundled
-version is the non-fatal fallback. This lets newly gated models appear without a
-Tau release.
+`/model` refreshes the authenticated Codex `/models` catalog in the background.
+Because that endpoint filters models by official-client version, Tau first
+resolves the current stable `@openai/codex` release from the npm registry. The
+version lookup is ETag-revalidated, throttled to four hours, and cached at
+`~/.tau/codex-version-store.json`; a stale cached or bundled version is the
+non-fatal fallback. This lets newly gated models appear without a Tau release.
 
 A successful live snapshot replaces the checked-in Codex inventory for that
 process and supplies model names, input modalities, reasoning efforts, and
