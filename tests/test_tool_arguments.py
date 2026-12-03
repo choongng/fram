@@ -18,7 +18,11 @@ from tau_agent import (
     UserMessage,
 )
 from tau_agent.loop import run_agent_loop
-from tau_agent.tool_arguments import argument_problems
+from tau_agent.tool_arguments import (
+    argument_problems,
+    describe_schema,
+    value_problems,
+)
 from tau_agent.tools import AsyncToolArgumentPreparer, ToolArgumentPreparer
 from tau_agent.types import JSONValue
 from tau_ai import CancellationToken, FakeProvider
@@ -333,3 +337,58 @@ def test_additional_properties_schema_and_type_lists_are_checked() -> None:
         '"limit" must be integer or string, got number',
         '"extra" must be integer, got string',
     ]
+
+
+THRESHOLD: dict[str, JSONValue] = {
+    "anyOf": [
+        {"type": "integer", "minimum": 1, "title": "tokens"},
+        {"type": "string", "pattern": "^[0-9]+%$", "title": "percent%"},
+        {"enum": ["off"]},
+    ]
+}
+
+
+def test_any_of_accepts_a_value_one_branch_accepts() -> None:
+    schema: dict[str, JSONValue] = {"type": "object", "properties": {"at": THRESHOLD}}
+
+    for value in (5000, "80%", "off"):
+        assert argument_problems(schema, {"at": value}) == []
+    assert argument_problems(schema, {"at": "lots"}) == [
+        '"at" must be tokens or percent% or off, got "lots"'
+    ]
+    # Only the integer branch takes a number, so its own problem is named.
+    assert argument_problems(schema, {"at": 0}) == ['"at" must be at least 1, got 0']
+
+
+def test_any_of_with_a_true_branch_accepts_anything() -> None:
+    assert value_problems({"anyOf": [True, {"type": "string"}]}, 5) == []
+    assert value_problems({"anyOf": [False]}, 5) == ["the arguments must be valid, got 5"]
+
+
+def test_minimum_and_pattern_are_checked() -> None:
+    assert value_problems({"type": "integer", "minimum": 1}, 0, "n") == [
+        '"n" must be at least 1, got 0'
+    ]
+    assert value_problems({"type": "integer", "minimum": 1}, 1) == []
+    assert value_problems({"type": "string", "pattern": "^a"}, "ba") == [
+        'the arguments must match ^a, got "ba"'
+    ]
+    # Unanchored, as JSON Schema patterns are, and a broken pattern checks nothing.
+    assert value_problems({"type": "string", "pattern": "a"}, "ba") == []
+    assert value_problems({"type": "string", "pattern": "("}, "x") == []
+    # So does one Python's `re` cannot run, rather than ending the turn.
+    assert value_problems({"type": "string", "pattern": "a{99999999999999999999}"}, "x") == []
+    assert value_problems({"type": "string", "pattern": "(" * 1000 + ")" * 1000}, "x") == []
+
+
+def test_only_a_true_branch_of_any_of_accepts_anything() -> None:
+    # `1 == True` in Python; a branch of 1 is not a schema and accepts nothing.
+    schema: dict[str, JSONValue] = {"anyOf": [1, {"type": "integer"}]}
+    assert value_problems(schema, "x") == ['the arguments must be integer, got "x"']
+
+
+def test_describe_schema_names_the_values_a_schema_accepts() -> None:
+    assert describe_schema(THRESHOLD) == "tokens|percent%|off"
+    assert describe_schema({"enum": ["on", "off"]}) == "on|off"
+    assert describe_schema({"type": "integer"}) == "integer"
+    assert describe_schema({}) == "value"
