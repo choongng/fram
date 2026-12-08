@@ -20,6 +20,26 @@ RETRY_BASE_DELAY_SECONDS = 0.25
 # SSLV3_ALERT_BAD_RECORD_MAC escape as raw ssl.SSLError.
 RETRYABLE_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx2.HTTPError, ssl.SSLError)
 
+#: Why a stream that ended before the model finished, with nothing said, is
+#: retried, and the error once retries run out.
+STREAM_CUT_SHORT = "the stream ended before the model finished"
+
+#: The error for a stream that ended while a tool call was being written.
+STREAM_CUT_IN_TOOL_CALL = "the stream ended in the middle of a tool call"
+
+#: The error for a stream that ended, unfinished, after answer text. The text
+#: stays on the errored message.
+STREAM_CUT_IN_ANSWER = "the stream ended before the model finished its answer"
+
+
+class StreamCutShortError(httpx2.RemoteProtocolError):
+    """A stream ended before the model finished (a chat stream with no `[DONE]`
+    and no finish reason, a Responses stream with no terminal event), before
+    any answer. Retried like a dropped connection."""
+
+    def __init__(self) -> None:
+        super().__init__(STREAM_CUT_SHORT)
+
 
 def retry_delay_seconds(attempt: int, *, max_delay_seconds: float) -> float:
     """Return an exponential retry delay capped by provider config."""

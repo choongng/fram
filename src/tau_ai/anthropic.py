@@ -47,11 +47,14 @@ from tau_ai.env import (
     CacheRetention,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
-from tau_ai.http_errors import provider_http_error_message
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client, is_json_response
+from tau_ai.http_errors import provider_http_error_detail, provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
+    STREAM_CUT_IN_ANSWER,
+    STREAM_CUT_IN_TOOL_CALL,
+    STREAM_CUT_SHORT,
     provider_retry_event,
     retry_delay_seconds,
     wait_for_retry,
@@ -294,6 +297,7 @@ class AnthropicProvider:
             )
 
             attempt = 0
+            thought_drops = 0
             while True:
                 emitted_content = False
                 try:
@@ -360,13 +364,27 @@ class AnthropicProvider:
                             )
                             return
 
+                        if is_json_response(response):
+                            # A gateway answering plain JSON sends no events;
+                            # read as a stream it would look cut short and be
+                            # retried, losing what it said.
+                            body_text = (await response.aread()).decode(errors="replace")
+                            yield ProviderErrorEvent(
+                                message=(
+                                    f"{self._config.provider_name} answered with JSON, "
+                                    f"not an event stream: {provider_http_error_detail(body_text)}"
+                                ),
+                                data={"body": body_text, "attempts": attempt + 1},
+                            )
+                            return
+
                         yield ProviderResponseStartEvent(model=model)
                         stream_error: dict[str, JSONValue] | None = None
                         content_parts: list[str] = []
-                        thinking_parts: list[str] = []
-                        thinking_signature: str | None = None
+                        thinking_blocks: dict[int, _AnthropicThinkingBuilder] = {}
                         tool_builders: dict[int, _AnthropicToolBuilder] = {}
                         finish_reason: str | None = None
+                        stopped = False
                         usage: Usage | None = None
 
                         async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
@@ -390,7 +408,26 @@ class AnthropicProvider:
                                     usage = _usage_from_message_start(message.get("usage"))
                             elif event_type == "content_block_start":
                                 block = chunk.get("content_block")
-                                if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                                if isinstance(block, Mapping) and block.get("type") == (
+                                    "redacted_thinking"
+                                ):
+                                    # Redacted thinking is encrypted and must be sent back
+                                    # unchanged, so keep its opaque data for replay.
+                                    index = int(chunk.get("index", 0))
+                                    thinking_blocks[index] = _AnthropicThinkingBuilder(
+                                        signature=_string_or_empty(block.get("data")),
+                                        redacted=True,
+                                    )
+                                    emitted_content = True
+                                    yield ProviderThinkingDeltaEvent(delta="", new_block=True)
+                                elif isinstance(block, Mapping) and block.get("type") == "thinking":
+                                    # Open the block now, not at its first text: one
+                                    # that brings only a signature still needs a block
+                                    # of its own, or later signatures land one off.
+                                    index = int(chunk.get("index", 0))
+                                    thinking_blocks.setdefault(index, _AnthropicThinkingBuilder())
+                                    yield ProviderThinkingDeltaEvent(delta="", new_block=True)
+                                elif isinstance(block, Mapping) and block.get("type") == "tool_use":
                                     index = int(chunk.get("index", 0))
                                     builder = tool_builders.setdefault(
                                         index, _AnthropicToolBuilder()
@@ -413,13 +450,23 @@ class AnthropicProvider:
                                     thinking = _string_or_empty(delta.get("thinking"))
                                     if thinking:
                                         emitted_content = True
-                                        thinking_parts.append(thinking)
-                                        yield ProviderThinkingDeltaEvent(delta=thinking)
+                                        index = int(chunk.get("index", 0))
+                                        new_block = index not in thinking_blocks
+                                        thinking_blocks.setdefault(
+                                            index, _AnthropicThinkingBuilder()
+                                        ).parts.append(thinking)
+                                        yield ProviderThinkingDeltaEvent(
+                                            delta=thinking, new_block=new_block
+                                        )
                                 elif delta_type == "signature_delta":
                                     signature = _string_or_empty(delta.get("signature"))
                                     if signature:
-                                        thinking_signature = (
-                                            f"{thinking_signature or ''}{signature}"
+                                        index = int(chunk.get("index", 0))
+                                        thinking_builder = thinking_blocks.setdefault(
+                                            index, _AnthropicThinkingBuilder()
+                                        )
+                                        thinking_builder.signature = (
+                                            f"{thinking_builder.signature or ''}{signature}"
                                         )
                                 elif delta_type == "input_json_delta":
                                     index = int(chunk.get("index", 0))
@@ -437,6 +484,8 @@ class AnthropicProvider:
                                         _string_or_empty(delta.get("stop_reason")) or finish_reason
                                     )
                                 usage = _apply_message_delta_usage(usage, chunk.get("usage"))
+                            elif event_type == "message_stop":
+                                stopped = True
                             elif event_type == "error":
                                 error_type, message = _anthropic_stream_error_details(chunk)
                                 if (
@@ -470,6 +519,46 @@ class AnthropicProvider:
                                 return
                             continue
 
+                        if finish_reason is None and not stopped:
+                            # The stream ended before the model finished. Text or
+                            # a tool call already sent is not asked for again, and
+                            # a partial call must not run: an error keeping what
+                            # arrived. Nothing, or only thinking, is asked again.
+                            if content_parts or tool_builders:
+                                yield ProviderErrorEvent(
+                                    message=(
+                                        STREAM_CUT_IN_TOOL_CALL
+                                        if tool_builders
+                                        else STREAM_CUT_IN_ANSWER
+                                    ),
+                                    data={"attempts": attempt + 1},
+                                )
+                                return
+                            if self._should_retry(attempt) and (
+                                not thinking_blocks or thought_drops < 1
+                            ):
+                                thought_drops += int(bool(thinking_blocks))
+                                delay = retry_delay_seconds(
+                                    attempt,
+                                    max_delay_seconds=self._config.max_retry_delay_seconds,
+                                )
+                                yield provider_retry_event(
+                                    attempt=attempt,
+                                    max_retries=self._config.max_retries,
+                                    delay_seconds=delay,
+                                    reason=("thinking, then " if thinking_blocks else "")
+                                    + STREAM_CUT_SHORT,
+                                )
+                                attempt += 1
+                                if not await wait_for_retry(delay, signal=signal):
+                                    return
+                                continue
+                            yield ProviderErrorEvent(
+                                message=STREAM_CUT_SHORT,
+                                data={"attempts": attempt + 1},
+                            )
+                            return
+
                         tool_calls = [
                             builder.build() for _, builder in sorted(tool_builders.items())
                         ]
@@ -477,14 +566,9 @@ class AnthropicProvider:
                             yield ProviderToolCallEvent(tool_call=tool_call)
 
                         content = assistant_content("".join(content_parts), tool_calls)
-                        if thinking_parts:
-                            content.insert(
-                                0,
-                                ThinkingContent(
-                                    thinking="".join(thinking_parts),
-                                    thinking_signature=thinking_signature,
-                                ),
-                            )
+                        content[:0] = [
+                            builder.build() for _index, builder in sorted(thinking_blocks.items())
+                        ]
                         usage = usage or Usage()
                         usage.cache_ttl = cache_ttl
                         yield ProviderResponseEndEvent(
@@ -556,6 +640,20 @@ def _anthropic_stream_error_details(event: Mapping[str, JSONValue]) -> tuple[str
 def _retryable_anthropic_stream_error(error_type: str) -> bool:
     """Return whether an Anthropic SSE error is transient and safe to retry."""
     return error_type.lower() in _TRANSIENT_ANTHROPIC_STREAM_ERROR_TYPES
+
+
+class _AnthropicThinkingBuilder:
+    def __init__(self, *, signature: str | None = None, redacted: bool = False) -> None:
+        self.parts: list[str] = []
+        self.signature = signature
+        self.redacted = redacted
+
+    def build(self) -> ThinkingContent:
+        return ThinkingContent(
+            thinking="".join(self.parts),
+            thinking_signature=self.signature,
+            redacted=self.redacted,
+        )
 
 
 class _AnthropicToolBuilder:
@@ -937,6 +1035,12 @@ def _anthropic_message(message: AgentMessage, *, supports_images: bool) -> dict[
                 # an otherwise portable model switch fail validation.
                 if message.api != "anthropic-messages":
                     continue
+                if block.redacted:
+                    if block.thinking_signature is not None:
+                        content.append(
+                            {"type": "redacted_thinking", "data": block.thinking_signature}
+                        )
+                    continue
                 thinking: dict[str, JSONValue] = {
                     "type": "thinking",
                     "thinking": block.thinking,
@@ -1009,7 +1113,9 @@ def _parse_sse_line(line: str) -> str | None:
     if not line or not line.startswith("data:"):
         return None
     data = line.removeprefix("data:").strip()
-    return data or None
+    if not data or data == "[DONE]":
+        return None
+    return data
 
 
 def _loads_object(text: str) -> dict[str, Any] | None:
