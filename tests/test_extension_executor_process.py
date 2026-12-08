@@ -11,8 +11,11 @@ import pytest
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig, TauResourcePaths
+from tau_coding.extensions.loader import LoadedExtension
+from tau_coding.extensions.runtime import _executor_request
 from tau_exec import LocalWorkspace
 from tau_exec.extension_host import (
+    SHIPPED_SOURCE_BYTES,
     ExecutorExtensionAPI,
     ExtensionGeneration,
     ExtensionRequest,
@@ -159,7 +162,8 @@ async def test_a_package_file_that_is_not_regular_is_left_behind(tmp_path: Path)
 
     assert result.text.endswith(" sibling")
     assert _errors(session) == [
-        "not sent to the executor process, being no regular file or unreadable: dangling.py, pipe"
+        "not sent to the executor process:"
+        " dangling.py (not a regular file), pipe (not a regular file)"
     ]
     await session.aclose()
 
@@ -471,3 +475,75 @@ async def test_the_daemon_finds_a_projects_extensions_by_the_loops_rules(tmp_pat
         ("`tool.tau.extensions` must be a list of file paths", "error")
     ]
     await generation.aclose()
+
+
+def _named(root: Path, *patterns: str, package: bool = True) -> LoadedExtension:
+    entry = root / "extension.py"
+    entry.write_text("def setup_executor(api): ...\n")
+    return LoadedExtension(
+        name="named",
+        path=entry,
+        source_id="test",
+        package_dir=root if package else None,
+        executor_files=patterns,
+    )
+
+
+def _sent(request: ExtensionRequest | str) -> list[str]:
+    assert not isinstance(request, str), request
+    return sorted(file.path for file in request.files)
+
+
+def test_executor_files_match_the_same_way_on_every_python(tmp_path: Path) -> None:
+    # `**` is any number of directories, `*` keeps off hidden names and
+    # caches, and a pattern that pathlib's own glob would raise on, or a
+    # link that loops, leaves the other extensions alone.
+    (tmp_path / "data" / "deep").mkdir(parents=True)
+    (tmp_path / "data" / "a.txt").write_text("a")
+    (tmp_path / "data" / "deep" / "b.txt").write_text("b")
+    (tmp_path / "data" / ".hidden").write_text("h")
+    (tmp_path / ".env").write_text("SECRET=1")
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    skipped: list[str] = []
+
+    request = _executor_request(
+        _named(tmp_path, "data/**", "**/*.txt", "**.txt", "**/*"), skipped, withheld=[]
+    )
+
+    assert _sent(request) == ["data/a.txt", "data/deep/b.txt", "extension.py"]
+    assert skipped == ["**.txt (matches no file)", "loop (not a regular file)"]
+
+
+def test_a_hidden_file_is_sent_when_a_pattern_names_it(tmp_path: Path) -> None:
+    (tmp_path / ".settings.json").write_text("{}")
+    skipped: list[str] = []
+
+    request = _executor_request(_named(tmp_path, ".settings.json"), skipped, withheld=[])
+
+    assert _sent(request) == [".settings.json", "extension.py"]
+
+
+@pytest.mark.parametrize("sandboxed", [True, False])
+def test_a_named_link_out_of_the_directory_is_not_sent(tmp_path: Path, sandboxed: bool) -> None:
+    root = tmp_path / "ext"
+    root.mkdir()
+    (tmp_path / "outside.txt").write_text("not the extension's")
+    (root / "linked.txt").symlink_to(tmp_path / "outside.txt")
+    skipped: list[str] = []
+
+    request = _executor_request(_named(root, "*.txt"), skipped, withheld=[] if sandboxed else None)
+
+    assert _sent(request) == ["extension.py"]
+    assert skipped == ["linked.txt (a link out of its directory)"]
+
+
+def test_named_files_over_the_size_cap_are_refused_unread(tmp_path: Path) -> None:
+    big = tmp_path / "big.bin"
+    with big.open("wb") as handle:
+        handle.truncate(SHIPPED_SOURCE_BYTES + 1)
+
+    request = _executor_request(_named(tmp_path, "big.bin", package=False), [])
+
+    assert request == f"its source and EXECUTOR_FILES are over {SHIPPED_SOURCE_BYTES} bytes"

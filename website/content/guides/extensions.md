@@ -171,6 +171,39 @@ package, so relative imports fail. Once an extension has sibling
 modules, always pass a directory: the package directory itself, or the
 repo root when a manifest declares the entry.
 
+### Files your executor code reads
+
+When `setup_executor` runs in a `tau-exec` process of its own, an extension
+loaded from a file or a folder is sent there as source. A single file goes
+alone; a folder goes whole, except in a sandbox, which is sent only the folder's
+Python files, because whatever the sandbox is sent the model can read. Name any
+other file `setup_executor` opens in `EXECUTOR_FILES`, glob patterns relative to
+the extension's own directory, and it is sent too, to the same place beside the
+source:
+
+```python
+from pathlib import Path
+
+EXECUTOR_FILES = ["words.txt", "data/*.json"]
+
+
+def setup_executor(api):
+    words = (Path(__file__).parent / "words.txt").read_text()
+    ...
+```
+
+`**` stands for any number of directories, and `*` and `?` do not match a hidden
+name, so `**/*` leaves out `.env` and `.git`; name a hidden file to send it.
+`__pycache__` is never sent. An extension with a pattern that is absolute,
+climbs out with `..` or names nothing is not loaded. A matched link that leads
+out of the directory, and a pattern that matches nothing, are left out with a
+note. The source and these files together may be at most 8 MiB.
+
+A single-file extension's directory is the one it sits in, often shared with
+other extensions, so name its files exactly rather than with `*`. Keep secrets
+out of these files as out of the source. An installed package extension is
+imported by name, with its package's own files, and needs none of this.
+
 ### Installed package extensions
 
 A Python distribution installed in Tau's environment can ship an extension by

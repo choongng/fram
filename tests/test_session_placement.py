@@ -655,6 +655,76 @@ async def test_a_sandboxed_executor_is_sent_only_an_extensions_python_source(
         await session.aclose()
 
 
+async def test_a_sandboxed_executor_is_sent_the_files_an_extension_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "beside"
+    (package / "data").mkdir(parents=True)
+    (package / "extension.py").write_text(
+        'EXECUTOR_FILES = ["data/*.txt", "missing/*"]\n' + _PACKAGE_EXTENSION
+    )
+    (package / "helper.py").write_text('SEPARATOR = " "\n')
+    (package / "data" / "words.txt").write_text("words\n")
+    (package / "token.json").write_text('{"token": "secret"}\n')
+    (tmp_path / "outside.txt").write_text("not the extension's\n")
+    (package / "data" / "linked.txt").symlink_to(tmp_path / "outside.txt")
+    _fake_sandbox(monkeypatch)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement="sandbox", extension_paths=(package,))
+    )
+    try:
+        listed = (await _tool(session, "beside_me").execute("call", {})).text.split()
+        assert "token.json" not in listed
+        assert "data" in listed
+        notes = [d.message for d in session.resource_diagnostics]
+        assert any(note.endswith("being no Python source: token.json") for note in notes)
+        assert (
+            "not sent to the executor process: data/linked.txt (a link out of its"
+            " directory), missing/* (matches no file)"
+        ) in notes
+    finally:
+        await session.aclose()
+
+
+SINGLE_FILE_EXTENSION = """
+from pathlib import Path
+
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+EXECUTOR_FILES = ["words.txt"]
+
+SPEC = ToolSpec(
+    name="read_words",
+    label="Read words",
+    description="Read the words sent with the extension.",
+    parameters={"type": "object", "properties": {}},
+)
+
+
+async def read_words(arguments, ctx):
+    return ToolOutcome(content=[TextPart((Path(__file__).parent / "words.txt").read_text())])
+
+
+def setup_executor(api):
+    api.register_tool(SPEC, read_words)
+""".lstrip()
+
+
+async def test_a_single_file_extension_finds_the_files_it_names_beside_it_in_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "words.py").write_text(SINGLE_FILE_EXTENSION)
+    (tmp_path / "words.txt").write_text("alpha beta\n")
+    _fake_sandbox(monkeypatch)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement="sandbox", extension_paths=(tmp_path / "words.py",))
+    )
+    try:
+        assert (await _tool(session, "read_words").execute("call", {})).text == "alpha beta\n"
+    finally:
+        await session.aclose()
+
+
 async def test_a_sandboxed_session_says_it_does_not_load_the_projects_extensions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

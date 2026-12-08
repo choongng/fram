@@ -7,6 +7,7 @@ import contextlib
 import os
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from functools import partial
 from inspect import isawaitable
 from pathlib import Path
@@ -362,41 +363,51 @@ def _executor_request(
     directory. A file of a package that is not a regular file (a broken link,
     a pipe) or cannot be read is left out, and named in `skipped`. Only the
     source is sent, so a single-file extension that opens a file beside its
-    own does not find it there. Any other extension is named by module, which
-    the executor process, in this environment, imports as this one did.
+    own does not find it there unless its `EXECUTOR_FILES` name it. Any other
+    extension is named by module, which the executor process, in this
+    environment, imports as this one did.
 
-    Given `withheld`, only a package's Python source is sent, and each of its
-    other files is named there instead: an executor process in a sandbox
-    shares what it is sent with the workload.
+    Given `withheld`, only a package's Python source and the files its
+    `EXECUTOR_FILES` name are sent, and each of its other files is named there
+    instead: an executor process in a sandbox shares what it is sent with the
+    workload.
     """
     setup = extension.setup_executor
     if extension.path is not None:
         root = extension.package_dir
         if root is None:
-            files = [extension.path]
             root = extension.path.parent
+            declared, _ = _declared_files(root, extension.executor_files, skipped)
+            files = [extension.path, *(file for file in declared if file != extension.path)]
         else:
-            files = sorted(_source_files(root))
+            declared, matched = _declared_files(root, extension.executor_files, skipped)
+            refused = matched - set(declared)
+            files = sorted(file for file in _source_files(root) if file not in refused)
             if withheld is not None:
                 withheld.extend(
-                    file.relative_to(root).as_posix() for file in files if file.suffix != ".py"
+                    file.relative_to(root).as_posix()
+                    for file in files
+                    if file.suffix != ".py" and file not in matched
                 )
                 files = [file for file in files if file.suffix == ".py"]
+            files = sorted({*files, *declared})
         shipped: list[ShippedFile] = []
         size = 0
         for file in files:
             try:
                 if not file.is_file():
                     raise OSError("not a regular file")
+                if size + file.stat().st_size > SHIPPED_SOURCE_BYTES:
+                    return f"its source and EXECUTOR_FILES are over {SHIPPED_SOURCE_BYTES} bytes"
                 data = file.read_bytes()
             except OSError as error:
                 if file == extension.path:
                     return f"its source could not be read: {error}"
-                skipped.append(file.relative_to(root).as_posix())
+                skipped.append(f"{file.relative_to(root).as_posix()} ({error})")
                 continue
             size += len(data)
             if size > SHIPPED_SOURCE_BYTES:
-                return f"its source is over {SHIPPED_SOURCE_BYTES} bytes"
+                return f"its source and EXECUTOR_FILES are over {SHIPPED_SOURCE_BYTES} bytes"
             shipped.append(ShippedFile(file.relative_to(root).as_posix(), data))
         return ExtensionRequest(
             name=extension.name,
@@ -412,6 +423,68 @@ def _executor_request(
     return ExtensionRequest(
         name=extension.name, source_id=extension.source_id, module=module, attribute=qualname
     )
+
+
+def _declared_files(
+    root: Path, patterns: Sequence[str], skipped: list[str]
+) -> tuple[list[Path], set[Path]]:
+    """The files under `root` to send for an extension's `EXECUTOR_FILES`
+    `patterns`, and every file the patterns matched.
+
+    A pattern is matched against each file's path under `root`, one part at
+    a time: `**` is any number of directories, and any other part is a
+    shell pattern (`fnmatch`) that matches a hidden name only if it starts
+    with a dot itself. Links are not followed into directories, and
+    `__pycache__` is never entered. A match that a link leads out of `root`,
+    and a pattern that matches no file, are named in `skipped`.
+    """
+    inside = os.path.realpath(root)
+    every = sorted(_files_under(root))
+    found: dict[Path, None] = {}
+    matched: set[Path] = set()
+    for pattern in patterns:
+        parts = tuple(part for part in pattern.split("/") if part not in ("", "."))
+        hits = [path for path in every if _matches(parts, path.relative_to(root).parts)]
+        if not hits:
+            skipped.append(f"{pattern} (matches no file)")
+        for path in hits:
+            if path in matched:
+                continue
+            matched.add(path)
+            real = os.path.realpath(path)
+            if os.path.commonpath([inside, real]) != inside:
+                skipped.append(f"{path.relative_to(root).as_posix()} (a link out of its directory)")
+                continue
+            found[path] = None
+    return list(found), matched
+
+
+def _files_under(root: Path) -> Iterator[Path]:
+    """Every entry under `root` that is not a directory, by `os.walk`, which
+    follows no link into a directory, leaving out `__pycache__`."""
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
+        for name in files:
+            yield Path(directory, name)
+
+
+def _matches(pattern: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    """Whether the path `parts` matches the `pattern` parts (see `_declared_files`)."""
+    if not pattern:
+        return not parts
+    head, rest = pattern[0], pattern[1:]
+    if head == "**":
+        return any(
+            _matches(rest, parts[index:])
+            for index in range(len(parts) + 1)
+            if not any(part.startswith(".") for part in parts[:index])
+        )
+    if not parts:
+        return False
+    name = parts[0]
+    if name.startswith(".") and not head.startswith("."):
+        return False
+    return fnmatchcase(name, head) and _matches(rest, parts[1:])
 
 
 def _source_files(root: Path) -> Iterator[Path]:
@@ -931,11 +1004,8 @@ class ExtensionRuntime:
                         ResourceDiagnostic(
                             kind="extension",
                             name=extension.name,
-                            path=extension.package_dir,
-                            message=(
-                                "not sent to the executor process, being no regular"
-                                f" file or unreadable: {', '.join(skipped)}"
-                            ),
+                            path=extension.package_dir or extension.path,
+                            message=(f"not sent to the executor process: {', '.join(skipped)}"),
                         )
                     )
                 if isinstance(request, str):
