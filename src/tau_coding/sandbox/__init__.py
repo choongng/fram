@@ -8,10 +8,12 @@ as a ``tau-exec`` daemon of its own, and starts nothing outside the sandbox
 when it cannot be used. See ``dev-notes/design/sandbox.md``.
 """
 
+from tau_coding.sandbox.egress_settings import EgressSettings
 from tau_coding.sandbox.executor import start_sandbox, workspace_id, workspace_token_key
 from tau_coding.sandbox.podman import SandboxError, SandboxSettings, default_image
 
 __all__ = [
+    "EgressSettings",
     "SandboxError",
     "SandboxSettings",
     "default_image",

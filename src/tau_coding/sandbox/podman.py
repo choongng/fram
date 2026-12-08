@@ -19,10 +19,11 @@ import shutil
 import stat
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tau_coding.branding import BRANDING
+from tau_coding.sandbox.egress_settings import EgressSettings
 from tau_exec.launcher import LaunchError
 
 _log = logging.getLogger(__name__)
@@ -153,14 +154,23 @@ class SandboxSettings:
     host_tools: bool = False
     """Whether a sandboxed session offers the extension tools that run in
     Tau's own process, outside the sandbox."""
+    egress: EgressSettings = field(default_factory=EgressSettings)
+    """Whether the sandbox's HTTPS goes out, through a proxy, and where to."""
 
     def __post_init__(self) -> None:
         if not self.image:
             object.__setattr__(self, "image", default_image())
         if self.image.startswith("-") or any(c.isspace() for c in self.image):
             raise ValueError(f"the sandbox's image {self.image!r} is not an image name")
+        if not isinstance(self.egress, EgressSettings):
+            raise ValueError("the sandbox's egress must be EgressSettings")
         if not isinstance(self.host_tools, bool):
             raise ValueError("the sandbox's host_tools must be true or false")
+        if self.host_tools and self.egress.untrusted:
+            raise ValueError(
+                "the sandbox's host_tools cannot be true while sandbox.egress.untrusted is:"
+                " tools that run outside the sandbox reach the network from this machine"
+            )
         for name in ("memory_mb", "pids", "tmp_mb"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:

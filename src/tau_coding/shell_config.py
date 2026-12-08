@@ -10,6 +10,7 @@ from typing import Any
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import TrustDefault
 from tau_coding.sandbox import SandboxSettings
+from tau_coding.sandbox.egress_settings import egress_settings_from_json, egress_to_json
 from tau_coding.sandbox.podman import RUNTIME
 from tau_coding.workspace_placement import WorkspacePlacement, parse_workspace_placement
 
@@ -149,6 +150,11 @@ def sandbox_settings_from_json(data: Any) -> SandboxSettings:
                 raise ShellConfigError(f"sandbox.{key} must be a non-empty string")
             value = value.strip()
         values[name] = value
+    if "egress" in data:
+        try:
+            values["egress"] = egress_settings_from_json(data["egress"])
+        except ValueError as exc:
+            raise ShellConfigError(str(exc)) from exc
     try:
         return SandboxSettings(**values)
     except ValueError as exc:
@@ -160,8 +166,12 @@ def sandbox_settings_from_json(data: Any) -> SandboxSettings:
 
 def _sandbox_to_json(settings: SandboxSettings) -> dict[str, Any]:
     default = SandboxSettings()
-    return {
+    result = {
         key: getattr(settings, name)
         for key, name in _SANDBOX_KEYS.items()
         if getattr(settings, name) != getattr(default, name)
     }
+    egress = egress_to_json(settings.egress)
+    if egress:
+        result["egress"] = egress
+    return result
