@@ -93,16 +93,19 @@ def create_read_tool(
     cwd: str | Path | None = None,
     workspace: Workspace | None = None,
     image_support: ImageSupportState | None = None,
+    lists_refs: bool = False,
 ) -> AgentTool:
     """Create an `AgentTool` for reading UTF-8 text files and supported images.
 
     The tool is `tau_exec.read_tool`, published on an executor of its own over
     `workspace`, or over a local workspace rooted at `cwd` (the process's
     working directory when that is left out too). `image_support` says, at each
-    call, whether the model takes images; left out, it is taken to.
+    call, whether the model takes images; left out, it is taken to. With
+    `lists_refs`, a result lists the lines it showed as a ref
+    (`tau_exec.file_refs`), for a session that keeps a ref table.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
-    register_read_tool(executor)
+    register_read_tool(executor, lists_refs=lists_refs)
     return executor_tool_proxy(
         executor,
         READ_TOOL_SPEC,
@@ -114,28 +117,36 @@ def create_read_tool(
 
 
 def create_write_tool(
-    *, cwd: str | Path | None = None, workspace: Workspace | None = None
+    *,
+    cwd: str | Path | None = None,
+    workspace: Workspace | None = None,
+    lists_refs: bool = False,
 ) -> AgentTool:
     """Create an `AgentTool` for creating or overwriting UTF-8 text files.
 
     The tool is `tau_exec.write_tool`, over `workspace` or a local workspace
-    rooted at `cwd`, as `create_read_tool` describes.
+    rooted at `cwd`, as `create_read_tool` describes; with `lists_refs`, a
+    result lists the file as it now is as a ref.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
-    register_write_tool(executor)
+    register_write_tool(executor, lists_refs=lists_refs)
     return executor_tool_proxy(executor, WRITE_TOOL_SPEC, hints=lambda: STANDALONE_MODEL_HINTS)
 
 
 def create_edit_tool(
-    *, cwd: str | Path | None = None, workspace: Workspace | None = None
+    *,
+    cwd: str | Path | None = None,
+    workspace: Workspace | None = None,
+    lists_refs: bool = False,
 ) -> AgentTool:
     """Create an `AgentTool` for exact, validated text replacement in one file.
 
     The tool is `tau_exec.edit_tool`, over `workspace` or a local workspace
-    rooted at `cwd`, as `create_read_tool` describes.
+    rooted at `cwd`, as `create_read_tool` describes; with `lists_refs`, a
+    result lists the file as it now is as a ref.
     """
     executor = LocalExecutor(_workspace(cwd, workspace))
-    register_edit_tool(executor)
+    register_edit_tool(executor, lists_refs=lists_refs)
     return executor_tool_proxy(executor, EDIT_TOOL_SPEC, hints=lambda: STANDALONE_MODEL_HINTS)
 
 

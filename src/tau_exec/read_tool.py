@@ -31,6 +31,7 @@ from tau_exec.executor import (
     ToolOutcome,
     ToolSpec,
 )
+from tau_exec.file_refs import file_refs
 from tau_exec.image_processing import (
     DEFAULT_MAX_SOURCE_IMAGE_BYTES,
     ImageProcessingFailure,
@@ -88,7 +89,9 @@ READ_TOOL_SPEC = ToolSpec(
 )
 
 
-async def read(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+async def read(
+    arguments: Mapping[str, object], ctx: ToolCallContext, *, lists_refs: bool = False
+) -> ToolOutcome:
     """Run one `read` call against the calling session's workspace."""
     workspace = ctx.workspace
     raw_path = str_arg(arguments, "path")
@@ -126,7 +129,15 @@ async def read(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOut
     source_mime_type = detect_supported_image_mime_type(data)
     if source_mime_type is not None:
         return await _image(path, data, source_mime_type, ctx)
-    return _text(path, raw_path, data, offset, limit)
+    root: str | None = None
+    if lists_refs:
+        # What is shown is listed, as a ref to attach. A workspace that cannot
+        # say its root only leaves it unlisted: the file is still shown.
+        try:
+            root = (await workspace.info()).root
+        except Exception:
+            root = None
+    return _text(path, raw_path, data, offset, limit, root)
 
 
 async def _image(
@@ -194,7 +205,12 @@ def _omitted_image(path: str, source_mime_type: str, source_bytes: int, reason: 
 
 
 def _text(
-    path: str, raw_path: str, data: bytes, offset: int | None, limit: int | None
+    path: str,
+    raw_path: str,
+    data: bytes,
+    offset: int | None,
+    limit: int | None,
+    root: str | None,
 ) -> ToolOutcome:
     text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     all_lines = text.split("\n")
@@ -219,6 +235,12 @@ def _text(
         all_lines[start_line:end_line] if text else [], first_line=start_display
     )
     details: dict[str, JSONValue] = {"path": path, "truncation": truncation.to_json()}
+    if root is not None and text and not truncation.first_line_exceeds_limit:
+        end_shown = start_line + truncation.output_lines
+        shown = "\n".join(all_lines[start_line:end_shown]) + "\n"
+        whole = start_line == 0 and end_shown == len(all_lines)
+        lines = "" if whole else f"lines {start_display}-{end_shown}"
+        details.update(file_refs(root, path, shown, lines=lines))
 
     if truncation.first_line_exceeds_limit:
         rows = "\n".join(line_rows(start_display, all_lines[start_line]))

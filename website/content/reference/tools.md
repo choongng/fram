@@ -151,6 +151,24 @@ including entries a compaction removed from context.
 at the start of a compaction summary and in `history` results. A session built
 with an explicit tool list does not get this tool.
 
+## Files listed as refs
+
+A frontend or extension that keeps a table of what a session was shown (see
+`tau_agent.refs`) can ask `read`, `write` and `edit` to list the file they
+touched in their result's `details`, under `refs`, by creating them with
+`lists_refs=True` (`create_read_tool`, `create_write_tool`, `create_edit_tool`,
+or `register_builtin_tools`). A tool that takes refs can then be given a file by
+its path rather than the model retyping it. Each listing has the path relative
+to the working directory, the absolute path, and up to 2,001 characters of text,
+one more than a ref keeps, so a table can tell it was cut: for `read`, the lines
+it showed; for `write` and `edit`, the file as it now is. A file outside the
+working directory, one that is not UTF-8 text, or one holding only blanks is not
+listed. Without `lists_refs`, the default, nothing is listed and the tools do no
+extra work. The model does not see the listing.
+
+These refs are not the `refs` argument of `history`, which names entries of the
+session file for the model to read again.
+
 ## Choosing the right tool
 
 - **`read`** — inspect files (instead of `cat`/`sed`).
