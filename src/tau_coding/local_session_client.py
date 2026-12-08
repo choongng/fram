@@ -60,9 +60,12 @@ from tau_coding.session_client import (
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
     ManualCompactionResult,
     ModelChoice,
     ModelSettingsInfo,
+    PromptCompletion,
+    PromptPrefixResult,
     QueuePromptResult,
     SessionSetting,
     SessionTreeBranchResult,
@@ -80,11 +83,13 @@ _SESSION_CALLS: tuple[str, ...] = (
     "abandon_settle_hooks",
     "branch_to_entry",
     "cancel",
+    "complete_prompt_prefix",
     "new_session",
     "pop_latest_follow_up_message",
     "pop_latest_steering_message",
     "queue_follow_up_message",
     "refresh_model_catalogs",
+    "run_prompt_prefix",
     "run_terminal_command",
     "set_label",
     "set_thinking_default",
@@ -279,6 +284,7 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "extension_tool_sources": lambda s: getattr(s, "extension_tool_sources", None),
     "extension_names": lambda s: tuple(s.extension_names),
     "available_extensions": lambda s: tuple(getattr(s, "extension_choices", ())),
+    "prompt_prefixes": lambda s: tuple(getattr(s, "prompt_prefixes", (TERMINAL_COMMAND_PREFIX,))),
     "skills": lambda s: tuple(s.skills),
     "prompt_templates": lambda s: tuple(s.prompt_templates),
     "context_files": lambda s: tuple(s.context_files),
@@ -636,6 +642,20 @@ class LocalSessionClient:
         result = await self._session.run_terminal_command(command, add_to_context=add_to_context)
         await self.publish()
         return cast(TerminalCommandResult, result)
+
+    async def run_prompt_prefix(
+        self, prefix: str, text: str, *, private: bool
+    ) -> PromptPrefixResult:
+        result = await self._session.run_prompt_prefix(prefix, text, private=private)
+        await self.publish()
+        return cast(PromptPrefixResult, result)
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        # A read: nothing changed, so there is nothing to publish.
+        answer = await self._session.complete_prompt_prefix(prefix, text, cursor)
+        return cast("PromptCompletion | None", answer)
 
     # -- commands and resources ----------------------------------------------
 

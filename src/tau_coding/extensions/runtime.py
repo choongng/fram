@@ -62,6 +62,8 @@ from tau_coding.extensions.api import (
     MessageRenderer,
     MessageRenderOptions,
     NullUiBridge,
+    PromptPrefixCompleter,
+    PromptPrefixHandler,
     RegisteredExtension,
     SessionLifecycleReason,
     SessionShutdownEvent,
@@ -96,6 +98,12 @@ from tau_coding.project_trust import (
 )
 from tau_coding.provider_config import ProviderConfig, ProviderSettings
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
+    PrefixedPrompt,
+    PromptCompletion,
+    PromptPrefix,
+)
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import PromptSection
 from tau_coding.tool_proxy import CANCEL_GRACE_SECONDS, DEFAULT_MODEL_HINTS, executor_tool_proxy
@@ -258,6 +266,17 @@ class ExtensionCommand:
     usage: str
     aliases: tuple[str, ...]
     handler: ExtensionCommandHandler
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionPromptPrefix:
+    """A prompt prefix registered by an extension."""
+
+    extension: str
+    source_id: str
+    prefix: PromptPrefix
+    handler: PromptPrefixHandler
+    completer: PromptPrefixCompleter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,6 +511,8 @@ class ExtensionRuntime:
         self._extensions: list[RegisteredExtension] = []
         self._tools: dict[str, RegisteredExtensionTool] = {}
         self._commands: dict[str, ExtensionCommand] = {}
+        self._prompt_prefixes: dict[str, ExtensionPromptPrefix] = {}
+        self._failed_completers: set[str] = set()
         self._prompt_guidelines: list[tuple[str, str, str]] = []
         self._prompt_sections: list[tuple[str, str, PromptSection]] = []
         self._compaction_instructions: list[tuple[str, str, str]] = []
@@ -602,6 +623,8 @@ class ExtensionRuntime:
         self._extensions.clear()
         self._tools.clear()
         self._commands.clear()
+        self._prompt_prefixes.clear()
+        self._failed_completers.clear()
         self._prompt_guidelines.clear()
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
@@ -715,6 +738,8 @@ class ExtensionRuntime:
         self._extensions.clear()
         self._tools.clear()
         self._commands.clear()
+        self._prompt_prefixes.clear()
+        self._failed_completers.clear()
         self._prompt_guidelines.clear()
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
@@ -1074,6 +1099,11 @@ class ExtensionRuntime:
             for name, command in self._commands.items()
             if command.source_id != source_id
         }
+        self._prompt_prefixes = {
+            mark: registered
+            for mark, registered in self._prompt_prefixes.items()
+            if registered.source_id != source_id
+        }
         self._prompt_guidelines = [
             (owner, extension, guideline)
             for owner, extension, guideline in self._prompt_guidelines
@@ -1349,6 +1379,91 @@ class ExtensionRuntime:
             aliases=aliases,
             handler=handler,
         )
+
+    def register_prompt_prefix(
+        self,
+        source_id: str,
+        extension_name: str,
+        prefix: str,
+        handler: PromptPrefixHandler,
+        *,
+        description: str,
+        runs_during_run: bool = False,
+        complete: PromptPrefixCompleter | None = None,
+    ) -> None:
+        """Register an extension's prompt prefix; first registration wins."""
+        problem = _prompt_prefix_problem(prefix)
+        existing = self._prompt_prefixes.get(prefix)
+        if problem is None and existing is not None:
+            problem = f"already registered by extension `{existing.extension}`; ignoring duplicate"
+        if problem is not None:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=f"prompt prefix `{prefix}` {problem}",
+                )
+            )
+            return
+        self._prompt_prefixes[prefix] = ExtensionPromptPrefix(
+            extension=extension_name,
+            source_id=source_id,
+            prefix=PromptPrefix(
+                prefix,
+                description,
+                runs_during_run=runs_during_run,
+                completes=complete is not None,
+            ),
+            handler=handler,
+            completer=complete,
+        )
+
+    @property
+    def prompt_prefixes(self) -> tuple[PromptPrefix, ...]:
+        """The prompt prefixes extensions registered, in registration order."""
+        return tuple(registered.prefix for registered in self._prompt_prefixes.values())
+
+    async def run_prompt_prefix(self, prompt: PrefixedPrompt) -> str | None:
+        """Run a prompt typed with an extension's prefix, and return its notice.
+
+        Raises `KeyError` for a prefix no extension registered. A handler that
+        fails is recorded, and its failure is the notice.
+        """
+        registered = self._prompt_prefixes[prompt.prefix]
+        try:
+            notice = await _resolve(
+                registered.handler(prompt, self._fresh_context(registered.source_id))
+            )
+        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+            self._record_runtime_failure(
+                registered.extension, f"prompt prefix {prompt.prefix}", exc
+            )
+            return f"{prompt.prefix} failed: {exc}"
+        return notice if isinstance(notice, str) else None
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        """Complete the text typed after an extension's prefix, or None.
+
+        None also for a prefix that does not complete or that no extension
+        registered. A completer that fails is recorded once, not on every key.
+        """
+        registered = self._prompt_prefixes.get(prefix)
+        if registered is None or registered.completer is None:
+            return None
+        try:
+            answer = await _resolve(
+                registered.completer(text, cursor, self._fresh_context(registered.source_id))
+            )
+        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+            if prefix not in self._failed_completers:
+                self._failed_completers.add(prefix)
+                self._record_runtime_failure(
+                    registered.extension, f"prompt prefix {prefix} completion", exc
+                )
+            return None
+        return answer if isinstance(answer, PromptCompletion) else None
 
     def register_message_renderer(
         self,
@@ -2420,3 +2535,22 @@ async def _resolve(value: object) -> object:
     if isawaitable(value):
         return await value
     return value
+
+
+#: The characters an extension may take as a prompt prefix. Each is one a
+#: prompt to the model seldom starts with, and none begins Markdown: not `#`,
+#: `-`, `*`, `+`, `>`, a backtick, `~`, `|`, `[`, `<` or a digit. `/` is for
+#: commands, `@` for file references, and `!` is the session's own.
+PROMPT_PREFIX_CHARACTERS = "$%&:;=?^"
+
+
+def _prompt_prefix_problem(prefix: str) -> str | None:
+    """Why `prefix` cannot be a prompt prefix, or None when it can."""
+    if len(prefix) != 1:
+        return "is not one character"
+    if prefix == TERMINAL_COMMAND_PREFIX.prefix:
+        return "is the session's own, for shell commands"
+    if prefix not in PROMPT_PREFIX_CHARACTERS:
+        allowed = " ".join(PROMPT_PREFIX_CHARACTERS)
+        return f"is not one of {allowed}"
+    return None

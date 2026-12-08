@@ -226,12 +226,21 @@ Shell commands are non-interactive: their stdin is disconnected from the TUI.
 Programs that require an interactive terminal should be run in a separate terminal.
 
 As soon as the input starts with `!`, the whole input and its top and bottom rules turn
-the same amber/orange color as a tool while it is running, and the `τ` prompt
-prefix becomes a matching `$`, so you can tell at a glance that submitting will
-execute a shell command instead of messaging the model.
+the same amber/orange color as a tool while it is running, and the `!` moves out
+of the input into the place of the `τ` beside it, so you can tell at a glance
+that submitting will execute a shell command instead of messaging the model. A
+second `!` makes `!!`, which fills both columns before the input. The prefix is
+still part of what you typed: **Backspace** at the start of the input removes
+it, one character at a time, and the cursor never moves in front of it. The
+same goes for an extension's prefix, such as `%`.
 
 While typing a path after `!`/`!!`, press **Tab** to complete filenames from the
 working directory. Dot-prefixed paths such as `.env` and `.agents/` are included.
+
+A second `!` command sent while one still runs stays in the prompt until the
+first ends. **Esc** cancels the running command, before it cancels a run; a
+cancelled command adds nothing to the context. The same holds for a prompt sent
+with an extension's prefix.
 
 > [!NOTE] Aliases
 > These commands (and the agent's `bash` tool) run in a non-interactive shell, so

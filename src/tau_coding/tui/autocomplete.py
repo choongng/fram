@@ -117,6 +117,8 @@ class CompletionKind(StrEnum):
     ARGUMENT = "argument"
     FILE_REFERENCE = "file_reference"
     SHELL_PATH = "shell_path"
+    #: A match from the completer of an extension's prompt prefix.
+    PROMPT_PREFIX = "prompt_prefix"
 
 
 @dataclass(frozen=True, slots=True)

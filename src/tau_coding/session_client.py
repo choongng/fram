@@ -41,9 +41,13 @@ from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
 from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
     ExtensionChoice,
     ManualCompactionResult,
     ModelChoice,
+    PromptCompletion,
+    PromptPrefix,
+    PromptPrefixResult,
     QueuePromptResult,
     SessionSetting,
     SessionTreeBranchResult,
@@ -165,6 +169,8 @@ class SessionSnapshot:
     extension_names: tuple[str, ...] = ()
     #: The user and package extensions `/extensions` can switch off or on.
     available_extensions: tuple[ExtensionChoice, ...] = ()
+    #: The prefixes that send a prompt elsewhere than the model, `!` first.
+    prompt_prefixes: tuple[PromptPrefix, ...] = (TERMINAL_COMMAND_PREFIX,)
     skills: tuple[Skill, ...] = ()
     prompt_templates: tuple[PromptTemplate, ...] = ()
     context_files: tuple[ProjectContextFile, ...] = ()
@@ -448,6 +454,23 @@ class SessionClient(Protocol):
     async def run_terminal_command(
         self, command: str, *, add_to_context: bool
     ) -> TerminalCommandResult: ...
+
+    async def run_prompt_prefix(
+        self, prefix: str, text: str, *, private: bool
+    ) -> PromptPrefixResult:
+        """Run a prompt typed with an extension's prefix (not `!`).
+
+        The answer holds the messages the prefix added to the conversation,
+        to be shown as the session shows them when it is read back.
+        """
+        ...
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        """Complete the text typed after a prefix whose `completes` is set,
+        at a cursor offset into it; None when there is nothing to offer."""
+        ...
 
     # -- commands and resources ----------------------------------------------
 

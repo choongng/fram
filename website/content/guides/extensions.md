@@ -273,6 +273,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.register_tool(agent_tool)            # tau_agent.tools.AgentTool
     tau.register_provider(dynamic_provider)  # process-local
     tau.register_command("name", handler, description="...")
+    tau.register_prompt_prefix("%", handler, description="...")  # like `!`
     tau.add_prompt_guideline("Never commit directly to main")
     tau.add_prompt_section("Review procedure", "Read the diff, then run tests.")
     tau.register_skill_dir(Path(__file__).parent / "skills")  # load skills from disk
@@ -868,6 +869,34 @@ the workspace for example, is written `async def`: Tau awaits it and then shows
 the text. The prompt takes no further input until the handler has answered, so
 keep it short. Built-in commands cannot be overridden. Extension commands appear
 in the TUI autocomplete automatically.
+
+### Prompt prefixes
+
+`register_prompt_prefix(prefix, handler, *, description, runs_during_run=False, complete=None)`
+adds a character that, typed at the start of the prompt, sends the prompt to the
+extension instead of the model, as `!` sends it to the shell. The TUI highlights
+it while you type, shows a row while it runs, and `-p` runs it too. Typed twice,
+it marks the prompt private.
+
+The handler is `async def handler(prompt, context)`. `prompt` is a
+`PrefixedPrompt`: `prompt.text` is what follows the prefix, and `prompt.private`
+is True when the prefix was doubled. The handler adds what it wants to the
+conversation with `send_custom_message(..., trigger_turn=False)`, and returns a
+notice for the person, or `None`. An exception becomes a notice.
+
+The prefix is one of `$ % & : ; = ? ^`. These start no Markdown, so a prompt
+that begins with a heading, a list, a quote or code is never taken for one. `!`
+is the session's own, and the first extension to register a prefix keeps it; the
+others get a diagnostic. With `runs_during_run=False` the prompt waits for the
+agent to be idle, since the messages it adds would join the run.
+
+With `complete`, the prefix completes the prompt when the person presses Tab. It
+is `def complete(text, cursor, context)`, sync or async: `text` is what follows
+the prefix and `cursor` the caret's offset in it. It returns a
+`PromptCompletion(start, end, matches)`, the span of `text` to replace and a
+tuple of `PromptCompletionMatch(text, kind)`, or `None` for nothing. Both types
+come from `tau_coding.extensions`. An exception completes nothing and is
+reported once.
 
 ### UI dialogs
 

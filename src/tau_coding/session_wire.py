@@ -117,6 +117,8 @@ from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_types import (
     ManualCompactionResult,
     ModelChoice,
+    PromptCompletion,
+    PromptPrefixResult,
     QueuePromptResult,
     SessionSetting,
     SessionTreeBranchResult,
@@ -512,6 +514,14 @@ class SessionCalls(Protocol):
         """Answers with a `TerminalCommandResult`."""
         ...
 
+    async def run_prompt_prefix(self, prefix: str, text: str, private: bool) -> Json:
+        """Answers with a `PromptPrefixResult`."""
+        ...
+
+    async def complete_prompt_prefix(self, prefix: str, text: str, cursor: int) -> Json:
+        """Answers with a `PromptCompletion`, or null."""
+        ...
+
     async def handle_command(self, text: str) -> Json:
         """Answers with a `CommandResultData`."""
         ...
@@ -701,6 +711,8 @@ _SESSION_METHODS = (
     "abandon_settle_hooks",
     "will_auto_retry",
     "run_terminal_command",
+    "run_prompt_prefix",
+    "complete_prompt_prefix",
     "handle_command",
     "reload",
     "read_resource_file",
@@ -1102,6 +1114,14 @@ class SessionServer:
     async def run_terminal_command(self, command: str, add_to_context: bool) -> Json:
         result = await self._client.run_terminal_command(command, add_to_context=add_to_context)
         return _dump(TerminalCommandResult, result)
+
+    async def run_prompt_prefix(self, prefix: str, text: str, private: bool) -> Json:
+        result = await self._client.run_prompt_prefix(prefix, text, private=private)
+        return _dump(PromptPrefixResult, result)
+
+    async def complete_prompt_prefix(self, prefix: str, text: str, cursor: int) -> Json:
+        answer = await self._client.complete_prompt_prefix(prefix, text, cursor)
+        return _dump(PromptCompletion | None, answer)
 
     async def handle_command(self, text: str) -> Json:
         return _command_result_to_json(await self._client.handle_command(text))
@@ -1612,6 +1632,18 @@ class RemoteSessionClient:
     ) -> TerminalCommandResult:
         data = await self._calls.run_terminal_command(command, add_to_context)
         return cast(TerminalCommandResult, _load(TerminalCommandResult, data))
+
+    async def run_prompt_prefix(
+        self, prefix: str, text: str, *, private: bool
+    ) -> PromptPrefixResult:
+        data = await self._calls.run_prompt_prefix(prefix, text, private)
+        return cast(PromptPrefixResult, _load(PromptPrefixResult, data))
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        data = await self._calls.complete_prompt_prefix(prefix, text, cursor)
+        return cast("PromptCompletion | None", _load(PromptCompletion | None, data))
 
     # -- commands and resources ----------------------------------------------
 

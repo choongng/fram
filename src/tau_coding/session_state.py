@@ -35,7 +35,7 @@ from tau_coding.session_client import (
 )
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
-from tau_coding.session_types import ExtensionChoice, ModelChoice, SessionSetting
+from tau_coding.session_types import ExtensionChoice, ModelChoice, PromptPrefix, SessionSetting
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import ProjectContextFile
 
@@ -182,6 +182,10 @@ class SessionState:
     @property
     def available_extensions(self) -> tuple[ExtensionChoice, ...]:
         return cast("tuple[ExtensionChoice, ...]", self._read("available_extensions"))
+
+    @property
+    def prompt_prefixes(self) -> tuple[PromptPrefix, ...]:
+        return cast("tuple[PromptPrefix, ...]", self._read("prompt_prefixes"))
 
     @property
     def skills(self) -> tuple[Skill, ...]:

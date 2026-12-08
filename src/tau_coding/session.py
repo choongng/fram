@@ -259,7 +259,12 @@ from tau_coding.session_recall import (
 from tau_coding.session_stats import SessionStats, calculate_session_stats
 from tau_coding.session_types import (
     SESSION_SETTINGS,
+    TERMINAL_COMMAND_PREFIX,
     ExtensionChoice,
+    PrefixedPrompt,
+    PromptCompletion,
+    PromptPrefix,
+    PromptPrefixResult,
     SessionSetting,
     stated_context_window,
 )
@@ -5803,6 +5808,44 @@ class CodingSession:
             ok=exit_code == 0,
             added_to_context=add_to_context,
         )
+
+    @property
+    def prompt_prefixes(self) -> tuple[PromptPrefix, ...]:
+        """The prefixes that send a prompt elsewhere than the model: `!` first,
+        then those extensions registered."""
+        return (TERMINAL_COMMAND_PREFIX, *self._extension_runtime.prompt_prefixes)
+
+    async def run_prompt_prefix(
+        self, prefix: str, text: str, *, private: bool
+    ) -> PromptPrefixResult:
+        """Run a prompt typed with an extension's prefix.
+
+        The answer holds the messages the prefix's handler added to the
+        conversation, for a frontend to show at once, and its notice. `!` has
+        its own call, `run_terminal_command`. Raises `KeyError` for a prefix no
+        extension registered.
+        """
+        registered = {entry.prefix: entry for entry in self._extension_runtime.prompt_prefixes}
+        declared = registered[prefix]
+        if self._harness.is_running and not declared.runs_during_run:
+            return PromptPrefixResult(
+                notice=f"A prompt starting with {prefix} runs when the agent is idle.", ok=False
+            )
+        notice = await self._extension_runtime.run_prompt_prefix(
+            PrefixedPrompt(prefix=prefix, text=text, private=private)
+        )
+        messages = self._take_unshown_appends()
+        return PromptPrefixResult(messages=messages, notice=notice, ok=notice is None)
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        """Complete `text`, typed after an extension's prefix, at `cursor`.
+
+        None when the prefix does not complete; `!` completes in the frontend,
+        from the workspace's file index.
+        """
+        return await self._extension_runtime.complete_prompt_prefix(prefix, text, cursor)
 
     async def prompt(
         self,

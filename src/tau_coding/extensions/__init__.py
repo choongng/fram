@@ -36,6 +36,8 @@ from tau_coding.extensions.api import (
     MessageRenderOptions,
     NullUiBridge,
     Placement,
+    PromptPrefixCompleter,
+    PromptPrefixHandler,
     SessionShutdownEvent,
     SessionStartEvent,
     SidebarContent,
@@ -144,7 +146,12 @@ from tau_coding.local_backends import (
 from tau_coding.model_profiles import ModelSpeed
 from tau_coding.provider_config import ProviderConfigError, ProviderSettings
 from tau_coding.resources import parse_markdown_resource
-from tau_coding.session_types import ModelChoice
+from tau_coding.session_types import (
+    ModelChoice,
+    PrefixedPrompt,
+    PromptCompletion,
+    PromptCompletionMatch,
+)
 from tau_coding.skills import Skill, format_skill_invocation
 from tau_coding.thinking import DEFAULT_THINKING_LEVEL, THINKING_LEVELS
 from tau_coding.tool_buffers import BufferLimits
@@ -215,6 +222,11 @@ __all__ = [
     "InputEvent",
     "InputHookOutcome",
     "InputHookResult",
+    "PrefixedPrompt",
+    "PromptCompletion",
+    "PromptCompletionMatch",
+    "PromptPrefixCompleter",
+    "PromptPrefixHandler",
     "LocalAction",
     "LocalArtifactOption",
     "LocalBackend",

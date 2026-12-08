@@ -16,6 +16,7 @@ import anyio
 import typer
 from typer.core import TyperGroup
 
+from tau_agent.messages import CustomMessage, UserMessage
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
 from tau_ai.env import (
@@ -75,7 +76,6 @@ from tau_coding.session import (
     CodingSessionConfig,
     TerminalCommandResult,
     jsonl_session_storage,
-    parse_terminal_command,
 )
 from tau_coding.session_export import (
     default_session_export_artifact_path,
@@ -84,6 +84,7 @@ from tau_coding.session_export import (
 )
 from tau_coding.session_manager import CodingSessionRecord, SessionManager, validate_session_id
 from tau_coding.session_preparation import prepare_coding_session
+from tau_coding.session_types import TERMINAL_COMMAND_PREFIX, parse_prompt_prefix
 from tau_coding.shell_config import load_shell_settings
 from tau_coding.thinking import (
     THINKING_LEVELS,
@@ -1880,14 +1881,24 @@ async def run_print_mode(
         cwd=session.cwd,
     )
     try:
-        terminal_command = parse_terminal_command(prompt)
-        if terminal_command is not None:
+        prefixed = parse_prompt_prefix(prompt, session.prompt_prefixes)
+        if prefixed is not None and prefixed.prefix == TERMINAL_COMMAND_PREFIX.prefix:
             result = await session.run_terminal_command(
-                terminal_command.command,
-                add_to_context=terminal_command.add_to_context,
+                prefixed.text,
+                add_to_context=not prefixed.private,
             )
             typer.echo(_format_terminal_command_result(result))
             return result.ok
+        if prefixed is not None:
+            prefix_result = await session.run_prompt_prefix(
+                prefixed.prefix, prefixed.text, private=prefixed.private
+            )
+            for added in prefix_result.messages:
+                if isinstance(added, CustomMessage | UserMessage):
+                    typer.echo(added.text)
+            if prefix_result.notice:
+                typer.echo(prefix_result.notice, err=True)
+            return prefix_result.ok
         command = await resolve_command_message(session.handle_command(prompt))
         if command.follow_up_prompt is not None:
             # Nothing runs yet in print mode, so a queued prompt is sent now.

@@ -14,6 +14,7 @@ from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
 from tau_coding.model_profiles import ModelSpeed, measured_speed
+from tau_coding.session_types import PrefixedPrompt, PromptCompletion
 from tau_coding.skills import Skill, format_skill_invocation, with_workspace_path
 
 if TYPE_CHECKING:
@@ -566,6 +567,19 @@ ExtensionHandler = Callable[[object, "ExtensionContext"], object | Awaitable[obj
 # and the frontend that shows the result awaits it.
 ExtensionCommandHandler = Callable[
     ["str", "ExtensionCommandContext"], "str | None | Awaitable[str | None]"
+]
+
+# Runs a prompt typed with an extension's prefix, as `PrefixedPrompt` gives
+# it, and answers with a notice for the person, or None.
+PromptPrefixHandler = Callable[
+    [PrefixedPrompt, "ExtensionContext"], "str | None | Awaitable[str | None]"
+]
+
+# Completes the text typed after an extension's prefix at a cursor offset into
+# it, or answers None when it has nothing to offer.
+PromptPrefixCompleter = Callable[
+    [str, int, "ExtensionContext"],
+    "PromptCompletion | None | Awaitable[PromptCompletion | None]",
 ]
 
 
@@ -1548,6 +1562,7 @@ _LOOP_NAMES = dict.fromkeys(
         "launch_data",
         "on",
         "register_command",
+        "register_prompt_prefix",
         "register_provider",
         "update_provider",
         "register_local_backend",
@@ -1698,6 +1713,43 @@ class LoopAPI:
             description=description,
             usage=usage,
             aliases=aliases,
+        )
+
+    def register_prompt_prefix(
+        self,
+        prefix: str,
+        handler: PromptPrefixHandler,
+        *,
+        description: str,
+        runs_during_run: bool = False,
+        complete: PromptPrefixCompleter | None = None,
+    ) -> None:
+        """Send prompts that start with `prefix` to `handler`, as `!` goes to the shell.
+
+        `prefix` is one of `$ % & : ; = ? ^`, characters that start no Markdown
+        and few prompts; `!` is the session's own. Typed twice, the prefix
+        makes the prompt private, and the handler is told so. The handler adds
+        what it wants to the conversation, with `send_custom_message(...,
+        trigger_turn=False)`, and returns a notice for the person, or None.
+
+        A frontend highlights such a prompt as it is typed and sends it to the
+        handler instead of the model. With `runs_during_run` false, the
+        default, the prompt is refused while the agent runs.
+
+        `complete`, if given, completes the prompt's text as it is typed: it is
+        called with the text after the prefix and the cursor's offset in it,
+        and answers with a `PromptCompletion`, or None. A frontend asks it in
+        the background and drops answers for text that has since changed.
+        """
+        self._generation.assert_active()
+        self._runtime.register_prompt_prefix(
+            self._source_id,
+            self._extension_name,
+            prefix,
+            handler,
+            description=description,
+            runs_during_run=runs_during_run,
+            complete=complete,
         )
 
     def add_prompt_guideline(self, guideline: str) -> None:

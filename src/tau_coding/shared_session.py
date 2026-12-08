@@ -74,6 +74,7 @@ QUEUED_CALLS = frozenset(
         "archive_project",
         "unarchive_project",
         "run_terminal_command",
+        "run_prompt_prefix",
     }
 )
 

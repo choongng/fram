@@ -33,7 +33,7 @@ from textual.binding import Binding, BindingsMap
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.events import Click, Key, Resize
-from textual.geometry import Region
+from textual.geometry import Offset, Region
 from textual.notifications import Notification
 from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
@@ -50,6 +50,7 @@ from textual.widgets import (
     TextArea,
     Tree,
 )
+from textual.widgets.text_area import Location, Selection
 from textual.widgets.tree import TreeNode
 from textual.worker import Worker
 
@@ -135,13 +136,17 @@ from tau_coding.provider_login import (
 from tau_coding.session_client import FrontendHost, ModelInfo, SessionClient
 from tau_coding.session_state import SessionState
 from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
     TREE_RUNNING_MESSAGE,
     ExtensionChoice,
     ModelChoice,
+    PrefixedPrompt,
+    PromptCompletion,
+    PromptPrefixResult,
     SessionTreeBranchResult,
     SessionTreeChoice,
     is_context_overflow_error,
-    parse_terminal_command,
+    parse_prompt_prefix,
 )
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import SystemPromptInspection
@@ -242,6 +247,10 @@ COMPLETION_MAX_VISIBLE_LINES = 16
 COMPLETION_MIN_TRANSCRIPT_LINES = 4
 # The completion list's top and bottom border.
 COMPLETION_WIDGET_CHROME_LINES = 2
+#: The worker groups of a `!` command and of a prompt sent with an extension's
+#: prefix. One of each runs at a time, and Esc cancels them.
+_TERMINAL_COMMAND_GROUP = "terminal-command"
+_PROMPT_PREFIX_GROUP = "prompt-prefix"
 LOGIN_REFUSED_MESSAGE = (
     "This session does not save provider settings, so it cannot keep a login; "
     "log in from a session that does."
@@ -311,6 +320,20 @@ class _HeldPrompt:
     # `input` hooks and expansion on it and then refused it. ``text`` stays
     # what the user typed, for the waiting row and for editing.
     prepared_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefixCompletion:
+    """What a prompt prefix's completer answered, and the prompt it answered.
+
+    `start` and `end` are offsets in the whole prompt, prefix included.
+    """
+
+    text: str
+    cursor: int
+    start: int
+    end: int
+    answer: PromptCompletion
 
 
 @dataclass(frozen=True, slots=True)
@@ -691,6 +714,8 @@ class PromptInput(TextArea):
         Binding("pagedown", "page_transcript_down", show=False),
     ]
     shell_mode_style: str = ""
+    #: The characters that start a prompt sent elsewhere than the model.
+    prompt_prefixes: tuple[str, ...] = ("!",)
 
     def __init__(
         self,
@@ -833,12 +858,63 @@ class PromptInput(TextArea):
             return Strip.blank(0, self.visual_style.rich_style)
         return super().render_line(y)
 
+    # The prefix that starts the prompt, such as `!` or `%%`, stays in its
+    # text, so the usual keys edit it, but is drawn in the indicator column
+    # beside the prompt instead of in it. Its columns are cut from the first
+    # row, and the cursor is kept after it.
+    #
+    # This relies on Textual internals that may change between releases:
+    # TextArea's `_validate_selection`, `_render_line` and `_line_cache`, and
+    # MouseEvent's `_apply_offset`. A Textual upgrade should check them.
+
+    def hidden_prefix_width(self) -> int:
+        """How many leading characters the indicator shows instead of the prompt."""
+        span = _prompt_prefix_span(self.text, self.prompt_prefixes)
+        return 0 if span is None else span[1]
+
+    def _validate_selection(self, selection: Selection) -> Selection:
+        selection = super()._validate_selection(selection)
+        width = self.hidden_prefix_width()
+        if not width:
+            return selection
+        start, end = selection
+
+        def after_prefix(location: Location) -> Location:
+            return (0, width) if location[0] == 0 and location[1] < width else location
+
+        # A selection that starts in the prefix keeps it, so Ctrl+A and
+        # Delete clear the mode; the cursor itself never stands in it.
+        return Selection(after_prefix(start) if start == end else start, after_prefix(end))
+
+    def _render_line(self, y: int) -> Strip:
+        strip = super()._render_line(y)
+        width = self.hidden_prefix_width()
+        if not width or y + self.scroll_offset.y != 0:
+            return strip
+        cells = Text(self.text[:width]).cell_len
+        length = strip.cell_length
+        return strip.crop(cells, length).extend_cell_length(length)
+
+    def get_target_document_location(self, event: events.MouseEvent) -> Location:
+        if event.y + self.scroll_offset.y - self.gutter.top == 0:
+            width = Text(self.text[: self.hidden_prefix_width()]).cell_len
+            event = event._apply_offset(width, 0)
+        return super().get_target_document_location(event)
+
+    @property
+    def cursor_screen_offset(self) -> Offset:
+        offset = super().cursor_screen_offset
+        if self._cursor_offset[1] != 0:
+            return offset
+        width = Text(self.text[: self.hidden_prefix_width()]).cell_len
+        return Offset(offset.x - width, offset.y)
+
     def get_line(self, line_index: int) -> Text:
         """Retrieve one prompt line, coloring terminal commands like a running tool."""
         line = super().get_line(line_index)
         if not self.shell_mode_style:
             return line
-        span = _terminal_command_prefix_span(self.text)
+        span = _prompt_prefix_span(self.text, self.prompt_prefixes)
         if span is None:
             return line
         start, _ = span
@@ -6039,6 +6115,9 @@ class TauTuiApp(RowKeys, App[None]):
         self._prompt_run_id = 0
         self._optimistic_user_messages: list[tuple[int, str]] = []
         self._completion_state = CompletionState()
+        # The answer the prompt prefix's completer last gave, while its list is
+        # open: typing filters it at once and asks the completer again.
+        self._prefix_completion: _PrefixCompletion | None = None
         # The workspace's files, for completion. Made on first use, and again
         # if the session comes to act on another workspace.
         self._file_index: WorkspaceFileIndex | None = None
@@ -6451,6 +6530,7 @@ class TauTuiApp(RowKeys, App[None]):
             and self._file_index is not None
             and self._file_index.busy
         )
+        self._follow_prefix_completion(text, prompt.cursor_position)
         self._refresh_completions()
 
     def _on_completion_files_changed(self) -> None:
@@ -6509,6 +6589,7 @@ class TauTuiApp(RowKeys, App[None]):
         # An empty word (`/theme ` with the caret after the space) still counts.
         if item.start <= cursor <= item.end:
             return
+        self._prefix_completion = None
         self._completion_state = CompletionState()
         self._refresh_completions()
 
@@ -6538,6 +6619,7 @@ class TauTuiApp(RowKeys, App[None]):
         if not text:
             prompt.text = ""
             prompt._clear_pending_paste()
+            self._prefix_completion = None
             self._completion_state = CompletionState()
             self._refresh_completions()
             return
@@ -6554,21 +6636,46 @@ class TauTuiApp(RowKeys, App[None]):
                 )
             return
 
+        prefixes = self.session_state.prompt_prefixes
+        prefixed = parse_prompt_prefix(text, prefixes)
+        if prefixed is not None and self._is_working():
+            declared = next(prefix for prefix in prefixes if prefix.prefix == prefixed.prefix)
+            if not declared.runs_during_run:
+                # Kept in the prompt, to be sent once the agent is idle.
+                self._notify(
+                    f"A prompt starting with {prefixed.prefix} runs when the agent is idle.",
+                    severity="warning",
+                )
+                return
+        if prefixed is not None and self._prefix_run_going(prefixed.prefix):
+            # Kept in the prompt: a new one would cancel the one running,
+            # which then adds nothing to the session.
+            self._notify(
+                f"A {prefixed.prefix} prompt is still running; send this once it ends.",
+                severity="warning",
+            )
+            return
+
         prompt.text = ""
         prompt._clear_pending_paste()
+        self._prefix_completion = None
         self._completion_state = CompletionState()
         self._refresh_completions()
 
-        terminal_command = parse_terminal_command(text)
-        if terminal_command is not None:
-            self.run_worker(
-                self._run_terminal_command(
-                    terminal_command.command,
-                    add_to_context=terminal_command.add_to_context,
-                ),
-                group="terminal-command",
-                exclusive=True,
-            )
+        if prefixed is not None:
+            if prefixed.prefix == TERMINAL_COMMAND_PREFIX.prefix:
+                self.run_worker(
+                    self._run_terminal_command(
+                        prefixed.text,
+                        add_to_context=not prefixed.private,
+                    ),
+                    group=_TERMINAL_COMMAND_GROUP,
+                    exclusive=True,
+                )
+            else:
+                self.run_worker(
+                    self._run_prompt_prefix(prefixed), group=_PROMPT_PREFIX_GROUP, exclusive=True
+                )
             return
 
         command = await self.client.handle_command(text)
@@ -7897,6 +8004,18 @@ class TauTuiApp(RowKeys, App[None]):
 
         try:
             result = await self.client.run_terminal_command(command, add_to_context=add_to_context)
+        except asyncio.CancelledError:
+            # Cancelled with Esc: the output is added only once the command ends.
+            if item_index < len(self.state.items):
+                item = self.state.items[item_index]
+                item.tool_result_text = format_terminal_command_result_block(
+                    ok=False, added_to_context=False, output="Cancelled."
+                )
+                await transcript.update_item(
+                    item, theme=self.tui_settings.resolved_theme, show_tool_results=True
+                )
+                self._refresh_chrome()
+            raise
         except Exception as exc:  # noqa: BLE001 - surface command execution failures in the TUI
             if item_index < len(self.state.items):
                 item = self.state.items[item_index]
@@ -7930,6 +8049,58 @@ class TauTuiApp(RowKeys, App[None]):
             show_tool_results=True,
         )
         self._refresh_chrome()
+
+    def _prefix_run_going(self, prefix: str) -> bool:
+        """Whether a prompt sent with `prefix` (`!` or an extension's) still runs."""
+        group = (
+            _TERMINAL_COMMAND_GROUP
+            if prefix == TERMINAL_COMMAND_PREFIX.prefix
+            else _PROMPT_PREFIX_GROUP
+        )
+        return any(worker.group == group and not worker.is_finished for worker in self.workers)
+
+    async def _run_prompt_prefix(self, prefixed: PrefixedPrompt) -> None:
+        """Run a prompt typed with an extension's prefix.
+
+        A row shows the prompt while it runs. It is then replaced by the
+        messages the prefix added, drawn as when the session is read back. A
+        run cancelled with Esc takes its row away.
+        """
+        if not self.session_state.can("run_prompt_prefix"):
+            self._notify(f"{prefixed.prefix} is not available here.", severity="error")
+            return
+        mark = prefixed.prefix * (2 if prefixed.private else 1)
+        self.state.add_item("tool", f"{mark} {prefixed.text}")
+        pending = self.state.items[-1]
+        transcript = self.query_one("#transcript", TranscriptView)
+        self._follow_transcript_output()
+        await transcript.append_item(
+            pending, theme=self.tui_settings.resolved_theme, scroll_end=True
+        )
+        self._refresh_chrome()
+        try:
+            result = await self.client.run_prompt_prefix(
+                prefixed.prefix, prefixed.text, private=prefixed.private
+            )
+        except asyncio.CancelledError:
+            self._remove_item(pending)
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface the failure in the TUI
+            result = PromptPrefixResult(notice=f"Could not run {prefixed.prefix}: {exc}", ok=False)
+        self._remove_item(pending)
+        for message in result.messages:
+            await self._append_confirmed_user_message(message)
+        if result.notice:
+            self._notify(result.notice, severity="information" if result.ok else "warning")
+        self._refresh_chrome()
+
+    def _remove_item(self, target: object) -> None:
+        """Take one row out of the transcript, if it is still there."""
+        for index, item in enumerate(self.state.items):
+            if item is target:
+                del self.state.items[index]
+                self._refresh()
+                return
 
     def _replace_tui_settings(self, *, theme: TuiThemeName) -> None:
         """Replace the current immutable TUI settings with a new theme."""
@@ -8210,10 +8381,32 @@ class TauTuiApp(RowKeys, App[None]):
         self._refresh_chrome()
 
     def action_cancel(self) -> None:
-        """Cancel the active compaction or agent turn."""
+        """Close a prompt prefix's completions, or cancel what is running.
+
+        A `!` command or a prompt sent with an extension's prefix is cancelled
+        first, then compaction or the turn, one per press.
+        """
+        if self._close_prefix_completion():
+            return
+        if self._cancel_prefix_runs(notify=True):
+            return
         if self._cancel_active_compaction(notify=True):
             return
         self._cancel_active_prompt(notify=True)
+
+    def _cancel_prefix_runs(self, *, notify: bool) -> bool:
+        """Cancel the `!` command and prefixed prompts still running, if any."""
+        running = [
+            worker
+            for worker in self.workers
+            if worker.group in (_TERMINAL_COMMAND_GROUP, _PROMPT_PREFIX_GROUP)
+            and not worker.is_finished
+        ]
+        for worker in running:
+            worker.cancel()
+        if running and notify:
+            self._notify("Cancelled.")
+        return bool(running)
 
     def _cancel_active_compaction(self, *, notify: bool) -> bool:
         """Cancel the active manual compaction worker and restore visible session state."""
@@ -8297,9 +8490,14 @@ class TauTuiApp(RowKeys, App[None]):
             return
         prompt = self.query_one("#prompt", PromptInput)
         item = self._completion_state.selected
-        applied = self._apply_selected_completion(prompt.text)
-        if applied is None or item is None:
+        if item is None:
+            # Nothing listed: the prompt's prefix may complete what was typed.
+            self._ask_prefix_completion(apply_one=True)
             return
+        applied = self._apply_selected_completion(prompt.text)
+        if applied is None:
+            return
+        self._prefix_completion = None
         prompt.text = applied
         cursor = item.cursor_after_apply()
         prompt.cursor_position = cursor
@@ -9861,7 +10059,8 @@ class TauTuiApp(RowKeys, App[None]):
             transcript = self.query_one("#transcript", TranscriptView)
         except NoMatches:
             return
-        shell_mode = _is_terminal_command_prompt(prompt.text)
+        mode_mark = self._prompt_prefix_label(prompt.text)
+        shell_mode = mode_mark is not None
         thinking_notice = self.state.hidden_thinking_in_progress
         lifted = self._transcript_ends_above_thinking_notice(transcript)
         render_key = (
@@ -9872,7 +10071,7 @@ class TauTuiApp(RowKeys, App[None]):
             theme.prompt_border,
             self._activity_frame,
             self._is_working(),
-            shell_mode,
+            mode_mark,
             thinking_notice,
             lifted,
         )
@@ -9907,6 +10106,7 @@ class TauTuiApp(RowKeys, App[None]):
                 frame=self._activity_frame,
                 running=self._is_working(),
                 shell_mode=shell_mode,
+                mode_glyph=mode_mark or "",
             ),
             layout=False,
         )
@@ -10050,6 +10250,108 @@ class TauTuiApp(RowKeys, App[None]):
             files=self._completion_files(),
         )
 
+    def _prefix_completion_request(self, text: str, cursor: int) -> tuple[str, int] | None:
+        """The prefix to ask, and where its text starts, if it completes `text`."""
+        if not self.session_state.can("complete_prompt_prefix"):
+            return None
+        span = _prompt_prefix_span(text, self._prompt_prefix_marks())
+        if span is None or cursor < span[1]:
+            return None
+        typed = text[span[0] :]
+        prefix = next(
+            (
+                prefix
+                for prefix in self.session_state.prompt_prefixes
+                if typed.startswith(prefix.prefix)
+            ),
+            None,
+        )
+        if prefix is None or not prefix.completes:
+            return None
+        return prefix.prefix, span[1]
+
+    def _ask_prefix_completion(self, *, apply_one: bool) -> None:
+        """Ask the prompt's prefix to complete it, in the background.
+
+        A request replaces the one before it, whose answer would be stale.
+        With `apply_one`, as on Tab, a single match is put in the prompt.
+        """
+        prompt = self.query_one("#prompt", PromptInput)
+        text, cursor = prompt.text, prompt.cursor_position
+        request = self._prefix_completion_request(text, cursor)
+        if request is None:
+            return
+        prefix, body = request
+        self.run_worker(
+            self._fetch_prefix_completion(prefix, body, text, cursor, apply_one=apply_one),
+            group="prefix-completion",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _fetch_prefix_completion(
+        self, prefix: str, body: int, text: str, cursor: int, *, apply_one: bool
+    ) -> None:
+        try:
+            answer = await self.client.complete_prompt_prefix(prefix, text[body:], cursor - body)
+        except Exception:
+            # A link that drops completes nothing. A completer that fails is
+            # recorded by the session, and answers nothing.
+            answer = None
+        prompt = self.query_one("#prompt", PromptInput)
+        if (prompt.text, prompt.cursor_position) != (text, cursor):
+            return  # Typed over: a later request asks about the new text.
+        if answer is None or not answer.matches:
+            self._close_prefix_completion(cancel=False)
+            return
+        completion = _PrefixCompletion(text, cursor, body + answer.start, body + answer.end, answer)
+        items = _prefix_completion_items(completion, text, cursor)
+        if apply_one and len(items) == 1:
+            self._prefix_completion = None
+            prompt.text = items[0].apply(text)
+            prompt.cursor_position = items[0].cursor_after_apply()
+            return
+        self._prefix_completion = completion
+        self._show_prefix_completion(items)
+
+    def _follow_prefix_completion(self, text: str, cursor: int) -> None:
+        """Filter an open prefix completion to what is typed, and ask again."""
+        completion = self._prefix_completion
+        if completion is None:
+            return
+        if self._prefix_completion_request(text, cursor) is None:
+            self._prefix_completion = None
+            return
+        items = _prefix_completion_items(completion, text, cursor)
+        if items:
+            self._show_prefix_completion(items, refresh=False)
+        self._ask_prefix_completion(apply_one=False)
+
+    def _show_prefix_completion(
+        self, items: tuple[CompletionItem, ...], *, refresh: bool = True
+    ) -> None:
+        selected = self._completion_state.selected
+        state = CompletionState(items)
+        if selected is not None and selected in items:
+            # Keep the highlight on the match the person had reached.
+            state = replace(state, selected_index=items.index(selected), chosen=True)
+        self._completion_state = state
+        if refresh:
+            self._refresh_completions()
+
+    def _close_prefix_completion(self, *, cancel: bool = True) -> bool:
+        """Close the list of a prompt prefix's completions, if it is open."""
+        if self._prefix_completion is None:
+            return False
+        self._prefix_completion = None
+        if cancel:
+            self.workers.cancel_group(self, "prefix-completion")
+        selected = self._completion_state.selected
+        if selected is not None and selected.kind is CompletionKind.PROMPT_PREFIX:
+            self._completion_state = CompletionState()
+            self._refresh_completions()
+        return True
+
     def _completion_choices(self) -> dict[str, ChoiceSource]:
         """The named lists command arguments complete from, built on demand."""
         state = self.session_state
@@ -10090,10 +10392,31 @@ class TauTuiApp(RowKeys, App[None]):
             _prompt_footer_mode(self._completion_state, working=self._is_working())
         )
 
+    def _prompt_prefix_marks(self) -> tuple[str, ...]:
+        """The characters that start a prompt sent elsewhere than the model."""
+        return tuple(prefix.prefix for prefix in self.session_state.prompt_prefixes)
+
+    def _prompt_prefix_label(self, text: str) -> str | None:
+        """The prefix the prompt starts with as typed, such as `!!`, or None."""
+        span = _prompt_prefix_span(text, self._prompt_prefix_marks())
+        return None if span is None else text[span[0] : span[1]]
+
+    def _prompt_prefix_mark(self, text: str) -> str | None:
+        """The prefix the prompt starts with, or None."""
+        span = _prompt_prefix_span(text, self._prompt_prefix_marks())
+        if span is None:
+            return None
+        return text[span[0]]
+
     def _sync_prompt_shell_mode(self, text: str) -> None:
         prompt = self.query_one("#prompt", PromptInput)
         prompt.shell_mode_style = self.tui_settings.resolved_theme.role_styles["tool"].border
-        shell_mode = _is_terminal_command_prompt(text)
+        marks = self._prompt_prefix_marks()
+        if prompt.prompt_prefixes != marks:
+            prompt.prompt_prefixes = marks
+            # Private: the rows drawn for the old prefixes are cached.
+            prompt._line_cache.clear()
+        shell_mode = self._prompt_prefix_mark(text) is not None
         prompt.set_class(shell_mode, "-shell-mode")
         self.query_one("#prompt-row").set_class(shell_mode, "-shell-mode")
         prompt.refresh()
@@ -10120,15 +10443,20 @@ def _render_activity_indicator(
     frame: int,
     running: bool,
     shell_mode: bool = False,
+    mode_glyph: str = "!",
 ) -> Text:
-    """Render the prompt prefix: a spinner while running, ``$`` in shell mode.
+    """Render the prompt prefix: the mode's prefix, else a spinner while running.
+
+    In the mode of a prefix, `mode_glyph` is the prefix as typed, such as
+    ``!`` or ``%%``; the prompt does not draw it, so it is shown even while
+    the agent runs.
 
     While running, the ``τ`` glyph is replaced by a braille-dot spinner whose
     gap orbits the cell and whose accent color gently breathes toward the
     background every ``ACTIVITY_COLOR_FADE_STEPS`` frames.
     """
-    if shell_mode and not running:
-        return Text("$", style=f"bold {theme.role_styles['tool'].border}")
+    if shell_mode:
+        return Text(mode_glyph, style=f"bold {theme.role_styles['tool'].border}")
     if not running:
         return Text(BRANDING.mark, style=f"bold {theme.accent}")
 
@@ -10141,9 +10469,45 @@ def _render_activity_indicator(
     return Text(glyph, style=f"bold {color}")
 
 
-def _is_terminal_command_prompt(text: str) -> bool:
-    """Return whether the prompt is currently in terminal-command mode."""
-    return _terminal_command_prefix_span(text) is not None
+def _prefix_completion_items(
+    completion: _PrefixCompletion, text: str, cursor: int
+) -> tuple[CompletionItem, ...]:
+    """The matches of `completion` that still fit the prompt as it is now.
+
+    Text typed into the completed word since the answer narrows the matches
+    to those it begins; an edit elsewhere leaves none.
+    """
+    head = completion.text[: completion.start]
+    tail = completion.text[completion.end :]
+    end = len(text) - len(tail)
+    if not (text.startswith(head) and text.endswith(tail) and completion.start <= cursor <= end):
+        return ()
+    unchanged = (text, cursor) == (completion.text, completion.cursor)
+    typed = text[completion.start : cursor]
+    return tuple(
+        CompletionItem(
+            display=match.text,
+            replacement=match.text,
+            start=completion.start,
+            end=end,
+            kind=CompletionKind.PROMPT_PREFIX,
+            description=match.kind or None,
+        )
+        for match in completion.answer.matches
+        if unchanged or match.text.startswith(typed)
+    )
+
+
+def _prompt_prefix_span(text: str, prefixes: Sequence[str]) -> tuple[int, int] | None:
+    """Return the input span of a leading prompt prefix, typed once or twice."""
+    leading_whitespace = len(text) - len(text.lstrip())
+    stripped = text[leading_whitespace:]
+    for mark in prefixes:
+        if stripped.startswith(mark * 2):
+            return (leading_whitespace, leading_whitespace + 2 * len(mark))
+        if stripped.startswith(mark):
+            return (leading_whitespace, leading_whitespace + len(mark))
+    return None
 
 
 def _should_optimistically_render_prompt(text: str) -> bool:
@@ -10161,13 +10525,7 @@ def _is_user_message_end_event(event: CodingSessionEvent) -> bool:
 
 def _terminal_command_prefix_span(text: str) -> tuple[int, int] | None:
     """Return the input span for a leading ! or !! terminal-command prefix."""
-    leading_whitespace = len(text) - len(text.lstrip())
-    stripped = text[leading_whitespace:]
-    if stripped.startswith("!!"):
-        return (leading_whitespace, leading_whitespace + 2)
-    if stripped.startswith("!"):
-        return (leading_whitespace, leading_whitespace + 1)
-    return None
+    return _prompt_prefix_span(text, ("!",))
 
 
 def _blend_hex_colors(start: str, end: str, *, fraction: float) -> str:
