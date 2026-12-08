@@ -19,6 +19,8 @@ User-facing documentation lives in `website/content/` and is published at
   - `project-trust.md` — researched, implementation-ready project-trust design
     (design only; enforcement is not implemented)
   - `agent-loop.md`, `harness.md` — harness/loop reference notes
+  - `refs.md` — refs: a session's table of what it was shown, so a tool can
+    take material by id rather than a copy (a library; nothing wires it yet)
 - `architecture/` — per-phase implementation notes (`phase-1` … `phase-24`, plus
   hardening and feature notes). Each answers: what was added, why it exists, how
   later phases use it.
