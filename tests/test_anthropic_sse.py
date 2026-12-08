@@ -154,6 +154,49 @@ async def test_anthropic_provider_keeps_signature_per_thinking_block() -> None:
 
 
 @pytest.mark.anyio
+async def test_a_thinking_block_with_only_a_signature_keeps_its_place() -> None:
+    # With thinking display omitted, a block can bring a signature and no text;
+    # the next block's signature must still land on the next block.
+    events = await _stream_once(
+        _sse(
+            {"type": "message_start", "message": {"usage": {}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "SIG_A"},
+            },
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking"}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "thinking_delta", "thinking": "hm"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "signature_delta", "signature": "SIG_B"},
+            },
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {"type": "redacted_thinking", "data": "REDACTED_C"},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+            {"type": "message_stop"},
+        )
+    )
+
+    assert isinstance(events[-1], AssistantDoneEvent)
+    thinking = [b for b in events[-1].message.content if isinstance(b, ThinkingContent)]
+    assert [(b.thinking, b.thinking_signature, b.redacted) for b in thinking] == [
+        ("", "SIG_A", False),
+        ("hm", "SIG_B", False),
+        ("", "REDACTED_C", True),
+    ]
+
+
+@pytest.mark.anyio
 async def test_anthropic_provider_keeps_and_replays_redacted_thinking() -> None:
     events = await _stream_once(
         _sse(

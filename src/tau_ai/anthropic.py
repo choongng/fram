@@ -406,6 +406,13 @@ class AnthropicProvider:
                                     )
                                     emitted_content = True
                                     yield ProviderThinkingDeltaEvent(delta="", new_block=True)
+                                elif isinstance(block, Mapping) and block.get("type") == "thinking":
+                                    # Open the block now, not at its first text: one
+                                    # that brings only a signature still needs a block
+                                    # of its own, or later signatures land one off.
+                                    index = int(chunk.get("index", 0))
+                                    thinking_blocks.setdefault(index, _AnthropicThinkingBuilder())
+                                    yield ProviderThinkingDeltaEvent(delta="", new_block=True)
                                 elif isinstance(block, Mapping) and block.get("type") == "tool_use":
                                     index = int(chunk.get("index", 0))
                                     builder = tool_builders.setdefault(
