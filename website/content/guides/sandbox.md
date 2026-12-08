@@ -435,7 +435,8 @@ is left alone.
 - Your own extensions' `setup_executor` runs in the sandbox, as it does in a
   `tau-exec` process of its own. It can import the standard library, what the
   image has, and the executor's own packages, not the rest of Tau's environment,
-  and finds beside it only its package's Python files.
+  and finds beside it only its package's Python files and the files it names in
+  `EXECUTOR_FILES` (see the extensions guide).
 - Background jobs end with the container, at the end of the session.
 - Each session starts a container of its own. A child session works in its
   parent's container, and its extensions' `setup_executor` tools run there.

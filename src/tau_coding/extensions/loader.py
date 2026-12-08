@@ -27,6 +27,10 @@ LOOP_ENTRY_ATTRIBUTE = "setup_loop"
 EXECUTOR_ENTRY_ATTRIBUTE = "setup_executor"
 FRONTEND_ENTRY_ATTRIBUTE = "setup_frontend"
 ENTRY_ATTRIBUTES = (EXECUTOR_ENTRY_ATTRIBUTE, LOOP_ENTRY_ATTRIBUTE, FRONTEND_ENTRY_ATTRIBUTE)
+# An extension loaded from a file names the files beside it, other than its
+# Python source, that its `setup_executor` reads: patterns relative to its
+# directory, sent with the source to an executor process in a sandbox.
+EXECUTOR_FILES_ATTRIBUTE = "EXECUTOR_FILES"
 _MODULE_NAME_PREFIX = "tau_extension"
 # Installed distributions declare extensions under this entry-point group, each
 # naming the module that defines the entry points: `name = "package.module"`.
@@ -107,6 +111,8 @@ class LoadedExtension:
     setup_frontend: Callable[..., object] | None = None
     package_dir: Path | None = None
     """The directory a package extension's entry file was imported as, if any."""
+    executor_files: tuple[str, ...] = ()
+    """Its `EXECUTOR_FILES`: patterns, relative to its directory, of files to send."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,8 +452,13 @@ def _load_extension(
     if isinstance(entry_points, str):
         del sys.modules[module_name]
         return None, [_error_diagnostic(entry, entry_points)]
+    executor_files = _module_executor_files(module)
+    if isinstance(executor_files, str):
+        del sys.modules[module_name]
+        return None, [_error_diagnostic(entry, executor_files)]
 
-    return _loaded(entry, entry_points, source_id=source_id, path=entry.path), []
+    loaded = _loaded(entry, entry_points, source_id=source_id, path=entry.path)
+    return replace(loaded, executor_files=executor_files), []
 
 
 def _import_failure(exc: BaseException) -> str:
@@ -540,6 +551,29 @@ def _module_entry_points(module: ModuleType) -> dict[str, Callable[..., object]]
             return checked
         found[attribute] = checked
     return found or NO_ENTRY_POINT_MESSAGE
+
+
+def _module_executor_files(module: ModuleType) -> tuple[str, ...] | str:
+    """Return `module`'s `EXECUTOR_FILES`, or why they cannot be used.
+
+    Each is a glob pattern under the extension's directory, so one that is
+    absolute, climbs out with `..` or names nothing (`.`) is refused.
+    """
+    declared = getattr(module, EXECUTOR_FILES_ATTRIBUTE, ())
+    if isinstance(declared, str) or not isinstance(declared, (list, tuple)):
+        return f"`{EXECUTOR_FILES_ATTRIBUTE}` must be a list of patterns"
+    patterns: list[str] = []
+    for pattern in declared:
+        if not isinstance(pattern, str) or not pattern.strip():
+            return f"`{EXECUTOR_FILES_ATTRIBUTE}` must be a list of patterns"
+        parts = [part for part in pattern.split("/") if part not in ("", ".")]
+        if pattern.startswith("/") or ".." in parts or not parts or "\\" in pattern:
+            return (
+                f"`{EXECUTOR_FILES_ATTRIBUTE}` pattern {pattern!r} must be relative"
+                " to the extension's directory and stay inside it"
+            )
+        patterns.append(pattern)
+    return tuple(patterns)
 
 
 def _checked_entry_point(

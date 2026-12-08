@@ -802,6 +802,33 @@ def test_an_extension_with_no_entry_point_is_refused(tmp_path: Path) -> None:
     ]
 
 
+def test_executor_files_that_could_leave_the_extensions_directory_are_refused(
+    tmp_path: Path,
+) -> None:
+    setup = "def setup_executor(api): ...\n"
+    runtime = _runtime(
+        tmp_path,
+        absolute=f"EXECUTOR_FILES = ['/etc/passwd']\n{setup}",
+        climbing=f"EXECUTOR_FILES = ['data/../../secret']\n{setup}",
+        bare=f"EXECUTOR_FILES = 'words.txt'\n{setup}",
+        here=f"EXECUTOR_FILES = ['.']\n{setup}",
+        number=f"EXECUTOR_FILES = [1]\n{setup}",
+        kept=f"EXECUTOR_FILES = ('words.txt', 'data/*.json')\n{setup}",
+    )
+
+    assert sorted(_messages(runtime)) == [
+        "`EXECUTOR_FILES` must be a list of patterns",
+        "`EXECUTOR_FILES` must be a list of patterns",
+        "`EXECUTOR_FILES` pattern '.' must be relative to the extension's"
+        " directory and stay inside it",
+        "`EXECUTOR_FILES` pattern '/etc/passwd' must be relative to the extension's"
+        " directory and stay inside it",
+        "`EXECUTOR_FILES` pattern 'data/../../secret' must be relative to the"
+        " extension's directory and stay inside it",
+    ]
+    assert runtime.extension_names == ("kept",)
+
+
 def test_an_extension_with_only_the_old_setup_is_not_loaded_and_is_told_why(
     tmp_path: Path,
 ) -> None:

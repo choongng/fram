@@ -204,9 +204,12 @@ sandboxed session Tau starts nothing on the host but Podman:
   container, and its `setup_executor` tools are sent there too; one that cannot
   be is not offered.
 - An extension sent to the executor is readable there by what the model runs. Of
-  a package, only its Python files are sent; any other file stays on the host,
-  with a note saying which. The guide warns to keep secrets out of extension
-  source.
+  a package, only its Python files are sent, with the files its module's
+  `EXECUTOR_FILES` patterns name; any other file stays on the host, with a note
+  saying which. A pattern is relative to the extension's directory, and the
+  loader refuses one that is absolute or climbs out; a match that a link leads
+  out of the directory is not sent. The guide warns to keep secrets out of
+  extension source and these files.
 
 Podman is started in `/`, never in Tau's own directory, which may be the
 project. The extension installer and the updater run git and `uv` on Tau's own
@@ -243,8 +246,6 @@ since `tau_coding` is not mounted there.
   its image.
 - Reusing one container across sessions: each session starts its own (its child
   sessions share it), and background jobs end with it.
-- A way for an extension to declare data files to send with its Python source to
-  the sandbox.
 
 ## How to test it
 
