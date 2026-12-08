@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Mapping
 from json import loads
 from typing import Any, cast
 
-import httpx
+import httpx2
 
 from tau_agent.cache_hints import conversation_long_lived
 from tau_agent.messages import (
@@ -88,7 +88,7 @@ class AnthropicProvider:
         self,
         config: AnthropicConfig,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._client = client
@@ -523,7 +523,7 @@ class AnthropicProvider:
 
         return iterator()
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> httpx2.AsyncClient:
         if self._client is None:
             self._client = create_async_client(timeout=self._config.timeout_seconds)
         return self._client

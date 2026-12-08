@@ -28,7 +28,7 @@ from contextlib import aclosing
 from os import environ
 
 import anyio
-import httpx
+import httpx2
 
 STREAM_STALL_SECONDS_ENV = "TAU_STREAM_STALL_SECONDS"
 #: The stall wait for a first attempt: seconds with no stream event before a
@@ -42,7 +42,7 @@ STREAM_STALL_START_SECONDS = 60.0
 STREAM_STALL_CAP_SECONDS = 600.0
 
 
-class StreamStallError(httpx.ReadTimeout):
+class StreamStallError(httpx2.ReadTimeout):
     """The server sent nothing for `seconds`."""
 
     def __init__(self, seconds: float) -> None:

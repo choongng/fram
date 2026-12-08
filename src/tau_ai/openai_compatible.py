@@ -17,7 +17,7 @@ from dataclasses import replace
 from json import JSONDecodeError, dumps, loads
 from typing import Any, Protocol
 
-import httpx
+import httpx2
 
 from tau_agent.messages import (
     SYSTEM_NOTE,
@@ -95,7 +95,7 @@ class OpenAICompatibleProvider:
         self,
         config: OpenAICompatibleConfig,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._client = client
@@ -322,7 +322,7 @@ class OpenAICompatibleProvider:
                 stream_options: dict[str, Any] = {}
                 if stall is not None:
                     timeout = self._config.timeout_seconds
-                    stream_options["timeout"] = httpx.Timeout(timeout, read=max(timeout, stall))
+                    stream_options["timeout"] = httpx2.Timeout(timeout, read=max(timeout, stall))
                 try:
                     async with client.stream(
                         "POST", request_url, json=payload, headers=headers, **stream_options
@@ -431,7 +431,7 @@ class OpenAICompatibleProvider:
                 except RETRYABLE_TRANSPORT_ERRORS as exc:
                     if (
                         stall is not None
-                        and isinstance(exc, httpx.ReadTimeout)
+                        and isinstance(exc, httpx2.ReadTimeout)
                         and not isinstance(exc, StreamStallError)
                     ):
                         exc = StreamStallError(max(self._config.timeout_seconds, stall))
@@ -503,7 +503,7 @@ class OpenAICompatibleProvider:
         value = self._config.compat.get("sessionAffinityFormat")
         return value if isinstance(value, str) else "openai"
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> httpx2.AsyncClient:
         if self._client is None:
             self._client = create_async_client(timeout=self._config.timeout_seconds)
         return self._client
@@ -542,7 +542,7 @@ def _selected_openrouter_providers(metadata: object) -> set[str]:
     return selected
 
 
-def _response_header_value(response: httpx.Response, header_name: str | None) -> str | None:
+def _response_header_value(response: httpx2.Response, header_name: str | None) -> str | None:
     """Return one normalized response metadata header when configured."""
     if header_name is None:
         return None
@@ -1529,7 +1529,7 @@ def _tool_call_to_openai(tool_call: ToolCall) -> dict[str, JSONValue]:
     }
 
 
-class StreamCutShortError(httpx.RemoteProtocolError):
+class StreamCutShortError(httpx2.RemoteProtocolError):
     """A chat stream ended with no `[DONE]` and no finish reason, before any
     answer. Retried like a dropped connection."""
 
@@ -1541,12 +1541,12 @@ class StreamCutShortError(httpx.RemoteProtocolError):
 STREAM_CUT_IN_TOOL_CALL = "the stream ended in the middle of a tool call"
 
 
-def _is_json_response(response: httpx.Response) -> bool:
+def _is_json_response(response: httpx2.Response) -> bool:
     content_type = str(response.headers.get("content-type", ""))
     return content_type.split(";")[0].strip().lower() == "application/json"
 
 
-async def _response_lines(response: httpx.Response) -> AsyncGenerator[str]:
+async def _response_lines(response: httpx2.Response) -> AsyncGenerator[str]:
     """Every line the server sends, so a keep-alive comment counts as activity."""
     async for line in response.aiter_lines():
         yield line

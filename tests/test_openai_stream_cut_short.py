@@ -5,7 +5,7 @@ one that stopped inside a tool call is an error."""
 import json
 from collections.abc import Mapping
 
-import httpx
+import httpx2
 import pytest
 
 from tau_agent import AgentMessage, AssistantMessage, ProviderRetryEvent, UserMessage
@@ -47,20 +47,20 @@ TOOL_START = {
 
 
 async def _reply(
-    bodies: list[str | httpx.Response],
+    bodies: list[str | httpx2.Response],
 ) -> tuple[AssistantMessage, int, list[str]]:
     sent: list[str] = []
 
-    def server(request: httpx.Request) -> httpx.Response:
+    def server(request: httpx2.Request) -> httpx2.Response:
         sent.append(request.url.path)
         body = bodies.pop(0)
-        if isinstance(body, httpx.Response):
+        if isinstance(body, httpx2.Response):
             return body
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
     retries: list[str] = []
     messages: list[AgentMessage] = [UserMessage(content="what did the release add?")]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(
                 api_key="k", base_url="https://example.test/v1", max_retry_delay_seconds=0
@@ -146,7 +146,7 @@ async def test_an_error_sent_in_the_stream_keeps_the_servers_text_and_is_not_ret
 
 
 async def test_a_json_body_instead_of_a_stream_is_an_error_not_retried() -> None:
-    plain = httpx.Response(200, json={"error": {"message": "streaming is not supported"}})
+    plain = httpx2.Response(200, json={"error": {"message": "streaming is not supported"}})
     reply, requests, retries = await _reply([plain])
     assert requests == 1 and retries == []
     assert reply.stop_reason == "error"

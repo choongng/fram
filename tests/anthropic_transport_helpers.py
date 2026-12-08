@@ -1,4 +1,4 @@
-"""httpx transport doubles shared by provider tests.
+"""httpx2 transport doubles shared by provider tests.
 
 Held out of the ``test_`` modules so those contain only tests and helpers:
 these are stand-ins for the Anthropic API itself, not test scaffolding.
@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-import httpx
+import httpx2
 
 OK_SSE = (
     'data: {"type":"message_start","message":{"usage":{}}}\n\n'
@@ -43,7 +43,7 @@ def blocks(message: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [block for block in content if isinstance(block, Mapping)]
 
 
-class SignatureBindingTransport(httpx.AsyncBaseTransport):
+class SignatureBindingTransport(httpx2.AsyncBaseTransport):
     """Mock transport enforcing Anthropic's signature-to-prefix binding.
 
     A thinking block is accepted only when the payload prefix before it is
@@ -57,7 +57,7 @@ class SignatureBindingTransport(httpx.AsyncBaseTransport):
         self._bound_prefixes = dict(bound_prefixes)
         self.captured: list[dict[str, Any]] = []
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         body = await request.aread()
         payload = json.loads(body.decode())
         self.captured.append(payload)
@@ -74,12 +74,12 @@ class SignatureBindingTransport(httpx.AsyncBaseTransport):
                     continue
                 known = self._bound_prefixes.setdefault(str(signature), prefix)
                 if known != prefix:
-                    return httpx.Response(
+                    return httpx2.Response(
                         400,
                         text=SIGNATURE_400,
                         headers={"content-type": "application/json"},
                     )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text=OK_SSE,
             headers={"content-type": "text/event-stream"},

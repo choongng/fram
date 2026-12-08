@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from os import environ
 from typing import TYPE_CHECKING
 
-import httpx
+import httpx2
 
 from tau_ai.http import create_async_client
 
@@ -63,7 +63,7 @@ async def fetch_served_models(
     api_key: str | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_seconds: float = SERVED_MODELS_TIMEOUT_SECONDS,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, int | None]:
     """Ask `<base_url>/models` what it serves and the window each model reports.
 
@@ -77,7 +77,7 @@ async def fetch_served_models(
     try:
         async with create_async_client(timeout=timeout_seconds, transport=transport) as client:
             response = await client.get(url, headers=request_headers)
-    except httpx.HTTPError as exc:
+    except httpx2.HTTPError as exc:
         raise ServedModelsError(f"could not reach {url}: {exc}") from exc
     if response.status_code != 200:
         raise ServedModelsError(f"{url} answered HTTP {response.status_code}")
@@ -94,7 +94,7 @@ async def served_context_window(
     *,
     credential_store: CredentialReader | None = None,
     timeout_seconds: float = SERVED_MODELS_TIMEOUT_SECONDS,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> int | None:
     """Return the window `provider`'s server reports for `model`, or None.
 
@@ -118,7 +118,7 @@ async def load_served_model(
     *,
     credential_store: CredentialReader | None = None,
     timeout_seconds: float = LOAD_TIMEOUT_SECONDS,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> None:
     """Make `provider`'s server load `model`, by asking it for one token.
 
@@ -140,7 +140,7 @@ async def load_served_model(
     try:
         async with create_async_client(timeout=timeout_seconds, transport=transport) as client:
             response = await client.post(url, headers=request_headers, json=body)
-    except httpx.HTTPError as exc:
+    except httpx2.HTTPError as exc:
         raise ServedModelsError(f"could not load {model} at {url}: {exc}") from exc
     if response.status_code != 200:
         detail = response.text.strip()[:200]

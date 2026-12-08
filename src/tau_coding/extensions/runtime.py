@@ -15,7 +15,7 @@ from time import time_ns
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-import httpx
+import httpx2
 
 import tau_coding.built_in_extensions as built_in_extension_registry
 from tau_agent.events import AgentEvent, AgentStartEvent
@@ -545,7 +545,7 @@ class ExtensionRuntime:
         built_in_extensions: Sequence[BuiltInExtension] | None = None,
         paths: TauPaths | None = None,
         built_in_credentials: CredentialStore | None = None,
-        built_in_http_client: httpx.AsyncClient | None = None,
+        built_in_http_client: httpx2.AsyncClient | None = None,
         defer_executor_setup: bool = False,
         launch: ChildLaunch | None = None,
     ) -> None:
@@ -1985,7 +1985,7 @@ class ExtensionRuntime:
         return self._built_in_context.credential_store
 
     @property
-    def built_in_http_client(self) -> httpx.AsyncClient | None:
+    def built_in_http_client(self) -> httpx2.AsyncClient | None:
         """Return the externally owned HTTP client used by trusted built-ins."""
         return self._built_in_context.http_client
 

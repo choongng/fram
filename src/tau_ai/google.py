@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from json import JSONDecodeError, loads
 
-import httpx
+import httpx2
 
 from tau_agent.messages import (
     AgentMessage,
@@ -56,7 +56,7 @@ class GoogleGenerativeAIProvider:
         self,
         config: OpenAICompatibleConfig,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._client = client
@@ -211,7 +211,7 @@ class GoogleGenerativeAIProvider:
 
         return iterator()
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> httpx2.AsyncClient:
         if self._client is None:
             self._client = create_async_client(timeout=self._config.timeout_seconds)
         return self._client

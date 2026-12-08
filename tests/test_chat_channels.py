@@ -2,7 +2,7 @@
 
 import json
 
-import httpx
+import httpx2
 import pytest
 
 from tau_agent.messages import ThinkingContent
@@ -26,10 +26,10 @@ async def test_interleaved_reasoning_keeps_stable_blocks(same_chunk: bool) -> No
         + "data: [DONE]\n\n"
     )
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(api_key="test", base_url="https://example.test/v1"),
             client=client,

@@ -72,13 +72,13 @@ def test_the_scan_sees_each_form_of_import() -> None:
         "import tau_coding.tools\n"
         "from tau_agent.messages import TextContent\n"
         "def later():\n"
-        "    import httpx\n"
+        "    import httpx2\n"
         "from . import workspace\n"
         "from tau_exec.workspace import Workspace\n"
         "import os.path\n"
     )
 
-    assert imported_roots(source) - ALLOWED_ROOTS == {"tau_coding", "tau_agent", "httpx"}
+    assert imported_roots(source) - ALLOWED_ROOTS == {"tau_coding", "tau_agent", "httpx2"}
 
 
 def loaded_roots(module_names: list[str], *, search_path: Path | None = None) -> set[str]:
