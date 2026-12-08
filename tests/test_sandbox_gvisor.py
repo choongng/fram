@@ -6,6 +6,7 @@ Python are all installed; see ``website/content/guides/sandbox.md``.
 
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import shutil
@@ -18,9 +19,12 @@ from pathlib import Path
 import pytest
 
 from tau_agent.session import JsonlSessionStorage
+from tau_agent.tools import ToolReportedError
 from tau_ai import FakeProvider
 from tau_coding import CodingSession, CodingSessionConfig, TauResourcePaths
+from tau_coding.paths import TauPaths
 from tau_coding.sandbox.podman import LABEL, RUNTIME, default_image, deployment
+from tau_coding.session_manager import SessionManager
 from tau_coding.tui.git_branch import WorkspaceGitBranch
 from tau_exec.launcher import ExecutorProcessGone
 
@@ -239,6 +243,83 @@ async def test_a_childs_executor_tools_run_in_its_parents_sandbox(
         if child is not None:
             await child.aclose()
         await session.aclose()
+
+
+IPYTHON_IMAGE = os.environ.get("TAU_SANDBOX_TEST_IPYTHON_IMAGE", "") or default_image()
+"""The image the ipython test runs in: the workload image, or one named."""
+
+
+async def test_the_ipython_kernel_runs_in_the_container_and_new_ends_it(
+    base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipped when the image has no IPython; ``TAU_SANDBOX_TEST_IPYTHON_IMAGE``
+    names one that has, such as one built from deploy/workload under another tag."""
+    monkeypatch.setenv("HOME", HOME)
+    # Read in the container, not here: on the host it names nothing there.
+    monkeypatch.setenv("TAU_IPYTHON_PYTHON", "/no/such/python")
+    project = base / "project"
+    project.mkdir()
+    home = base / "home-tau"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"sandbox": {"image": IPYTHON_IMAGE}}))
+    # Switched on as a person would: the package extension, whose executor
+    # half the container imports from `tau_exec`.
+    monkeypatch.delenv("TAU_DISABLE_PACKAGE_EXTENSIONS", raising=False)
+    (home / "extension-settings.json").write_text(json.dumps({"enabled": ["ipython"]}))
+    manager = SessionManager(TauPaths(home=home, agents_home=base / "home-agents"))
+    record = manager.create_session(cwd=project, model="fake", title="IPython")
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(record.path),
+            session_id=record.id,
+            session_manager=manager,
+            cwd=project,
+            resource_paths=TauResourcePaths(
+                root=home, cwd=project, agents_root=base / "home-agents"
+            ),
+            workspace_placement="sandbox",
+        )
+    )
+
+    async def cell(code: str, **more: object) -> str:
+        tool = next(tool for tool in session.tools if tool.name == "ipython")
+        try:
+            return (await tool.execute("call", {"code": code, **more})).text
+        except ToolReportedError as error:
+            return error.result.text
+
+    zombies = "bash(\"grep -l '^State:.*Z' /proc/[0-9]*/status | wc -l\").strip()"
+    try:
+        first = await cell("import os, sys\nkept = 41\n(sys.executable, os.uname().release)")
+        if "IPython" in first and "not installed" in first:
+            pytest.skip(f"{IPYTHON_IMAGE} has no IPython; set TAU_SANDBOX_TEST_IPYTHON_IMAGE")
+        assert first.startswith("Started a new Python kernel"), first
+        assert "gvisor" in first
+        assert await cell("kept + 1") == "42"
+        # Tab at the prompt asks the kernel, through the container's Python.
+        completion = await session.complete_prompt_prefix("%", "kept.bit_l", 10)
+        assert completion is not None
+        assert any(match.text.endswith("bit_length") for match in completion.matches)
+
+        # What a restarted kernel's commands leave is reaped, not left a zombie.
+        await cell("!sleep 300 > /dev/null 2>&1 &")
+        restarted = await cell("'kept' in globals()", restart=True)
+        assert restarted.endswith("False")
+        await cell("import time\ntime.sleep(1)")
+        assert await cell(zombies) == "'0'"
+
+        await cell("kept = 41")
+        await session.new_session()
+        after = await cell("'kept' in globals()")
+        assert after.startswith("Started a new Python kernel"), after
+        assert after.endswith("False")
+    finally:
+        await session.aclose()
+
+    assert _containers(home) == []
 
 
 _HOSTILE_HOOK = "#!/bin/sh\ntouch {escaped}\n"
