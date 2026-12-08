@@ -253,14 +253,29 @@ async def test_anthropic_provider_keeps_and_replays_redacted_thinking() -> None:
     assert assistant["content"][0] == {"type": "redacted_thinking", "data": "ENC"}
 
 
-async def _stream_bodies(*bodies: str) -> tuple[list[object], int]:
+class _Dropped(httpx2.AsyncByteStream):
+    """A body whose connection drops after `text`."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.text.encode()
+        raise httpx2.ReadError("stream dropped")
+
+
+async def _stream_bodies(*bodies: str | _Dropped) -> tuple[list[object], int]:
     sent = list(bodies)
     requests = 0
 
     def handler(_request: httpx2.Request) -> httpx2.Response:
         nonlocal requests
         requests += 1
-        return httpx2.Response(200, text=sent.pop(0), headers={"content-type": "text/event-stream"})
+        body = sent.pop(0)
+        headers = {"content-type": "text/event-stream"}
+        if isinstance(body, _Dropped):
+            return httpx2.Response(200, stream=body, headers=headers)
+        return httpx2.Response(200, text=body, headers=headers)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = AnthropicProvider(
@@ -325,6 +340,57 @@ async def test_anthropic_provider_retries_a_stream_cut_short_after_only_thinking
     assert requests == 2
     (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
     assert "thinking, then the stream ended before the model finished" in retry.message
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+
+_THINKING = {"type": "content_block_delta", "index": 0}
+_HMM = {**_THINKING, "delta": {"type": "thinking_delta", "thinking": "Hmm"}}
+_OK = _sse(
+    {"type": "message_start", "message": {"usage": {}}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+    {"type": "message_stop"},
+)
+
+
+@pytest.mark.anyio
+async def test_a_connection_dropped_after_only_thinking_is_retried_once() -> None:
+    # As for a stream that ends cleanly after thinking: once, not until the
+    # retries run out, since each attempt costs a full round of thinking.
+    events, requests = await _stream_bodies(
+        _Dropped(_sse({"type": "message_start", "message": {"usage": {}}}, _HMM)),
+        _OK,
+    )
+
+    assert requests == 2
+    (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
+    assert "after thinking, then network error" in retry.message
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+    dropped = _Dropped(_sse({"type": "message_start", "message": {"usage": {}}}, _HMM))
+    events, requests = await _stream_bodies(dropped, _Dropped(dropped.text), _OK)
+    assert requests == 2
+    assert isinstance(events[-1], AssistantErrorEvent)
+
+
+@pytest.mark.anyio
+async def test_a_done_sentinel_ends_a_stream_without_message_stop() -> None:
+    # A gateway may end with [DONE] alone; that is the end, not a stream cut short.
+    events, requests = await _stream_bodies(
+        _sse(
+            {"type": "message_start", "message": {"usage": {}}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+        )
+        + "data: [DONE]\n\n"
+    )
+
+    assert requests == 1
     assert isinstance(events[-1], AssistantDoneEvent)
     assert events[-1].message.text == "ok"
 

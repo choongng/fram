@@ -299,7 +299,10 @@ class AnthropicProvider:
             attempt = 0
             thought_drops = 0
             while True:
+                # An answer already sent (text or a tool call) is never asked for
+                # again; thinking alone is, once, as for a stream cut short.
                 emitted_content = False
+                emitted_thinking = False
                 try:
                     async with client.stream(
                         "POST", url, json=payload, headers=headers
@@ -391,6 +394,10 @@ class AnthropicProvider:
                             if signal is not None and signal.is_cancelled():
                                 return
 
+                            if _is_done_line(line):
+                                # A gateway's end of stream, in place of message_stop.
+                                stopped = True
+                                break
                             event = _parse_sse_line(line)
                             if event is None:
                                 continue
@@ -418,7 +425,7 @@ class AnthropicProvider:
                                         signature=_string_or_empty(block.get("data")),
                                         redacted=True,
                                     )
-                                    emitted_content = True
+                                    emitted_thinking = True
                                     yield ProviderThinkingDeltaEvent(delta="", new_block=True)
                                 elif isinstance(block, Mapping) and block.get("type") == "thinking":
                                     # Open the block now, not at its first text: one
@@ -449,7 +456,7 @@ class AnthropicProvider:
                                 elif delta_type == "thinking_delta":
                                     thinking = _string_or_empty(delta.get("thinking"))
                                     if thinking:
-                                        emitted_content = True
+                                        emitted_thinking = True
                                         index = int(chunk.get("index", 0))
                                         new_block = index not in thinking_blocks
                                         thinking_blocks.setdefault(
@@ -490,9 +497,11 @@ class AnthropicProvider:
                                 error_type, message = _anthropic_stream_error_details(chunk)
                                 if (
                                     not emitted_content
+                                    and (not emitted_thinking or thought_drops < 1)
                                     and self._should_retry(attempt)
                                     and _retryable_anthropic_stream_error(error_type)
                                 ):
+                                    thought_drops += int(emitted_thinking)
                                     stream_error = chunk
                                     break
                                 yield ProviderErrorEvent(
@@ -511,7 +520,8 @@ class AnthropicProvider:
                                 attempt=attempt,
                                 max_retries=self._config.max_retries,
                                 delay_seconds=delay,
-                                reason=f"stream error ({error_type or 'unknown'})",
+                                reason=("thinking, then " if emitted_thinking else "")
+                                + f"stream error ({error_type or 'unknown'})",
                                 data={"event": stream_error},
                             )
                             attempt += 1
@@ -580,7 +590,12 @@ class AnthropicProvider:
                         )
                         return
                 except RETRYABLE_TRANSPORT_ERRORS as exc:
-                    if not emitted_content and self._should_retry(attempt):
+                    if (
+                        not emitted_content
+                        and (not emitted_thinking or thought_drops < 1)
+                        and self._should_retry(attempt)
+                    ):
+                        thought_drops += int(emitted_thinking)
                         delay = retry_delay_seconds(
                             attempt,
                             max_delay_seconds=self._config.max_retry_delay_seconds,
@@ -589,7 +604,8 @@ class AnthropicProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason="network error",
+                            reason=("thinking, then " if emitted_thinking else "")
+                            + "network error",
                             data={
                                 "error": str(exc),
                                 "error_type": type(exc).__name__,
@@ -1106,6 +1122,11 @@ def _anthropic_tool(
     if cache_control is not None:
         payload["cache_control"] = dict(cache_control)
     return payload
+
+
+def _is_done_line(line: str) -> bool:
+    line = line.strip()
+    return line.startswith("data:") and line.removeprefix("data:").strip() == "[DONE]"
 
 
 def _parse_sse_line(line: str) -> str | None:
