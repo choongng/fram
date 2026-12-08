@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
 
 import anyio
 import typer
@@ -70,6 +70,7 @@ from tau_coding.rendering import PrintOutputMode, create_event_renderer
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.rpc import RpcServer
 from tau_coding.rpc_serve import ServeOptions, run_serve
+from tau_coding.sandbox import SandboxError
 from tau_coding.session import (
     CodingSession,
     CodingSessionConfig,
@@ -818,6 +819,8 @@ def main(
                 if trust_override is None
                 else anyio.run(tui_runner, *tui_args, trust_override)
             )
+        except SandboxError as exc:
+            _sandbox_refused(exc)
         except (RuntimeError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
         if resumable_session_id is not None:
@@ -868,10 +871,18 @@ def main(
                 if trust_override is None
                 else anyio.run(print_runner, *print_args, trust_override)
             )
+    except SandboxError as exc:
+        _sandbox_refused(exc)
     except (RuntimeError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if not ok:
         raise typer.Exit(1)
+
+
+def _sandbox_refused(error: SandboxError) -> NoReturn:
+    """Stop, saying why the sandbox asked for cannot be used: nothing runs outside it."""
+    typer.echo(f"Error: the sandbox cannot be used: {error}", err=True)
+    raise typer.Exit(1)
 
 
 def _with_options[R](runner: Callable[..., R], **options: object) -> Callable[..., R]:

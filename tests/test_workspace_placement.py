@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from tau_coding import cli
 from tau_coding.cli import app
-from tau_coding.sandbox import SandboxSettings
+from tau_coding.sandbox import SandboxError, SandboxSettings
 from tau_coding.shell_config import ShellConfigError, ShellSettings, shell_settings_from_json
 from tau_coding.workspace_placement import (
     TOKEN_KEY_BYTES,
@@ -210,3 +210,38 @@ def test_the_sandbox_setting_is_read_and_its_limits_kept() -> None:
     allowed = shell_settings_from_json({"sandbox": {"hostTools": True}})
     assert allowed.sandbox.host_tools is True
     assert allowed.to_json()["sandbox"] == {"hostTools": True}
+
+
+def test_a_sandbox_that_cannot_be_used_ends_the_run_saying_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refuse(*args: object, **kwargs: object) -> bool:
+        assert kwargs["workspace_placement"] == "sandbox"
+        raise SandboxError("the image localhost/x:1 is not in your image store")
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_print_mode", refuse)
+
+    result = CliRunner().invoke(app, ["-p", "--workspace", "sandbox", "hello"])
+
+    assert result.exit_code == 1
+    assert "Error: the sandbox cannot be used: the image localhost/x:1" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_a_sandbox_that_cannot_be_used_ends_the_tui_before_it_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refuse(*args: object, **kwargs: object) -> None:
+        assert kwargs["workspace_placement"] == "sandbox"
+        raise SandboxError("the session s1 ran in the sandbox")
+
+    monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
+    monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
+    monkeypatch.setattr(cli, "run_openai_tui", refuse)
+
+    result = CliRunner().invoke(app, ["--workspace", "sandbox", "--new-session"])
+
+    assert result.exit_code == 1
+    assert "Error: the sandbox cannot be used: the session s1 ran" in result.output
+    assert "Traceback" not in result.output
