@@ -5,7 +5,7 @@ with no network, a read-only root, capped memory, CPU, processes and ``/tmp``,
 and only the project directory mounted writable, at ``/workspace``. Tau
 reaches the executor in it over a Unix socket, through the same attach path
 as a ``tau-exec`` daemon of its own, and starts nothing outside the sandbox
-when it cannot be used. See ``dev-notes/design/single-host-sandbox.md``.
+when it cannot be used. See ``dev-notes/design/sandbox.md``.
 """
 
 from tau_coding.sandbox.executor import start_sandbox, workspace_id, workspace_token_key

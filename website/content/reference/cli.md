@@ -69,7 +69,7 @@ features and fixes.
 | `--max-turns N` | Print mode: turn budget for the run. The model is warned two turns before it, then gets one last reply for a final report, and any tool call in it is not run |
 | `--reasoning-guard VALUE` | Start with the reasoning guard `on`, `off`, or set to a per-turn budget in characters. `off` also turns off the cut of tool-call arguments that repeat, which only chat-completions providers have. Same as `TAU_REASONING_GUARD`. |
 | `--cwd PATH` | Working directory for the built-in tools |
-| `--workspace [in-process\|local-process]` | Where the workspace and its tools run: in Tau's process, or in a `tau-exec` process of their own. Defaults to the `workspacePlacement` [setting](/reference/configuration/#workspace-placement) |
+| `--workspace [in-process\|local-process\|sandbox]` | Where the workspace and its tools run: in Tau's process, in a `tau-exec` process of their own, or in a [sandbox](/guides/sandbox/) under gVisor. Defaults to the `workspacePlacement` [setting](/reference/configuration/#workspace-placement) |
 | `--mode [text\|json\|transcript\|rpc]` | Select headless output; `rpc` starts the JSONL subprocess protocol |
 | `--session TEXT` | Resume a session id in the TUI or print mode |
 | `--new-session` | Start a new session instead of resuming the default |

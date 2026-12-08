@@ -380,7 +380,7 @@ async def check_image(
     if ran.code != 0:
         raise SandboxError(
             f"the image {settings.image} is not in your image store; build it first"
-            " (see the single-host sandbox guide)"
+            " (see the sandbox guide)"
         )
     argv = [
         settings.podman, "run", "--rm", "--name", name, "--label", f"{LABEL}={label}",
