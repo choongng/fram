@@ -31,6 +31,7 @@ from tau_coding.extensions import (
 )
 from tau_coding.local_session_client import local_session_client
 from tau_coding.prompt_templates import PromptTemplate
+from tau_coding.provider_admin import ProviderInfo, ProviderProbe, ServedModel
 from tau_coding.provider_catalog import builtin_provider_entry
 from tau_coding.session_client import ModelInfo
 from tau_coding.session_manager import CodingSessionRecord
@@ -77,6 +78,7 @@ from tau_coding.tui.local_backends import (
     LocalModelActionScreen,
     LocalSearchResultsScreen,
 )
+from tau_coding.tui.providers_screen import ProviderEditScreen, ProviderProbeScreen, ProvidersScreen
 from tau_coding.tui.settings_screen import SettingsScreen
 
 pytestmark = pytest.mark.anyio
@@ -103,6 +105,10 @@ def _themed_app(screen: Screen[Any]) -> App[None]:
             self.push_screen(screen)
 
     return TestApp()
+
+
+def _nothing() -> None:
+    pass
 
 
 async def _never(_callbacks: object) -> Any:
@@ -205,6 +211,39 @@ def _provider(name: str) -> Any:
     return entry
 
 
+def _provider_info(n: int) -> ProviderInfo:
+    return ProviderInfo(
+        name=f"p{n}",
+        display_name=f"Provider {n}",
+        kind="openai-compatible",
+        base_url=f"http://p{n}/v1",
+        api_key_env="P_KEY",
+        models=tuple(f"m{m}" for m in range(20)),
+        default_model="m0",
+        custom=True,
+        has_key=False,
+        takes_key=True,
+        probeable=True,
+    )
+
+
+class _Providers:
+    async def list_providers(self) -> tuple[ProviderInfo, ...]:
+        return tuple(_provider_info(n) for n in range(_MANY))
+
+    async def save_provider_edit(self, edit: object) -> None: ...
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe:
+        raise NotImplementedError
+
+    async def add_provider_models(self, provider_name: str, served: object) -> None: ...
+
+
+def _probe() -> ProviderProbe:
+    models = tuple(f"m{n}" for n in range(_MANY))
+    return ProviderProbe("p0", tuple(ServedModel(m) for m in models), models, ())
+
+
 _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
     "extension-select": lambda: ExtensionSelectScreen(
         "Pick", [f"Option {n}" for n in range(_MANY)], theme=TAU_DARK_THEME
@@ -273,6 +312,9 @@ _DIALOGS: dict[str, Callable[[], Screen[Any]]] = {
     "local-model-action": lambda: LocalModelActionScreen("Download model", theme=TAU_DARK_THEME),
     "choice-dialog": lambda: ChoiceDialog("Sure?", _LONG_TEXT, confirm_buttons("Do it")),
     "settings": _settings,
+    "providers": lambda: ProvidersScreen(_Providers(), theme=TAU_DARK_THEME, add_provider=_nothing),
+    "provider-edit": lambda: ProviderEditScreen(_provider_info(0), theme=TAU_DARK_THEME),
+    "provider-probe": lambda: ProviderProbeScreen(_probe(), theme=TAU_DARK_THEME),
     "models": _models,
     "extensions": lambda: ExtensionsScreen(
         [

@@ -398,6 +398,7 @@ _INSTRUCTION_IDS = frozenset(
         "local-backend-picker-help",
         "local-search-results-help",
         "login-help",
+        "provider-probe-help",
     }
 )
 

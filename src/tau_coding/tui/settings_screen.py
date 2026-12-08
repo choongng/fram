@@ -317,6 +317,14 @@ SETTING_ROWS: tuple[SettingRow, ...] = (
         show=lambda view: "",
     ),
     SettingRow(
+        key="providers",
+        section="Extensions and providers",
+        label="Providers",
+        kind="screen",
+        explanation="See, edit and probe your providers.",
+        show=lambda view: "",
+    ),
+    SettingRow(
         key="login",
         section="Extensions and providers",
         label="Log in to a provider",

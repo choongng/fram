@@ -387,6 +387,41 @@ complete boundary.
 > Copilot Chat's model selector or ask your organization administrator;
 > provider/model access varies by plan and policy.
 
+## The providers screen
+
+`/providers`, or **Providers** in `/settings`, lists every provider Tau knows:
+your custom providers first, then those with a key, then the rest. The pane
+below the list shows the highlighted provider's URL, key, default model and
+models.
+
+- **Enter** edits the provider. For a custom provider you can change its name,
+  base URL, key variable, default model and key. For a built-in provider you can
+  change only its default model and key, because the catalog defines the rest.
+  Leave the key empty to keep the one saved.
+- **p** asks a custom OpenAI-compatible server what models it serves, and saves
+  nothing yet. The dialog names the listed models the server no longer serves,
+  and offers a checklist of the models it serves that are not listed. Every
+  model starts ticked; untick one that is not for chat, such as an embedding
+  model. **Add** lists the ticked models in `catalog.toml`, with the context
+  windows the server reports. Models are never removed: one the server no longer
+  serves is only named.
+- **a** opens the same form as `/login custom`, to add an endpoint.
+
+Edits are written in place in `catalog.toml`: only the lines of the values that
+change are written again. Every other line stays as it is, comments included,
+and so does a comment at the end of a line that is written again. A comment
+inside a value that spans several lines, such as a long `models` list, is lost
+when that value changes. The file keeps its line endings, and if it is a
+symbolic link the file it points at is the one changed.
+
+The default model is kept in `providers.json` and the key in `credentials.json`,
+as `/login` keeps them. Changing a provider's default model does not make it
+your default provider. A key saved for a custom provider that has no
+`credential_name` gets one in `catalog.toml`, so the key can be found.
+
+The screen does not open while the agent is running, and a save is refused
+during a run. A save or probe that fails says why below the provider's details.
+
 ## Choosing and switching models
 
 - **`/model`** — open the [Models dialog](/guides/tui/#models-and-starring)
