@@ -19,7 +19,8 @@ import json
 from collections.abc import Mapping
 
 from tau_exec.errors import ToolInputError
-from tau_exec.executor import TextPart, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec.executor import JSONValue, TextPart, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec.file_refs import HEAD_BYTES, file_refs
 from tau_exec.tool_args import str_arg
 from tau_exec.workspace import TextEdit
 
@@ -74,12 +75,26 @@ EDIT_TOOL_SPEC = ToolSpec(
 )
 
 
-async def edit(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+async def edit(
+    arguments: Mapping[str, object], ctx: ToolCallContext, *, lists_refs: bool = False
+) -> ToolOutcome:
     """Run one `edit` call against the calling session's workspace."""
     prepared = prepare_edit_arguments(arguments)
     raw_path = str_arg(prepared, "path")
     edits = _edits_arg(prepared)
     result = await ctx.workspace.edit_file(raw_path, edits)
+    listed: dict[str, JSONValue] = {}
+    if lists_refs and not ctx.cancel.is_set():
+        # The file as it now is, listed as a ref to attach. The edit is made,
+        # so whatever stops the file being read back (a lost connection, a
+        # cancel) only leaves it unlisted: failing the call would have the
+        # model edit again.
+        try:
+            root = (await ctx.workspace.info()).root
+            head = await ctx.workspace.read_file(result.path, limit=HEAD_BYTES)
+            listed = file_refs(root, result.path, head.data, whole=len(head.data) < HEAD_BYTES)
+        except Exception:
+            listed = {}
     return ToolOutcome(
         content=[TextPart(f"Successfully replaced {len(edits)} block(s) in {result.path}.")],
         details={
@@ -88,6 +103,7 @@ async def edit(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOut
             "diff": result.diff,
             "patch": result.patch,
             "first_changed_line": result.first_changed_line,
+            **listed,
         },
     )
 

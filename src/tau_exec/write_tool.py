@@ -13,7 +13,8 @@ from __future__ import annotations
 import errno
 from collections.abc import Mapping
 
-from tau_exec.executor import TextPart, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec.executor import JSONValue, TextPart, ToolCallContext, ToolOutcome, ToolSpec
+from tau_exec.file_refs import file_refs
 from tau_exec.tool_args import str_arg
 
 WRITE_TOOL_SPEC = ToolSpec(
@@ -39,7 +40,9 @@ WRITE_TOOL_SPEC = ToolSpec(
 )
 
 
-async def write(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOutcome:
+async def write(
+    arguments: Mapping[str, object], ctx: ToolCallContext, *, lists_refs: bool = False
+) -> ToolOutcome:
     """Run one `write` call against the calling session's workspace."""
     raw_path = str_arg(arguments, "path")
     content = str_arg(arguments, "content")
@@ -54,9 +57,12 @@ async def write(arguments: Mapping[str, object], ctx: ToolCallContext) -> ToolOu
         # The workspace's own report that a file stands where a parent
         # directory is needed. The model is told as the filesystem tells it.
         raise FileExistsError(errno.EEXIST, "File exists", str(error)) from error
+    details: dict[str, JSONValue] = {"path": written.path, "characters": len(content)}
+    if lists_refs:
+        # The file as written, listed as a ref to attach.
+        details.update(file_refs(info.root, written.path, content))
     return ToolOutcome(
-        content=[TextPart(f"Successfully wrote to {written.path}.")],
-        details={"path": written.path, "characters": len(content)},
+        content=[TextPart(f"Successfully wrote to {written.path}.")], details=details
     )
 
 

@@ -7,6 +7,8 @@ call whose arguments never parsed is refused with an explanation.
 
 from __future__ import annotations
 
+from functools import partial
+
 from tau_exec.bash_tool import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
     bash_tool,
@@ -20,21 +22,24 @@ from tau_exec.tool_args import refusing_cut_off_arguments
 from tau_exec.write_tool import WRITE_TOOL_SPEC, write
 
 
-def register_read_tool(executor: LocalExecutor) -> None:
-    """Publish `read` on `executor`."""
-    executor.register_tool(READ_TOOL_SPEC, refusing_cut_off_arguments(READ_TOOL_SPEC, read))
+def register_read_tool(executor: LocalExecutor, *, lists_refs: bool = False) -> None:
+    """Publish `read` on `executor`; `lists_refs` as `register_builtin_tools` says."""
+    run = partial(read, lists_refs=True) if lists_refs else read
+    executor.register_tool(READ_TOOL_SPEC, refusing_cut_off_arguments(READ_TOOL_SPEC, run))
 
 
-def register_write_tool(executor: LocalExecutor) -> None:
-    """Publish `write` on `executor`."""
-    executor.register_tool(WRITE_TOOL_SPEC, refusing_cut_off_arguments(WRITE_TOOL_SPEC, write))
+def register_write_tool(executor: LocalExecutor, *, lists_refs: bool = False) -> None:
+    """Publish `write` on `executor`; `lists_refs` as `register_builtin_tools` says."""
+    run = partial(write, lists_refs=True) if lists_refs else write
+    executor.register_tool(WRITE_TOOL_SPEC, refusing_cut_off_arguments(WRITE_TOOL_SPEC, run))
 
 
-def register_edit_tool(executor: LocalExecutor) -> None:
-    """Publish `edit` on `executor`."""
+def register_edit_tool(executor: LocalExecutor, *, lists_refs: bool = False) -> None:
+    """Publish `edit` on `executor`; `lists_refs` as `register_builtin_tools` says."""
+    run = partial(edit, lists_refs=True) if lists_refs else edit
     executor.register_tool(
         EDIT_TOOL_SPEC,
-        refusing_cut_off_arguments(EDIT_TOOL_SPEC, edit),
+        refusing_cut_off_arguments(EDIT_TOOL_SPEC, run),
         prepare_arguments=prepare_edit_arguments,
     )
 
@@ -62,11 +67,17 @@ async def register_builtin_tools(
     *,
     shell_command_prefix: str | None = None,
     bash_default_timeout: float | None = DEFAULT_BASH_TIMEOUT_SECONDS,
+    lists_refs: bool = False,
 ) -> None:
-    """Publish `read`, `write`, `edit` and `bash` on `executor`, in that order."""
-    register_read_tool(executor)
-    register_write_tool(executor)
-    register_edit_tool(executor)
+    """Publish `read`, `write`, `edit` and `bash` on `executor`, in that order.
+
+    With `lists_refs`, `read`, `write` and `edit` list the file they touched
+    in their `details`, for a session that keeps a ref table
+    (`tau_exec.file_refs`); without it they list nothing and do no extra work.
+    """
+    register_read_tool(executor, lists_refs=lists_refs)
+    register_write_tool(executor, lists_refs=lists_refs)
+    register_edit_tool(executor, lists_refs=lists_refs)
     await register_bash_tool(
         executor,
         shell_command_prefix=shell_command_prefix,
