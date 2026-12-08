@@ -58,13 +58,15 @@ class ExtensionChoice:
 
     ``source`` is ``"user"`` for the user's extension directory and
     ``"package"`` for an installed package; ``location`` is the entry file or
-    the package's entry point.
+    the package's entry point. ``on_by_default`` is False for a package
+    extension that loads only once switched on.
     """
 
     name: str
     source: str
     location: str
     enabled: bool
+    on_by_default: bool = True
 
 
 @dataclass(frozen=True, slots=True)

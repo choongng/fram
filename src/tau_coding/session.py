@@ -115,7 +115,11 @@ from tau_coding.events import (
     ThinkingLevelChangedEvent,
     WorkspaceRestartedEvent,
 )
-from tau_coding.extension_settings import read_disabled_extensions, write_disabled_extensions
+from tau_coding.extension_settings import (
+    ExtensionSwitches,
+    read_extension_switches,
+    write_extension_switches,
+)
 from tau_coding.extensions import SWITCHABLE_EXTENSION_SOURCES, discover_extensions
 from tau_coding.extensions.api import SessionLifecycleReason
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
@@ -2507,7 +2511,7 @@ class CodingSession:
             return ()
         paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
         discovered, _ = discover_extensions(paths, extra_paths=self._config.extension_paths)
-        disabled = read_disabled_extensions(paths.root)
+        switches = read_extension_switches(paths.root)
         return tuple(
             ExtensionChoice(
                 name=entry.name,
@@ -2519,7 +2523,9 @@ class CodingSession:
                     if entry.entry_point is not None
                     else ""
                 ),
-                enabled=entry.name not in disabled,
+                enabled=entry.name not in switches.disabled
+                and (entry.on_by_default or entry.name in switches.enabled),
+                on_by_default=entry.on_by_default,
             )
             for entry in discovered
             if entry.source in SWITCHABLE_EXTENSION_SOURCES
@@ -2531,32 +2537,44 @@ class CodingSession:
         Saves the choice in the Tau home, for every session; the caller
         reloads to apply it. Returns the names whose state changed. Raises
         RuntimeError during a run and ValueError for a name `extension_choices`
-        does not offer, except that any name switched off can be switched on,
-        so one no longer installed can still be taken off the list.
+        does not offer, except that a name the settings list can be switched
+        back, so one no longer installed can still be taken off its list.
+
+        Only a choice that differs from the extension's default is kept: one
+        off by default is named in ``enabled`` when switched on, any other in
+        ``disabled`` when switched off.
         """
         self._require_idle("switch extensions")
         home = resource_paths_with_cwd(self._config.resource_paths, self.cwd).root
-        before = read_disabled_extensions(home)
-        offered = {choice.name for choice in self.extension_choices}
+        before = read_extension_switches(home)
+        defaults = {choice.name: choice.on_by_default for choice in self.extension_choices}
         unknown = sorted(
             name
             for name, enabled in changes.items()
-            if name not in offered and not (enabled and name in before)
+            if name not in defaults
+            and not (enabled and name in before.disabled)
+            and not (not enabled and name in before.enabled)
         )
         if unknown:
             raise ValueError(f"No extension to switch named {', '.join(unknown)}.")
-        disabled = set(before)
+        disabled = set(before.disabled)
+        switched_on = set(before.enabled)
         for name, enabled in changes.items():
             if enabled:
                 disabled.discard(name)
+                if not defaults.get(name, True):
+                    switched_on.add(name)
             else:
-                disabled.add(name)
+                switched_on.discard(name)
+                if defaults.get(name, False):
+                    disabled.add(name)
+        after = ExtensionSwitches(disabled=frozenset(disabled), enabled=frozenset(switched_on))
         # Found afresh either way: another process may have switched them.
         self._extension_choices = None
-        if disabled == before:
+        if after == before:
             return ()
-        write_disabled_extensions(home, disabled)
-        return tuple(sorted(before ^ disabled))
+        write_extension_switches(home, after)
+        return tuple(sorted((before.disabled ^ after.disabled) | (before.enabled ^ after.enabled)))
 
     @property
     def session_stats(self) -> SessionStats:

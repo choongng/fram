@@ -38,9 +38,10 @@ from tau_coding import (
 from tau_coding.commands import resolve_command_message
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extension_settings import (
+    ExtensionSwitches,
     extension_settings_path,
-    read_disabled_extensions,
-    write_disabled_extensions,
+    read_extension_switches,
+    write_extension_switches,
 )
 from tau_coding.extensions import (
     CustomMessageView,
@@ -4843,7 +4844,7 @@ async def test_switching_an_extension_off_skips_it_from_the_next_reload_on(
 
     assert session.set_extensions_enabled({"integration": False}) == ("integration",)
     # Saved for every session, applied by the reload the caller runs.
-    assert read_disabled_extensions(tmp_path / "home-tau") == {"integration"}
+    assert read_extension_switches(tmp_path / "home-tau").disabled == {"integration"}
     await session.reload()
     assert "integration" not in session.extension_names
     assert "hello" not in [tool.name for tool in session.tools]
@@ -4874,7 +4875,9 @@ async def test_a_reload_finds_the_extensions_to_switch_afresh(tmp_path: Path) ->
 
 async def test_a_switched_off_extension_stays_off_for_a_new_launch(tmp_path: Path) -> None:
     config = _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
-    write_disabled_extensions(tmp_path / "home-tau", ["integration"])
+    write_extension_switches(
+        tmp_path / "home-tau", ExtensionSwitches(disabled=frozenset(["integration"]))
+    )
     session = await CodingSession.load(config)
     assert "integration" not in session.extension_names
     await session.aclose()
@@ -4884,20 +4887,39 @@ async def test_only_offered_extensions_can_be_switched(tmp_path: Path) -> None:
     session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
     with pytest.raises(ValueError, match="missing"):
         session.set_extensions_enabled({"missing": False})
-    assert read_disabled_extensions(tmp_path / "home-tau") == frozenset()
+    assert read_extension_switches(tmp_path / "home-tau").disabled == frozenset()
     await session.aclose()
 
 
 async def test_an_extension_no_longer_installed_can_be_switched_back_on(
     tmp_path: Path,
 ) -> None:
-    write_disabled_extensions(tmp_path / "home-tau", ["gone", "kept"])
+    write_extension_switches(
+        tmp_path / "home-tau", ExtensionSwitches(disabled=frozenset(["gone", "kept"]))
+    )
     session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
 
     assert session.set_extensions_enabled({"gone": True}) == ("gone",)
-    assert read_disabled_extensions(tmp_path / "home-tau") == {"kept"}
+    assert read_extension_switches(tmp_path / "home-tau").disabled == {"kept"}
     with pytest.raises(ValueError, match="gone"):
         session.set_extensions_enabled({"gone": False})
+    await session.aclose()
+
+
+async def test_an_optional_extension_no_longer_installed_can_be_switched_back_off(
+    tmp_path: Path,
+) -> None:
+    write_extension_switches(
+        tmp_path / "home-tau", ExtensionSwitches(disabled=frozenset(), enabled=frozenset(["gone"]))
+    )
+    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+
+    assert session.set_extensions_enabled({"gone": False}) == ("gone",)
+    assert read_extension_switches(tmp_path / "home-tau") == ExtensionSwitches(
+        disabled=frozenset(), enabled=frozenset()
+    )
+    with pytest.raises(ValueError, match="gone"):
+        session.set_extensions_enabled({"gone": True})
     await session.aclose()
 
 
@@ -4910,9 +4932,9 @@ async def test_no_extensions_offers_none_to_switch(tmp_path: Path) -> None:
 
 def test_an_unreadable_settings_file_switches_nothing_off(tmp_path: Path) -> None:
     extension_settings_path(tmp_path).write_text("{not json", encoding="utf-8")
-    assert read_disabled_extensions(tmp_path) == frozenset()
+    assert read_extension_switches(tmp_path).disabled == frozenset()
     extension_settings_path(tmp_path).write_text('{"disabled": "linter"}', encoding="utf-8")
-    assert read_disabled_extensions(tmp_path) == frozenset()
+    assert read_extension_switches(tmp_path).disabled == frozenset()
 
 
 def test_a_switched_off_user_extension_leaves_its_name_to_an_explicit_one(
@@ -4923,7 +4945,7 @@ def test_a_switched_off_user_extension_leaves_its_name_to_an_explicit_one(
     explicit = _write_extension(
         tmp_path / "elsewhere", "integration", "def setup_loop(tau):\n    pass\n"
     )
-    write_disabled_extensions(paths.root, ["integration"])
+    write_extension_switches(paths.root, ExtensionSwitches(disabled=frozenset(["integration"])))
 
     result = load_extensions(paths, extra_paths=(explicit,))
 
@@ -4940,7 +4962,9 @@ def test_the_off_list_skips_no_project_or_explicit_extension(tmp_path: Path) -> 
     explicit = _write_extension(
         tmp_path / "elsewhere", "from_path", "def setup_loop(tau):\n    pass\n"
     )
-    write_disabled_extensions(paths.root, ["from_project", "from_path"])
+    write_extension_switches(
+        paths.root, ExtensionSwitches(disabled=frozenset(["from_project", "from_path"]))
+    )
 
     result = load_extensions(paths, extra_paths=(explicit,), include_project_dir=True)
 

@@ -116,7 +116,7 @@ with your user permissions, so review the source before installation.
 | `~/.tau/extensions/` | by default |
 | `<project>/.tau/extensions/` | only after project approval **and** `--project-extensions`; `setup_executor` only |
 | any file or directory | with `tau -e PATH` (repeatable) |
-| an installed Python package | by default, when it declares a `tau_coding.extensions` entry point |
+| an installed Python package | by default, when it declares a `tau_coding.extensions` entry point; once switched on, for a `tau_coding.optional_extensions` one |
 
 A file named with `-e` is loaded as you named it, with all three entry points,
 even when it sits inside `<project>/.tau/extensions/`: `-e` paths load before
@@ -187,6 +187,11 @@ The value names a module, never a function. A declaration such as
 `my_ext = "my_ext.extension:setup"` is refused with a diagnostic that says what
 to declare instead.
 
+An extension that needs setup before it can work, such as a program the user
+must install, can be declared in the `tau_coding.optional_extensions` group
+instead. It is installed but off until the user switches it on with
+`/extensions on my_ext`.
+
 Package extensions count as user extensions: they load by default, and
 `--no-extensions` turns them off. They load after user, explicit and built-in
 extensions, so a directory extension or `tau -e` path with the same name wins.
@@ -210,8 +215,9 @@ make several changes in one go. Tau reloads after a change, so it takes effect
 at once.
 
 The names switched off are saved in `extension-settings.json` in the Tau home,
-as `{"disabled": [...]}`, so they stay off in every project and later launch
-until switched back on. A `tau -e` path is never skipped. An extension in your
+as `{"disabled": [...]}`, and optional package extensions switched on as
+`"enabled": [...]`, so the choice holds in every project and later launch until
+it is switched back. A `tau -e` path is never skipped. An extension in your
 extension directory shadows a `tau -e` path of the same name, and switching it
 off lets the `-e` path load instead; a package extension that a `-e` path
 shadows is not offered. Built-in and project extensions are not listed here:
