@@ -6,7 +6,8 @@ A prompt prefix is a character that, typed at the start of the prompt, sends the
 prompt to something other than the model. `!` sends it to the shell; an
 extension can add its own, to send the prompt to a tool or service of its own.
 Typed twice (`!!`, `%%`), the prefix keeps what runs from the model: it is shown
-to the person only.
+to the person only. The `ipython` extension's `%`, which runs a cell in its
+kernel, is one (see [ipython-tool.md](ipython-tool.md)).
 
 Before this change `!` was wired through every layer by name, and an extension
 that wanted a prefix of its own had only an `input` hook, which reads the prompt

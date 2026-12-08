@@ -53,8 +53,9 @@ podman build --build-arg PYTHON=3.13 \
   -t localhost/fram-workload:3.13 deploy/workload
 ```
 
-The image is Debian's Python image with `git` and `ripgrep`, named by its tag;
-to build from a digest you have checked, pass
+The image is Debian's Python image with `git`, `ripgrep` and IPython (for the
+[`ipython` tool](/reference/tools/#ipython)), named by its tag; to build from a
+digest you have checked, pass
 `--build-arg BASE=docker.io/library/python@sha256:...`. The sandbox has no
 network, so nothing can be installed from inside it: add what your projects need
 to `deploy/workload/Containerfile` and build again. Tau never pulls an image; it
@@ -246,6 +247,9 @@ run, Tau checks:
   file that root owns, in directories only root can change;
 - that the image is in your image store, runs on gVisor's kernel, can make a
   socket Tau can reach, and has Tau's Python version.
+
+An image without IPython 8 or later is still used, with a warning: the `ipython`
+tool cannot run in it.
 
 Each container is labelled with the Tau home it was started from and named for
 the Tau process that started it. When a session starts, Tau removes the

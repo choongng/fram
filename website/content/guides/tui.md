@@ -248,6 +248,35 @@ with an extension's prefix.
 > aliases, set a `shellCommandPrefix` — see
 > [Shell settings](/reference/configuration/#shell-settings).
 
+## Running Python directly
+
+With the `ipython` extension switched on (`/extensions on ipython`; it is off by
+default), you can run Python in the same kernel the model's [`ipython`
+tool](/reference/tools/#ipython) uses:
+
+- `%<code>` runs the code and adds the cell and its output to the conversation,
+  so the model sees them.
+- `%%<code>` runs it and shows the output **without** sending it to the model.
+  The cell is still kept in the session.
+
+Neither starts a turn. The code can span several lines, starting on the line
+after the `%`, and variables carry over between your cells and the model's.
+**Esc** interrupts a cell that runs too long, and the kernel keeps its state. A
+cell can only be run while the agent is idle, and one at a time: while the agent
+or another cell runs, the prompt keeps your cell and says so. `tau -p "%code"`
+runs a cell in print mode.
+
+The kernel is IPython, so its magics work. The prompt's own `%` comes first:
+`% %timeit sum(x)` times a line, and `%timeit sum(x)` does too, since IPython
+runs a magic typed without its `%`. Put a cell magic on the line after the
+prompt's `%`, as `%%writefile notes.txt` there.
+
+**Tab** completes names, attributes, magics and paths from the kernel, once a
+cell has started it. One match is filled in; several are listed, and typing
+narrows the list. **Tab** or **Enter** puts the highlighted one in the prompt
+without running it, and **Esc** closes the list. Nothing is listed while a cell
+is running.
+
 ## Referencing files with `@`
 
 Type `@` in the prompt to open file suggestions from the project tree, and insert
