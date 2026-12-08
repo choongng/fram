@@ -338,6 +338,55 @@ async def test_jsonl_storage_appends_and_reads_entries(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("batch", [False, True], ids=["append", "append_batch"])
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n"], ids=["no-newline", "lf", "crlf"])
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+async def test_jsonl_storage_preserves_record_boundary_on_append(
+    tmp_path: Path, batch: bool, ending: bytes, cached: bool
+) -> None:
+    path = tmp_path / "session.jsonl"
+    first = MessageEntry(id="one", message=UserMessage(content="Hi"))
+    second = MessageEntry(id="two", parent_id="one", message=UserMessage(content="Again"))
+    previous = entry_to_json_line(first).rstrip("\n").encode("utf-8") + ending
+    path.write_bytes(previous)
+    storage = JsonlSessionStorage(path)
+    if cached:
+        assert await storage.read_all() == [first]
+
+    if batch:
+        await storage.append_batch([second])
+    else:
+        await storage.append(second)
+
+    # Reopen as well: the parsed cache can hide concatenated records on disk.
+    assert await JsonlSessionStorage(path).read_all() == [first, second]
+    assert await storage.read_all() == [first, second]
+    separator = b"" if ending else b"\n"
+    assert path.read_bytes() == previous + separator + entry_to_json_line(second).encode("utf-8")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("batch", [False, True], ids=["append", "append_batch"])
+@pytest.mark.parametrize("existing", [False, True], ids=["missing-file", "empty-file"])
+async def test_jsonl_storage_first_append_has_no_leading_newline(
+    tmp_path: Path, batch: bool, existing: bool
+) -> None:
+    path = tmp_path / "session.jsonl"
+    if existing:
+        path.touch()
+    storage = JsonlSessionStorage(path)
+    entry = MessageEntry(id="one", message=UserMessage(content="Hi"))
+
+    if batch:
+        await storage.append_batch([entry])
+    else:
+        await storage.append(entry)
+
+    assert path.read_bytes() == entry_to_json_line(entry).encode("utf-8")
+    assert await JsonlSessionStorage(path).read_all() == [entry]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
 async def test_jsonl_storage_round_trips_unicode_line_separators(
     tmp_path: Path, separator: str
@@ -664,6 +713,36 @@ def test_session_state_applies_compaction_and_branch_summary() -> None:
     assert [message.role for message in state.messages] == ["user", "user"]
     assert "The user asked about sessions." in state.messages[0].text
     assert "A side branch explored storage." in state.messages[1].text
+
+
+def test_compaction_and_branch_summary_messages_carry_the_entrys_own_timestamp() -> None:
+    """Resuming a session must not reset provider-usage anchoring to "now".
+
+    ``_last_applicable_provider_usage`` (tau_coding/context_window.py) tracks the
+    latest message timestamp seen so far and only trusts a provider usage block
+    whose timestamp is not older than that prefix. A synthetic summary message
+    that defaults to wall-clock "now" instead of the entry's own historical
+    timestamp would poison that check on every later assistant message, the
+    same bug ``custom_message`` entries were already fixed against.
+    """
+    entries = [
+        CompactionEntry(
+            id="compact",
+            timestamp=1_700_000_020.0,
+            summary="The user asked about sessions.",
+        ),
+        BranchSummaryEntry(
+            id="branch",
+            parent_id="compact",
+            timestamp=1_700_000_030.5,
+            summary="A side branch explored storage.",
+        ),
+    ]
+
+    state = SessionState.from_entries(entries)
+
+    assert state.messages[0].timestamp == 1_700_000_020_000
+    assert state.messages[1].timestamp == 1_700_000_030_500
 
 
 @pytest.mark.parametrize(
