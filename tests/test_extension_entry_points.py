@@ -27,7 +27,7 @@ from tau_coding.extensions import (
     load_extensions,
 )
 from tau_coding.extensions import loader as extension_loader
-from tau_coding.extensions.loader import NO_ENTRY_POINT_MESSAGE
+from tau_coding.extensions.loader import NO_ENTRY_POINT_MESSAGE, unload_extension_modules
 from tau_coding.tool_proxy import executor_tool_proxy
 from tau_exec import (
     LocalExecutor,
@@ -45,6 +45,13 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_extension_modules() -> None:
+    # A test looks up the module its extension loaded by name; one left by an
+    # earlier test under the same name would be found too.
+    unload_extension_modules()
 
 
 def _paths(tmp_path: Path) -> TauResourcePaths:
