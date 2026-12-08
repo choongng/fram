@@ -103,8 +103,9 @@ path is used.
 Each `oldText` must be non-empty, match exactly (whitespace included), appear
 **exactly once**, and not overlap another edit. All edits validate before
 anything is written — if any fails, the file is left unchanged. Line endings are
-normalized for matching and the original dominant ending is restored. Successful
-results include a diff, a unified patch, and the first changed line number.
+normalized for matching, and the file is written back with the ending of its
+first line on every line, so a CRLF file stays CRLF. Successful results include
+a diff, a unified patch, and the first changed line number.
 
 ## `bash`
 

@@ -717,13 +717,17 @@ reads `after thinking, then <reason>`, for example
 `after thinking, then the server sent nothing for 60 s`. Only once, so a hosted
 model is not billed for its reasoning on every try.
 
-A chat completions stream that closes with neither a finish reason nor `[DONE]`
-(an empty finish reason counts as none), as a server dropping a request can, did
-not finish. Before any answer text it is retried like a dropped connection, with
-the reason `the stream ended before the model finished`. If it was writing a
-tool call, the reply ends as an error and the partial call does not run. Text
-that arrived without either marker is kept as the answer, since some servers
-send neither.
+A stream that closes before the server says it has finished, as a server
+dropping a request can, did not finish. That is a chat completions stream with
+neither a finish reason nor `[DONE]` (an empty finish reason counts as none), a
+Responses stream without its final event, or an Anthropic stream with neither a
+stop reason, `message_stop` nor `[DONE]`. Before any answer text it is retried
+like a dropped connection, with the reason
+`the stream ended before the model finished`. If it was writing a tool call, the
+reply ends as an error and the partial call does not run. Answer text that
+arrived is not asked for again: on Responses and Anthropic the reply ends as an
+error that keeps it, and on chat completions it is kept as the answer, since
+some servers send neither marker.
 
 An error the server sends inside the stream, or a plain JSON body from a server
 that ignores streaming, ends the reply as an error with the server's own message
