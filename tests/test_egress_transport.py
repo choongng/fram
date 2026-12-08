@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from egress_helpers import Names, Origins, short_dir
-from tau_egress.policy import Allow, LocalRoutes, Policy
+from tau_egress.main import ConfigError, ProxyConfig
+from tau_egress.policy import Allow, LocalRoutes, Policy, RoutesUnreadable
 from tau_egress.pool import GuestPool, NotASocketError, connect_socket
 from tau_egress.proxy import Gate, Limits, PolicyProxy
 from tau_egress.wire import ESTABLISHED
@@ -181,7 +182,8 @@ def test_the_program_runs_with_an_empty_environment_until_its_pipe_closes() -> N
 @pytest.mark.parametrize(
     "config",
     [{}, {"allow": []}, {"allow": ["localhost"]}, {"allow": ["*"], "maxMb": 0},
-     {"allow": ["*"], "idleSeconds": True}],
+     {"allow": ["*"], "idleSeconds": True}, {"allow": ["*"], "deny": "10.0.0.0/8"},
+     {"allow": ["*"], "deny": ["router"]}],
 )  # fmt: skip
 def test_the_program_refuses_settings_it_cannot_use(config: dict[str, object]) -> None:
     process = _program("local", "--guest-socket", "/nonexistent/egress")
@@ -195,3 +197,43 @@ def test_the_program_reads_the_routes_of_the_host_it_runs_on() -> None:
     assert os.access("/proc/net/fib_trie", os.R_OK)
     routes = LocalRoutes()
     assert routes.covers(ipaddress.ip_address("127.0.0.1"))
+
+
+def test_a_proxy_whose_routes_cannot_be_read_does_not_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fail open would be a proxy that cannot tell the LAN from the internet.
+    def unreadable() -> list[ipaddress.IPv4Network]:
+        raise RoutesUnreadable("/proc/net/fib_trie: Permission denied")
+
+    monkeypatch.setattr("tau_egress.main.LocalRoutes", lambda: LocalRoutes(read=unreadable))
+    config = ProxyConfig.parse({"allow": ["*"], "deny": ["203.0.113.0/24"]})
+    with pytest.raises(ConfigError, match="routing tables cannot be read"):
+        config.policy()
+
+
+async def test_a_guest_that_closes_what_it_accepts_is_not_dialled_in_a_loop() -> None:
+    with short_dir() as directory:
+        path = directory / "egress"
+        accepted = 0
+
+        async def close_at_once(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal accepted
+            accepted += 1
+            writer.close()
+
+        server = await asyncio.start_unix_server(close_at_once, path)
+
+        async def never(*_: object) -> None:
+            raise AssertionError("no connection carried data")
+
+        pool = GuestPool(path, never, idle=4, max_backoff=0.4)
+        task = asyncio.create_task(pool.run())
+        try:
+            await asyncio.sleep(1.5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            server.close()
+        # Backing off 0.1, 0.2, 0.4, 0.4...: tens at most, not thousands.
+        assert 0 < accepted < 40

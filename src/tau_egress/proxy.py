@@ -178,17 +178,22 @@ async def splice(
     ``reset``."""
     loop = asyncio.get_running_loop()
     last = [loop.time()]
+    half_close = client[1].can_write_eof() and upstream[1].can_write_eof()
 
     async def pump(
         source: asyncio.StreamReader, sink: asyncio.StreamWriter, outgoing: bool
-    ) -> None:
+    ) -> bool:
+        """Copy one way; returns whether the other end was told this one ended.
+        If either end is TLS it cannot be (a TLS stream has no half-close),
+        and the whole connection ends with this half of it."""
         while True:
             data = await source.read(CHUNK)
             if not data:
-                if sink.can_write_eof():
-                    with contextlib.suppress(OSError, RuntimeError):
-                        sink.write_eof()
-                return
+                if not half_close:
+                    return False
+                with contextlib.suppress(OSError, RuntimeError):
+                    sink.write_eof()
+                return True
             if meter.window is not None and not meter.window.add(len(data)):
                 raise Capped
             if outgoing:
@@ -214,6 +219,8 @@ async def splice(
             failed = [task.exception() for task in done if task.exception() is not None]
             if failed:
                 how = "capped" if any(isinstance(e, Capped) for e in failed) else "reset"
+                break
+            if any(task.result() is False for task in done):
                 break
             if pending and loop.time() - last[0] >= idle_seconds:
                 how = "idle"
