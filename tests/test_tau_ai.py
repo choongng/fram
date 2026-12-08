@@ -20,6 +20,7 @@ from tau_agent import (
 )
 from tau_agent.loop import run_agent_loop
 from tau_agent.messages import assistant_content
+from tau_agent.provider_events import AssistantRetryEvent
 from tau_agent.types import JSONValue
 from tau_ai import (
     AnthropicConfig,
@@ -386,6 +387,189 @@ async def test_openai_compatible_provider_does_not_retry_after_partial_output() 
     assert len(requests) == 1
     assert isinstance(events[-1], AssistantErrorEvent)
     assert events[-1].error.text == "partial"
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_provider_retries_after_only_thinking() -> None:
+    # A server can go quiet after thinking, before its answer. Nothing has
+    # been said or done yet, so the request is asked again, and the dropped
+    # attempt's thinking is not kept.
+    requests: list[httpx.Request] = []
+
+    class QuietAfterThinking(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"first try"}}]}\n\n'
+            raise httpx.ReadError("stream dropped")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, stream=QuietAfterThinking(), headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"reasoning_content":"second try"}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="http://localhost:8080/v1",
+                max_retries=2,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="local", system="You are Tau.", messages=[UserMessage(content="hi")], tools=[]
+            )
+        )
+
+    assert len(requests) == 2
+    done = events[-1]
+    assert isinstance(done, AssistantDoneEvent)
+    assert [type(block) for block in done.message.content] == [ThinkingContent, TextContent]
+    assert done.message.thinking_text == "second try"
+    assert done.message.text == "ok"
+    (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
+    assert retry.message == "Retrying provider request 2/3 after thinking, then network error."
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_provider_retries_only_once_after_thinking() -> None:
+    # A model that keeps going quiet after thinking is not billed for its
+    # reasoning on every retry.
+    requests: list[httpx.Request] = []
+
+    class QuietAfterThinking(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}\n\n'
+            raise httpx.ReadError("stream dropped")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200, stream=QuietAfterThinking(), headers={"content-type": "text/event-stream"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="http://localhost:8080/v1",
+                max_retries=4,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="local", system="You are Tau.", messages=[UserMessage(content="hi")], tools=[]
+            )
+        )
+
+    assert len(requests) == 2
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.thinking_text == "hmm"
+
+
+@pytest.mark.anyio
+async def test_a_retry_after_thinking_counts_against_the_retry_budget() -> None:
+    # The one retry after thinking is not extra: with one retry allowed and it
+    # spent there, a later drop with nothing streamed is not asked again.
+    requests: list[httpx.Request] = []
+
+    class QuietAfterThinking(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}\n\n'
+            raise httpx.ReadError("stream dropped")
+
+    class Dropped(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadError("stream dropped")
+            yield b""  # pragma: no cover
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        stream = QuietAfterThinking() if len(requests) == 1 else Dropped()
+        return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="http://localhost:8080/v1",
+                max_retries=1,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="local", system="You are Tau.", messages=[UserMessage(content="hi")], tools=[]
+            )
+        )
+
+    assert len(requests) == 2
+    assert isinstance(events[-1], AssistantErrorEvent)
+
+
+@pytest.mark.anyio
+async def test_responses_api_retries_after_only_thinking() -> None:
+    # The Responses parser, too, counts reasoning as thinking, not content.
+    requests: list[httpx.Request] = []
+
+    class QuietAfterThinking(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"type":"response.reasoning_text.delta","delta":"first try"}\n\n'
+            raise httpx.ReadError("stream dropped")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, stream=QuietAfterThinking(), headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+                'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://example.test/v1",
+                max_retries=2,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="gpt-5.5",
+                system="You are Tau.",
+                messages=[UserMessage(content="hi")],
+                tools=[],
+            )
+        )
+
+    assert len(requests) == 2
+    done = events[-1]
+    assert isinstance(done, AssistantDoneEvent)
+    assert done.message.text == "ok"
+    assert not done.message.thinking_text
 
 
 async def _local_server_chat_payloads(

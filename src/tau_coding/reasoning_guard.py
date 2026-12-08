@@ -36,6 +36,7 @@ from tau_agent.provider import CancellationToken, ModelProvider
 from tau_agent.provider_events import (
     AssistantDoneEvent,
     AssistantMessageEvent,
+    AssistantRetryEvent,
     ThinkingDeltaEvent,
     ThinkingEndEvent,
     ToolCallStartEvent,
@@ -520,6 +521,12 @@ async def cut_looping_reasoning(
     try:
         async for event in source:
             yield event
+            if isinstance(event, AssistantRetryEvent):
+                # A retried attempt's thinking was dropped; the next is counted
+                # afresh, and is not taken for a loop for repeating it.
+                detector = ReasoningLoopDetector()
+                thought_chars = 0
+                continue
             if isinstance(event, ToolCallStartEvent):
                 watching = False
             if not (watching and isinstance(event, ThinkingDeltaEvent)):

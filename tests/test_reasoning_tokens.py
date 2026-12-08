@@ -223,9 +223,9 @@ async def test_a_silent_stream_is_ended_by_the_stall_timer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(STREAM_STALL_SECONDS_ENV, "0.2")
-    # Content arrived, then the server went quiet (an SSE keep-alive is not an
+    # Text arrived, then the server went quiet (an SSE keep-alive is not an
     # event): the request ends as an error naming the silence, not as a cut.
-    quiet = _Paced([*_sse({"reasoning_content": "Thinking."}, finish=None), b": ping\n\n"], then=30)
+    quiet = _Paced([*_sse({"content": "Partly"}, finish=None), b": ping\n\n"], then=30)
     with anyio.fail_after(10):
         events, requests = await _stream([quiet])
     error = events[-1]
@@ -234,6 +234,20 @@ async def test_a_silent_stream_is_ended_by_the_stall_timer(
     assert message.stop_reason == "error"
     assert message.error_message == "the server sent nothing for 0.2 s"
     assert requests == 1
+
+    # Only thinking arrived before it went quiet: nothing was said yet, so it
+    # is sent again, and the answer keeps only the second attempt's thinking.
+    thought = _Paced([*_sse({"reasoning_content": "Thinking."}, finish=None)], then=30)
+    answers = _Paced(
+        [*_sse({"reasoning_content": "Again."}, finish=None), *_sse({"content": "Done."})]
+    )
+    with anyio.fail_after(10):
+        events, requests = await _stream([thought, answers])
+    assert getattr(events[-1], "type", None) == "done"
+    assert events[-1].message.thinking_text == "Again."  # type: ignore[attr-defined]
+    assert requests == 2
+    (retry,) = [event for event in events if getattr(event, "type", None) == "assistant_retry"]
+    assert "after thinking, then the server sent nothing for 0.2 s" in retry.message  # type: ignore[attr-defined]
 
     # Nothing arrived at all: the transport retry sends it again.
     silent = _Paced([], then=30)

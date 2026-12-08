@@ -98,8 +98,9 @@ class AssistantRetryEvent(WireModel):
     """The provider adapter is retrying a transient request failure.
 
     Carries no content: emitted while the response has not usefully started
-    (often before the first token), so `partial` would be empty anyway. The
-    agent loop turns it into `ProviderRetryEvent` for frontends to show.
+    (often before the first token), or has streamed only thinking, which the
+    retry drops; the next attempt's content starts over at index 0. The agent
+    loop turns it into `ProviderRetryEvent` for frontends to show.
     """
 
     type: Literal["assistant_retry"] = "assistant_retry"
