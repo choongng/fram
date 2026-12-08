@@ -600,6 +600,44 @@ leaves them out, and warns which, unless it is `true`. Tools published from
 without naming a placement. A session that ran in the sandbox is resumed only in
 one.
 
+#### Egress
+
+`sandbox.egress` lets the sandbox's programs reach HTTPS hosts through a proxy;
+the [sandbox guide](/guides/sandbox/#installing-packages-egress) says what it
+does and does not protect. It is read only from `~/.tau/settings.json`. It is
+off by default.
+
+```json
+{
+  "sandbox": {
+    "egress": {
+      "mode": "exit",
+      "allow": ["registries"],
+      "exit": "203.0.113.7:4443",
+      "pin": "sha256:...",
+      "untrusted": true
+    }
+  }
+}
+```
+
+| Key              | Default | What it sets                                                     |
+| ---------------- | ------- | ---------------------------------------------------------------- |
+| `mode`           | `off`   | `off`, `local` (connect from this machine) or `exit` (through an exit) |
+| `allow`          | none    | Names allowed: `"registries"`, a name, `"*.name"`, or `"*"`; required unless `off` |
+| `deny`           | none    | Addresses and CIDRs refused besides this machine's own networks, such as the router's public address |
+| `exit`           | none    | With `exit`: the exit's IP address and port, `ip:port` or `[ip]:port` |
+| `pin`            | none    | With `exit`: the exit certificate's `sha256:` fingerprint, from `tau-egress init-exit` |
+| `certHours`      | `12`    | How long each sandbox's certificate lasts, from 0.25 to 168      |
+| `untrusted`      | `false` | `true` refuses `local` mode and `sandbox.hostTools: true`        |
+| `idleSeconds`    | `300`   | A connection idle this long is closed                            |
+| `maxMb`          | `4096`  | MiB a sandbox may move in each window; then new connections get `429` |
+| `windowMinutes`  | `60`    | The byte window's length                                         |
+| `maxConnections` | `32`    | Connections open at once; more wait                              |
+
+`exit` mode needs the authority `tau-egress init-ca ~/.tau/sandbox/egress`
+makes, and the `openssl` command; without them the sandbox does not start.
+
 ## TUI settings
 
 The built-in frontend reads optional settings from `~/.tau/tui.json`:
