@@ -1153,6 +1153,27 @@ class ExtensionContext:
         executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
         return executor
 
+    async def run_tool(self, name: str, arguments: Mapping[str, JSONValue]) -> AgentToolResult:
+        """Run a tool an extension registered, for the person rather than the model.
+
+        As ``!`` runs ``bash``: the call is made outside any turn, with the
+        workspace, environment and model the session's own calls of the tool
+        get, and nothing is added to the conversation. Show the result, or
+        send it with `LoopAPI.send_custom_message`. The call takes the steps a
+        model's call of the tool takes: its arguments are prepared and
+        checked, and the `tool_call` and `tool_result` hooks see it.
+
+        Raises `ToolReportedError` for a result the tool reports as an error,
+        which the exception carries, for a call a `tool_call` hook blocks, and
+        for arguments that do not fit the tool's parameters; `KeyError` for a
+        name no extension registered a tool by. Cancelling the task that
+        awaits this sets the call's cancel signal. A tool that has not ended
+        `CANCEL_GRACE_SECONDS` later has its task cancelled, and one still
+        running as long again after that is abandoned.
+        """
+        self._generation.assert_active()
+        return await self._runtime.run_extension_tool(name, arguments)
+
     def entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
         """Return what `append_entry` wrote under `namespace`, oldest first.
 

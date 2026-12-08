@@ -282,6 +282,7 @@ def setup_loop(tau):                         # LoopAPI
     # actions — valid once the session is bound, not during setup_loop
     tau.send_user_message("text", deliver_as="follow_up")  # or "steer"
     tau.send_custom_message("text", custom_type="my-ext:status", details={...})
+    await tau.context.run_tool("greet", {"name": "Ada"})  # an extension tool, for the person
     await tau.append_entry("my-ext:records", {"key": "value"})
     await tau.set_label(entry_id, "checkpoint")  # None or empty clears
     tau.notify("message", "info")            # "info" | "warning" | "error"
@@ -1458,6 +1459,17 @@ tau.send_custom_message(
   shown and kept in the session, and survives `/resume`, but it is never sent
   to the model, and neither compaction nor the `history` tool sees it. Such a
   message starts no turn.
+- `context.run_tool(name, arguments)` runs a tool an extension registered for
+  the person, outside any turn, as `!` runs `bash`, and returns its
+  `AgentToolResult`. The call takes the steps a model's call takes: the tool's
+  `prepare_arguments`, the check against its parameters, and the `tool_call`
+  and `tool_result` hooks, so a hook that confirms or blocks calls sees these
+  too. It raises `ToolReportedError`, which carries the result, when the tool
+  reports an error, a hook blocks the call or the arguments are wrong, and
+  `KeyError` for a name no extension registered. Cancelling the awaiting task
+  sets the call's cancel signal; a tool that does not end within a few seconds
+  is abandoned. A prompt handler can be built from `run_tool` and
+  `send_custom_message`.
 - First registration per `custom_type` wins. If no renderer is registered, or a
   renderer raises or returns a non-string, the message falls back to its raw
   `content` — a broken renderer never crashes the UI.

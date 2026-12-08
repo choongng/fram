@@ -1,10 +1,12 @@
-"""Custom messages kept out of context, and those an `input` hook adds."""
+"""Custom messages kept out of context, those an `input` hook adds, and `run_tool`."""
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -15,10 +17,13 @@ from tau_agent.loop import provider_context
 from tau_agent.messages import CustomMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import CustomMessageEntry
+from tau_agent.tools import ToolReportedError
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
 from tau_ai.events import AssistantMessageEvent
-from tau_coding import CodingSession, CodingSessionConfig, SessionManager, TauPaths
+from tau_coding import CodingSession, CodingSessionConfig, SessionManager, TauPaths, tool_proxy
+from tau_coding.extensions import runtime as runtime_module
+from tau_coding.extensions.loader import unload_extension_modules
 from tau_coding.resources import TauResourcePaths
 
 pytestmark = pytest.mark.anyio
@@ -27,6 +32,12 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_extension_modules() -> None:
+    """Each test finds the module of its own extension in `sys.modules`."""
+    unload_extension_modules()
 
 
 # -- the core: messages kept out of context --------------------------------------
@@ -279,4 +290,194 @@ async def test_a_new_session_does_not_show_what_the_old_one_added(tmp_path: Path
 
     shown = [event.message for event in events if isinstance(event, MessageEndEvent)]
     assert [getattr(message, "text", "") for message in shown] == ["new note"]
+    await session.aclose()
+
+
+# -- run_tool ---------------------------------------------------------------------
+
+TOOL_EXTENSION = """
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+RESULTS = []
+
+
+def setup_executor(tau):
+    async def echo(args, ctx):
+        text = str(args.get("text", ""))
+        return ToolOutcome(content=[TextPart(text)], is_error=text == "fail")
+
+    tau.register_tool(
+        ToolSpec(
+            name="echo",
+            label="Echo",
+            description="Echo text.",
+            parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+        ),
+        echo,
+    )
+
+
+def setup_loop(tau):
+    async def on_input(event, context):
+        if event.text.startswith("echo "):
+            try:
+                result = await context.run_tool("echo", {"text": event.text[5:]})
+                RESULTS.append(("ok", result.content[0].text))
+            except Exception as error:
+                RESULTS.append((type(error).__name__, str(error)))
+            try:
+                await context.run_tool("nothing", {})
+            except KeyError:
+                RESULTS.append(("KeyError", "nothing"))
+            from tau_coding.extensions import InputHookResult
+            return InputHookResult(action="handled")
+        return None
+
+    tau.on("input", on_input)
+"""
+
+
+async def test_run_tool_runs_an_extension_tool_for_the_person(tmp_path: Path) -> None:
+    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), TOOL_EXTENSION))
+
+    _ = [event async for event in session.prompt("echo hi")]
+    _ = [event async for event in session.prompt("echo fail")]
+
+    module = next(
+        module
+        for name, module in __import__("sys").modules.items()
+        if name.startswith("tau_extension_integration") and hasattr(module, "RESULTS")
+    )
+    assert [
+        ("ok", "hi"),
+        ("KeyError", "nothing"),
+        (ToolReportedError.__name__, "fail"),
+        ("KeyError", "nothing"),
+    ] == module.RESULTS
+    assert session.messages == ()
+    await session.aclose()
+
+
+HOOKED_EXTENSION = """
+import asyncio
+
+from tau_agent.tools import AgentTool, AgentToolResult
+from tau_coding.extensions import InputHookResult, ToolCallHookResult
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+SEEN = []
+STATE = {}
+TEXT = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+
+
+def setup_executor(tau):
+    async def shout(args, ctx):
+        return ToolOutcome(content=[TextPart(str(args["text"]))])
+
+    tau.register_tool(
+        ToolSpec(name="shout", label="Shout", description="Shout.", parameters=TEXT),
+        shout,
+        prepare_arguments=lambda args: {"text": str(args.get("text", "")).upper()},
+    )
+
+    async def proxied_wait(args, ctx):
+        STATE["proxied"] = "running"
+        await ctx.cancel.wait()
+        STATE["proxied"] = "signalled"
+        return ToolOutcome(content=[TextPart("stopped")])
+
+    tau.register_tool(
+        ToolSpec(name="proxied_wait", label="Wait", description="Wait.", parameters={}),
+        proxied_wait,
+    )
+
+
+def setup_loop(tau):
+    async def stubborn(call_id, args, signal=None, on_update=None):
+        STATE["loop"] = "running"
+        for _ in range(2):
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                STATE["loop"] = "ignored a cancel"
+        return AgentToolResult(content=[])
+
+    tau.register_tool(
+        AgentTool(
+            name="stubborn",
+            label="Stubborn",
+            description="Ignores being asked to stop.",
+            parameters=TEXT,
+            execute_fn=stubborn,
+        )
+    )
+
+    async def on_input(event, context):
+        STATE["context"] = context
+        return InputHookResult(action="handled")
+
+    async def on_call(event, context):
+        SEEN.append(("call", event.tool_name, dict(event.arguments)))
+        if event.arguments.get("text") == "NO":
+            return ToolCallHookResult(block=True, reason="not that")
+        return None
+
+    async def on_result(event, context):
+        SEEN.append(("result", event.tool_name, event.result.text))
+        return None
+
+    tau.on("input", on_input)
+    tau.on("tool_call", on_call)
+    tau.on("tool_result", on_result)
+"""
+
+
+async def _hooked(tmp_path: Path) -> tuple[CodingSession, Any]:
+    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), HOOKED_EXTENSION))
+    _ = [event async for event in session.prompt("anything")]
+    module = next(
+        module
+        for name, module in sys.modules.items()
+        if name.startswith("tau_extension_integration") and hasattr(module, "SEEN")
+    )
+    return session, module
+
+
+async def test_run_tool_takes_the_steps_a_turns_call_takes(tmp_path: Path) -> None:
+    session, module = await _hooked(tmp_path)
+    context = module.STATE["context"]
+
+    result = await context.run_tool("shout", {"text": "hi"})
+    assert result.text == "HI"
+    with pytest.raises(ToolReportedError, match="Tool call blocked: not that"):
+        await context.run_tool("shout", {"text": "no"})
+    with pytest.raises(ToolReportedError, match="text"):
+        await context.run_tool("stubborn", {"text": 1})
+    assert "stubborn" not in module.STATE
+
+    assert module.SEEN == [
+        ("call", "shout", {"text": "HI"}),
+        ("result", "shout", "HI"),
+        ("call", "shout", {"text": "NO"}),
+    ]
+    await session.aclose()
+
+
+@pytest.mark.parametrize("tool", ["stubborn", "proxied_wait"])
+async def test_cancelling_run_tool_waits_a_bounded_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    monkeypatch.setattr(runtime_module, "CANCEL_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(tool_proxy, "CANCEL_GRACE_SECONDS", 0.05)
+    session, module = await _hooked(tmp_path)
+    kind = "loop" if tool == "stubborn" else "proxied"
+
+    call = asyncio.ensure_future(module.STATE["context"].run_tool(tool, {"text": "x"}))
+    while module.STATE.get(kind) != "running":
+        await asyncio.sleep(0.01)
+    call.cancel()
+    done, _ = await asyncio.wait({call}, timeout=1.0)
+
+    assert done and call.cancelled()
+    assert module.STATE[kind] == ("ignored a cancel" if kind == "loop" else "signalled")
     await session.aclose()

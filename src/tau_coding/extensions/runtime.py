@@ -12,6 +12,7 @@ from inspect import isawaitable
 from pathlib import Path
 from time import time_ns
 from typing import Literal, Protocol, cast
+from uuid import uuid4
 
 import httpx
 
@@ -20,6 +21,7 @@ from tau_agent.events import AgentEvent, AgentStartEvent
 from tau_agent.events import TurnEndEvent as AgentTurnEndEvent
 from tau_agent.events import TurnStartEvent as AgentTurnStartEvent
 from tau_agent.messages import AgentMessage, TextContent
+from tau_agent.tool_arguments import argument_problems, invalid_arguments_message
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
@@ -96,7 +98,7 @@ from tau_coding.provider_config import ProviderConfig, ProviderSettings
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import PromptSection
-from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_coding.tool_proxy import CANCEL_GRACE_SECONDS, DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
 from tau_exec.executor import Executor, ToolExecute, ToolPrepare
 from tau_exec.extension_host import (
@@ -271,6 +273,21 @@ class RegisteredExtensionTool:
     source_id: str
     tool: AgentTool
     executor_execute: ToolExecute | None = None
+
+
+@dataclass(slots=True)
+class _StopToken:
+    """The cancel signal of a tool call `run_extension_tool` makes."""
+
+    cancelled: bool = False
+
+    def is_cancelled(self) -> bool:
+        return self.cancelled
+
+
+def _tool_error(text: str) -> AgentToolResult:
+    """The result of a `run_extension_tool` call that did not get to run."""
+    return AgentToolResult(content=[TextContent(text=text)])
 
 
 @dataclass(frozen=True, slots=True)
@@ -1885,6 +1902,60 @@ class ExtensionRuntime:
 
     # -- actions (called through LoopAPI) --------------------------------
 
+    async def run_extension_tool(
+        self, name: str, arguments: Mapping[str, JSONValue]
+    ) -> AgentToolResult:
+        """Run the extension tool `name` outside a turn (`ExtensionContext.run_tool`).
+
+        The call takes the steps a turn's call of the tool takes: its arguments
+        are prepared and checked against its parameters, `tool_call` hooks may
+        block or change it, and `tool_result` hooks see its result. A call that
+        is blocked or given bad arguments raises `ToolReportedError`, as a
+        failed result does.
+
+        Cancelling sets the call's cancel signal. The tool then has
+        `CANCEL_GRACE_SECONDS` to end before its task is cancelled, and as long
+        again before it is abandoned, the bound a proxied tool's call has.
+        """
+        registration = self._tools.get(name)
+        if registration is None:
+            raise KeyError(f"No extension registered a tool named {name!r}")
+        stop = _StopToken()
+        call = asyncio.ensure_future(
+            self._person_tool_call(registration.tool, dict(arguments), stop)
+        )
+        try:
+            return await asyncio.shield(call)
+        except asyncio.CancelledError:
+            stop.cancelled = True
+            for _ in range(2):
+                done, _pending = await asyncio.wait({call}, timeout=CANCEL_GRACE_SECONDS)
+                if done:
+                    break
+                call.cancel()
+            if call.done() and not call.cancelled():
+                # Its end is collected, so an error it raised is not reported
+                # as never retrieved.
+                call.exception()
+            raise
+
+    async def _person_tool_call(
+        self, tool: AgentTool, arguments: Mapping[str, JSONValue], stop: _StopToken
+    ) -> AgentToolResult:
+        """One call of `run_extension_tool`, with the steps of a turn's call."""
+        if tool.prepare_arguments is not None:
+            try:
+                prepared = tool.prepare_arguments(arguments)
+                arguments = await prepared if isawaitable(prepared) else prepared
+            except Exception as exc:  # noqa: BLE001 - reported as the loop reports it
+                raise ToolReportedError(_tool_error(str(exc))) from None
+        problems = argument_problems(tool.parameters, arguments)
+        if problems:
+            raise ToolReportedError(_tool_error(invalid_arguments_message(tool.name, problems)))
+        return await self._hooked_call(
+            tool, f"person-{uuid4().hex[:12]}", arguments, stop, None, blocked_raises=True
+        )
+
     def send_user_message(self, content: str, *, deliver_as: str = "follow_up") -> None:
         """Deliver a user message into the active run, or start one when idle."""
         self._deliver_message(content, deliver_as=deliver_as, trigger_turn=True)
@@ -1995,31 +2066,49 @@ class ExtensionRuntime:
             signal: ToolCancellationToken | None = None,
             on_update: ToolUpdateCallback | None = None,
         ) -> AgentToolResult:
-            call_outcome = await self._run_tool_call_hooks(tool.name, arguments)
-            if call_outcome.block:
-                reason = call_outcome.reason or "blocked by an extension"
-                return AgentToolResult(content=[TextContent(text=f"Tool call blocked: {reason}")])
-            effective_arguments = (
-                call_outcome.arguments if call_outcome.arguments is not None else arguments
-            )
-            try:
-                result = await tool.execute(
-                    tool_call_id,
-                    effective_arguments,
-                    signal=signal,
-                    on_update=on_update,
-                )
-            except ToolReportedError as reported:
-                # A failure that comes as a whole result is shown to the
-                # result hooks like any other result, and stays a failure.
-                raise ToolReportedError(
-                    await self._run_tool_result_hooks(
-                        tool.name, effective_arguments, reported.result
-                    )
-                ) from None
-            return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
+            return await self._hooked_call(tool, tool_call_id, arguments, signal, on_update)
 
         return replace(tool, execute_fn=executor)
+
+    async def _hooked_call(
+        self,
+        tool: AgentTool,
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal: ToolCancellationToken | None,
+        on_update: ToolUpdateCallback | None,
+        *,
+        blocked_raises: bool = False,
+    ) -> AgentToolResult:
+        """Run one call of `tool` between the `tool_call` and `tool_result` hooks.
+
+        A blocked call answers with why, as a result for a turn's call, which
+        the model reads, and as `ToolReportedError` when `blocked_raises`.
+        """
+        call_outcome = await self._run_tool_call_hooks(tool.name, arguments)
+        if call_outcome.block:
+            reason = call_outcome.reason or "blocked by an extension"
+            blocked = AgentToolResult(content=[TextContent(text=f"Tool call blocked: {reason}")])
+            if blocked_raises:
+                raise ToolReportedError(blocked)
+            return blocked
+        effective_arguments = (
+            call_outcome.arguments if call_outcome.arguments is not None else arguments
+        )
+        try:
+            result = await tool.execute(
+                tool_call_id,
+                effective_arguments,
+                signal=signal,
+                on_update=on_update,
+            )
+        except ToolReportedError as reported:
+            # A failure that comes as a whole result is shown to the result
+            # hooks like any other result, and stays a failure.
+            raise ToolReportedError(
+                await self._run_tool_result_hooks(tool.name, effective_arguments, reported.result)
+            ) from None
+        return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
 
     async def _run_tool_call_hooks(
         self,
