@@ -210,15 +210,30 @@ def _entries_with_overlay(
     return _entries_from_raw(filtered, source=source)
 
 
+def read_user_catalog_text(paths: TauPaths | None = None) -> str:
+    """Return the user catalog's text as it is on disk, line endings and all.
+
+    An absent catalog reads as empty text.
+    """
+    path = user_catalog_path(paths)
+    if not path.exists():
+        return ""
+    with path.open(encoding="utf-8", newline="") as file:
+        return file.read()
+
+
 def write_user_catalog_text(text: str, paths: TauPaths | None = None) -> Path:
     """Replace the user catalog with `text`, once it loads as one.
 
+    `text` is written as it is, line endings and all. A catalog that is a
+    symbolic link has the file it points at replaced, so the link stays.
     Raises `CatalogError`, having written nothing, when `text` would not load.
     """
     path = user_catalog_path(paths)
     _entries_with_overlay(_builtin_raw_with_cached_models(paths), text, source=str(path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, text)
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(target, text, newline="")
     return path
 
 
@@ -828,13 +843,14 @@ def _toml_value(value: object) -> str:
     raise TypeError(f"Unsupported TOML value: {value!r}")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
     temp_path: Path | None = None
     try:
         with NamedTemporaryFile(
             "w",
             dir=path.parent,
             encoding="utf-8",
+            newline=newline,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,

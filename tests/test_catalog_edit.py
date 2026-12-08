@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from tau_coding.catalog_edit import CatalogEditError, save_served_window, set_context_windows
+from tau_coding import catalog_edit
+from tau_coding.catalog_edit import (
+    CatalogEditError,
+    save_provider_values,
+    save_served_window,
+    set_context_windows,
+    set_provider_values,
+)
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.paths import TauPaths
 
@@ -94,16 +101,18 @@ def test_inline_context_windows_are_refused() -> None:
         set_context_windows(text, "cpu-host", {"qwen3.5-4b": 49152})
 
 
+LAB = (
+    'schema_version = 1\n\n[[providers]]\nname = "lab"  # the small box\n'
+    'display_name = "Lab"\nkind = "openai-compatible"\n'
+    'base_url = "http://lab.invalid/v1"\napi_key_env = "LAB_API_KEY"\n'
+    'docs_url = "http://lab.invalid"\nmodels = ["mimo"]\ndefault_model = "mimo"\n'
+)
+
+
 def test_a_served_window_is_saved_in_place(tmp_path: Path) -> None:
     paths = TauPaths(home=tmp_path)
     catalog = user_catalog_path(paths)
-    catalog.write_text(
-        'schema_version = 1\n\n[[providers]]\nname = "lab"  # the small box\n'
-        'display_name = "Lab"\nkind = "openai-compatible"\n'
-        'base_url = "http://lab.invalid/v1"\napi_key_env = "LAB_API_KEY"\n'
-        'docs_url = "http://lab.invalid"\nmodels = ["mimo"]\ndefault_model = "mimo"\n',
-        encoding="utf-8",
-    )
+    catalog.write_text(LAB, encoding="utf-8")
 
     save_served_window("lab", "mimo", 98304, paths=paths)
 
@@ -140,3 +149,90 @@ def test_a_window_follows_a_last_line_without_a_newline() -> None:
 
     assert _provider(edited, "other")["context_windows"] == {"m": 1, "n": 2}
     assert edited.endswith("m = 1\nn = 2\n")
+
+
+def test_a_provider_s_top_level_values_are_set_in_place() -> None:
+    edited = set_provider_values(
+        CATALOG,
+        "gpu-host",
+        {"base_url": "http://gpu-host:9090/v1", "models": ["gemma4-26b", "qwen3.8-flash", "new"]},
+    )
+    gpu = _provider(edited, "gpu-host")
+    assert gpu["base_url"] == "http://gpu-host:9090/v1"
+    assert gpu["models"] == ["gemma4-26b", "qwen3.8-flash", "new"]
+    assert _provider(edited, "cpu-host") == _provider(CATALOG, "cpu-host")
+    # Only the lines set are written again: every other comment stays, and
+    # the comment ending a line written again stays on it.
+    assert "set by hand" in edited and "must survive any edit" in edited
+    assert 'models = ["gemma4-26b", "qwen3.8-flash", "new"]  # the two that fit\n' in edited
+    assert len(edited.splitlines()) == len(CATALOG.splitlines())
+
+
+def test_a_value_not_there_is_added_after_the_provider_s_keys() -> None:
+    edited = set_provider_values(CATALOG, "cpu-host", {"display_name": "CPU host"})
+    lines = edited.splitlines()
+    assert lines[lines.index('default_model = "qwen3.5-4b"') + 1] == 'display_name = "CPU host"'
+    assert "# The CPU host's own note, before the next provider." in edited
+    assert _provider(edited, "cpu-host")["display_name"] == "CPU host"
+
+
+def test_a_value_over_several_lines_is_written_again_whole() -> None:
+    text = CATALOG.replace('models = ["qwen3.5-4b"]', 'models = [\n  "qwen3.5-4b",\n  "old",\n]')
+    edited = set_provider_values(text, "cpu-host", {"models": ["qwen3.5-4b"]})
+    assert _provider(edited, "cpu-host")["models"] == ["qwen3.5-4b"]
+    assert '"old"' not in edited
+
+
+def test_a_provider_the_catalog_does_not_define_is_refused() -> None:
+    with pytest.raises(CatalogEditError, match="no provider named"):
+        set_provider_values(CATALOG, "missing", {"base_url": "http://x/v1"})
+
+
+def test_a_quoted_key_is_written_again_in_place() -> None:
+    text = CATALOG.replace('base_url = "http://cpu-host:8080/v1"', '"base_url" = "http://old/v1"')
+    edited = set_provider_values(text, "cpu-host", {"base_url": "http://cpu-host:9090/v1"})
+    assert _provider(edited, "cpu-host")["base_url"] == "http://cpu-host:9090/v1"
+    assert "http://old/v1" not in edited
+    assert len(edited.splitlines()) == len(text.splitlines())
+
+
+def test_an_edit_that_does_not_say_what_was_meant_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Whatever the cause, a result that parses to something else is never returned.
+    monkeypatch.setattr(catalog_edit, "_set_value", lambda lines, *_: lines)
+    with pytest.raises(CatalogEditError, match="does not say what was meant"):
+        set_provider_values(CATALOG, "cpu-host", {"base_url": "http://cpu-host:9090/v1"})
+
+
+def test_a_catalog_with_windows_line_endings_keeps_them(tmp_path: Path) -> None:
+    paths = TauPaths(home=tmp_path)
+    catalog = user_catalog_path(paths)
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.write_bytes(LAB.replace("\n", "\r\n").encode())
+
+    save_provider_values(
+        "lab", {"base_url": "http://lab.invalid/v2", "credential_name": "lab"}, paths=paths
+    )
+    save_served_window("lab", "mimo", 98304, paths=paths)
+
+    data = catalog.read_bytes()
+    assert data.count(b"\n") == data.count(b"\r\n")
+    edited = data.decode()
+    assert _provider(edited, "lab")["base_url"] == "http://lab.invalid/v2"
+    assert _provider(edited, "lab")["context_windows"] == {"mimo": 98304}
+
+
+def test_a_catalog_that_is_a_symbolic_link_stays_one(tmp_path: Path) -> None:
+    paths = TauPaths(home=tmp_path / "home")
+    kept = tmp_path / "dotfiles" / "catalog.toml"
+    kept.parent.mkdir()
+    kept.write_text(LAB, encoding="utf-8")
+    catalog = user_catalog_path(paths)
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.symlink_to(kept)
+
+    save_provider_values("lab", {"base_url": "http://lab.invalid/v2"}, paths=paths)
+
+    assert catalog.is_symlink()
+    assert _provider(kept.read_text(encoding="utf-8"), "lab")["base_url"] == "http://lab.invalid/v2"

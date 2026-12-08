@@ -164,6 +164,7 @@ def test_registered_commands_are_pi_aligned(tmp_path: Path) -> None:
         "name",
         "new",
         "prompts",
+        "providers",
         "queue",
         "quit",
         "reasoning-guard",
@@ -186,6 +187,7 @@ def test_local_command_requests_host_action(tmp_path: Path) -> None:
     session = FakeSession(tmp_path)
 
     assert registry.execute(session, "/local").local_requested is True
+    assert registry.execute(session, "/providers").providers_requested is True
     assert (
         registry.execute(session, "/local extra").message
         == "Unexpected argument 'extra'.\nUsage: /local"

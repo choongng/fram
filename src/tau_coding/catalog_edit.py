@@ -1,11 +1,16 @@
-"""Set a provider's context windows in a catalog file, keeping everything else.
+"""Set a provider's values in a catalog file, keeping everything else.
 
 The user catalog is often written by hand, with comments explaining why a
 model is set up the way it is. Rewriting the file from parsed data would drop
-them, so these edits touch only the keys of the provider's
-`[providers.context_windows]` table. A file shaped some other way (an inline
-`context_windows`) is refused rather than guessed at, and every result is
-parsed again to prove it says what was meant.
+them, so these edits touch only what they set: the keys of the provider's
+`[providers.context_windows]` table, or one of its own top-level keys, such
+as `base_url` or `models`, whose line (or lines) is written again. A file
+shaped some other way (an inline `context_windows`) is refused rather than
+guessed at, and every result is parsed again to prove it says what was meant.
+
+The comment at the end of a line that is written again is kept; one inside a
+value that spans lines goes with the lines it was on. The file's line endings
+are kept, as is a symbolic link to it.
 """
 
 from __future__ import annotations
@@ -17,7 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tau_coding.catalog_loader import user_catalog_path, write_user_catalog_text
+from tau_coding.catalog_loader import (
+    read_user_catalog_text,
+    user_catalog_path,
+    write_user_catalog_text,
+)
 from tau_coding.paths import TauPaths
 
 _HEADER = re.compile(r"^\s*(\[\[?)\s*([^\[\]]+?)\s*(\]\]?)\s*(#.*)?$")
@@ -45,12 +54,13 @@ def set_context_windows(text: str, provider: str, windows: Mapping[str, int]) ->
     in a shape this does not edit.
     """
     _provider_table(text, provider)
+    text, crlf = _to_lf(text)
     lines = text.splitlines(keepends=True)
     if windows:
         lines = _set_windows(lines, _find_block(lines, provider), windows)
     edited = "".join(lines)
     _check(edited, provider, windows)
-    return edited
+    return _from_lf(edited, crlf)
 
 
 def save_served_window(
@@ -62,13 +72,113 @@ def save_served_window(
     or cannot be edited in place, and `CatalogError` when the result would not
     load.
     """
+    return save_context_windows(provider, {model: window}, paths=paths)
+
+
+def save_context_windows(
+    provider: str, windows: Mapping[str, int], *, paths: TauPaths | None = None
+) -> Path:
+    """Write windows for some of a provider's models into the user catalog.
+
+    Raises as `save_served_window` does.
+    """
     path = user_catalog_path(paths)
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = read_user_catalog_text(paths)
     try:
-        edited = set_context_windows(text, provider, {model: window})
+        edited = set_context_windows(text, provider, windows)
     except CatalogEditError as exc:
         raise CatalogEditError(f"{path}: {exc}") from exc
     return write_user_catalog_text(edited, paths)
+
+
+type ProviderValue = str | Sequence[str]
+"""A top-level key's value that `set_provider_values` writes: text or a list of it."""
+
+
+def set_provider_values(text: str, provider: str, values: Mapping[str, ProviderValue]) -> str:
+    """Return `text` with these top-level keys of `provider`'s block set.
+
+    A key already there has its line, or the lines its value spans, written
+    again: the comment ending a one-line value is kept, comments inside a
+    value over several lines go with it. A key not there is added
+    after the block's last top-level key. Raises `CatalogEditError` when the
+    provider is not in `text`.
+    """
+    _provider_table(text, provider)
+    text, crlf = _to_lf(text)
+    lines = text.splitlines(keepends=True)
+    for key, value in values.items():
+        lines = _set_value(lines, _find_block(lines, provider), key, value)
+    edited = "".join(lines)
+    table = _provider_table(edited, provider)
+    if any(table.get(key) != _plain(value) for key, value in values.items()):
+        raise CatalogEditError("the edited catalog does not say what was meant; nothing written")
+    return _from_lf(edited, crlf)
+
+
+def save_provider_values(
+    provider: str, values: Mapping[str, ProviderValue], *, paths: TauPaths | None = None
+) -> Path:
+    """Write `values` into `provider`'s block of the user catalog.
+
+    Raises `CatalogEditError` when the user catalog does not define
+    `provider`, and `CatalogError` when the result would not load.
+    """
+    path = user_catalog_path(paths)
+    text = read_user_catalog_text(paths)
+    try:
+        edited = set_provider_values(text, provider, values)
+    except CatalogEditError as exc:
+        raise CatalogEditError(f"{path}: {exc}") from exc
+    return write_user_catalog_text(edited, paths)
+
+
+def _plain(value: ProviderValue) -> str | list[str]:
+    return value if isinstance(value, str) else list(value)
+
+
+def _set_value(lines: list[str], block: _Block, key: str, value: ProviderValue) -> list[str]:
+    rendered = _toml_string(value) if isinstance(value, str) else _toml_list(value)
+    name = re.escape(key)
+    pattern = re.compile(rf"""\s*(?:{name}|"{name}"|'{name}')\s*=""")
+    for index in range(block.start + 1, block.root_end):
+        if not pattern.match(lines[index]):
+            continue
+        indent = lines[index][: len(lines[index]) - len(lines[index].lstrip())]
+        end = _value_end(lines, index, block.root_end)
+        comment = _trailing_comment(lines[index]) if end == index + 1 else ""
+        return [*lines[:index], f"{indent}{key} = {rendered}{comment}\n", *lines[end:]]
+    at = _before_trailing_notes(lines, block.start, block.root_end)
+    lines = _ending_line(lines, at - 1)
+    return [*lines[:at], f"{key} = {rendered}\n", *lines[at:]]
+
+
+def _trailing_comment(line: str) -> str:
+    """The comment that ends a one-line key-value pair, with the space before it."""
+    body = line.rstrip("\n")
+    for at, char in enumerate(body):
+        # A `#` inside a string leaves the text before it unparsed.
+        if char == "#" and _parse_line(body[:at]) is not None:
+            spaces = len(body[:at]) - len(body[:at].rstrip())
+            return body[at - spaces :]
+    return ""
+
+
+def _to_lf(text: str) -> tuple[str, bool]:
+    """`text` with Windows line endings made `\\n`, and whether it had them."""
+    return text.replace("\r\n", "\n"), "\r\n" in text
+
+
+def _from_lf(text: str, crlf: bool) -> str:
+    return text.replace("\n", "\r\n") if crlf else text
+
+
+def _value_end(lines: Sequence[str], start: int, limit: int) -> int:
+    """One past the last line of the key-value pair that starts at `start`."""
+    for end in range(start + 1, limit + 1):
+        if _parse_line("".join(lines[start:end])) is not None:
+            return end
+    raise CatalogEditError(f"the value on line {start + 1} does not parse; edit it by hand")
 
 
 def _provider_table(text: str, provider: str) -> dict[str, Any]:
@@ -195,10 +305,22 @@ def _toml_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _toml_list(values: Sequence[str]) -> str:
+    return "[" + ", ".join(_toml_string(value) for value in values) + "]"
+
+
 def _toml_key(value: str) -> str:
     if value and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", value):
         return value
     return _toml_string(value)
 
 
-__all__ = ["CatalogEditError", "save_served_window", "set_context_windows"]
+__all__ = [
+    "CatalogEditError",
+    "ProviderValue",
+    "save_context_windows",
+    "save_provider_values",
+    "save_served_window",
+    "set_context_windows",
+    "set_provider_values",
+]

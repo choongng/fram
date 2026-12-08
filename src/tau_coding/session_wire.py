@@ -94,6 +94,7 @@ from tau_coding.credentials import OAuthCredential
 from tau_coding.events import CodingSessionEvent
 from tau_coding.extensions.api import NotifyLevel, Placement, confirm_options
 from tau_coding.project_trust import ProjectTrustResolution
+from tau_coding.provider_admin import ProviderEdit, ProviderInfo, ProviderProbe, ServedModel
 from tau_coding.provider_login import CustomProviderLogin, LogoutResult
 from tau_coding.reasoning_guard import ReasoningGuardSetting
 from tau_coding.reload import CodingReloadSummary
@@ -577,6 +578,16 @@ class SessionCalls(Protocol):
 
     async def refresh_model_catalogs(self) -> None: ...
 
+    async def list_providers(self) -> Sequence[ProviderInfo]: ...
+
+    async def save_provider_edit(self, edit: ProviderEdit) -> None: ...
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe: ...
+
+    async def add_provider_models(
+        self, provider_name: str, served: Sequence[ServedModel]
+    ) -> None: ...
+
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]: ...
 
     async def set_thinking_default(self, choice: ModelChoice, level: str | None) -> None: ...
@@ -716,6 +727,10 @@ _SESSION_METHODS = (
     "save_custom_provider",
     "forget_login",
     "refresh_model_catalogs",
+    "list_providers",
+    "save_provider_edit",
+    "probe_provider_models",
+    "add_provider_models",
     "toggle_scoped_model",
     "set_thinking_default",
     "cycle_scoped_model",
@@ -1168,6 +1183,18 @@ class SessionServer:
 
     async def refresh_model_catalogs(self) -> None:
         await self._client.refresh_model_catalogs()
+
+    async def list_providers(self) -> Sequence[ProviderInfo]:
+        return list(await self._client.list_providers())
+
+    async def save_provider_edit(self, edit: ProviderEdit) -> None:
+        await self._client.save_provider_edit(edit)
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe:
+        return await self._client.probe_provider_models(provider_name)
+
+    async def add_provider_models(self, provider_name: str, served: Sequence[ServedModel]) -> None:
+        await self._client.add_provider_models(provider_name, served)
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> Sequence[ModelChoice]:
         return list(await self._client.toggle_scoped_model(choice))
@@ -1685,6 +1712,25 @@ class RemoteSessionClient:
     async def refresh_model_catalogs(self) -> None:
         await self._calls.refresh_model_catalogs()
 
+    # The providers of the server's home. A server of a build without these
+    # calls says so, as for logins.
+
+    async def list_providers(self) -> tuple[ProviderInfo, ...]:
+        async with _provider_calls():
+            return tuple(await self._calls.list_providers())
+
+    async def save_provider_edit(self, edit: ProviderEdit) -> None:
+        async with _provider_calls():
+            await self._calls.save_provider_edit(edit)
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe:
+        async with _provider_calls():
+            return await self._calls.probe_provider_models(provider_name)
+
+    async def add_provider_models(self, provider_name: str, served: Sequence[ServedModel]) -> None:
+        async with _provider_calls():
+            await self._calls.add_provider_models(provider_name, list(served))
+
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]:
         return tuple(await self._calls.toggle_scoped_model(choice))
 
@@ -1786,6 +1832,18 @@ async def _login_calls() -> typing.AsyncIterator[None]:
             raise
         raise LoginsNotSupportedError(
             "Logins are not supported by this server; log in where the session runs"
+        ) from exc
+
+
+@contextlib.asynccontextmanager
+async def _provider_calls() -> typing.AsyncIterator[None]:
+    try:
+        yield
+    except RemoteError as exc:
+        if exc.code != "no_such_method":
+            raise
+        raise NotImplementedError(
+            "This server cannot manage providers; manage them where the session runs"
         ) from exc
 
 

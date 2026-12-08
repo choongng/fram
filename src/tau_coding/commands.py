@@ -171,6 +171,7 @@ class CommandResult:
     login_picker_requested: bool = False
     custom_provider_login_requested: bool = False
     local_requested: bool = False
+    providers_requested: bool = False
     sidebar_toggle_requested: bool = False
     login_provider: str | None = None
     login_method: str | None = None
@@ -613,6 +614,15 @@ def create_default_command_registry() -> CommandRegistry:
             description="Show or hide the TUI sidebar for this session.",
             handler=_sidebar_command,
             search_terms=("toggle", "visibility", "panel"),
+        )
+    )
+    registry.register(
+        SlashCommand(
+            name="providers",
+            args=CommandArgs(),
+            description="List, edit and probe your providers.",
+            handler=_providers_command,
+            search_terms=("endpoints", "api keys", "models"),
         )
     )
     registry.register(
@@ -1132,6 +1142,10 @@ def _theme_command(context: CommandContext) -> CommandResult:
 
 def _local_command(context: CommandContext) -> CommandResult:
     return CommandResult(handled=True, local_requested=True)
+
+
+def _providers_command(context: CommandContext) -> CommandResult:
+    return CommandResult(handled=True, providers_requested=True)
 
 
 def _sidebar_command(context: CommandContext) -> CommandResult:

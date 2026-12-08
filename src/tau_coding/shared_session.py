@@ -59,6 +59,8 @@ QUEUED_CALLS = frozenset(
         "save_custom_provider",
         "forget_login",
         "refresh_model_catalogs",
+        "save_provider_edit",
+        "add_provider_models",
         "toggle_scoped_model",
         "cycle_scoped_model",
         "set_thinking_level",

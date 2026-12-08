@@ -27,6 +27,7 @@ from rich.terminal_theme import TerminalTheme
 from rich.text import Text
 from textual import constants as textual_constants
 from textual import events, on
+from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingsMap
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -186,6 +187,12 @@ from tau_coding.tui.local_backends import (
     LocalSearchResultsScreen,
 )
 from tau_coding.tui.project_trust import ProjectTrustScreen
+from tau_coding.tui.providers_screen import (
+    PROVIDERS_CSS,
+    ProviderEditScreen,
+    ProviderProbeScreen,
+    ProvidersScreen,
+)
 from tau_coding.tui.settings_screen import SettingsScreen, command_row
 from tau_coding.tui.state import (
     TuiState,
@@ -4866,7 +4873,8 @@ class TauTuiApp(RowKeys, App[None]):
     """Interactive Textual frontend for a coding session, held as a `SessionClient`."""
 
     TITLE = BRANDING.product_name
-    CSS = """
+    CSS = (
+        """
     Screen {
         layout: vertical;
         background: $tau-screen-background;
@@ -5902,6 +5910,8 @@ class TauTuiApp(RowKeys, App[None]):
         color: $tau-muted-text;
     }
     """
+        + PROVIDERS_CSS
+    )
     BINDINGS: ClassVar[list[BindingEntry]] = []
 
     def __init__(
@@ -6636,6 +6646,8 @@ class TauTuiApp(RowKeys, App[None]):
                 self._open_custom_provider_login()
             if command.local_requested:
                 self._open_local_backend_picker()
+            if command.providers_requested:
+                self._open_providers_screen()
             if command.sidebar_toggle_requested:
                 self._toggle_sidebar_visibility()
             if command.login_provider is not None:
@@ -8327,6 +8339,9 @@ class TauTuiApp(RowKeys, App[None]):
         ):
             self.screen.action_cursor_down()
             return
+        if isinstance(self.screen, ProvidersScreen | ProviderEditScreen | ProviderProbeScreen):
+            # The key is the dialog's own, for its focused list or select.
+            raise SkipAction
         if not self._completion_state.items:
             if self.action_return_to_blank_prompt():
                 return
@@ -8368,6 +8383,9 @@ class TauTuiApp(RowKeys, App[None]):
         ):
             self.screen.action_cursor_up()
             return
+        if isinstance(self.screen, ProvidersScreen | ProviderEditScreen | ProviderProbeScreen):
+            # The key is the dialog's own, for its focused list or select.
+            raise SkipAction
         if not self._completion_state.items:
             if await self.action_edit_queued_message():
                 return
@@ -9345,6 +9363,19 @@ class TauTuiApp(RowKeys, App[None]):
             )
         )
 
+    def _open_providers_screen(self) -> None:
+        """Open the providers screen, which edits the session's home through its client."""
+        if self._is_session_running():
+            self._notify("Providers can be changed only between runs.", severity="warning")
+            return
+        self.push_screen(
+            ProvidersScreen(
+                self.client,
+                theme=self.tui_settings.resolved_theme,
+                add_provider=self._open_custom_provider_login,
+            )
+        )
+
     def _open_extensions_screen(self) -> None:
         """Open the screen that switches the user's extensions off and on."""
         if self._is_session_running():
@@ -9588,6 +9619,7 @@ class TauTuiApp(RowKeys, App[None]):
             "local": self._open_local_backend_picker,
             "login": self._open_login_picker,
             "custom-provider": self._open_custom_provider_login,
+            "providers": self._open_providers_screen,
         }
         opener = openers.get(key)
         if opener is not None:

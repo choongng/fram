@@ -36,6 +36,7 @@ any other, so a command shown without arguments refuses one.
 | `/tools` | Browse active tools and open their full descriptions |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |
+| `/providers` | List your providers; edit one, or ask a custom server what it serves and add its models; interactive-only |
 | `/local` | Choose and manage a registered local backend; interactive-only. Compatible llama.cpp routers add explicit load/unload, Hugging Face GGUF search, and server-side download actions with confirmation and reconciliation. |
 | `/sidebar` | Toggle the sidebar for this session without changing `tui.json` |
 | `/logout [provider]` | Remove saved credentials for a built-in or custom provider |

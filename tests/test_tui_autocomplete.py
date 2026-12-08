@@ -7,6 +7,7 @@ from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.skills import Skill
 from tau_coding.tui.autocomplete import (
     ChoiceSource,
+    CompletionKind,
     CompletionOption,
     CompletionState,
     build_completion_state,
@@ -364,7 +365,9 @@ def test_provider_argument_completion_is_not_available() -> None:
         choices=_named("providers", "openai", "local"),
     )
 
-    assert state.items == ()
+    # `/provider` is not a command, so its words are not offered; the
+    # `/providers` command it begins may be.
+    assert all(item.kind is CompletionKind.COMMAND for item in state.items)
 
 
 def test_login_argument_completion_uses_available_providers() -> None:

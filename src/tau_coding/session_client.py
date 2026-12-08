@@ -57,6 +57,7 @@ from tau_exec import Sink, Workspace
 if TYPE_CHECKING:
     from tau_coding.credentials import OAuthCredential
     from tau_coding.project_trust import ProjectTrustResolution
+    from tau_coding.provider_admin import ProviderEdit, ProviderInfo, ProviderProbe, ServedModel
     from tau_coding.provider_login import CustomProviderLogin, LogoutResult
     from tau_coding.reload import CodingReloadSummary
     from tau_coding.resources import ResourceDiagnostic, ThemeFile
@@ -574,6 +575,27 @@ class SessionClient(Protocol):
         ...
 
     async def refresh_model_catalogs(self) -> None: ...
+
+    # -- providers -----------------------------------------------------------
+    #
+    # The providers of the session's home, as for logins. A save reloads the
+    # session's provider settings.
+
+    async def list_providers(self) -> tuple[ProviderInfo, ...]:
+        """Return the providers the session's home knows."""
+        ...
+
+    async def save_provider_edit(self, edit: ProviderEdit) -> None:
+        """Save what the providers screen edits of one provider."""
+        ...
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe:
+        """Ask a custom provider's server what it serves; nothing is written."""
+        ...
+
+    async def add_provider_models(self, provider_name: str, served: Sequence[ServedModel]) -> None:
+        """List `served` in a custom provider's catalog entry, with their windows."""
+        ...
 
     async def toggle_scoped_model(self, choice: ModelChoice) -> tuple[ModelChoice, ...]: ...
 
