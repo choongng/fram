@@ -47,7 +47,7 @@ from tau_ai.env import (
     CacheRetention,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
@@ -180,7 +180,7 @@ class AnthropicProvider:
             ) as response:
                 if response.status_code >= 400:
                     return None
-                async for line in response.aiter_lines():
+                async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                     event = _parse_sse_line(line)
                     if event is None:
                         continue
@@ -369,7 +369,7 @@ class AnthropicProvider:
                         finish_reason: str | None = None
                         usage: Usage | None = None
 
-                        async for line in response.aiter_lines():
+                        async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                             if signal is not None and signal.is_cancelled():
                                 return
 

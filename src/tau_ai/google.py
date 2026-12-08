@@ -36,7 +36,7 @@ from tau_ai.content import (
 )
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
@@ -157,7 +157,7 @@ class GoogleGenerativeAIProvider:
                             return
 
                         yield ProviderResponseStartEvent(model=model)
-                        async for line in response.aiter_lines():
+                        async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                             if signal is not None and signal.is_cancelled():
                                 return
                             event = _parse_sse_line(line)

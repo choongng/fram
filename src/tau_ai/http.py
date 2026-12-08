@@ -9,6 +9,11 @@ from typing import Any
 
 import httpx2
 
+PROVIDER_LINE_LIMIT: int | None = None
+"""The longest line a provider's event stream may send (`aiter_lines`'s
+`max_line_length`): none. One event may carry a whole response, images and all,
+past httpx2's default of 1 MiB, and the provider is one Tau chose to call."""
+
 _PROXY_ENV_VARS = (
     "HTTP_PROXY",
     "HTTPS_PROXY",

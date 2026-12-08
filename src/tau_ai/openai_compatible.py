@@ -53,7 +53,7 @@ from tau_ai.content import (
 )
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import (
     provider_error_detail_from_mapping,
     provider_http_error_detail,
@@ -1548,7 +1548,7 @@ def _is_json_response(response: httpx2.Response) -> bool:
 
 async def _response_lines(response: httpx2.Response) -> AsyncGenerator[str]:
     """Every line the server sends, so a keep-alive comment counts as activity."""
-    async for line in response.aiter_lines():
+    async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
         yield line
 
 

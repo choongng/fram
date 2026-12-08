@@ -44,7 +44,7 @@ from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import provider_http_error_message
 from tau_ai.model_catalog import RuntimeModel, RuntimeModelCatalog, RuntimeThinkingLevel
 from tau_ai.model_limits import RuntimeModelLimits
@@ -720,7 +720,7 @@ async def _codex_provider_events(
 
 async def _iter_sse_objects(response: httpx2.Response) -> AsyncIterator[dict[str, JSONValue]]:
     data_lines: list[str] = []
-    async for line in response.aiter_lines():
+    async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
         stripped = line.strip()
         if not stripped:
             if data_lines:
