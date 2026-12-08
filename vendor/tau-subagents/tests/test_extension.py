@@ -2351,7 +2351,9 @@ async def test_agents_menu_stops_running_agent(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
+    manager = SimpleNamespace(
+        runs={"agent-1": run}, viewable_runs=lambda: [run], definitions=_no_definitions
+    )
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],  # top: Running agents (…)
@@ -2373,7 +2375,9 @@ async def test_agents_menu_steers_queued_agent(tmp_path: Path) -> None:
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="queued")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
+    manager = SimpleNamespace(
+        runs={"agent-1": run}, viewable_runs=lambda: [run], definitions=_no_definitions
+    )
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],
@@ -2396,7 +2400,9 @@ async def test_agents_menu_shows_finished_result(tmp_path: Path) -> None:
     run = _menu_run(
         _extension_module(), status="completed", result_text="All done here"
     )
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
+    manager = SimpleNamespace(
+        runs={"agent-1": run}, viewable_runs=lambda: [run], definitions=_no_definitions
+    )
     ui = ScriptedUi(
         selects=[
             lambda options: options[0],
@@ -2421,7 +2427,9 @@ async def test_agents_menu_opens_conversation_via_component_seam(tmp_path: Path)
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
+    manager = SimpleNamespace(
+        runs={"agent-1": run}, viewable_runs=lambda: [run], definitions=_no_definitions
+    )
 
     opened: list[str] = []
 
@@ -2450,7 +2458,9 @@ async def test_agents_menu_degrades_to_actions_without_controller(tmp_path: Path
     _load_runtime(tmp_path)
     menu = _submodule("agents_menu")
     run = _menu_run(_extension_module(), status="running")
-    manager = SimpleNamespace(runs={"agent-1": run}, definitions=_no_definitions)
+    manager = SimpleNamespace(
+        runs={"agent-1": run}, viewable_runs=lambda: [run], definitions=_no_definitions
+    )
 
     ui = ScriptedUi(
         selects=[

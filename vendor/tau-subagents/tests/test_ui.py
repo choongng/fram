@@ -77,7 +77,9 @@ def _run(
 
 
 def _manager(*runs: AgentRun) -> SimpleNamespace:
-    return SimpleNamespace(runs={run.agent_id: run for run in runs})
+    manager = SimpleNamespace(runs={run.agent_id: run for run in runs})
+    manager.viewable_runs = lambda: list(manager.runs.values())
+    return manager
 
 
 class _Harness(App):

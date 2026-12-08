@@ -528,7 +528,7 @@ async def test_menu_lists_and_cancels_scheduled_job(tmp_path) -> None:  # noqa: 
     store_module = _store_module()
     job = _make_job(store_module, id="job-1", name="deploy watch", schedule="5m")
     scheduler = _FakeScheduler([job])
-    manager = SimpleNamespace(runs={}, definitions=_no_definitions)
+    manager = SimpleNamespace(runs={}, viewable_runs=list, definitions=_no_definitions)
     ui = ScriptedUi(
         selects=[
             lambda options: next(o for o in options if o.startswith("Scheduled jobs")),
