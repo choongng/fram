@@ -959,11 +959,10 @@ async def test_a_write_during_an_edit_of_the_file_waits_for_it(workspace: Worksp
     assert (await workspace.read_file("shared.txt")).data == b"new=1\n"
 
 
-async def test_edit_writes_the_platform_line_ending_on_every_line(workspace: Workspace) -> None:
-    # The file is read and written as text, so Windows line endings survive
-    # only on Windows, and a lone carriage return nowhere.
-    platform = (await workspace.info()).platform
-    ending = b"\r\n" if platform == "win32" else b"\n"
+async def test_edit_writes_the_files_line_ending_on_every_line(workspace: Workspace) -> None:
+    # The first line ends in \r\n, so every line does after the edit, the one
+    # that ended in a lone carriage return too.
+    ending = b"\r\n"
     await workspace.write_file("dos.txt", b"one\r\ntwo\r\nthree\rfour\n")
 
     result = await workspace.edit_file("dos.txt", [TextEdit("two\nthree", "2\n3")])

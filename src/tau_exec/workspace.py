@@ -431,11 +431,10 @@ class Workspace(Protocol):
         concurrent edits and writes of one path through this process do not lose
         each other's work.
 
-        The file is read and written as text. A leading byte-order mark is kept.
-        Line endings are not: ``\\r\\n`` and a lone ``\\r`` are read as ``\\n``,
-        and the file is written back with the line ending of the executor's
-        platform (``\\n`` everywhere but Windows), on every line and not only on
-        the ones edited.
+        A leading byte-order mark is kept, and so is the file's line ending:
+        when its first line ends in ``\\r\\n``, every line, and not only the
+        ones edited, is written back with ``\\r\\n``, and otherwise with
+        ``\\n``. A lone ``\\r`` is read as a line ending too.
 
         Raises `ToolInputError` when the file is missing or is a directory, and
         when an edit's old text is empty, absent or ambiguous, when two edits

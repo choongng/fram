@@ -393,10 +393,8 @@ async def test_edit_reports_the_blocks_replaced_and_the_change(tmp_path: Path) -
         ),
         "first_changed_line": 2,
     }
-    # The file is read and written as text, so on POSIX its Windows line
-    # endings come back as plain newlines.
-    if os.name == "posix":
-        assert (tmp_path / "a.txt").read_bytes() == b"one\n2\n3\n"
+    # Its Windows line endings are kept.
+    assert (tmp_path / "a.txt").read_bytes() == b"one\r\n2\r\n3\r\n"
 
 
 async def test_edit_accepts_the_legacy_single_replacement_form(tmp_path: Path) -> None:
@@ -540,9 +538,7 @@ async def test_edit_keeps_a_byte_order_mark_and_leaves_it_out_of_the_diff(
     assert isinstance(result.details, dict)
     assert result.details["diff"] == "- one\n+ 1\n  two"
     assert result.details["first_changed_line"] == 1
-    # Read and written as text, so Windows line endings come back as this
-    # platform's own.
-    assert (tmp_path / "bom.txt").read_bytes() == b"\xef\xbb\xbf1\ntwo\n"
+    assert (tmp_path / "bom.txt").read_bytes() == b"\xef\xbb\xbf1\r\ntwo\r\n"
 
 
 async def test_edit_expands_another_users_home_in_a_missing_path(tmp_path: Path) -> None:
