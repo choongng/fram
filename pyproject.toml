@@ -35,6 +35,7 @@ tau-exec = "tau_exec.daemon:main"
 
 [dependency-groups]
 dev = [
+    "ipython>=8",
     "mypy>=1.10",
     "pytest>=8.0",
     "pytest-xdist>=3.5",

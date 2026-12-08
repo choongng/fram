@@ -31,6 +31,12 @@ PACKAGE_DIR = Path(tau_exec.__file__).resolve().parent
 # compiled half).
 DECLARED_DEPENDENCIES: frozenset[str] = frozenset({"PIL", "cbor2", "_cbor2"})
 ALLOWED_ROOTS = sys.stdlib_module_names | DECLARED_DEPENDENCIES | {"tau_exec", "tau_wire"}
+# The kernel script is copied into the workspace and run by the workspace's own
+# Python, which must have IPython; Tau never imports these where it runs, and
+# imports them only inside the functions the kernel calls.
+KERNEL_ONLY: dict[str, frozenset[str]] = {
+    "ipython_kernel.py": frozenset({"IPython", "traitlets"}),
+}
 
 
 def imported_roots(source: str) -> set[str]:
@@ -51,7 +57,11 @@ def test_tau_exec_imports_only_the_standard_library_its_dependencies_and_itself(
     offenders = {
         path.relative_to(PACKAGE_DIR).as_posix(): sorted(foreign)
         for path in modules
-        if (foreign := imported_roots(path.read_text(encoding="utf-8")) - ALLOWED_ROOTS)
+        if (
+            foreign := imported_roots(path.read_text(encoding="utf-8"))
+            - ALLOWED_ROOTS
+            - KERNEL_ONLY.get(path.relative_to(PACKAGE_DIR).as_posix(), frozenset())
+        )
     }
 
     assert offenders == {}
