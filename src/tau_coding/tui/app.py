@@ -7205,6 +7205,25 @@ class TauTuiApp(RowKeys, App[None]):
             return True
         return False
 
+    def _drop_unadded_prompt_rows(self, run_id: int) -> None:
+        """Take away the rows of the run's prompts that the session did not add.
+
+        A run that ends without confirming the prompt it showed early left it
+        out of the conversation: an extension's `input` hook answered it
+        itself, and what the hook added is shown instead.
+        """
+        texts = [text for pending, text in self._optimistic_user_messages if pending == run_id]
+        if not texts:
+            return
+        for text in texts:
+            for index in range(len(self.state.items) - 1, -1, -1):
+                item = self.state.items[index]
+                if item.role == "user" and item.custom_type is None and item.text == text:
+                    del self.state.items[index]
+                    break
+        self._clear_optimistic_user_messages(run_id=run_id)
+        self._refresh()
+
     def _clear_optimistic_user_messages(self, *, run_id: int) -> None:
         """Drop unconfirmed optimistic messages once their run is no longer active."""
         self._optimistic_user_messages = [
@@ -8140,6 +8159,7 @@ class TauTuiApp(RowKeys, App[None]):
                 details=details,
                 prepared=prepared_text is not None,
             )
+            self._drop_unadded_prompt_rows(active_run_id)
         except _PromptRunSuperseded:
             # A newer run owns the transcript; this one's events are dropped.
             pass

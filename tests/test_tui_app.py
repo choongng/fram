@@ -5161,6 +5161,27 @@ async def test_tui_transformed_prompt_replaces_optimistic_user_message() -> None
 
 
 @pytest.mark.anyio
+async def test_tui_prompt_an_input_hook_answered_loses_its_early_row() -> None:
+    # An extension's `input` hook answers the prompt itself: the session adds
+    # the hook's message, not the typed text, so the row shown early goes.
+    note = CustomMessage(custom_type="note", content="noted: buy milk")
+    session = FakeSession(
+        events=[MessageStartEvent(message=note), MessageEndEvent(message=note)],
+    )
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app._submit_prompt("note buy milk")
+        await pilot.pause()
+        await pilot.pause()
+
+        roles = [(item.role, item.text) for item in app.state.items]
+
+    assert ("user", "note buy milk") not in roles
+    assert any(role == "custom" for role, _text in roles)
+
+
+@pytest.mark.anyio
 async def test_tui_submit_prompt_does_not_optimistically_append_slash_commands() -> None:
     session = FakeSession(
         events=[
