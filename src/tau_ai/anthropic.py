@@ -388,6 +388,7 @@ class AnthropicProvider:
                         tool_builders: dict[int, _AnthropicToolBuilder] = {}
                         finish_reason: str | None = None
                         stopped = False
+                        done = False
                         usage: Usage | None = None
 
                         async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
@@ -395,8 +396,9 @@ class AnthropicProvider:
                                 return
 
                             if _is_done_line(line):
-                                # A gateway's end of stream, in place of message_stop.
-                                stopped = True
+                                # A gateway's end of stream, in place of message_stop:
+                                # the end of an answer that is whole (see below).
+                                done = True
                                 break
                             event = _parse_sse_line(line)
                             if event is None:
@@ -433,6 +435,7 @@ class AnthropicProvider:
                                     # of its own, or later signatures land one off.
                                     index = int(chunk.get("index", 0))
                                     thinking_blocks.setdefault(index, _AnthropicThinkingBuilder())
+                                    emitted_thinking = True
                                     yield ProviderThinkingDeltaEvent(delta="", new_block=True)
                                 elif isinstance(block, Mapping) and block.get("type") == "tool_use":
                                     index = int(chunk.get("index", 0))
@@ -468,6 +471,7 @@ class AnthropicProvider:
                                 elif delta_type == "signature_delta":
                                     signature = _string_or_empty(delta.get("signature"))
                                     if signature:
+                                        emitted_thinking = True
                                         index = int(chunk.get("index", 0))
                                         thinking_builder = thinking_blocks.setdefault(
                                             index, _AnthropicThinkingBuilder()
@@ -529,7 +533,11 @@ class AnthropicProvider:
                                 return
                             continue
 
-                        if finish_reason is None and not stopped:
+                        if (
+                            finish_reason is None
+                            and not stopped
+                            and not (done and _answer_is_whole(content_parts, tool_builders))
+                        ):
                             # The stream ended before the model finished. Text or
                             # a tool call already sent is not asked for again, and
                             # a partial call must not run: an error keeping what
@@ -677,6 +685,10 @@ class _AnthropicToolBuilder:
         self.id = ""
         self.name = ""
         self.arguments_parts: list[str] = []
+
+    def arguments_complete(self) -> bool:
+        arguments_text = "".join(self.arguments_parts)
+        return not arguments_text or _loads_object(arguments_text) is not None
 
     def build(self) -> ToolCall:
         arguments_text = "".join(self.arguments_parts)
@@ -1122,6 +1134,16 @@ def _anthropic_tool(
     if cache_control is not None:
         payload["cache_control"] = dict(cache_control)
     return payload
+
+
+def _answer_is_whole(
+    content_parts: list[str], tool_builders: dict[int, _AnthropicToolBuilder]
+) -> bool:
+    """Whether `[DONE]` can end the reply: an answer arrived, and every tool call
+    in it has arguments that parse, so none is cut off part way."""
+    if not content_parts and not tool_builders:
+        return False
+    return all(builder.arguments_complete() for builder in tool_builders.values())
 
 
 def _is_done_line(line: str) -> bool:

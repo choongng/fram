@@ -376,6 +376,60 @@ async def test_a_connection_dropped_after_only_thinking_is_retried_once() -> Non
 
 
 @pytest.mark.anyio
+async def test_a_stream_error_after_only_thinking_is_retried_once() -> None:
+    start = {"type": "message_start", "message": {"usage": {}}}
+    overloaded = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
+    events, requests = await _stream_bodies(_sse(start, _HMM, overloaded), _OK)
+
+    assert requests == 2
+    (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
+    assert "after thinking, then stream error (overloaded_error)" in retry.message
+    assert events[-1].message.text == "ok"
+
+    # The one retry after thinking is shared: a clean cut after thinking spends
+    # it, so a dropped connection after thinking next is not asked again.
+    events, requests = await _stream_bodies(_sse(start, _HMM), _Dropped(_sse(start, _HMM)), _OK)
+    assert requests == 2
+    assert isinstance(events[-1], AssistantErrorEvent)
+
+
+@pytest.mark.anyio
+async def test_a_signature_alone_counts_as_thinking_for_the_one_retry() -> None:
+    start = {"type": "message_start", "message": {"usage": {}}}
+    signed = {**_THINKING, "delta": {"type": "signature_delta", "signature": "sig"}}
+    _events, requests = await _stream_bodies(
+        _Dropped(_sse(start, signed)), _Dropped(_sse(start, signed)), _OK
+    )
+
+    assert requests == 2
+
+
+@pytest.mark.anyio
+async def test_a_done_sentinel_does_not_end_a_reply_with_no_whole_answer() -> None:
+    start = {"type": "message_start", "message": {"usage": {}}}
+    # Nothing yet: retried, as a stream cut short.
+    events, requests = await _stream_bodies(_sse(start) + "data: [DONE]\n\n", _OK)
+    assert requests == 2
+    assert events[-1].message.text == "ok"
+
+    # A tool call cut part way must not run.
+    tool_start = {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "tool_use", "id": "call-1", "name": "bash"},
+    }
+    half = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": '{"command": "rm'},
+    }
+    events, requests = await _stream_bodies(_sse(start, tool_start, half) + "data: [DONE]\n\n")
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert "tool call" in events[-1].error.error_message
+
+
+@pytest.mark.anyio
 async def test_a_done_sentinel_ends_a_stream_without_message_stop() -> None:
     # A gateway may end with [DONE] alone; that is the end, not a stream cut short.
     events, requests = await _stream_bodies(
