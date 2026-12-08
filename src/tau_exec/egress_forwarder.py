@@ -49,14 +49,18 @@ class Forwarder:
 
     async def serve(self, ready: asyncio.Event | None = None) -> None:
         """Listen on both until cancelled."""
+        # The port first: a host that can connect finds a forwarder that works.
+        local = await asyncio.start_server(self._from_program, "127.0.0.1", self.port)
         with contextlib.suppress(FileNotFoundError):
             self.socket_path.unlink()
         old_mask = os.umask(0o077)
         try:
             host = await asyncio.start_unix_server(self._from_host, path=str(self.socket_path))
+        except BaseException:
+            local.close()
+            raise
         finally:
             os.umask(old_mask)
-        local = await asyncio.start_server(self._from_program, "127.0.0.1", self.port)
         if ready is not None:
             ready.set()
         try:

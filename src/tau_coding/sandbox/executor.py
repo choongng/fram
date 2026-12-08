@@ -39,6 +39,7 @@ from tau_coding.sandbox.podman import (
     private_dir,
     remove,
     run_podman,
+    start_argv,
     sweep,
     write_accounts,
 )
@@ -238,7 +239,9 @@ class _Sandbox:
             )
             ran = await self.run([self.settings.podman, *argv], 30.0)
             if ran.code == 0:
-                ran = await self.run([self.settings.podman, "start", name], START_SECONDS)
+                ran = await self.run(
+                    [self.settings.podman, *start_argv(self.settings, name)], START_SECONDS
+                )
             if ran.code != 0:
                 raise SandboxError(f"the sandbox's container did not start: {ran.said}")
             reader, writer = await self._connect(peer, sockets / "exec")

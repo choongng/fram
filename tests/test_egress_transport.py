@@ -157,6 +157,21 @@ def test_the_daemon_needs_a_port_for_its_egress_socket(tmp_path: Path) -> None:
     assert ran.returncode == 2 and "--egress-port" in ran.stderr
 
 
+def test_a_daemon_whose_forwarder_cannot_listen_stops(tmp_path: Path) -> None:
+    # As in a gVisor sandbox with no loopback: no proxy, so no sandbox.
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        ran = subprocess.run(
+            [sys.executable, "-m", "tau_exec.daemon", "--socket", str(tmp_path / "s"),
+             "--egress-socket", str(tmp_path / "e"), "--egress-port", str(port)],
+            capture_output=True, text=True, check=False, timeout=30,
+        )  # fmt: skip
+    assert ran.returncode == 1 and "egress forwarder did not start" in ran.stderr
+    assert not (tmp_path / "e").exists()
+
+
 def _program(*args: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
         [sys.executable, "-I", "-m", "tau_egress", *args],

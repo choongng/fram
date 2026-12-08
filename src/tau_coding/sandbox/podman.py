@@ -332,6 +332,21 @@ def create_argv(
     return argv
 
 
+def start_argv(settings: SandboxSettings, name: str) -> list[str]:
+    """The ``podman start`` arguments of the container `create_argv` made.
+
+    With egress on, gVisor gets a network of its own with nothing in it but
+    loopback (``--network=none`` to runsc), where the executor listens for
+    the sandbox's programs. Without it, runsc copies the interfaces of
+    Podman's empty network namespace, whose loopback is down, and the
+    sandbox has none. Podman passes a runtime flag to the runtime only for
+    the one podman command, so it is given here, where the runtime starts.
+    """
+    if settings.egress.on:
+        return ["--runtime-flag", "network=none", "start", name]
+    return ["start", name]
+
+
 def write_accounts(directory: Path, uid: int, gid: int) -> None:
     """Write the container's ``passwd`` and ``group`` into `directory`.
 
@@ -610,5 +625,6 @@ __all__ = [
     "private_dir",
     "remove",
     "run_podman",
+    "start_argv",
     "sweep",
 ]

@@ -282,6 +282,10 @@ class SocketInUse(Exception):
     """The socket path is taken: another daemon answers there, or it is not a socket."""
 
 
+class ForwarderFailed(Exception):
+    """The egress forwarder could not listen: in gVisor, a sandbox with no loopback."""
+
+
 def _clear_socket_path(path: Path) -> None:
     """Remove a socket a daemon that died left at `path`; refuse anything else."""
     try:
@@ -398,7 +402,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             # In a sandbox: the programs' way out, through the host (see
             # `tau_exec.egress_forwarder`).
             forwarder = Forwarder(args.egress_socket, args.egress_port)
-            egress = asyncio.create_task(forwarder.serve(), name="tau-exec-egress")
+            ready = asyncio.Event()
+            egress = asyncio.create_task(forwarder.serve(ready), name="tau-exec-egress")
+            waiting = asyncio.create_task(ready.wait())
+            await asyncio.wait({egress, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            waiting.cancel()
+            if egress.done():
+                # No way out is a sandbox that cannot do what it was made for:
+                # say so, rather than serve programs whose proxy is not there.
+                raise ForwarderFailed(f"the egress forwarder did not start: {egress.exception()}")
         try:
             await serve_socket(args.socket, stop)
         finally:
@@ -408,7 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         asyncio.run(listen())
-    except SocketInUse as error:
+    except (SocketInUse, ForwarderFailed) as error:
         _log.error("%s", error)
         print(f"tau-exec: {error}", file=sys.stderr)
         return 1
