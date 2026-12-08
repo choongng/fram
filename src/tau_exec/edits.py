@@ -25,13 +25,10 @@ def edit_content(raw_content: str, edits: Sequence[TextEdit], path: str) -> tupl
     """Apply `edits` to a file's text and return the text to write and the result.
 
     A leading byte-order mark is kept, and so are the line endings of the text
-    as given: text that has ``\\r\\n`` endings comes back with them. A caller
-    that read the file in Python's text mode never passes such text, though:
-    that read has already turned every ``\\r\\n`` and lone ``\\r`` into
-    ``\\n``, and the text-mode write that follows puts the platform's line
-    ending on every line. So through `Workspace.edit_file`, as through the
-    `edit` tool, a file with Windows line endings is written back with Unix
-    ones everywhere but on Windows.
+    as given: text whose first line ends in ``\\r\\n`` comes back with
+    ``\\r\\n`` on every line. A caller keeps them only if it reads the file
+    without newline translation and writes the result the same way, as
+    `Workspace.edit_file` does.
 
     `path` is used only to name the file in error messages and in the patch.
     Raises
@@ -163,6 +160,8 @@ def _validate_non_overlapping(spans: list[tuple[int, int, str]]) -> None:
 
 
 def _count_occurrences(content: str, text: str) -> int:
+    # Overlapping matches count too: "  }\n  }" occurs twice in three closing braces,
+    # and an edit that cannot say which one it means is not unique.
     count = 0
     start = 0
     while True:
@@ -170,7 +169,7 @@ def _count_occurrences(content: str, text: str) -> int:
         if index == -1:
             return count
         count += 1
-        start = index + len(text)
+        start = index + 1
 
 
 def strip_bom(content: str) -> tuple[str, str]:

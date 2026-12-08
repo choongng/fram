@@ -850,12 +850,12 @@ def _edit(path: Path, edits: Sequence[TextEdit]) -> EditResult:
     if not path.is_file():
         # A pipe or a device: opening one can wait for ever.
         raise ToolInputError(f"Could not edit file: {path}. Not a regular file.")
-    # Read and written as text, as the `edit` tool does: Python's text mode
-    # translates line endings on the way in, so a file with Windows line
-    # endings is written back with the platform's own.
-    raw_content = path.read_text(encoding="utf-8")
+    # Read as bytes and written without newline translation, so a file with
+    # Windows line endings keeps them: `edit_content` restores the ending it
+    # found.
+    raw_content = path.read_bytes().decode("utf-8")
     final_content, result = edit_content(raw_content, edits, str(path))
-    path.write_text(final_content, encoding="utf-8")
+    path.write_text(final_content, encoding="utf-8", newline="")
     return result
 
 

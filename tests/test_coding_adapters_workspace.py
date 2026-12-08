@@ -241,6 +241,14 @@ def test_a_write_replaces_a_hard_link_and_a_read_refuses_one(root: Path) -> None
     assert (root.parent / "secret.txt").read_text(encoding="utf-8") == "secret"
 
 
+def test_an_edit_whose_old_text_overlaps_itself_is_not_unique(root: Path) -> None:
+    (root / "braces.txt").write_text("}\n}\n}\n", encoding="utf-8")
+
+    with pytest.raises(WorkspaceRefused, match="occurs 2 times"):
+        ConfinedWorkspace(root).edit("braces.txt", "}\n}", "")
+    assert (root / "braces.txt").read_text(encoding="utf-8") == "}\n}\n}\n"
+
+
 def test_an_edit_keeps_line_endings(root: Path) -> None:
     (root / "crlf.txt").write_bytes(b"a\r\nb\r\n")
 

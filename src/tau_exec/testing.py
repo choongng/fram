@@ -25,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
-import io
 import posixpath
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -303,9 +302,8 @@ class FakeWorkspace:
                 raise ToolInputError(f"Could not edit file: {absolute}. Path is a directory.")
             if key not in self._files:
                 raise ToolInputError(f"Could not edit file: {absolute}. File not found.")
-            # Decoded as a text-mode read decodes it, line endings translated,
-            # so the fake edits what `LocalWorkspace` would on a Unix machine.
-            raw_content = io.TextIOWrapper(io.BytesIO(self._files[key]), encoding="utf-8").read()
+            # Decoded as `LocalWorkspace` decodes it, line endings untouched.
+            raw_content = self._files[key].decode("utf-8")
             # A real workspace gives up the event loop between its read and its
             # write. Doing so here lets a test of concurrent edits fail if the
             # lock around them is ever dropped.
