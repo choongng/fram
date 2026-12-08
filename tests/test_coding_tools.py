@@ -435,6 +435,25 @@ async def test_edit_tool_counts_overlapping_matches(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_edit_tool_uniqueness_check_stays_fast_on_a_repetitive_file(
+    tmp_path: Path,
+) -> None:
+    # Walking every overlapping match costs matches x old-text length: minutes
+    # here, holding the file lock all the while.
+    path = tmp_path / "file.txt"
+    path.write_text("a" * 400_000)
+    tool = create_edit_tool(cwd=tmp_path)
+    started = monotonic()
+
+    with pytest.raises(ValueError, match="Found 2 occurrences"):
+        await tool.execute(
+            "test-call",
+            {"path": "file.txt", "edits": [{"oldText": "a" * 200_000, "newText": ""}]},
+        )
+    assert monotonic() - started < 5
+
+
+@pytest.mark.anyio
 async def test_bash_tool_runs_a_call_without_a_description_and_asks_for_one(
     tmp_path: Path,
 ) -> None:

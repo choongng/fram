@@ -182,13 +182,17 @@ class ConfinedWorkspace:
 
 def _occurrences(text: str, old: str) -> int:
     """How often `old` occurs in `text`, overlapping matches included: in three
-    closing braces "}\\n}" occurs twice, and an edit cannot say which it means."""
-    count = 0
-    start = text.find(old)
-    while start != -1:
-        count += 1
-        start = text.find(old, start + 1)
-    return count
+    closing braces "}\\n}" occurs twice, and an edit cannot say which it means.
+
+    Past one the count is the larger of two and the non-overlapping count: two
+    finds settle uniqueness in linear time, where walking every overlapping
+    match is quadratic in a repetitive file."""
+    first = text.find(old)
+    if first == -1:
+        return 0
+    if text.find(old, first + 1) == -1:
+        return 1
+    return max(2, text.count(old))
 
 
 def _open_regular(path: Path, flags: int) -> int:
