@@ -4702,6 +4702,20 @@ async def test_chat_stream_accepts_finish_reason_without_done_sentinel() -> None
 
 
 @pytest.mark.anyio
+async def test_responses_api_finishes_on_response_done() -> None:
+    # Some Responses-compatible servers end with response.done, as Codex does.
+    events, requests = await _stream_openai_compatible(
+        'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+        'data: {"type":"response.done","response":{"status":"completed"}}\n\n',
+        api="openai-responses",
+    )
+
+    assert requests == 1
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+
+@pytest.mark.anyio
 async def test_responses_api_errors_when_stream_ends_without_completed_event() -> None:
     events, requests = await _stream_openai_compatible(
         'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',

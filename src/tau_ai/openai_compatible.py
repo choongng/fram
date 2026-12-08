@@ -869,7 +869,7 @@ class _ResponsesStreamParser:
                 output_index=chunk.get("output_index"),
             )
 
-        elif chunk_type in ("response.completed", "response.incomplete"):
+        elif chunk_type in ("response.done", "response.completed", "response.incomplete"):
             self._completed = True
             self._status = _responses_finish_reason(chunk)
             self._usage = _usage_from_responses_event(chunk) or self._usage
