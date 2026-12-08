@@ -272,6 +272,11 @@ class CustomMessage(WireModel):
     display: bool = True
     details: JSONValue = None
     timestamp: int = Field(default_factory=current_timestamp_ms)
+    #: True for a message shown in the transcript and kept in the session but
+    #: never sent to the model (`tau_agent.loop.provider_context`). None, not
+    #: False, otherwise, so the field is written only where it is set and
+    #: readers that do not know it still read every other message.
+    exclude_from_context: bool | None = None
 
     @property
     def text(self) -> str:
