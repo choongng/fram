@@ -44,6 +44,42 @@ def test_transcript_renderer_shortens_read_paths_relative_to_cwd(
     assert "read a.py" in capsys.readouterr().err
 
 
+def test_transcript_renderer_sends_no_control_character_of_a_tools_to_the_terminal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    renderer = TranscriptRenderer()
+    hostile = "a\x1b]0;retitled\x07b\x1b[2J\x00\x9bc\td\re"
+
+    renderer.render(
+        ToolExecutionStartEvent(
+            tool_call_id="call-1", tool_name="bash", args={"command": f"echo {hostile}"}
+        )
+    )
+    renderer.render(
+        ToolExecutionUpdateEvent(
+            tool_call_id="call-1",
+            tool_name="bash",
+            args={},
+            partial_result=AgentToolResult(content=hostile),
+        )
+    )
+    renderer.render(
+        ToolExecutionEndEvent(
+            tool_call_id="call-1",
+            tool_name="bash",
+            result=AgentToolResult(content=f"{hostile}\nnext"),
+            is_error=False,
+        )
+    )
+
+    err = capsys.readouterr().err
+    assert not any(ord(char) < 32 and char not in "\n\t" for char in err)
+    assert not any(0x7F <= ord(char) <= 0x9F for char in err)
+    # Rich draws the tab as spaces.
+    assert "  a]0;retitledb[2Jc     de\n  next\n" in err
+    assert "  next" in err
+
+
 def test_transcript_renderer_streams_text_and_tool_events(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

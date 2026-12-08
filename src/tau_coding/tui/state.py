@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -1041,7 +1042,21 @@ def _result_patch(
     return patch if isinstance(patch, str) and patch.strip() else None
 
 
+_TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def terminal_text(text: str) -> str:
+    """`text` with the control characters a terminal would act on taken out.
+
+    Tool output is the workload's to write: an escape sequence in it could
+    retitle the terminal, rewrite what is on screen or, in some terminals,
+    answer back as typed input. Newlines and tabs are kept.
+    """
+    return _TERMINAL_CONTROLS.sub("", text)
+
+
 def _preview_text(text: str, *, max_lines: int) -> str:
+    text = terminal_text(text)
     lines = text.splitlines()
     if not lines:
         return text[:TOOL_RESULT_PREVIEW_CHARS]

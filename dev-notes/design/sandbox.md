@@ -145,6 +145,9 @@ or replaced:
   that leaks its key leaks only its own workspace's tokens.
 - `WorkspaceOptions` gives the daemon container paths (`/workspace`,
   `/tmp/tau-exec`), never the host's.
+- Tool output is shown with the terminal's control characters taken out
+  (`terminal_text`), in the print-mode transcript and the TUI alike, so a
+  command cannot retitle, clear or otherwise drive the user's terminal.
 
 Tau still decodes what the daemon sends, CBOR frames on the executor link, in
 its own process: a flaw in that decoding is a flaw outside the sandbox. The

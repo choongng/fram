@@ -23,7 +23,7 @@ from tau_coding.events import (
     PromptCacheMissEvent,
 )
 from tau_coding.extensions.api import CustomMessageMarkup
-from tau_coding.tui.state import format_tool_call_block
+from tau_coding.tui.state import format_tool_call_block, terminal_text
 
 
 class TranscriptRenderer:
@@ -51,14 +51,15 @@ class TranscriptRenderer:
         if isinstance(event, ToolExecutionStartEvent):
             self._newline()
             call = ToolCall(id=event.tool_call_id, name=event.tool_name, arguments=event.args)
-            self._console.print(
-                Text(format_tool_call_block(call, compact=False, cwd=self._cwd), style="cyan")
-            )
+            block = format_tool_call_block(call, compact=False, cwd=self._cwd)
+            self._console.print(Text(terminal_text(block), style="cyan"))
             return
         if isinstance(event, ToolExecutionUpdateEvent):
             self._newline()
             if event.partial_result.text:
-                self._console.print(Text(f"… {event.partial_result.text}", style="bright_black"))
+                self._console.print(
+                    Text(f"… {terminal_text(event.partial_result.text)}", style="bright_black")
+                )
             return
         if isinstance(event, AutoRetryStartEvent):
             self._newline()
@@ -76,7 +77,7 @@ class TranscriptRenderer:
             style = "red" if event.is_error else "green"
             self._console.print(Text(f"{status} {event.tool_name}", style=style))
             if event.result.text:
-                for line in event.result.text.splitlines():
+                for line in terminal_text(event.result.text).splitlines():
                     self._console.print(Text(f"  {line}"))
             return
         if isinstance(event, MessageEndEvent) and isinstance(event.message, CustomMessage):
