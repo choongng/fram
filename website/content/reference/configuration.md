@@ -138,8 +138,10 @@ can replace or extend the model's highest-priority instructions.
 Tau uses `httpx2` for provider requests, OAuth token refreshes, and startup
 update checks, so it honors standard proxy environment variables such as
 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. It checks servers'
-certificates against the operating system's trust store, so a root certificate
-installed system-wide, such as a corporate proxy's, is trusted.
+certificates against the system's own: the trust store on macOS and Windows, and
+on Linux the CA bundle the system installs (`ca-certificates` or its
+equivalent). A root installed system-wide, such as a corporate proxy's, is
+trusted. `SSL_CERT_FILE` and `SSL_CERT_DIR` name other certificates instead.
 
 SOCKS proxies are supported by the base installation. Use explicit schemes when
 you can:

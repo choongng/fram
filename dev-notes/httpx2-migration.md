@@ -9,16 +9,20 @@ refuses an `httpx.Timeout`, for example).
 
 ## What changed besides the name
 
-- **Certificates come from the operating system's trust store** (`truststore`),
-  not `certifi`'s bundle. A root certificate installed system-wide, such as a
-  corporate TLS proxy's, is now trusted; one only in `certifi`'s bundle is not.
+- **Certificates come from the system**, not `certifi`'s bundle: the trust store
+  (`truststore`) on macOS and Windows, and on Linux OpenSSL's compiled-in CA
+  paths or a common bundle file such as `/etc/ssl/certs/ca-certificates.crt`. A
+  root installed system-wide, such as a corporate TLS proxy's, is now trusted. A
+  Linux host or container without a CA bundle now fails every HTTPS request
+  (install `ca-certificates`, or set `SSL_CERT_FILE`), and on Python 3.13 and
+  later the checks are strict X.509, which some home-made certificates fail.
 - **`aiter_lines` stops at 1 MiB a line** by default and raises `DecodingError`.
   A provider's event stream can carry a whole response in one event (OpenAI's
   `response.completed`, an image inline), so provider streams pass
   `max_line_length=PROVIDER_LINE_LIMIT` (`tau_ai/http.py`), which is no limit:
-  the provider is one Tau chose to call. Streams from elsewhere (Hacker News,
-  the llama.cpp router, which bounds its own events) keep the default.
-- **Logger names** are `httpx2` and `httpcore2`; `launch/run.py` quiets those.
+  the provider is one Tau chose to call. The llama.cpp router lifts it too, and
+  skips an event past its own bound of a million characters.
+- **Logger names** are `httpx2` and `httpcore2`.
 - The generic `socks://` proxy scheme is still refused, so Tau still rewrites it
   to `socks5://` (`dev-notes/architecture/socks-proxy-support.md`).
 
