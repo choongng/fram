@@ -26,6 +26,8 @@
       path: /guides/context/
     - label: Print mode & scripting
       path: /guides/print-mode/
+    - label: Sandboxed tools
+      path: /guides/sandbox/
     - label: Extensions
       path: /guides/extensions/
     - label: Themes

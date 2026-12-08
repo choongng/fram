@@ -938,6 +938,14 @@ def test_tool_formatters_keep_human_readable_output() -> None:
     assert "3 more lines" in block
 
 
+def test_a_tool_result_block_keeps_no_control_character_a_terminal_acts_on() -> None:
+    block = format_tool_result_block(
+        name="bash", ok=True, content="a\x1b]0;retitled\x07b\x1b[2J\x9bc\td\ne"
+    )
+
+    assert block == "✓ bash\na]0;retitledb[2Jc\td\ne"
+
+
 def test_file_tool_formatter_shortens_absolute_paths_under_cwd(tmp_path: Path) -> None:
     nested = tmp_path / "src" / "app.py"
     read_call = ToolCall(id="call-1", name="read", arguments={"path": str(nested)})

@@ -286,12 +286,17 @@ class RegisteredExtensionTool:
     `tool` is what the loop calls. For a tool registered by `setup_executor`
     it is a proxy for the tool the executor runs, and `executor_execute` is the
     function the executor was given, which is what withdraws the tool again.
+
+    `runs_in_executor` is true only for a proxy of a tool an executor process
+    runs, where the workspace is. Every other tool, an in-process executor's
+    included, runs in this process.
     """
 
     extension: str
     source_id: str
     tool: AgentTool
     executor_execute: ToolExecute | None = None
+    runs_in_executor: bool = False
 
 
 @dataclass(slots=True)
@@ -344,7 +349,12 @@ class ExecutorExtensionHost(Protocol):
     async def open_extensions(self) -> RemoteExtensions: ...
 
 
-def _executor_request(extension: LoadedExtension, skipped: list[str]) -> ExtensionRequest | str:
+def _executor_request(
+    extension: LoadedExtension,
+    skipped: list[str],
+    *,
+    withheld: list[str] | None = None,
+) -> ExtensionRequest | str:
     """How the executor process finds `extension`'s `setup_executor`, or why it cannot.
 
     One imported from a file has a module name only this process knows, so
@@ -354,6 +364,10 @@ def _executor_request(extension: LoadedExtension, skipped: list[str]) -> Extensi
     source is sent, so a single-file extension that opens a file beside its
     own does not find it there. Any other extension is named by module, which
     the executor process, in this environment, imports as this one did.
+
+    Given `withheld`, only a package's Python source is sent, and each of its
+    other files is named there instead: an executor process in a sandbox
+    shares what it is sent with the workload.
     """
     setup = extension.setup_executor
     if extension.path is not None:
@@ -363,6 +377,11 @@ def _executor_request(extension: LoadedExtension, skipped: list[str]) -> Extensi
             root = extension.path.parent
         else:
             files = sorted(_source_files(root))
+            if withheld is not None:
+                withheld.extend(
+                    file.relative_to(root).as_posix() for file in files if file.suffix != ".py"
+                )
+                files = [file for file in files if file.suffix == ".py"]
         shipped: list[ShippedFile] = []
         size = 0
         for file in files:
@@ -850,13 +869,16 @@ class ExtensionRuntime:
             )
         )
 
-    async def attach_executor_host(self, host: ExecutorExtensionHost | None) -> None:
+    async def attach_executor_host(
+        self, host: ExecutorExtensionHost | None, *, source_only: bool = False
+    ) -> None:
         """Run the deferred `setup_executor`s, in `host`'s process or, without one, here.
 
         In the executor process each extension's code is loaded afresh (see
         `tau_exec.extension_host`); the loop is offered a proxy for each tool
         it publishes. An extension whose `setup_executor` fails there, or
-        cannot be loaded there, is unloaded here too.
+        cannot be loaded there, is unloaded here too. With `source_only`, a
+        package extension's files other than its Python source are not sent.
         """
         project, self._pending_project = self._pending_project, None
         if host is None and project is not None:
@@ -889,7 +911,21 @@ class ExtensionRuntime:
             self._workspaces.append(remote)
             for extension, registered in pending:
                 skipped: list[str] = []
-                request = _executor_request(extension, skipped)
+                withheld: list[str] | None = [] if source_only else None
+                request = _executor_request(extension, skipped, withheld=withheld)
+                if withheld:
+                    self._load_diagnostics.append(
+                        ResourceDiagnostic(
+                            kind="extension",
+                            name=extension.name,
+                            path=extension.package_dir,
+                            message=(
+                                "not sent to the executor process, which is in a sandbox,"
+                                f" being no Python source: {', '.join(withheld)}"
+                            ),
+                            severity="info",
+                        )
+                    )
                 if skipped:
                     self._load_diagnostics.append(
                         ResourceDiagnostic(
@@ -994,6 +1030,7 @@ class ExtensionRuntime:
                         hints=self._call_hints,
                         env=lambda: self.tool_env,
                     ),
+                    runs_in_executor=True,
                 )
 
     def _project_loaded(self, project: ProjectExtensions) -> list[tuple[str, str, tuple[str, ...]]]:
@@ -1979,6 +2016,13 @@ class ExtensionRuntime:
         return tuple(registration.tool for registration in self._tools.values())
 
     @property
+    def host_tool_names(self) -> tuple[str, ...]:
+        """Return the names of the extension tools that run in this process."""
+        return tuple(
+            name for name, registration in self._tools.items() if not registration.runs_in_executor
+        )
+
+    @property
     def extension_tool_sources(self) -> dict[str, str]:
         """Map extension-registered tool names to their owning extension."""
         return {name: registration.extension for name, registration in self._tools.items()}
@@ -2160,14 +2204,23 @@ class ExtensionRuntime:
 
     # -- tools ----------------------------------------------------------------
 
-    def compose_tools(self, builtin_tools: Sequence[AgentTool]) -> list[AgentTool]:
+    def compose_tools(
+        self, builtin_tools: Sequence[AgentTool], *, host_tools: bool = True
+    ) -> list[AgentTool]:
         """Merge built-in and extension tools, then wrap all with hook seams.
 
         Extension tools override built-ins with the same name in place;
-        extension-only tools append in registration order.
+        extension-only tools append in registration order. Without
+        `host_tools`, the extension tools that run in this process are left
+        out: only those an executor process published, which run where the
+        workspace is, are offered.
         """
         merged: list[AgentTool] = []
-        extension_tools = dict(self._tools)
+        extension_tools = {
+            name: registration
+            for name, registration in self._tools.items()
+            if host_tools or registration.runs_in_executor
+        }
         for tool in builtin_tools:
             override = extension_tools.pop(tool.name, None)
             merged.append(override.tool if override is not None else tool)

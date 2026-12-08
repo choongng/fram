@@ -554,6 +554,52 @@ The tools do the same in either placement, on the same files. What changes:
 The default is `local-process`. The session list records which placement each
 session was started with; resuming a session uses the current setting.
 
+### The sandbox
+
+With `"workspacePlacement": "sandbox"`, or `--workspace sandbox`, the workspace
+runs in a rootless Podman container under gVisor, with no network and only the
+project directory writable. The [sandbox guide](/guides/sandbox/) says how to
+set a machine up for it, and what it protects and what it does not. If the
+sandbox cannot be used, the session does not start; the workspace never runs
+outside it in its place.
+
+An optional `"sandbox"` object sets the container's image and limits:
+
+```json
+{
+  "sandbox": {
+    "image": "localhost/fram-workload:3.13",
+    "memoryMb": 2048,
+    "cpus": 2,
+    "pids": 512,
+    "tmpMb": 1024,
+    "hostTools": false
+  }
+}
+```
+
+| Key        | Default                                    | What it sets                                       |
+| ---------- | ------------------------------------------ | -------------------------------------------------- |
+| `image`    | `localhost/fram-workload:<Tau's Python>`   | The image, from your local image store; never pulled |
+| `memoryMb` | `2048`                                     | Memory, in MiB; the container has no swap          |
+| `cpus`     | `2`                                        | CPUs                                               |
+| `pids`     | `512`                                      | Processes and threads                              |
+| `tmpMb`    | `1024`                                     | Size of `/tmp`, in MiB                             |
+| `hostTools` | `false`                                   | Whether to offer extension tools that run outside the sandbox |
+
+Each limit must be a positive number: a limit cannot be turned off. The runtime
+is not a setting: it is always `/usr/local/libexec/fram/runsc-fram`, which root
+installs.
+
+`hostTools` is about the tools an extension registers in `setup_loop`, which run
+in Tau's own process, with your machine's files and network. A sandboxed session
+leaves them out, and warns which, unless it is `true`. Tools published from
+`setup_executor` run in the sandbox, and are always offered.
+
+`workspacePlacement: "sandbox"` also applies to a session a program builds
+without naming a placement. A session that ran in the sandbox is resumed only in
+one.
+
 ## TUI settings
 
 The built-in frontend reads optional settings from `~/.tau/tui.json`:

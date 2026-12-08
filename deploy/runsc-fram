@@ -1,0 +1,54 @@
+#!/bin/sh
+# runsc-fram: gVisor's runsc as rootless Podman's runtime, for the sandbox a
+# session started with `--workspace sandbox` runs its executor in.
+# deploy/setup-gvisor-host.sh installs it, owned by root, at
+# /usr/local/libexec/fram/runsc-fram; Tau refuses a runtime that the account
+# it runs as could change.
+#
+# It does two things Podman cannot be asked to do for each container:
+#
+# - It passes --host-uds=create to every runsc command, so the executor's
+#   socket, made inside the sandbox, is a socket on the host that Tau can
+#   connect to; and the sandbox may connect to no host socket. (Podman's
+#   --runtime-flag applies to one podman command, not to the container, so a
+#   `podman start` after `podman create` would run runsc without it.)
+#
+# - It enforces the container's memory, CPU and process limits. Rootless, runsc
+#   cannot set its own cgroups up, so it runs with --ignore-cgroups, and the
+#   sandbox starts in a transient systemd scope of the account's own, which
+#   carries the limits from the container's OCI config. The sandbox and its
+#   gofer are its children, and stay in the scope. A container without all
+#   three limits is refused, so a sandbox never runs unbounded.
+set -eu
+PATH=/usr/bin:/bin
+RUNSC=/usr/bin/runsc
+
+# Any word `create` counts as the subcommand. That can only take a command
+# that is not one for a create, which then needs a bundle with limits or is
+# refused; finding the subcommand by its position would need runsc's table of
+# global flags, and a mistake there would start a sandbox with no limits.
+bundle='' create='' prev='' last=''
+for arg in "$@"; do
+  case "$prev" in --bundle | -b) bundle=$arg ;; esac
+  [ "$arg" = create ] && create=1
+  prev=$arg last=$arg
+done
+[ -n "$create" ] || exec "$RUNSC" --ignore-cgroups --host-uds=create "$@"
+
+# `create` ends with the container's id; its limits are in the bundle. Each
+# must be a positive number, or there is no line at all.
+limits=$(jq -r '
+  def n: if type == "number" and . > 0 then floor else null end;
+  (.linux.resources // {}) as $r
+  | [($r.memory.limit | n), ($r.cpu.quota | n), ($r.cpu.period | n), ($r.pids.limit | n)]
+  | if any(. == null) then empty else
+      "-p MemoryMax=\(.[0]) -p MemorySwapMax=0"
+      + " -p CPUQuota=\([.[1] * 100 / .[2] | floor, 1] | max)% -p TasksMax=\(.[3])"
+    end' "$bundle/config.json")
+if [ -z "$limits" ]; then
+  echo "runsc-fram: the container must have a memory, CPU and process limit" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086  # $limits is the -p flags, one word each
+exec systemd-run --user --scope --quiet --collect --unit="runsc-$last" $limits \
+  "$RUNSC" --ignore-cgroups --host-uds=create "$@"

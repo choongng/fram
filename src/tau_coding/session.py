@@ -123,6 +123,7 @@ from tau_coding.extension_settings import (
 )
 from tau_coding.extensions import SWITCHABLE_EXTENSION_SOURCES, discover_extensions
 from tau_coding.extensions.api import SessionLifecycleReason
+from tau_coding.extensions.loader import project_extension_dir
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
@@ -235,6 +236,8 @@ from tau_coding.resources import (
     resource_paths_with_cwd,
     resource_paths_with_project_trust,
 )
+from tau_coding.sandbox import SandboxError, start_sandbox
+from tau_coding.sandbox.podman import WORKSPACE as SANDBOX_WORKSPACE
 from tau_coding.served_models import (
     SERVED_MODELS_TIMEOUT_SECONDS,
     load_served_model,
@@ -310,6 +313,7 @@ from tau_coding.session_types import (
 from tau_coding.session_types import (
     parse_terminal_command as parse_terminal_command,
 )
+from tau_coding.shell_config import load_shell_settings
 from tau_coding.skills import Skill, expand_skill_command, read_skills
 from tau_coding.system_prompt import (
     BuildSystemPromptOptions,
@@ -367,6 +371,8 @@ _logger = logging.getLogger(__name__)
 #: The custom entry that keeps how long the executor process took to answer
 #: the session's calls, by method (`CodingSession._record_executor_calls`).
 EXECUTOR_CALLS_NAMESPACE = "executor_calls"
+PLACEMENT_NAMESPACE = "tau.workspace-placement"
+"""The custom entry a sandboxed session's file starts with, naming its placement."""
 
 StreamingBehavior = Literal["steer", "follow_up"]
 #: The question that names a session, asked at the end of its own
@@ -457,6 +463,86 @@ def _project_code_is_the_trusted_project(cwd: Path, trusted: CanonicalProjectPat
     return trusted == CanonicalProjectPath(cwd)
 
 
+async def _resolved_placement(config: CodingSessionConfig, paths: TauPaths) -> WorkspacePlacement:
+    """The placement `config` names, or, when it names none, the sandbox if the
+    user's settings ask for it and this process otherwise."""
+    if config.workspace_placement is not None:
+        return config.workspace_placement
+    settings = await asyncio.to_thread(load_shell_settings, paths)
+    return "sandbox" if settings.workspace_placement == "sandbox" else "in_process"
+
+
+async def _host_tools_allowed(config: CodingSessionConfig, paths: TauPaths) -> bool:
+    """Whether a session offers the extension tools that run in this process.
+
+    A sandboxed session does not, unless the user's ``sandbox.hostTools``
+    setting says so: what such a tool does, it does on the host, with the
+    host's network, whatever the sandbox keeps from the model's commands.
+    """
+    if config.workspace_placement != "sandbox":
+        return True
+    settings = await asyncio.to_thread(load_shell_settings, paths)
+    return settings.sandbox.host_tools
+
+
+def _placed_prompt(
+    config: CodingSessionConfig, options: BuildSystemPromptOptions
+) -> BuildSystemPromptOptions:
+    """`options` for the system prompt of a session placed as `config` says.
+
+    A sandboxed session's prompt names no path of the host's, whose names say
+    whose machine it is: what the model is told it may repeat to the
+    workload. Its directory is the sandbox's, the user's own skills, which
+    are not in the sandbox, are not offered to the model (`/skill:<name>`
+    still gives one whole), and the user's own instruction files are named
+    by their file names alone.
+    """
+    if config.workspace_placement != "sandbox":
+        return options
+    return replace(
+        options,
+        cwd=Path(SANDBOX_WORKSPACE),
+        skills=tuple(skill for skill in options.skills if skill.origin == "workspace"),
+        context_files=tuple(
+            file
+            if file.origin == "workspace"
+            else replace(file, path=f"user:{Path(file.path).name}")
+            for file in options.context_files
+        ),
+    )
+
+
+def _refuse_unsandboxed_resume(
+    config: CodingSessionConfig, entries: Sequence[SessionEntry]
+) -> None:
+    """Refuse to resume, outside a sandbox, a session that ran in one.
+
+    Its transcript was written by a model whose commands were contained: what
+    it was in the middle of is not to be carried on on the host unasked. The
+    session file says so itself (`PLACEMENT_NAMESPACE`), so a file loaded by
+    its path is refused too; one written before it did is known by the index.
+    """
+    if config.workspace_placement == "sandbox" or config.workspace is not None:
+        return
+    if config.executor is not None:
+        return
+    sandboxed = any(
+        isinstance(entry, CustomEntry)
+        and entry.namespace == PLACEMENT_NAMESPACE
+        and entry.data.get("placement") == "sandbox"
+        for entry in entries
+    )
+    if not sandboxed and config.session_manager is not None and config.session_id is not None:
+        record = config.session_manager.get_session(config.session_id)
+        workspace = None if record is None else record.workspace
+        sandboxed = workspace is not None and workspace.placement == "sandbox"
+    if sandboxed:
+        name = "this session" if config.session_id is None else f"the session {config.session_id}"
+        raise SandboxError(
+            f"{name} ran in the sandbox: resume it with --workspace sandbox, or start a new session"
+        )
+
+
 async def _session_workspace(
     config: CodingSessionConfig, *, paths: TauPaths
 ) -> tuple[Workspace, bool, tuple[ResourceDiagnostic, ...]]:
@@ -471,7 +557,9 @@ async def _session_workspace(
     every session of this Tau home shares.
 
     A daemon that will not start leaves the session with the workspace in this
-    process, and a warning that says why.
+    process, and a warning that says why. A sandbox that cannot be used stops
+    the session instead (`SandboxError`): nothing the model asks for runs
+    outside the sandbox it was asked to run in.
     """
     if config.workspace is not None:
         return config.workspace, False, ()
@@ -482,6 +570,22 @@ async def _session_workspace(
     session_path = _storage_path(config.storage)
     state_dir = None if session_path is None else session_executor_state_dir(session_path)
     notes: tuple[ResourceDiagnostic, ...] = ()
+    if config.workspace_placement == "sandbox":
+        home_key, key_note = await asyncio.to_thread(
+            executor_token_key, paths.executor_token_key_path
+        )
+        if key_note is not None:
+            notes = (ResourceDiagnostic(kind="workspace", message=key_note),)
+        settings = await asyncio.to_thread(load_shell_settings, paths)
+        sandboxed = await start_sandbox(
+            config.cwd,
+            home=paths.home,
+            home_key=home_key,
+            settings=settings.sandbox,
+            shell_command_prefix=config.shell_command_prefix,
+            bash_default_timeout=bash_default_timeout_seconds(),
+        )
+        return sandboxed, True, notes
     if config.workspace_placement == "local_process":
         token_key, key_note = await asyncio.to_thread(
             executor_token_key, paths.executor_token_key_path
@@ -708,14 +812,19 @@ class CodingSessionConfig:
     resume.
     """
     shell_command_prefix: str | None = None
-    workspace_placement: WorkspacePlacement = "in_process"
+    workspace_placement: WorkspacePlacement | None = None
     """Where the workspace this session makes for itself runs.
 
-    ``"in_process"`` (the default) runs it, and the executor over it, in this
+    ``None`` (the default) runs it in this process, unless the user's
+    settings ask for the sandbox (``"workspacePlacement": "sandbox"``): a
+    caller that names no placement never runs outside a sandbox the user
+    asked for. ``"in_process"`` runs it, and the executor over it, in this
     process. ``"local_process"`` starts a `tau-exec` daemon on this machine
     for them, so that a tool's work never stalls the loop; a daemon that will
-    not start falls back to this process, with a warning. It has no effect on
-    a session given its `executor` or `workspace`.
+    not start falls back to this process, with a warning. ``"sandbox"`` runs
+    that daemon in a rootless container under gVisor (`tau_coding.sandbox`),
+    and has no fallback: a sandbox that cannot be used stops the session. It
+    has no effect on a session given its `executor` or `workspace`.
     """
     tool_result_inline_tokens: int | None = None
     skills_enabled: bool = True
@@ -994,6 +1103,21 @@ class CodingSession:
         # never reuse source-project code across replacement trust boundaries.
         previous_runtime = config.extension_runtime
         runtime_paths = unfiltered_resource_paths.home_paths
+        config = replace(
+            config, workspace_placement=await _resolved_placement(config, runtime_paths)
+        )
+        _refuse_unsandboxed_resume(config, entries)
+        if pending_initial_entries and config.workspace_placement == "sandbox":
+            # Written with the session's first entries, so that the file
+            # itself says where the session ran, wherever it is loaded from.
+            placed = CustomEntry(
+                parent_id=pending_initial_entries[-1].id,
+                namespace=PLACEMENT_NAMESPACE,
+                data={"placement": "sandbox"},
+            )
+            pending_initial_entries = (*pending_initial_entries, placed)
+            entries = [*entries, placed]
+            state = SessionState.from_entries(entries)
         credential_store = FileCredentialStore(credentials_path(runtime_paths))
         injected_credentials = (
             previous_runtime.provider_credentials if previous_runtime is not None else None
@@ -1017,10 +1141,13 @@ class CodingSession:
             durable_providers=(
                 config.provider_settings.providers if config.provider_settings else ()
             ),
-            # The workspace's process is not known yet: see below.
+            # The workspace's process is not known yet, or is one handed over
+            # (a child shares its parent's): see below.
             defer_executor_setup=(
-                config.workspace is None and config.workspace_placement == "local_process"
-            ),
+                config.workspace is None
+                and config.workspace_placement in ("local_process", "sandbox")
+            )
+            or isinstance(config.workspace, LocalProcessWorkspace),
         )
         extension_runtime.load(
             unfiltered_resource_paths,
@@ -1052,7 +1179,7 @@ class CodingSession:
         workspace_descriptor = (
             WorkspaceDescriptor(
                 placement=(
-                    "local_process"
+                    config.workspace_placement or "in_process"
                     if isinstance(workspace, LocalProcessWorkspace)
                     else "in_process"
                 ),
@@ -1089,7 +1216,26 @@ class CodingSession:
             extension_runtime=extension_runtime,
         )
         # Before skills are scanned: an extension can contribute a skill directory.
-        if (
+        if config.workspace_placement == "sandbox":
+            # A project's `setup_executor`s could run in the sandbox, but they
+            # are found with the rest of its extensions, which no trust in the
+            # project makes the host's to run.
+            directory = (
+                project_extension_dir(resource_paths)
+                if trust_resolution.trusted and config.project_extensions_enabled
+                else None
+            )
+            if directory is not None and directory.is_dir():
+                workspace_diagnostics = (
+                    *workspace_diagnostics,
+                    ResourceDiagnostic(
+                        kind="workspace",
+                        path=directory,
+                        message="a sandboxed session does not load the project's extensions",
+                        severity="warning",
+                    ),
+                )
+        elif (
             trust_resolution.trusted
             and config.project_extensions_enabled
             and _project_code_is_the_trusted_project(canonical_cwd, summary.cwd)
@@ -1102,7 +1248,8 @@ class CodingSession:
             )
         # `setup_executor` runs where the workspace is.
         await extension_runtime.attach_executor_host(
-            workspace if isinstance(workspace, LocalProcessWorkspace) else None
+            workspace if isinstance(workspace, LocalProcessWorkspace) else None,
+            source_only=config.workspace_placement == "sandbox",
         )
 
         resources = (
@@ -1235,33 +1382,51 @@ class CodingSession:
             )
         )
         assert base_tools is not None
+        host_tools = await _host_tools_allowed(config, runtime_paths)
         tools = _filter_tools(
-            extension_runtime.compose_tools(base_tools), config.allowed_tool_names
+            extension_runtime.compose_tools(base_tools, host_tools=host_tools),
+            config.allowed_tool_names,
         )
+        if not host_tools and extension_runtime.host_tool_names:
+            withheld = ", ".join(f"`{name}`" for name in extension_runtime.host_tool_names)
+            workspace_diagnostics = (
+                *workspace_diagnostics,
+                ResourceDiagnostic(
+                    kind="workspace",
+                    message=(
+                        f"extension tools {withheld} run outside the sandbox, so this"
+                        " session does not offer them (see sandbox.hostTools)"
+                    ),
+                    severity="warning",
+                ),
+            )
         system = (
             config.system
             if config.system is not None
             else build_system_prompt(
-                BuildSystemPromptOptions(
-                    cwd=config.cwd,
-                    tools=tools,
-                    skills=resources.skills,
-                    custom_prompt=(
-                        config.custom_system_prompt
-                        if config.custom_system_prompt is not None
-                        else resources.custom_system_prompt
-                    ),
-                    append_sections=_append_prompt_sections(
-                        resources.append_system_prompts,
-                        resources.append_system_prompt_paths,
-                        config.append_system_prompt,
-                    ),
-                    context_files=resources.context_files,
-                    extra_guidelines=extension_runtime.prompt_guidelines,
-                    extra_sections=extension_runtime.sourced_prompt_sections,
-                    custom_prompt_source=_custom_prompt_source(
-                        explicit=config.custom_system_prompt is not None,
-                        path=resources.custom_system_prompt_path,
+                _placed_prompt(
+                    config,
+                    BuildSystemPromptOptions(
+                        cwd=config.cwd,
+                        tools=tools,
+                        skills=resources.skills,
+                        custom_prompt=(
+                            config.custom_system_prompt
+                            if config.custom_system_prompt is not None
+                            else resources.custom_system_prompt
+                        ),
+                        append_sections=_append_prompt_sections(
+                            resources.append_system_prompts,
+                            resources.append_system_prompt_paths,
+                            config.append_system_prompt,
+                        ),
+                        context_files=resources.context_files,
+                        extra_guidelines=extension_runtime.prompt_guidelines,
+                        extra_sections=extension_runtime.sourced_prompt_sections,
+                        custom_prompt_source=_custom_prompt_source(
+                            explicit=config.custom_system_prompt is not None,
+                            path=resources.custom_system_prompt_path,
+                        ),
                     ),
                 )
             )
@@ -2131,26 +2296,29 @@ class CodingSession:
             self._invalidate_context_usage_cache()
 
     def _system_prompt_options(self) -> BuildSystemPromptOptions:
-        return BuildSystemPromptOptions(
-            cwd=self.cwd,
-            tools=self.tools,
-            skills=self.skills,
-            custom_prompt=(
-                self._config.custom_system_prompt
-                if self._config.custom_system_prompt is not None
-                else self._custom_system_prompt
-            ),
-            append_sections=_append_prompt_sections(
-                self._append_system_prompts,
-                self._append_system_prompt_paths,
-                self._config.append_system_prompt,
-            ),
-            context_files=self.context_files,
-            extra_guidelines=self._extension_runtime.prompt_guidelines,
-            extra_sections=self._extension_runtime.sourced_prompt_sections,
-            custom_prompt_source=_custom_prompt_source(
-                explicit=self._config.custom_system_prompt is not None,
-                path=self._custom_system_prompt_path,
+        return _placed_prompt(
+            self._config,
+            BuildSystemPromptOptions(
+                cwd=self.cwd,
+                tools=self.tools,
+                skills=self.skills,
+                custom_prompt=(
+                    self._config.custom_system_prompt
+                    if self._config.custom_system_prompt is not None
+                    else self._custom_system_prompt
+                ),
+                append_sections=_append_prompt_sections(
+                    self._append_system_prompts,
+                    self._append_system_prompt_paths,
+                    self._config.append_system_prompt,
+                ),
+                context_files=self.context_files,
+                extra_guidelines=self._extension_runtime.prompt_guidelines,
+                extra_sections=self._extension_runtime.sourced_prompt_sections,
+                custom_prompt_source=_custom_prompt_source(
+                    explicit=self._config.custom_system_prompt is not None,
+                    path=self._custom_system_prompt_path,
+                ),
             ),
         )
 
@@ -4687,7 +4855,8 @@ class CodingSession:
 
         # Before skills are scanned: an extension can contribute a skill directory.
         if (
-            staged_resolution is not None
+            self._config.workspace_placement != "sandbox"
+            and staged_resolution is not None
             and staged_resolution.trusted
             and self._config.project_extensions_enabled
             and _project_code_is_the_trusted_project(self.cwd, self._project_trust_path)
@@ -4699,7 +4868,8 @@ class CodingSession:
                 include_user_dir=False,
             )
         await staged_runtime.attach_executor_host(
-            self._workspace if isinstance(self._workspace, LocalProcessWorkspace) else None
+            self._workspace if isinstance(self._workspace, LocalProcessWorkspace) else None,
+            source_only=self._config.workspace_placement == "sandbox",
         )
 
         resources = (
@@ -4741,9 +4911,11 @@ class CodingSession:
                 recall_source=self._recall_source,
                 bash_timeout=self._config.bash_timeout,
             )
+        host_tools = await _host_tools_allowed(self._config, self._resource_paths.home_paths)
         composed_tools = _without_tools(
             _filter_tools(
-                staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+                staged_runtime.compose_tools(base_tools, host_tools=host_tools),
+                self._config.allowed_tool_names,
             ),
             self._removed_tool_names,
         )
@@ -4768,26 +4940,29 @@ class CodingSession:
         staged_system = self._harness.config.system
         if system_prompt_rebuilt:
             staged_system = build_system_prompt(
-                BuildSystemPromptOptions(
-                    cwd=self._config.cwd,
-                    tools=staged_tools,
-                    skills=resources.skills,
-                    custom_prompt=(
-                        self._config.custom_system_prompt
-                        if self._config.custom_system_prompt is not None
-                        else resources.custom_system_prompt
-                    ),
-                    append_sections=_append_prompt_sections(
-                        resources.append_system_prompts,
-                        resources.append_system_prompt_paths,
-                        self._config.append_system_prompt,
-                    ),
-                    context_files=resources.context_files,
-                    extra_guidelines=after_guidelines,
-                    extra_sections=after_sections,
-                    custom_prompt_source=_custom_prompt_source(
-                        explicit=self._config.custom_system_prompt is not None,
-                        path=resources.custom_system_prompt_path,
+                _placed_prompt(
+                    self._config,
+                    BuildSystemPromptOptions(
+                        cwd=self._config.cwd,
+                        tools=staged_tools,
+                        skills=resources.skills,
+                        custom_prompt=(
+                            self._config.custom_system_prompt
+                            if self._config.custom_system_prompt is not None
+                            else resources.custom_system_prompt
+                        ),
+                        append_sections=_append_prompt_sections(
+                            resources.append_system_prompts,
+                            resources.append_system_prompt_paths,
+                            self._config.append_system_prompt,
+                        ),
+                        context_files=resources.context_files,
+                        extra_guidelines=after_guidelines,
+                        extra_sections=after_sections,
+                        custom_prompt_source=_custom_prompt_source(
+                            explicit=self._config.custom_system_prompt is not None,
+                            path=resources.custom_system_prompt_path,
+                        ),
                     ),
                 )
             )
@@ -5772,7 +5947,11 @@ class CodingSession:
         expanded_prompt = expand_prompt_template_command(text, self._prompt_templates)
         if expanded_prompt is not None:
             return expanded_prompt
-        expanded_skill = expand_skill_command(text, self._skills)
+        expanded_skill = expand_skill_command(
+            text,
+            self._skills,
+            host_files_unreadable=self._config.workspace_placement == "sandbox",
+        )
         return expanded_skill if expanded_skill is not None else text
 
     async def run_terminal_command(
