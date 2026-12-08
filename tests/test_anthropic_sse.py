@@ -5,7 +5,8 @@ import httpx2
 import pytest
 
 from tau_agent import ThinkingContent, UserMessage
-from tau_ai import AnthropicConfig, AnthropicProvider, AssistantDoneEvent
+from tau_agent.provider_events import AssistantRetryEvent
+from tau_ai import AnthropicConfig, AnthropicProvider, AssistantDoneEvent, AssistantErrorEvent
 
 
 async def _collect(stream: AsyncIterator[object]) -> list[object]:
@@ -207,3 +208,79 @@ async def test_anthropic_provider_keeps_and_replays_redacted_thinking() -> None:
 
     assistant = json.loads(requests[0].content)["messages"][1]
     assert assistant["content"][0] == {"type": "redacted_thinking", "data": "ENC"}
+
+
+async def _stream_bodies(*bodies: str) -> tuple[list[object], int]:
+    sent = list(bodies)
+    requests = 0
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        return httpx2.Response(200, text=sent.pop(0), headers={"content-type": "text/event-stream"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = AnthropicProvider(
+            AnthropicConfig(
+                api_key="test-key",
+                base_url="https://example.test/v1",
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="claude-test",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+    return events, requests
+
+
+@pytest.mark.anyio
+async def test_anthropic_provider_errors_when_stream_ends_without_stop_reason() -> None:
+    events, requests = await _stream_bodies(
+        'data: {"type":"message_start","message":{"usage":{}}}\n\n'
+        'data: {"type":"content_block_delta","index":0,'
+        '"delta":{"type":"text_delta","text":"half"}}\n\n'
+    )
+
+    # Text already sent is not asked for again: an error that keeps it.
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "the stream ended before the model finished its answer"
+    )
+    assert events[-1].error.text == "half"
+
+
+@pytest.mark.anyio
+async def test_anthropic_provider_retries_a_stream_cut_short_after_only_thinking() -> None:
+    events, requests = await _stream_bodies(
+        _sse(
+            {"type": "message_start", "message": {"usage": {}}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "Hmm"},
+            },
+        ),
+        _sse(
+            {"type": "message_start", "message": {"usage": {}}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+            {"type": "message_stop"},
+        ),
+    )
+
+    assert requests == 2
+    (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
+    assert "thinking, then the stream ended before the model finished" in retry.message
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"

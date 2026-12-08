@@ -64,6 +64,9 @@ from tau_ai.openai_cache import is_direct_openai_url, openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
+    STREAM_CUT_IN_ANSWER,
+    STREAM_CUT_IN_TOOL_CALL,
+    StreamCutShortError,
     provider_retry_event,
     retry_delay_seconds,
     wait_for_retry,
@@ -406,11 +409,15 @@ class OpenAICompatibleProvider:
                             return
                         if parser.cut_short:
                             if parser.emitted_content:
-                                # A tool call was still being written: what
+                                # An answer or a tool call was under way: what
                                 # arrived must not run, and asking again
                                 # would repeat what was already said.
                                 yield ProviderErrorEvent(
-                                    message=STREAM_CUT_IN_TOOL_CALL,
+                                    message=(
+                                        STREAM_CUT_IN_TOOL_CALL
+                                        if parser.writing_tool_call
+                                        else STREAM_CUT_IN_ANSWER
+                                    ),
                                     data={"attempts": attempt + 1},
                                 )
                                 return
@@ -604,7 +611,14 @@ class _StreamParser(Protocol):
     @property
     def cut_short(self) -> bool:
         """Whether the stream ended before the model finished, in a way that
-        is not an answer. Read once the stream has ended."""
+        is not an answer. Read once the stream has ended. The envelope asks
+        again if nothing was said (``emitted_content`` is False), and
+        otherwise reports an error that keeps what arrived."""
+        ...
+
+    @property
+    def writing_tool_call(self) -> bool:
+        """Whether a tool call had begun, to say so when a cut is an error."""
         ...
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
@@ -648,6 +662,10 @@ class _ChatStreamParser:
         if self._done or self._finish_reason:
             return False
         return not self._content_parts or bool(self._tool_call_builders)
+
+    @property
+    def writing_tool_call(self) -> bool:
+        return bool(self._tool_call_builders)
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
@@ -759,10 +777,6 @@ class _ChatStreamParser:
 class _ResponsesStreamParser:
     """Parser for OpenAI `/v1/responses` SSE events."""
 
-    # A Responses stream ends on its own terminal event; finalize() reports one
-    # that never came.
-    cut_short = False
-
     def __init__(self) -> None:
         self.emitted_content = False
         self.emitted_thinking = False
@@ -773,6 +787,19 @@ class _ResponsesStreamParser:
         self._tool_call_builders: dict[str, _ResponsesToolCallBuilder] = {}
         self._status: str | None = None
         self._usage: Usage | None = None
+        self._completed = False
+
+    @property
+    def cut_short(self) -> bool:
+        """Whether the stream ended before its terminal event: a Responses
+        stream always ends on response.completed or response.incomplete (a
+        failure is fatal), so without one the model had not finished, whatever
+        text had arrived."""
+        return not self._completed
+
+    @property
+    def writing_tool_call(self) -> bool:
+        return bool(self._tool_call_builders)
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         # The Responses API has no [DONE] sentinel; it ends with a terminal
@@ -843,6 +870,7 @@ class _ResponsesStreamParser:
             )
 
         elif chunk_type in ("response.completed", "response.incomplete"):
+            self._completed = True
             self._status = _responses_finish_reason(chunk)
             self._usage = _usage_from_responses_event(chunk) or self._usage
             return [], True
@@ -1527,18 +1555,6 @@ def _tool_call_to_openai(tool_call: ToolCall) -> dict[str, JSONValue]:
             "arguments": dumps(tool_call.arguments),
         },
     }
-
-
-class StreamCutShortError(httpx2.RemoteProtocolError):
-    """A chat stream ended with no `[DONE]` and no finish reason, before any
-    answer. Retried like a dropped connection."""
-
-    def __init__(self) -> None:
-        super().__init__("the stream ended before the model finished")
-
-
-#: The error for a chat stream that ended while a tool call was being written.
-STREAM_CUT_IN_TOOL_CALL = "the stream ended in the middle of a tool call"
 
 
 def _is_json_response(response: httpx2.Response) -> bool:

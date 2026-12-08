@@ -4657,3 +4657,94 @@ async def test_closing_a_stream_early_closes_the_http_response() -> None:
         await anext(stream)
         await stream.aclose()
         assert closed == [True]
+
+
+async def _stream_openai_compatible(
+    *bodies: str, api: str | None = None
+) -> tuple[list[object], int]:
+    sent: list[str] = list(bodies)
+    requests = 0
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        return httpx2.Response(200, text=sent.pop(0), headers={"content-type": "text/event-stream"})
+
+    options: dict[str, str] = {} if api is None else {"api": api}
+    config = OpenAICompatibleConfig(
+        api_key="test-key",
+        base_url="https://example.test/v1",
+        max_retry_delay_seconds=0,
+        **options,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(config, client=client)
+        events = await _collect(
+            provider.stream_response(
+                model="test-model",
+                system="",
+                messages=[UserMessage(content="hi")],
+                tools=[],
+            )
+        )
+    return events, requests
+
+
+@pytest.mark.anyio
+async def test_chat_stream_accepts_finish_reason_without_done_sentinel() -> None:
+    events, _ = await _stream_openai_compatible(
+        'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+
+@pytest.mark.anyio
+async def test_responses_api_errors_when_stream_ends_without_completed_event() -> None:
+    events, requests = await _stream_openai_compatible(
+        'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        api="openai-responses",
+    )
+
+    # Text already sent is not asked for again: an error that keeps it.
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "the stream ended before the model finished its answer"
+    )
+    assert events[-1].error.text == "partial"
+
+
+@pytest.mark.anyio
+async def test_responses_api_retries_a_stream_cut_short_before_any_answer() -> None:
+    events, requests = await _stream_openai_compatible(
+        'data: {"type":"response.reasoning_summary_text.delta","delta":"Hmm"}\n\n',
+        'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+        'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        api="openai-responses",
+    )
+
+    assert requests == 2
+    (retry,) = [event for event in events if isinstance(event, AssistantRetryEvent)]
+    assert "thinking, then the stream ended before the model finished" in retry.message
+    assert isinstance(events[-1], AssistantDoneEvent)
+    assert events[-1].message.text == "ok"
+
+
+@pytest.mark.anyio
+async def test_responses_api_errors_when_stream_ends_inside_a_tool_call() -> None:
+    events, requests = await _stream_openai_compatible(
+        'data: {"type":"response.output_item.added","output_index":0,'
+        '"item":{"id":"fc-1","type":"function_call","call_id":"call-1",'
+        '"name":"bash","arguments":""}}\n\n'
+        'data: {"type":"response.function_call_arguments.delta",'
+        '"item_id":"fc-1","output_index":0,"delta":"{\\"command\\":"}\n\n',
+        api="openai-responses",
+    )
+
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == "the stream ended in the middle of a tool call"
+    assert not events[-1].error.tool_calls

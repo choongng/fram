@@ -52,6 +52,9 @@ from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
+    STREAM_CUT_IN_ANSWER,
+    STREAM_CUT_IN_TOOL_CALL,
+    STREAM_CUT_SHORT,
     provider_retry_event,
     retry_delay_seconds,
     wait_for_retry,
@@ -294,6 +297,7 @@ class AnthropicProvider:
             )
 
             attempt = 0
+            thought_drops = 0
             while True:
                 emitted_content = False
                 try:
@@ -366,6 +370,7 @@ class AnthropicProvider:
                         thinking_blocks: dict[int, _AnthropicThinkingBuilder] = {}
                         tool_builders: dict[int, _AnthropicToolBuilder] = {}
                         finish_reason: str | None = None
+                        stopped = False
                         usage: Usage | None = None
 
                         async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
@@ -458,6 +463,8 @@ class AnthropicProvider:
                                         _string_or_empty(delta.get("stop_reason")) or finish_reason
                                     )
                                 usage = _apply_message_delta_usage(usage, chunk.get("usage"))
+                            elif event_type == "message_stop":
+                                stopped = True
                             elif event_type == "error":
                                 error_type, message = _anthropic_stream_error_details(chunk)
                                 if (
@@ -490,6 +497,46 @@ class AnthropicProvider:
                             if not await wait_for_retry(delay, signal=signal):
                                 return
                             continue
+
+                        if finish_reason is None and not stopped:
+                            # The stream ended before the model finished. Text or
+                            # a tool call already sent is not asked for again, and
+                            # a partial call must not run: an error keeping what
+                            # arrived. Nothing, or only thinking, is asked again.
+                            if content_parts or tool_builders:
+                                yield ProviderErrorEvent(
+                                    message=(
+                                        STREAM_CUT_IN_TOOL_CALL
+                                        if tool_builders
+                                        else STREAM_CUT_IN_ANSWER
+                                    ),
+                                    data={"attempts": attempt + 1},
+                                )
+                                return
+                            if self._should_retry(attempt) and (
+                                not thinking_blocks or thought_drops < 1
+                            ):
+                                thought_drops += int(bool(thinking_blocks))
+                                delay = retry_delay_seconds(
+                                    attempt,
+                                    max_delay_seconds=self._config.max_retry_delay_seconds,
+                                )
+                                yield provider_retry_event(
+                                    attempt=attempt,
+                                    max_retries=self._config.max_retries,
+                                    delay_seconds=delay,
+                                    reason=("thinking, then " if thinking_blocks else "")
+                                    + STREAM_CUT_SHORT,
+                                )
+                                attempt += 1
+                                if not await wait_for_retry(delay, signal=signal):
+                                    return
+                                continue
+                            yield ProviderErrorEvent(
+                                message=STREAM_CUT_SHORT,
+                                data={"attempts": attempt + 1},
+                            )
+                            return
 
                         tool_calls = [
                             builder.build() for _, builder in sorted(tool_builders.items())
