@@ -25,6 +25,7 @@ from textual.content import Style as TextualStyle
 from textual.dom import NoScreen
 from textual.errors import NoWidget
 from textual.geometry import Offset
+from textual.pilot import Pilot
 from textual.screen import Screen
 from textual.selection import SELECT_ALL, Selection
 from textual.widget import Widget
@@ -115,7 +116,14 @@ from tau_coding.session import (
 )
 from tau_coding.session_manager import CodingSessionRecord
 from tau_coding.session_stats import SessionStats
-from tau_coding.session_types import ModelSettingsInfo
+from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
+    ModelSettingsInfo,
+    PromptCompletion,
+    PromptCompletionMatch,
+    PromptPrefix,
+    PromptPrefixResult,
+)
 from tau_coding.session_wire import LoginsNotSupportedError
 from tau_coding.skills import Skill, format_skill_invocation
 from tau_coding.system_prompt import (
@@ -5153,6 +5161,27 @@ async def test_tui_transformed_prompt_replaces_optimistic_user_message() -> None
 
 
 @pytest.mark.anyio
+async def test_tui_prompt_an_input_hook_answered_loses_its_early_row() -> None:
+    # An extension's `input` hook answers the prompt itself: the session adds
+    # the hook's message, not the typed text, so the row shown early goes.
+    note = CustomMessage(custom_type="note", content="noted: buy milk")
+    session = FakeSession(
+        events=[MessageStartEvent(message=note), MessageEndEvent(message=note)],
+    )
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app._submit_prompt("note buy milk")
+        await pilot.pause()
+        await pilot.pause()
+
+        roles = [(item.role, item.text) for item in app.state.items]
+
+    assert ("user", "note buy milk") not in roles
+    assert any(role == "custom" for role, _text in roles)
+
+
+@pytest.mark.anyio
 async def test_tui_submit_prompt_does_not_optimistically_append_slash_commands() -> None:
     session = FakeSession(
         events=[
@@ -5532,21 +5561,26 @@ def test_terminal_command_prefix_span_detects_shell_mode_prefix() -> None:
     assert _terminal_command_prefix_span("hello ! pwd") is None
 
 
-def test_activity_indicator_shows_dollar_sign_in_shell_mode() -> None:
+def test_activity_indicator_shows_the_prefix_in_shell_mode() -> None:
     theme = TAU_LIGHT_THEME
 
-    rendered = _render_activity_indicator(theme, frame=0, running=False, shell_mode=True)
+    rendered = _render_activity_indicator(
+        theme, frame=0, running=False, shell_mode=True, mode_glyph="!!"
+    )
 
-    assert rendered.plain == "$"
+    assert rendered.plain == "!!"
     assert rendered.style == f"bold {theme.role_styles['tool'].border}"
 
 
-def test_activity_indicator_keeps_running_animation_in_shell_mode() -> None:
+def test_activity_indicator_shows_the_prefix_while_running() -> None:
+    # The prompt does not draw the prefix, so the spinner gives way to it.
     theme = TAU_LIGHT_THEME
 
-    rendered = _render_activity_indicator(theme, frame=0, running=True, shell_mode=True)
+    rendered = _render_activity_indicator(
+        theme, frame=0, running=True, shell_mode=True, mode_glyph="%"
+    )
 
-    assert rendered.plain != "$"
+    assert rendered.plain == "%"
 
 
 def test_activity_indicator_cycles_spinner_in_place_of_tau() -> None:
@@ -5596,7 +5630,7 @@ async def test_tui_app_highlights_prompt_shell_mode() -> None:
         await pilot.pause()
 
         assert prompt.has_class("-shell-mode")
-        assert indicator.render().plain == "$"
+        assert indicator.render().plain == "!!"
         tool_running_color = app.tui_settings.resolved_theme.role_styles["tool"].border
         assert (
             _activity_prompt_border_color(
@@ -14266,6 +14300,354 @@ async def test_tui_app_runs_terminal_command_without_context() -> None:
     assert session.prompt_texts == []
     assert app.state.items[-1].tool_result_text == "✓ bash · not added to context\ncommand output"
     assert app.state.items[-1].always_show_tool_result is True
+
+
+class PrefixSession(FakeSession):
+    """A session with an extension's `%` prefix."""
+
+    prompt_prefixes = (
+        TERMINAL_COMMAND_PREFIX,
+        PromptPrefix("%", "Run a cell"),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prefixed: list[tuple[str, str, bool]] = []
+
+    async def run_prompt_prefix(
+        self, prefix: str, text: str, *, private: bool
+    ) -> PromptPrefixResult:
+        self.prefixed.append((prefix, text, private))
+        if text == "oops":
+            return PromptPrefixResult(notice="It broke.", ok=False)
+        return PromptPrefixResult(
+            messages=(CustomMessage(custom_type="cell", content=f"ran {text}"),)
+        )
+
+
+@pytest.mark.anyio
+async def test_tui_app_runs_an_extension_prompt_prefix() -> None:
+    session = PrefixSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "%% x + 1"
+        await pilot.press("enter")
+        await pilot.pause()
+        prompt.value = "%oops"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert session.prefixed == [("%", "x + 1", True), ("%", "oops", False)]
+        assert session.prompt_texts == []
+        assert [item.text for item in app.state.items] == ["ran x + 1"]
+
+
+class CompletingSession(PrefixSession):
+    """A session whose `%` prefix completes names."""
+
+    prompt_prefixes = (
+        TERMINAL_COMMAND_PREFIX,
+        PromptPrefix("%", "Run a cell", completes=True),
+    )
+    names = ("alpha_one", "alpha_two", "beta")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.completions: list[tuple[str, str, int]] = []
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        self.completions.append((prefix, text, cursor))
+        word = text[:cursor].rsplit(" ", 1)[-1]
+        return PromptCompletion(
+            cursor - len(word),
+            cursor,
+            tuple(
+                PromptCompletionMatch(name, "instance")
+                for name in self.names
+                if name.startswith(word)
+            ),
+        )
+
+
+async def _type_prompt(pilot: Pilot[None], prompt: PromptInput, text: str) -> None:
+    prompt.value = text
+    prompt.cursor_position = len(text)
+    await pilot.pause()
+
+
+async def _settle(pilot: Pilot[None], app: TauTuiApp) -> None:
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.anyio
+async def test_tab_puts_a_prefixs_only_completion_in_the_prompt() -> None:
+    session = CompletingSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "% x = be")
+        await pilot.press("tab")
+        await _settle(pilot, app)
+
+        assert session.completions == [("%", " x = be", 7)]
+        assert prompt.value == "% x = beta"
+        assert prompt.cursor_position == len("% x = beta")
+        assert not app._completion_state.items
+
+
+@pytest.mark.anyio
+async def test_a_prefixs_completions_narrow_as_typed_and_enter_takes_one() -> None:
+    session = CompletingSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "%%a")
+        await pilot.press("tab")
+        await _settle(pilot, app)
+        listed = [item.display for item in app._completion_state.items]
+
+        await pilot.press("l", "p", "h", "a", "_", "t")
+        narrowed = [item.display for item in app._completion_state.items]
+        await _settle(pilot, app)
+        asked = session.completions[-1]
+        await pilot.press("enter")
+        await pilot.pause()
+        taken = prompt.value
+        sent_on_taking = list(session.prefixed)
+        await pilot.press("enter")
+        await _settle(pilot, app)
+
+        assert listed == ["alpha_one", "alpha_two"]
+        assert narrowed == ["alpha_two"]
+        assert asked == ("%", "alpha_t", 7)
+        # Enter puts the match in the prompt; the next Enter sends it.
+        assert taken == "%%alpha_two"
+        assert sent_on_taking == []
+        assert session.prefixed == [("%", "alpha_two", True)]
+        assert not app._completion_state.items
+
+
+@pytest.mark.anyio
+async def test_tab_takes_a_listed_completion_and_escape_closes_the_list() -> None:
+    session = CompletingSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "% al")
+        await pilot.press("tab")
+        await _settle(pilot, app)
+        await pilot.press("down", "tab")
+        await _settle(pilot, app)
+        taken = prompt.value
+        await _type_prompt(pilot, prompt, "% al")
+        await pilot.press("tab")
+        await _settle(pilot, app)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        assert taken == "% alpha_two"
+        assert not app._completion_state.items
+        assert prompt.value == "% al"
+
+
+@pytest.mark.anyio
+async def test_tab_asks_no_prefix_that_does_not_complete() -> None:
+    session = CompletingSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "!ech")
+        await pilot.press("tab")
+        await _settle(pilot, app)
+
+        assert session.completions == []
+        assert prompt.value == "!ech"
+
+
+@pytest.mark.anyio
+async def test_a_typed_prefix_moves_into_the_indicator_and_backspace_takes_it_back() -> None:
+    app = TauTuiApp(PrefixSession())
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        indicator = app.query_one("#prompt-prefix", Static)
+        seen: list[tuple[str, str, str]] = []
+
+        async def look() -> None:
+            await pilot.pause()
+            row = prompt.render_line(0).text.rstrip()
+            seen.append((str(indicator.render()), row, prompt.text))
+
+        await pilot.press("!")
+        await look()
+        await pilot.press("l", "s")
+        await look()
+        # The cursor stays after the prefix: Home then ! adds a second one.
+        await pilot.press("home", "!")
+        await look()
+        await pilot.press("backspace")
+        await look()
+        await pilot.press("backspace")
+        await look()
+        await pilot.press("home", "%", "%")
+        await look()
+
+        assert seen == [
+            ("!", "", "!"),
+            ("!", "ls", "!ls"),
+            ("!!", "ls", "!!ls"),
+            ("!", "ls", "!ls"),
+            ("τ", "ls", "ls"),
+            ("%%", "ls", "%%ls"),
+        ]
+
+
+@pytest.mark.anyio
+async def test_a_prefixed_prompt_sent_while_one_runs_stays_in_the_prompt() -> None:
+    release = asyncio.Event()
+
+    class SlowSession(PrefixSession):
+        async def run_prompt_prefix(
+            self, prefix: str, text: str, *, private: bool
+        ) -> PromptPrefixResult:
+            if text == "slow":
+                await release.wait()
+            return await super().run_prompt_prefix(prefix, text, private=private)
+
+    session = SlowSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "%slow")
+        await pilot.press("enter")
+        await pilot.pause()
+        await _type_prompt(pilot, prompt, "%(1 + 1)")
+        await pilot.press("enter")
+        await pilot.pause()
+        kept = prompt.value
+        release.set()
+        await _settle(pilot, app)
+        await pilot.press("enter")
+        await _settle(pilot, app)
+
+        # The running cell is not cancelled; it adds what it ran.
+        assert kept == "%(1 + 1)"
+        assert session.prefixed == [("%", "slow", False), ("%", "(1 + 1)", False)]
+        assert [item.text for item in app.state.items] == ["ran slow", "ran (1 + 1)"]
+
+
+@pytest.mark.anyio
+async def test_a_second_terminal_command_waits_and_esc_cancels_the_first() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    started: list[str] = []
+    cancelled: list[str] = []
+
+    async def hung_terminal_command(command: str, *, add_to_context: bool) -> TerminalCommandResult:
+        started.append(command)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(command)
+            raise
+        raise AssertionError("unreachable")
+
+    session.run_terminal_command = hung_terminal_command  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "!sleep 100")
+        await pilot.press("enter")
+        await pilot.pause()
+        await _type_prompt(pilot, prompt, "!echo next")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert started == ["sleep 100"]
+        assert prompt.value == "!echo next"
+
+        await pilot.press("escape")
+        await asyncio.wait_for(_settle(pilot, app), timeout=5)
+
+        assert cancelled == ["sleep 100"]
+        assert app.state.items[-1].tool_result_text == ("✗ bash · not added to context\nCancelled.")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert started == ["sleep 100", "echo next"]
+        await pilot.press("escape")
+        await asyncio.wait_for(_settle(pilot, app), timeout=5)
+
+
+@pytest.mark.anyio
+async def test_esc_cancels_a_prefixed_prompt_and_takes_its_row_away() -> None:
+    class HungSession(PrefixSession):
+        async def run_prompt_prefix(
+            self, prefix: str, text: str, *, private: bool
+        ) -> PromptPrefixResult:
+            self.prefixed.append((prefix, text, private))
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    session = HungSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await _type_prompt(pilot, prompt, "%forever")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert [item.text for item in app.state.items] == ["% forever"]
+
+        await pilot.press("escape")
+        await asyncio.wait_for(_settle(pilot, app), timeout=5)
+
+        assert session.prefixed == [("%", "forever", False)]
+        assert app.state.items == []
+        assert not app._prefix_run_going("%")
+
+
+@pytest.mark.anyio
+async def test_tui_app_keeps_a_prefixed_prompt_that_waits_for_the_agent() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class RunningSession(PrefixSession):
+        async def prompt(self, text: str, **kwargs: object) -> AsyncIterator[AgentEvent]:
+            del kwargs
+            self.prompt_texts.append(text)
+            yield AgentStartEvent()
+            started.set()
+            await release.wait()
+            yield AgentEndEvent()
+            yield AgentSettledEvent()
+
+    session = RunningSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt")
+        prompt.value = "keep working"
+        await pilot.press("enter")
+        await started.wait()
+
+        prompt.value = "%x"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert session.prefixed == []
+        assert prompt.value == "%x"
+        release.set()
+        await pilot.pause()
 
 
 @pytest.mark.anyio

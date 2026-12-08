@@ -12,6 +12,7 @@ from inspect import isawaitable
 from pathlib import Path
 from time import time_ns
 from typing import Literal, Protocol, cast
+from uuid import uuid4
 
 import httpx
 
@@ -20,6 +21,7 @@ from tau_agent.events import AgentEvent, AgentStartEvent
 from tau_agent.events import TurnEndEvent as AgentTurnEndEvent
 from tau_agent.events import TurnStartEvent as AgentTurnStartEvent
 from tau_agent.messages import AgentMessage, TextContent
+from tau_agent.tool_arguments import argument_problems, invalid_arguments_message
 from tau_agent.tools import (
     AgentTool,
     AgentToolResult,
@@ -60,6 +62,8 @@ from tau_coding.extensions.api import (
     MessageRenderer,
     MessageRenderOptions,
     NullUiBridge,
+    PromptPrefixCompleter,
+    PromptPrefixHandler,
     RegisteredExtension,
     SessionLifecycleReason,
     SessionShutdownEvent,
@@ -94,9 +98,15 @@ from tau_coding.project_trust import (
 )
 from tau_coding.provider_config import ProviderConfig, ProviderSettings
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
+from tau_coding.session_types import (
+    TERMINAL_COMMAND_PREFIX,
+    PrefixedPrompt,
+    PromptCompletion,
+    PromptPrefix,
+)
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import PromptSection
-from tau_coding.tool_proxy import DEFAULT_MODEL_HINTS, executor_tool_proxy
+from tau_coding.tool_proxy import CANCEL_GRACE_SECONDS, DEFAULT_MODEL_HINTS, executor_tool_proxy
 from tau_exec import LocalExecutor, LocalWorkspace, ModelHints, ToolSpec, Workspace
 from tau_exec.executor import Executor, ToolExecute, ToolPrepare
 from tau_exec.extension_host import (
@@ -200,6 +210,7 @@ class BoundSession(Protocol):
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None: ...
 
     def queue_follow_up_message(
@@ -208,6 +219,7 @@ class BoundSession(Protocol):
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None: ...
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None: ...
@@ -257,6 +269,17 @@ class ExtensionCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class ExtensionPromptPrefix:
+    """A prompt prefix registered by an extension."""
+
+    extension: str
+    source_id: str
+    prefix: PromptPrefix
+    handler: PromptPrefixHandler
+    completer: PromptPrefixCompleter | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RegisteredExtensionTool:
     """An extension tool with its owning extension name.
 
@@ -269,6 +292,21 @@ class RegisteredExtensionTool:
     source_id: str
     tool: AgentTool
     executor_execute: ToolExecute | None = None
+
+
+@dataclass(slots=True)
+class _StopToken:
+    """The cancel signal of a tool call `run_extension_tool` makes."""
+
+    cancelled: bool = False
+
+    def is_cancelled(self) -> bool:
+        return self.cancelled
+
+
+def _tool_error(text: str) -> AgentToolResult:
+    """The result of a `run_extension_tool` call that did not get to run."""
+    return AgentToolResult(content=[TextContent(text=text)])
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +511,8 @@ class ExtensionRuntime:
         self._extensions: list[RegisteredExtension] = []
         self._tools: dict[str, RegisteredExtensionTool] = {}
         self._commands: dict[str, ExtensionCommand] = {}
+        self._prompt_prefixes: dict[str, ExtensionPromptPrefix] = {}
+        self._failed_completers: set[str] = set()
         self._prompt_guidelines: list[tuple[str, str, str]] = []
         self._prompt_sections: list[tuple[str, str, PromptSection]] = []
         self._compaction_instructions: list[tuple[str, str, str]] = []
@@ -583,6 +623,8 @@ class ExtensionRuntime:
         self._extensions.clear()
         self._tools.clear()
         self._commands.clear()
+        self._prompt_prefixes.clear()
+        self._failed_completers.clear()
         self._prompt_guidelines.clear()
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
@@ -696,6 +738,8 @@ class ExtensionRuntime:
         self._extensions.clear()
         self._tools.clear()
         self._commands.clear()
+        self._prompt_prefixes.clear()
+        self._failed_completers.clear()
         self._prompt_guidelines.clear()
         self._prompt_sections.clear()
         self._compaction_instructions.clear()
@@ -1055,6 +1099,11 @@ class ExtensionRuntime:
             for name, command in self._commands.items()
             if command.source_id != source_id
         }
+        self._prompt_prefixes = {
+            mark: registered
+            for mark, registered in self._prompt_prefixes.items()
+            if registered.source_id != source_id
+        }
         self._prompt_guidelines = [
             (owner, extension, guideline)
             for owner, extension, guideline in self._prompt_guidelines
@@ -1330,6 +1379,91 @@ class ExtensionRuntime:
             aliases=aliases,
             handler=handler,
         )
+
+    def register_prompt_prefix(
+        self,
+        source_id: str,
+        extension_name: str,
+        prefix: str,
+        handler: PromptPrefixHandler,
+        *,
+        description: str,
+        runs_during_run: bool = False,
+        complete: PromptPrefixCompleter | None = None,
+    ) -> None:
+        """Register an extension's prompt prefix; first registration wins."""
+        problem = _prompt_prefix_problem(prefix)
+        existing = self._prompt_prefixes.get(prefix)
+        if problem is None and existing is not None:
+            problem = f"already registered by extension `{existing.extension}`; ignoring duplicate"
+        if problem is not None:
+            self._load_diagnostics.append(
+                ResourceDiagnostic(
+                    kind="extension",
+                    name=extension_name,
+                    message=f"prompt prefix `{prefix}` {problem}",
+                )
+            )
+            return
+        self._prompt_prefixes[prefix] = ExtensionPromptPrefix(
+            extension=extension_name,
+            source_id=source_id,
+            prefix=PromptPrefix(
+                prefix,
+                description,
+                runs_during_run=runs_during_run,
+                completes=complete is not None,
+            ),
+            handler=handler,
+            completer=complete,
+        )
+
+    @property
+    def prompt_prefixes(self) -> tuple[PromptPrefix, ...]:
+        """The prompt prefixes extensions registered, in registration order."""
+        return tuple(registered.prefix for registered in self._prompt_prefixes.values())
+
+    async def run_prompt_prefix(self, prompt: PrefixedPrompt) -> str | None:
+        """Run a prompt typed with an extension's prefix, and return its notice.
+
+        Raises `KeyError` for a prefix no extension registered. A handler that
+        fails is recorded, and its failure is the notice.
+        """
+        registered = self._prompt_prefixes[prompt.prefix]
+        try:
+            notice = await _resolve(
+                registered.handler(prompt, self._fresh_context(registered.source_id))
+            )
+        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+            self._record_runtime_failure(
+                registered.extension, f"prompt prefix {prompt.prefix}", exc
+            )
+            return f"{prompt.prefix} failed: {exc}"
+        return notice if isinstance(notice, str) else None
+
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        """Complete the text typed after an extension's prefix, or None.
+
+        None also for a prefix that does not complete or that no extension
+        registered. A completer that fails is recorded once, not on every key.
+        """
+        registered = self._prompt_prefixes.get(prefix)
+        if registered is None or registered.completer is None:
+            return None
+        try:
+            answer = await _resolve(
+                registered.completer(text, cursor, self._fresh_context(registered.source_id))
+            )
+        except Exception as exc:  # noqa: BLE001 - extensions are an isolation boundary
+            if prefix not in self._failed_completers:
+                self._failed_completers.add(prefix)
+                self._record_runtime_failure(
+                    registered.extension, f"prompt prefix {prefix} completion", exc
+                )
+            return None
+        return answer if isinstance(answer, PromptCompletion) else None
 
     def register_message_renderer(
         self,
@@ -1883,6 +2017,60 @@ class ExtensionRuntime:
 
     # -- actions (called through LoopAPI) --------------------------------
 
+    async def run_extension_tool(
+        self, name: str, arguments: Mapping[str, JSONValue]
+    ) -> AgentToolResult:
+        """Run the extension tool `name` outside a turn (`ExtensionContext.run_tool`).
+
+        The call takes the steps a turn's call of the tool takes: its arguments
+        are prepared and checked against its parameters, `tool_call` hooks may
+        block or change it, and `tool_result` hooks see its result. A call that
+        is blocked or given bad arguments raises `ToolReportedError`, as a
+        failed result does.
+
+        Cancelling sets the call's cancel signal. The tool then has
+        `CANCEL_GRACE_SECONDS` to end before its task is cancelled, and as long
+        again before it is abandoned, the bound a proxied tool's call has.
+        """
+        registration = self._tools.get(name)
+        if registration is None:
+            raise KeyError(f"No extension registered a tool named {name!r}")
+        stop = _StopToken()
+        call = asyncio.ensure_future(
+            self._person_tool_call(registration.tool, dict(arguments), stop)
+        )
+        try:
+            return await asyncio.shield(call)
+        except asyncio.CancelledError:
+            stop.cancelled = True
+            for _ in range(2):
+                done, _pending = await asyncio.wait({call}, timeout=CANCEL_GRACE_SECONDS)
+                if done:
+                    break
+                call.cancel()
+            if call.done() and not call.cancelled():
+                # Its end is collected, so an error it raised is not reported
+                # as never retrieved.
+                call.exception()
+            raise
+
+    async def _person_tool_call(
+        self, tool: AgentTool, arguments: Mapping[str, JSONValue], stop: _StopToken
+    ) -> AgentToolResult:
+        """One call of `run_extension_tool`, with the steps of a turn's call."""
+        if tool.prepare_arguments is not None:
+            try:
+                prepared = tool.prepare_arguments(arguments)
+                arguments = await prepared if isawaitable(prepared) else prepared
+            except Exception as exc:  # noqa: BLE001 - reported as the loop reports it
+                raise ToolReportedError(_tool_error(str(exc))) from None
+        problems = argument_problems(tool.parameters, arguments)
+        if problems:
+            raise ToolReportedError(_tool_error(invalid_arguments_message(tool.name, problems)))
+        return await self._hooked_call(
+            tool, f"person-{uuid4().hex[:12]}", arguments, stop, None, blocked_raises=True
+        )
+
     def send_user_message(self, content: str, *, deliver_as: str = "follow_up") -> None:
         """Deliver a user message into the active run, or start one when idle."""
         self._deliver_message(content, deliver_as=deliver_as, trigger_turn=True)
@@ -1895,14 +2083,17 @@ class ExtensionRuntime:
         details: dict[str, JSONValue] | None = None,
         deliver_as: str = "follow_up",
         trigger_turn: bool = True,
+        exclude_from_context: bool = False,
     ) -> None:
         """Deliver a custom message carrying render metadata through the pipeline."""
         self._deliver_message(
             content,
             deliver_as=deliver_as,
-            trigger_turn=trigger_turn,
+            # The model would not see the message that started the run.
+            trigger_turn=trigger_turn and not exclude_from_context,
             custom_type=custom_type,
             details=details,
+            exclude_from_context=exclude_from_context,
         )
 
     def _deliver_message(
@@ -1913,22 +2104,43 @@ class ExtensionRuntime:
         trigger_turn: bool,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None:
         session = self.session_view
+        # Passed only when set, so a session that cannot keep a message from
+        # the model is called as it always was.
+        excluded: dict[str, bool] = {"exclude_from_context": True} if exclude_from_context else {}
         # Not `is_running`: a run that is ending still runs, but would leave
         # the message in its queue with nothing to deliver it.
         if session.can_queue_messages:
             if deliver_as == "steer":
-                session.queue_steering_message(content, custom_type=custom_type, details=details)
+                session.queue_steering_message(
+                    content, custom_type=custom_type, details=details, **excluded
+                )
             else:
-                session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+                session.queue_follow_up_message(
+                    content, custom_type=custom_type, details=details, **excluded
+                )
             return
         if trigger_turn and self._turn_requested is not None:
             self._turn_requested(content, custom_type, details)
             return
-        # No host run-path registered (print mode, tests) or trigger_turn=False:
-        # queue for whichever run happens next.
-        session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+        append = getattr(session, "append_custom_message", None)
+        if (
+            not trigger_turn
+            and custom_type is not None
+            and callable(append)
+            and not session.is_running
+        ):
+            # Pi's `triggerTurn: false` on an idle session: in the
+            # conversation now, not held for a run that may be far off.
+            append(content, custom_type=custom_type, details=details, **excluded)
+            return
+        # No host run-path registered (print mode, tests), or a run that is
+        # ending: queue for whichever run happens next.
+        session.queue_follow_up_message(
+            content, custom_type=custom_type, details=details, **excluded
+        )
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:
         """Persist a `CustomEntry` through the bound session."""
@@ -1969,31 +2181,49 @@ class ExtensionRuntime:
             signal: ToolCancellationToken | None = None,
             on_update: ToolUpdateCallback | None = None,
         ) -> AgentToolResult:
-            call_outcome = await self._run_tool_call_hooks(tool.name, arguments)
-            if call_outcome.block:
-                reason = call_outcome.reason or "blocked by an extension"
-                return AgentToolResult(content=[TextContent(text=f"Tool call blocked: {reason}")])
-            effective_arguments = (
-                call_outcome.arguments if call_outcome.arguments is not None else arguments
-            )
-            try:
-                result = await tool.execute(
-                    tool_call_id,
-                    effective_arguments,
-                    signal=signal,
-                    on_update=on_update,
-                )
-            except ToolReportedError as reported:
-                # A failure that comes as a whole result is shown to the
-                # result hooks like any other result, and stays a failure.
-                raise ToolReportedError(
-                    await self._run_tool_result_hooks(
-                        tool.name, effective_arguments, reported.result
-                    )
-                ) from None
-            return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
+            return await self._hooked_call(tool, tool_call_id, arguments, signal, on_update)
 
         return replace(tool, execute_fn=executor)
+
+    async def _hooked_call(
+        self,
+        tool: AgentTool,
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal: ToolCancellationToken | None,
+        on_update: ToolUpdateCallback | None,
+        *,
+        blocked_raises: bool = False,
+    ) -> AgentToolResult:
+        """Run one call of `tool` between the `tool_call` and `tool_result` hooks.
+
+        A blocked call answers with why, as a result for a turn's call, which
+        the model reads, and as `ToolReportedError` when `blocked_raises`.
+        """
+        call_outcome = await self._run_tool_call_hooks(tool.name, arguments)
+        if call_outcome.block:
+            reason = call_outcome.reason or "blocked by an extension"
+            blocked = AgentToolResult(content=[TextContent(text=f"Tool call blocked: {reason}")])
+            if blocked_raises:
+                raise ToolReportedError(blocked)
+            return blocked
+        effective_arguments = (
+            call_outcome.arguments if call_outcome.arguments is not None else arguments
+        )
+        try:
+            result = await tool.execute(
+                tool_call_id,
+                effective_arguments,
+                signal=signal,
+                on_update=on_update,
+            )
+        except ToolReportedError as reported:
+            # A failure that comes as a whole result is shown to the result
+            # hooks like any other result, and stays a failure.
+            raise ToolReportedError(
+                await self._run_tool_result_hooks(tool.name, effective_arguments, reported.result)
+            ) from None
+        return await self._run_tool_result_hooks(tool.name, effective_arguments, result)
 
     async def _run_tool_call_hooks(
         self,
@@ -2305,3 +2535,22 @@ async def _resolve(value: object) -> object:
     if isawaitable(value):
         return await value
     return value
+
+
+#: The characters an extension may take as a prompt prefix. Each is one a
+#: prompt to the model seldom starts with, and none begins Markdown: not `#`,
+#: `-`, `*`, `+`, `>`, a backtick, `~`, `|`, `[`, `<` or a digit. `/` is for
+#: commands, `@` for file references, and `!` is the session's own.
+PROMPT_PREFIX_CHARACTERS = "$%&:;=?^"
+
+
+def _prompt_prefix_problem(prefix: str) -> str | None:
+    """Why `prefix` cannot be a prompt prefix, or None when it can."""
+    if len(prefix) != 1:
+        return "is not one character"
+    if prefix == TERMINAL_COMMAND_PREFIX.prefix:
+        return "is the session's own, for shell commands"
+    if prefix not in PROMPT_PREFIX_CHARACTERS:
+        allowed = " ".join(PROMPT_PREFIX_CHARACTERS)
+        return f"is not one of {allowed}"
+    return None

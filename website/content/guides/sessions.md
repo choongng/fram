@@ -210,10 +210,12 @@ Extension-injected model context is stored as a first-class `custom_message`
 entry. Its `custom_type` identifies the extension, while `content`, `details`,
 and `display` preserve its payload and presentation choice. `display: false`
 keeps the content in model context but hides it from the TUI and the visible
-HTML transcript; the complete entry remains in JSONL exports. Older Tau files
-that stored these as a generic `message` with `role: "custom"`, or as a Tau-v1
-user message with `custom_type`, are normalized when loaded and replay the same
-context.
+HTML transcript; the complete entry remains in JSONL exports.
+`exclude_from_context: true` does the opposite: the message is shown and kept,
+but never sent to the model, and the field is written only on entries that set
+it. Older Tau files that stored these as a generic `message` with
+`role: "custom"`, or as a Tau-v1 user message with `custom_type`, are normalized
+when loaded and replay the same context.
 
 User-side `message` and `custom_message` entries record where they came from.
 `delivery` is `prompt` for a message that started a run, `steer` for one queued

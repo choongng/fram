@@ -97,7 +97,7 @@ def entry_message(entry: SessionEntry) -> AgentMessage | None:
     """The message an entry carries, if it is one the model saw."""
     if isinstance(entry, MessageEntry):
         return entry.message
-    if isinstance(entry, CustomMessageEntry):
+    if isinstance(entry, CustomMessageEntry) and not entry.exclude_from_context:
         return UserMessage(content=entry.content)
     return None
 

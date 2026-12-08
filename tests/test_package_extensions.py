@@ -6,16 +6,32 @@ import sys
 from collections.abc import Iterator
 from importlib.metadata import EntryPoint
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tau_agent.session import JsonlSessionStorage
+from tau_ai import FakeProvider
+from tau_coding import CodingSession, CodingSessionConfig
+from tau_coding.extension_settings import (
+    ExtensionSwitches,
+    read_extension_switches,
+    write_extension_switches,
+)
 from tau_coding.extensions import ExtensionRuntime, discover_extensions, load_extensions
 from tau_coding.extensions import loader as loader_module
 from tau_coding.extensions.loader import (
     DISABLE_PACKAGE_EXTENSIONS_ENV,
+    OPTIONAL_PACKAGE_EXTENSION_GROUP,
     PACKAGE_EXTENSION_GROUP,
 )
 from tau_coding.resources import TauResourcePaths
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
 
 PACKAGE_SETUP = """
 SETUP_CALLS = []
@@ -60,6 +76,10 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[list[
 
 def _entry(name: str, value: str = "pkgext") -> EntryPoint:
     return EntryPoint(name=name, value=value, group=PACKAGE_EXTENSION_GROUP)
+
+
+def _optional(name: str, value: str = "pkgext") -> EntryPoint:
+    return EntryPoint(name=name, value=value, group=OPTIONAL_PACKAGE_EXTENSION_GROUP)
 
 
 def _write_user_extension(paths: TauResourcePaths, name: str) -> None:
@@ -111,7 +131,7 @@ def test_a_same_named_directory_extension_shadows_the_package(
     [{"include_resource_dirs": False}, {"include_user_dir": False}, {"include_packages": False}],
 )
 def test_package_extensions_follow_the_user_resource_switches(
-    tmp_path: Path, installed: list[EntryPoint], flags: dict[str, bool]
+    tmp_path: Path, installed: list[EntryPoint], flags: dict[str, Any]
 ) -> None:
     installed.append(_entry("from_package"))
 
@@ -165,3 +185,72 @@ def test_the_runtime_runs_and_lists_a_package_extension(
     assert runtime.extension_names == ("from_package",)
     (metadata,) = runtime.extension_metadata
     assert (metadata.source, metadata.path, metadata.hidden) == ("package", None, False)
+
+
+def test_an_optional_package_extension_loads_only_once_switched_on(
+    tmp_path: Path, installed: list[EntryPoint]
+) -> None:
+    installed.extend([_optional("opt"), _entry("always")])
+    paths = _paths(tmp_path)
+
+    assert [ext.name for ext in load_extensions(paths).extensions] == ["always"]
+
+    write_extension_switches(paths.root, ExtensionSwitches(enabled=frozenset({"opt"})))
+    assert [ext.name for ext in load_extensions(paths).extensions] == ["always", "opt"]
+
+    # Switched off as well as on: off wins.
+    write_extension_switches(
+        paths.root,
+        ExtensionSwitches(disabled=frozenset({"opt"}), enabled=frozenset({"opt"})),
+    )
+    assert [ext.name for ext in load_extensions(paths).extensions] == ["always"]
+
+
+def test_listing_keeps_an_optional_package_extension(
+    tmp_path: Path, installed: list[EntryPoint]
+) -> None:
+    installed.append(_optional("opt"))
+
+    discovered, _ = discover_extensions(_paths(tmp_path))
+
+    assert [(entry.name, entry.on_by_default) for entry in discovered] == [("opt", False)]
+
+
+@pytest.mark.anyio
+async def test_the_session_switches_an_optional_package_extension(
+    tmp_path: Path, installed: list[EntryPoint]
+) -> None:
+    # Its own module: two entry points naming one module share a source.
+    (tmp_path / "site" / "pkgopt.py").write_text(PACKAGE_SETUP, encoding="utf-8")
+    installed.extend([_optional("opt", "pkgopt"), _entry("always")])
+    paths = _paths(tmp_path)
+    assert paths.cwd is not None
+    paths.cwd.mkdir(parents=True)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=paths.cwd,
+            resource_paths=paths,
+        )
+    )
+    try:
+        choices = {choice.name: choice for choice in session.extension_choices}
+        assert (choices["opt"].enabled, choices["opt"].on_by_default) == (False, False)
+        assert choices["always"].enabled
+        assert "opt" not in session.extension_names
+
+        # Only a choice that differs from the default is written.
+        assert session.set_extensions_enabled({"opt": True, "always": True}) == ("opt",)
+        assert read_extension_switches(paths.root) == ExtensionSwitches(enabled=frozenset({"opt"}))
+        await session.reload()
+        assert "opt" in session.extension_names
+
+        assert session.set_extensions_enabled({"opt": False}) == ("opt",)
+        assert read_extension_switches(paths.root) == ExtensionSwitches()
+        await session.reload()
+        assert "opt" not in session.extension_names
+    finally:
+        await session.aclose()
+        sys.modules.pop("pkgopt", None)

@@ -13,7 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Literal
 
-from tau_coding.extension_settings import read_disabled_extensions
+from tau_coding.extension_settings import read_extension_switches
 from tau_coding.resources import ResourceDiagnostic, TauResourcePaths
 from tau_exec.extension_discovery import (
     DiscoveryProblem,
@@ -31,6 +31,8 @@ _MODULE_NAME_PREFIX = "tau_extension"
 # Installed distributions declare extensions under this entry-point group, each
 # naming the module that defines the entry points: `name = "package.module"`.
 PACKAGE_EXTENSION_GROUP = "tau_coding.extensions"
+#: Package extensions that are installed but off until the user switches them on.
+OPTIONAL_PACKAGE_EXTENSION_GROUP = "tau_coding.optional_extensions"
 # The published extensions guide, which has the section on porting `setup()`.
 EXTENSIONS_GUIDE_URL = "https://twotimespi.dev/guides/extensions/"
 # Said to the author of an extension written for the single `setup()` entry
@@ -87,6 +89,8 @@ class DiscoveredExtension:
     source_id: str | None = None
     source: ExtensionSource = "explicit"
     entry_point: EntryPoint | None = None
+    on_by_default: bool = True
+    """False for a package extension declared in `OPTIONAL_PACKAGE_EXTENSION_GROUP`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +158,7 @@ def discover_extensions(
     include_user_dir: bool = True,
     include_packages: bool = True,
     switched_off: Collection[str] = (),
+    switched_on: Collection[str] | None = None,
 ) -> tuple[tuple[DiscoveredExtension, ...], tuple[ResourceDiagnostic, ...]]:
     """Discover extension entry files and installed package extensions.
 
@@ -168,6 +173,9 @@ def discover_extensions(
 
     A user or package extension named in `switched_off` is left out before it
     claims its name, so a same-named extension from another source still loads.
+    Given `switched_on`, an extension off by default is left out the same way
+    unless named in it; without it, as when listing what can be switched, it
+    is kept.
     """
     discovered: list[DiscoveredExtension] = []
     diagnostics: list[ResourceDiagnostic] = []
@@ -178,7 +186,14 @@ def discover_extensions(
         resolved = entry.path.resolve() if entry.path is not None else None
         if resolved in seen_paths:
             return
-        if entry.name in switched_off and entry.source in SWITCHABLE_EXTENSION_SOURCES:
+        if entry.source in SWITCHABLE_EXTENSION_SOURCES and (
+            entry.name in switched_off
+            or (
+                switched_on is not None
+                and not entry.on_by_default
+                and entry.name not in switched_on
+            )
+        ):
             return
         if entry.name in seen_names:
             diagnostics.append(
@@ -294,13 +309,15 @@ def load_extensions(
     A user or package extension the user switched off (see
     `tau_coding.extension_settings`) is not imported.
     """
+    switches = read_extension_switches(paths.root)
     discovered, diagnostics = discover_extensions(
         paths,
         extra_paths=extra_paths,
         include_resource_dirs=include_resource_dirs,
         include_project_dir=include_project_dir,
         include_user_dir=include_user_dir,
-        switched_off=read_disabled_extensions(paths.root),
+        switched_off=switches.disabled,
+        switched_on=switches.enabled,
     )
     # Discovery freezes every source before any import. Extension code may
     # mutate entry or parent symlinks during import/setup, but ownership stays
@@ -327,13 +344,22 @@ def load_extensions(
 
 
 def _discover_packages() -> Iterator[DiscoveredExtension]:
-    """Yield the installed package extensions, skipping disabled names."""
+    """Yield the installed package extensions, skipping disabled names.
+
+    Both groups are yielded in one order, by name; an entry of the optional
+    group is marked off by default.
+    """
     disabled = {
         name.strip()
         for name in os.environ.get(DISABLE_PACKAGE_EXTENSIONS_ENV, "").split(",")
         if name.strip()
     }
-    for entry_point in sorted(entry_points(group=PACKAGE_EXTENSION_GROUP), key=lambda e: e.name):
+    declared = [
+        (entry_point, group == PACKAGE_EXTENSION_GROUP)
+        for group in (PACKAGE_EXTENSION_GROUP, OPTIONAL_PACKAGE_EXTENSION_GROUP)
+        for entry_point in entry_points(group=group)
+    ]
+    for entry_point, on_by_default in sorted(declared, key=lambda pair: pair[0].name):
         if entry_point.name in disabled:
             continue
         yield DiscoveredExtension(
@@ -341,6 +367,7 @@ def _discover_packages() -> Iterator[DiscoveredExtension]:
             path=None,
             source="package",
             entry_point=entry_point,
+            on_by_default=on_by_default,
         )
 
 

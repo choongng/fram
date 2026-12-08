@@ -68,6 +68,8 @@ class CustomMessageEntry(BaseSessionEntry):
     details: JSONValue = None
     delivery: MessageDelivery | None = None
     source: MessageSource | None = None
+    #: As `CustomMessage.exclude_from_context`: True or None, never False.
+    exclude_from_context: bool | None = None
 
 
 class ModelChangeEntry(BaseSessionEntry):

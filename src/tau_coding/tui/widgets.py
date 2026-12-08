@@ -1139,6 +1139,8 @@ class TranscriptView(VerticalScroll):
     def on_mount(self) -> None:
         """Follow new transcript content until the user scrolls away."""
         self.follow_output()
+        if self._render_state is not None:
+            self._redraw(scroll_end=True)
 
     def pre_layout(self, layout: Layout) -> None:
         """Run consecutive tool rows together; keep the gap around the run.
@@ -1184,6 +1186,10 @@ class TranscriptView(VerticalScroll):
         placeholder in the same call that inserts the row means the next layout
         has the row and not the placeholder, so no frame shows both or neither.
         """
+        if not self.is_attached:
+            # Gone, or not here yet: an agent still running as the app exits
+            # sends events after the view is unmounted, and Textual raises.
+            return AwaitMount(self, [])
         placeholder = self._thinking_placeholder
         if placeholder is not None and placeholder not in widgets:
             if placeholder not in self._nodes:
@@ -1537,7 +1543,10 @@ class TranscriptView(VerticalScroll):
 
     def _redraw(self, *, scroll_end: bool, preserve_window: bool = False) -> None:
         state = self._render_state
-        if state is None:
+        if state is None or not self.is_attached:
+            # Not mounted yet, or gone: an agent still running while the app
+            # exits sends events after the view is unmounted. `on_mount` draws
+            # the state kept here.
             return
         theme = self._render_theme
         total = len(state.items)
@@ -1620,7 +1629,7 @@ class TranscriptView(VerticalScroll):
         with a later-messages boundary is not at the end, so it is rebuilt.
         """
         state = self._render_state
-        if state is None:
+        if state is None or not self.is_attached:
             return
         old_start = self._window_start
         self._window_end = len(state.items)

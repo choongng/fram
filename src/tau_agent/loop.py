@@ -364,8 +364,15 @@ def provider_context(messages: list[AgentMessage]) -> list[AgentMessage]:
     the start of a reply for the model to continue. Each of these depends on
     the stored turn alone, so once another message follows a turn it reads the
     same in every later request and the cached prefix holds.
+
+    A message marked `exclude_from_context` is the person's own record, shown
+    to them and never to the model.
     """
-    kept = [message for message in messages if not _empty_failure(message)]
+    kept = [
+        message
+        for message in messages
+        if not _empty_failure(message) and not getattr(message, "exclude_from_context", False)
+    ]
     while kept and _is_assistant_without_reply(kept[-1]):
         kept.pop()
     return list(repair_tool_history(tuple(map(_replayed, kept))).messages)

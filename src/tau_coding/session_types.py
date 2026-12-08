@@ -8,10 +8,11 @@ the session, can name them without importing the session itself.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from tau_agent.messages import AssistantMessage
+from tau_agent.messages import AgentMessage, AssistantMessage
 from tau_coding.branding import BRANDING
 
 #: A session setting that `clear_setting` can return to the value the session
@@ -58,13 +59,15 @@ class ExtensionChoice:
 
     ``source`` is ``"user"`` for the user's extension directory and
     ``"package"`` for an installed package; ``location`` is the entry file or
-    the package's entry point.
+    the package's entry point. ``on_by_default`` is False for a package
+    extension that loads only once switched on.
     """
 
     name: str
     source: str
     location: str
     enabled: bool
+    on_by_default: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +135,66 @@ class TerminalCommandRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class PromptPrefix:
+    """A character that sends a prompt somewhere other than the model.
+
+    `!` sends it to the shell, and extensions add their own. Typed twice, the
+    prefix keeps what runs from the model.
+    `runs_during_run` says whether the prompt may be sent while the agent runs,
+    and `completes` whether `complete_prompt_prefix` can complete its text.
+    """
+
+    prefix: str
+    description: str
+    runs_during_run: bool = False
+    completes: bool = False
+
+
+TERMINAL_COMMAND_PREFIX = PromptPrefix(
+    "!", "Run a shell command in the working directory", runs_during_run=True
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixedPrompt:
+    """A prompt that starts with a prefix: the text after it, and whether it was
+    typed twice, which keeps what runs from the model."""
+
+    prefix: str
+    text: str
+    private: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PromptPrefixResult:
+    """What an extension's prefix did: the messages it added to the
+    conversation, and a notice for the person, if any."""
+
+    messages: tuple[AgentMessage, ...] = ()
+    notice: str | None = None
+    ok: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PromptCompletionMatch:
+    """One way to complete a prompt: its text, and what it is (``function``,
+    ``path``, ``magic``...), or an empty kind."""
+
+    text: str
+    kind: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PromptCompletion:
+    """What a prefix would complete: replace ``text[start:end]`` with one of
+    `matches`. Offsets count in the text after the prefix, as it was sent."""
+
+    start: int
+    end: int
+    matches: tuple[PromptCompletionMatch, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ManualCompactionResult:
     """Structured result from one manual compaction."""
 
@@ -183,17 +246,30 @@ def stated_context_window(message: AssistantMessage) -> int | None:
     return None
 
 
+def parse_prompt_prefix(
+    text: str, prefixes: Sequence[PromptPrefix] = (TERMINAL_COMMAND_PREFIX,)
+) -> PrefixedPrompt | None:
+    """Read a prompt that starts with one of `prefixes`, or None.
+
+    White space around the prompt is ignored, a doubled prefix is private, and
+    a prefix with nothing after it is an ordinary prompt.
+    """
+    stripped = text.strip()
+    for prefix in prefixes:
+        mark = prefix.prefix
+        if not stripped.startswith(mark):
+            continue
+        private = stripped.startswith(mark * 2)
+        body = stripped[2 * len(mark) if private else len(mark) :].strip()
+        if not body:
+            return None
+        return PrefixedPrompt(prefix=mark, text=body, private=private)
+    return None
+
+
 def parse_terminal_command(text: str) -> TerminalCommandRequest | None:
     """Parse input-bar terminal command syntax."""
-    stripped = text.strip()
-    if stripped.startswith("!!"):
-        command = stripped[2:].strip()
-        if not command:
-            return None
-        return TerminalCommandRequest(command=command, add_to_context=False)
-    if stripped.startswith("!"):
-        command = stripped[1:].strip()
-        if not command:
-            return None
-        return TerminalCommandRequest(command=command, add_to_context=True)
-    return None
+    prompt = parse_prompt_prefix(text)
+    if prompt is None:
+        return None
+    return TerminalCommandRequest(command=prompt.text, add_to_context=not prompt.private)

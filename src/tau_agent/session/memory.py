@@ -80,6 +80,7 @@ class SessionState:
                                 display=entry.display,
                                 details=entry.details,
                                 timestamp=round(entry.timestamp * 1000),
+                                exclude_from_context=entry.exclude_from_context,
                             ),
                         )
                     )

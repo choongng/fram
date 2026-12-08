@@ -49,7 +49,7 @@ from tau_coding.session_client import (
     TranscriptReplaced,
 )
 from tau_coding.session_state import SessionState
-from tau_coding.session_types import ModelChoice
+from tau_coding.session_types import ModelChoice, PromptCompletion, PromptCompletionMatch
 from tau_coding.session_wire import (
     LoginsNotSupportedError,
     RemoteSessionClient,
@@ -228,6 +228,25 @@ async def test_a_command_is_handled_by_the_session_and_its_result_comes_back(
         assert result.message == "ran /thing"
         assert result.pending_message is None
         assert await remote.resume("session-9") == "Resumed session-9"
+
+
+class _Completing(_Session):
+    async def complete_prompt_prefix(
+        self, prefix: str, text: str, cursor: int
+    ) -> PromptCompletion | None:
+        if prefix != "%":
+            return None
+        return PromptCompletion(0, cursor, (PromptCompletionMatch(text + "x", "name"),))
+
+
+@pytest.mark.anyio
+async def test_a_prompt_completion_crosses_the_wire(tmp_path: Path) -> None:
+    async with served(LocalSessionClient(_Completing(tmp_path))) as remote:
+        answer = await remote.complete_prompt_prefix("%", "ab", 2)
+        nothing = await remote.complete_prompt_prefix("&", "ab", 2)
+
+    assert answer == PromptCompletion(0, 2, (PromptCompletionMatch("abx", "name"),))
+    assert nothing is None
 
 
 @dataclass

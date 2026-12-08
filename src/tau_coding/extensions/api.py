@@ -14,6 +14,7 @@ from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCallRenderer, ToolResultRenderer
 from tau_agent.types import JSONValue
 from tau_coding.model_profiles import ModelSpeed, measured_speed
+from tau_coding.session_types import PrefixedPrompt, PromptCompletion
 from tau_coding.skills import Skill, format_skill_invocation, with_workspace_path
 
 if TYPE_CHECKING:
@@ -566,6 +567,19 @@ ExtensionHandler = Callable[[object, "ExtensionContext"], object | Awaitable[obj
 # and the frontend that shows the result awaits it.
 ExtensionCommandHandler = Callable[
     ["str", "ExtensionCommandContext"], "str | None | Awaitable[str | None]"
+]
+
+# Runs a prompt typed with an extension's prefix, as `PrefixedPrompt` gives
+# it, and answers with a notice for the person, or None.
+PromptPrefixHandler = Callable[
+    [PrefixedPrompt, "ExtensionContext"], "str | None | Awaitable[str | None]"
+]
+
+# Completes the text typed after an extension's prefix at a cursor offset into
+# it, or answers None when it has nothing to offer.
+PromptPrefixCompleter = Callable[
+    [str, int, "ExtensionContext"],
+    "PromptCompletion | None | Awaitable[PromptCompletion | None]",
 ]
 
 
@@ -1153,6 +1167,27 @@ class ExtensionContext:
         executor: Executor | None = getattr(self._runtime.session_view, "executor", None)
         return executor
 
+    async def run_tool(self, name: str, arguments: Mapping[str, JSONValue]) -> AgentToolResult:
+        """Run a tool an extension registered, for the person rather than the model.
+
+        As ``!`` runs ``bash``: the call is made outside any turn, with the
+        workspace, environment and model the session's own calls of the tool
+        get, and nothing is added to the conversation. Show the result, or
+        send it with `LoopAPI.send_custom_message`. The call takes the steps a
+        model's call of the tool takes: its arguments are prepared and
+        checked, and the `tool_call` and `tool_result` hooks see it.
+
+        Raises `ToolReportedError` for a result the tool reports as an error,
+        which the exception carries, for a call a `tool_call` hook blocks, and
+        for arguments that do not fit the tool's parameters; `KeyError` for a
+        name no extension registered a tool by. Cancelling the task that
+        awaits this sets the call's cancel signal. A tool that has not ended
+        `CANCEL_GRACE_SECONDS` later has its task cancelled, and one still
+        running as long again after that is abandoned.
+        """
+        self._generation.assert_active()
+        return await self._runtime.run_extension_tool(name, arguments)
+
     def entries(self, namespace: str) -> tuple[dict[str, JSONValue], ...]:
         """Return what `append_entry` wrote under `namespace`, oldest first.
 
@@ -1527,6 +1562,7 @@ _LOOP_NAMES = dict.fromkeys(
         "launch_data",
         "on",
         "register_command",
+        "register_prompt_prefix",
         "register_provider",
         "update_provider",
         "register_local_backend",
@@ -1679,6 +1715,43 @@ class LoopAPI:
             aliases=aliases,
         )
 
+    def register_prompt_prefix(
+        self,
+        prefix: str,
+        handler: PromptPrefixHandler,
+        *,
+        description: str,
+        runs_during_run: bool = False,
+        complete: PromptPrefixCompleter | None = None,
+    ) -> None:
+        """Send prompts that start with `prefix` to `handler`, as `!` goes to the shell.
+
+        `prefix` is one of `$ % & : ; = ? ^`, characters that start no Markdown
+        and few prompts; `!` is the session's own. Typed twice, the prefix
+        makes the prompt private, and the handler is told so. The handler adds
+        what it wants to the conversation, with `send_custom_message(...,
+        trigger_turn=False)`, and returns a notice for the person, or None.
+
+        A frontend highlights such a prompt as it is typed and sends it to the
+        handler instead of the model. With `runs_during_run` false, the
+        default, the prompt is refused while the agent runs.
+
+        `complete`, if given, completes the prompt's text as it is typed: it is
+        called with the text after the prefix and the cursor's offset in it,
+        and answers with a `PromptCompletion`, or None. A frontend asks it in
+        the background and drops answers for text that has since changed.
+        """
+        self._generation.assert_active()
+        self._runtime.register_prompt_prefix(
+            self._source_id,
+            self._extension_name,
+            prefix,
+            handler,
+            description=description,
+            runs_during_run=runs_during_run,
+            complete=complete,
+        )
+
     def add_prompt_guideline(self, guideline: str) -> None:
         """Add a standalone guideline line to the system prompt.
 
@@ -1797,14 +1870,22 @@ class LoopAPI:
         details: dict[str, JSONValue] | None = None,
         deliver_as: DeliverAs = "follow_up",
         trigger_turn: bool = True,
+        exclude_from_context: bool = False,
     ) -> None:
         """Send a custom message that renders via a registered renderer.
 
-        Ports Pi's ``sendMessage``: ``content`` still enters LLM context, while
+        Ports Pi's ``sendMessage``: ``content`` enters LLM context, while
         ``custom_type``/``details`` let a registered renderer format the
-        transcript block. With ``trigger_turn`` (the default) the message starts
-        a turn when the session is idle, mirroring ``send_user_message``; set it
-        to ``False`` to only queue for the next run.
+        transcript block. During a run the message is queued for it, as
+        ``deliver_as`` says. On an idle session, with ``trigger_turn`` (the
+        default) the message starts a turn, mirroring ``send_user_message``;
+        with ``trigger_turn=False`` it is added to the conversation at once,
+        without one, and the model reads it with the next prompt. Sent from
+        an ``input`` handler, it is shown at once too (see
+        `CodingSession.append_custom_message`).
+
+        With ``exclude_from_context`` the message is shown and kept in the
+        session, but never sent to the model, and starts no turn.
         """
         self._generation.assert_active()
         self._runtime.send_custom_message(
@@ -1813,6 +1894,7 @@ class LoopAPI:
             details=details,
             deliver_as=deliver_as,
             trigger_turn=trigger_turn,
+            exclude_from_context=exclude_from_context,
         )
 
     async def append_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:

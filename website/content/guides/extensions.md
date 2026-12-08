@@ -116,7 +116,7 @@ with your user permissions, so review the source before installation.
 | `~/.tau/extensions/` | by default |
 | `<project>/.tau/extensions/` | only after project approval **and** `--project-extensions`; `setup_executor` only |
 | any file or directory | with `tau -e PATH` (repeatable) |
-| an installed Python package | by default, when it declares a `tau_coding.extensions` entry point |
+| an installed Python package | by default, when it declares a `tau_coding.extensions` entry point; once switched on, for a `tau_coding.optional_extensions` one |
 
 A file named with `-e` is loaded as you named it, with all three entry points,
 even when it sits inside `<project>/.tau/extensions/`: `-e` paths load before
@@ -187,6 +187,11 @@ The value names a module, never a function. A declaration such as
 `my_ext = "my_ext.extension:setup"` is refused with a diagnostic that says what
 to declare instead.
 
+An extension that needs setup before it can work, such as a program the user
+must install, can be declared in the `tau_coding.optional_extensions` group
+instead. It is installed but off until the user switches it on with
+`/extensions on my_ext`.
+
 Package extensions count as user extensions: they load by default, and
 `--no-extensions` turns them off. They load after user, explicit and built-in
 extensions, so a directory extension or `tau -e` path with the same name wins.
@@ -210,8 +215,9 @@ make several changes in one go. Tau reloads after a change, so it takes effect
 at once.
 
 The names switched off are saved in `extension-settings.json` in the Tau home,
-as `{"disabled": [...]}`, so they stay off in every project and later launch
-until switched back on. A `tau -e` path is never skipped. An extension in your
+as `{"disabled": [...]}`, and optional package extensions switched on as
+`"enabled": [...]`, so the choice holds in every project and later launch until
+it is switched back. A `tau -e` path is never skipped. An extension in your
 extension directory shadows a `tau -e` path of the same name, and switching it
 off lets the `-e` path load instead; a package extension that a `-e` path
 shadows is not offered. Built-in and project extensions are not listed here:
@@ -267,6 +273,7 @@ def setup_loop(tau):                         # LoopAPI
     tau.register_tool(agent_tool)            # tau_agent.tools.AgentTool
     tau.register_provider(dynamic_provider)  # process-local
     tau.register_command("name", handler, description="...")
+    tau.register_prompt_prefix("%", handler, description="...")  # like `!`
     tau.add_prompt_guideline("Never commit directly to main")
     tau.add_prompt_section("Review procedure", "Read the diff, then run tests.")
     tau.register_skill_dir(Path(__file__).parent / "skills")  # load skills from disk
@@ -276,6 +283,7 @@ def setup_loop(tau):                         # LoopAPI
     # actions — valid once the session is bound, not during setup_loop
     tau.send_user_message("text", deliver_as="follow_up")  # or "steer"
     tau.send_custom_message("text", custom_type="my-ext:status", details={...})
+    await tau.context.run_tool("greet", {"name": "Ada"})  # an extension tool, for the person
     await tau.append_entry("my-ext:records", {"key": "value"})
     await tau.set_label(entry_id, "checkpoint")  # None or empty clears
     tau.notify("message", "info")            # "info" | "warning" | "error"
@@ -862,6 +870,34 @@ the text. The prompt takes no further input until the handler has answered, so
 keep it short. Built-in commands cannot be overridden. Extension commands appear
 in the TUI autocomplete automatically.
 
+### Prompt prefixes
+
+`register_prompt_prefix(prefix, handler, *, description, runs_during_run=False, complete=None)`
+adds a character that, typed at the start of the prompt, sends the prompt to the
+extension instead of the model, as `!` sends it to the shell. The TUI highlights
+it while you type, shows a row while it runs, and `-p` runs it too. Typed twice,
+it marks the prompt private.
+
+The handler is `async def handler(prompt, context)`. `prompt` is a
+`PrefixedPrompt`: `prompt.text` is what follows the prefix, and `prompt.private`
+is True when the prefix was doubled. The handler adds what it wants to the
+conversation with `send_custom_message(..., trigger_turn=False)`, and returns a
+notice for the person, or `None`. An exception becomes a notice.
+
+The prefix is one of `$ % & : ; = ? ^`. These start no Markdown, so a prompt
+that begins with a heading, a list, a quote or code is never taken for one. `!`
+is the session's own, and the first extension to register a prefix keeps it; the
+others get a diagnostic. With `runs_during_run=False` the prompt waits for the
+agent to be idle, since the messages it adds would join the run.
+
+With `complete`, the prefix completes the prompt when the person presses Tab. It
+is `def complete(text, cursor, context)`, sync or async: `text` is what follows
+the prefix and `cursor` the caret's offset in it. It returns a
+`PromptCompletion(start, end, matches)`, the span of `text` to replace and a
+tuple of `PromptCompletionMatch(text, kind)`, or `None` for nothing. Both types
+come from `tau_coding.extensions`. An exception completes nothing and is
+reported once.
+
 ### UI dialogs
 
 `tau.context.ui` gives the loop part of an extension host-provided interactive
@@ -1440,13 +1476,29 @@ tau.send_custom_message(
   (e.g. `"[bold]text[/bold]"`). Returning a Textual widget is not supported —
   this keeps extensions free of any TUI toolkit.
 - `send_custom_message(content, *, custom_type, details=None,
-  deliver_as="follow_up", trigger_turn=True)` behaves like
-  `send_user_message` (the `content` still enters the model's context), but the
-  transcript renders it through the matching renderer. `trigger_turn=False`
-  queues it **in-memory** for the next run instead of starting one when idle —
-  the message is not shown or persisted until that run happens, and is lost if
-  the session exits first. Use `append_entry` alongside if you need a durable
-  record without triggering a turn.
+  deliver_as="follow_up", trigger_turn=True, exclude_from_context=False)`
+  behaves like `send_user_message` (the `content` still enters the model's
+  context), but the transcript renders it through the matching renderer.
+  During a run it is queued, as `deliver_as` says. On an idle session
+  `trigger_turn=True` starts a turn, and `trigger_turn=False` adds the message
+  to the conversation and saves it at once, without a turn. Sent from an
+  `input` handler, it is shown at once too; sent at another time, it is shown
+  with the next prompt's output.
+- `exclude_from_context=True` makes the message the person's alone: it is
+  shown and kept in the session, and survives `/resume`, but it is never sent
+  to the model, and neither compaction nor the `history` tool sees it. Such a
+  message starts no turn.
+- `context.run_tool(name, arguments)` runs a tool an extension registered for
+  the person, outside any turn, as `!` runs `bash`, and returns its
+  `AgentToolResult`. The call takes the steps a model's call takes: the tool's
+  `prepare_arguments`, the check against its parameters, and the `tool_call`
+  and `tool_result` hooks, so a hook that confirms or blocks calls sees these
+  too. It raises `ToolReportedError`, which carries the result, when the tool
+  reports an error, a hook blocks the call or the arguments are wrong, and
+  `KeyError` for a name no extension registered. Cancelling the awaiting task
+  sets the call's cancel signal; a tool that does not end within a few seconds
+  is abandoned. A prompt handler can be built from `run_tool` and
+  `send_custom_message`.
 - First registration per `custom_type` wins. If no renderer is registered, or a
   renderer raises or returns a non-string, the message falls back to its raw
   `content` — a broken renderer never crashes the UI.
