@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 
-import httpx
+import httpx2
 import pytest
 
 from tau_agent import UserMessage
@@ -13,8 +13,8 @@ async def _collect(stream: AsyncIterator[object]) -> list[object]:
 
 @pytest.mark.anyio
 async def test_anthropic_provider_ignores_empty_data_frames() -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             text=(
                 'data: {"type":"message_start","message":{"usage":{}}}\n\n'
@@ -28,7 +28,7 @@ async def test_anthropic_provider_ignores_empty_data_frames() -> None:
             headers={"content-type": "text/event-stream"},
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = AnthropicProvider(
             AnthropicConfig(
                 api_key="test-key",

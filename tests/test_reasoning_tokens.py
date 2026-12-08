@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anyio
-import httpx
+import httpx2
 import pytest
 
 from conftest import isolate_home
@@ -145,7 +145,7 @@ def _sse(*deltas: dict[str, object], finish: str | None = "stop") -> list[bytes]
     return chunks
 
 
-class _Paced(httpx.AsyncByteStream):
+class _Paced(httpx2.AsyncByteStream):
     """A response body that sends `chunks` with `gap` seconds before each, then
     waits `then` seconds before closing (a server gone quiet)."""
 
@@ -164,13 +164,13 @@ async def _stream(bodies: list[_Paced]) -> tuple[list[object], int]:
     next of `bodies`; returns the events and the requests made."""
     requests = 0
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         nonlocal requests
         body = bodies[min(requests, len(bodies) - 1)]
         requests += 1
-        return httpx.Response(200, stream=body, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, stream=body, headers={"content-type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(
                 api_key="test",

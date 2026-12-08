@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-import httpx
+import httpx2
 
 from tau_ai.openai_codex import DEFAULT_OPENAI_CODEX_CLIENT_VERSION
 from tau_coding.paths import TauPaths
@@ -31,7 +31,7 @@ class CodexClientVersionResolver:
         self,
         *,
         paths: TauPaths | None = None,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
         self._paths = paths or TauPaths()
@@ -52,7 +52,7 @@ class CodexClientVersionResolver:
             return _latest_known_version(cache["version"])
 
         owned_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=CODEX_VERSION_REFRESH_TIMEOUT_SECONDS)
+        client = self._client or httpx2.AsyncClient(timeout=CODEX_VERSION_REFRESH_TIMEOUT_SECONDS)
         try:
             headers = {"Accept": "application/json", "User-Agent": "tau-codex-version-refresh"}
             if cache is not None and cache.get("etag"):
@@ -73,7 +73,7 @@ class CodexClientVersionResolver:
             }
             _try_write_cache(self._paths.codex_version_store_path, document)
             return version
-        except (httpx.HTTPError, TypeError, ValueError, json.JSONDecodeError):
+        except (httpx2.HTTPError, TypeError, ValueError, json.JSONDecodeError):
             return _latest_known_version(_cached_version(cache))
         finally:
             if owned_client:

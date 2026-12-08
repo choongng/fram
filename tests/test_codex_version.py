@@ -1,6 +1,6 @@
 import json
 
-import httpx
+import httpx2
 import pytest
 
 from tau_ai.openai_codex import DEFAULT_OPENAI_CODEX_CLIENT_VERSION
@@ -13,14 +13,14 @@ from tau_coding.paths import TauPaths
 
 @pytest.mark.anyio
 async def test_codex_version_resolver_fetches_and_caches_latest_release(tmp_path) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json={"version": "0.153.4"}, headers={"etag": '"latest"'})
+        return httpx2.Response(200, json={"version": "0.153.4"}, headers={"etag": '"latest"'})
 
     paths = TauPaths(home=tmp_path / ".tau")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         resolver = CodexClientVersionResolver(paths=paths, client=client, now=lambda: 1_000)
         assert await resolver() == "0.153.4"
         assert await resolver() == "0.153.4"
@@ -37,11 +37,11 @@ async def test_codex_version_resolver_fetches_and_caches_latest_release(tmp_path
 
 @pytest.mark.anyio
 async def test_codex_version_resolver_revalidates_stale_cache(tmp_path) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(304)
+        return httpx2.Response(304)
 
     paths = TauPaths(home=tmp_path / ".tau")
     paths.home.mkdir(parents=True)
@@ -56,7 +56,7 @@ async def test_codex_version_resolver_revalidates_stale_cache(tmp_path) -> None:
         ),
         encoding="utf-8",
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         resolver = CodexClientVersionResolver(paths=paths, client=client, now=lambda: 20_000)
         assert await resolver() == "0.154.0"
 
@@ -81,20 +81,20 @@ async def test_codex_version_resolver_uses_stale_cache_on_failure(tmp_path) -> N
         encoding="utf-8",
     )
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503)
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(503)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         resolver = CodexClientVersionResolver(paths=paths, client=client, now=lambda: 20_000)
         assert await resolver() == "0.154.0"
 
 
 @pytest.mark.anyio
 async def test_codex_version_resolver_rejects_malformed_version(tmp_path) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"version": "999.999.999-next.1"})
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"version": "999.999.999-next.1"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         resolver = CodexClientVersionResolver(paths=TauPaths(home=tmp_path / ".tau"), client=client)
         assert await resolver() == DEFAULT_OPENAI_CODEX_CLIENT_VERSION
 
@@ -119,9 +119,9 @@ async def test_codex_version_resolver_offline_uses_cache_without_network(
         encoding="utf-8",
     )
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
         raise AssertionError("offline resolution must not use the network")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         resolver = CodexClientVersionResolver(paths=paths, client=client)
         assert await resolver() == "0.154.0"

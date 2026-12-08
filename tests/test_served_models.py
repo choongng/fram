@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-import httpx
+import httpx2
 import pytest
 
 from tau_coding.provider_config import OpenAICompatibleProviderConfig
@@ -46,16 +46,16 @@ def test_parse_refuses_a_body_without_a_model_list() -> None:
 
 @pytest.mark.anyio
 async def test_fetch_asks_the_models_endpoint_with_the_key() -> None:
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx.Response(200, json=_models_body())
+        return httpx2.Response(200, json=_models_body())
 
     served = await fetch_served_models(
         "http://lab.invalid/v1/",
         api_key="secret",
-        transport=httpx.MockTransport(handler),
+        transport=httpx2.MockTransport(handler),
     )
 
     assert served["loaded"] == 49152
@@ -65,7 +65,7 @@ async def test_fetch_asks_the_models_endpoint_with_the_key() -> None:
 
 @pytest.mark.anyio
 async def test_fetch_reports_a_refusal_as_its_own_error() -> None:
-    transport = httpx.MockTransport(lambda request: httpx.Response(401, json={}))
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(401, json={}))
 
     with pytest.raises(ServedModelsError, match="HTTP 401"):
         await fetch_served_models("http://lab.invalid/v1", transport=transport)
@@ -73,20 +73,20 @@ async def test_fetch_reports_a_refusal_as_its_own_error() -> None:
 
 @pytest.mark.anyio
 async def test_fetch_reports_an_unreachable_server_as_its_own_error() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("refused", request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("refused", request=request)
 
     with pytest.raises(ServedModelsError, match="could not reach"):
-        await fetch_served_models("http://lab.invalid/v1", transport=httpx.MockTransport(handler))
+        await fetch_served_models("http://lab.invalid/v1", transport=httpx2.MockTransport(handler))
 
 
 @pytest.mark.anyio
 async def test_a_providers_window_is_asked_for_with_its_stored_key() -> None:
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx.Response(200, json=_models_body())
+        return httpx2.Response(200, json=_models_body())
 
     class Store:
         def get(self, name: str) -> str | None:
@@ -100,7 +100,7 @@ async def test_a_providers_window_is_asked_for_with_its_stored_key() -> None:
         default_model="loaded",
         headers={"X-Host": "lab"},
     )
-    transport = httpx.MockTransport(handler)
+    transport = httpx2.MockTransport(handler)
 
     assert (
         await served_context_window(
@@ -132,13 +132,13 @@ def _lab() -> OpenAICompatibleProviderConfig:
 @pytest.mark.anyio
 async def test_loading_a_model_asks_it_for_one_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LAB_TEST_KEY", "env-key")
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx.Response(200, json={"choices": []})
+        return httpx2.Response(200, json={"choices": []})
 
-    await load_served_model(_lab(), "unloaded", transport=httpx.MockTransport(handler))
+    await load_served_model(_lab(), "unloaded", transport=httpx2.MockTransport(handler))
 
     (request,) = seen
     assert request.method == "POST"
@@ -152,8 +152,8 @@ async def test_loading_a_model_asks_it_for_one_token(monkeypatch: pytest.MonkeyP
 
 @pytest.mark.anyio
 async def test_a_refused_load_says_what_the_server_said() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, text="no router for requested model")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(404, text="no router for requested model")
 
     with pytest.raises(ServedModelsError, match="404 loading unloaded: no router"):
-        await load_served_model(_lab(), "unloaded", transport=httpx.MockTransport(handler))
+        await load_served_model(_lab(), "unloaded", transport=httpx2.MockTransport(handler))

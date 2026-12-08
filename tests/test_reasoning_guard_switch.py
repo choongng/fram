@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from tau_agent import AssistantMessage, UserMessage
@@ -206,7 +206,7 @@ async def test_the_switch_governs_the_tool_argument_loop_cut(enabled: bool) -> N
     while the guard is on, also when reached through another wrapper."""
     runaway = REAL_START + REPORT * 80
     server = _Server([_tool_call_chunks("edit", _cut_parts(runaway), "length")])
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(api_key="k", base_url="https://example.test/v1"),
             client=client,
@@ -245,7 +245,7 @@ async def test_the_tool_argument_loop_cut_follows_the_switch_between_requests() 
     server = _Server([chunks, chunks])
     setting = ReasoningGuardSetting(enabled=False)
     cuts: list[list[str]] = []
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(api_key="k", base_url="https://example.test/v1"),
             client=client,
@@ -261,7 +261,7 @@ async def test_the_tool_argument_loop_cut_follows_the_switch_between_requests() 
     assert cuts == [[], [TOOL_CALL_LOOP_CUT]]
 
 
-def _shared_provider(client: httpx.AsyncClient) -> ConcurrencyLimitedProvider:
+def _shared_provider(client: httpx2.AsyncClient) -> ConcurrencyLimitedProvider:
     return ConcurrencyLimitedProvider(
         OpenAICompatibleProvider(
             OpenAICompatibleConfig(api_key="k", base_url="https://example.test/v1"),
@@ -281,7 +281,7 @@ async def test_two_sessions_on_one_provider_each_keep_their_own_switch(first: bo
     chunks = _tool_call_chunks("edit", _cut_parts(runaway), "length")
     server = _Server([chunks, chunks])
     cuts: list[list[str]] = []
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         shared = _shared_provider(client)
         streams = [
             RequestGuard(
@@ -335,7 +335,7 @@ async def test_the_slash_command_reaches_a_real_providers_parse(
             [{"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}],
         ]
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         session = await _session(tmp_path, _shared_provider(client))
         registry = create_default_command_registry()
         registry.execute(session, f"/reasoning-guard {command}")  # type: ignore[arg-type]

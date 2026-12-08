@@ -3,13 +3,13 @@
 It must be the request `stream_response` sends for the same arguments, byte
 for byte, or it would write the cache instead of reading it; and it must stop
 at `message_start`, so the reply costs nothing. Requests go through a fake
-httpx transport.
+httpx2 transport.
 """
 
 import json
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from anthropic_transport_helpers import OK_SSE
@@ -25,15 +25,15 @@ _START = (
 
 
 def _provider(captured: list[dict[str, Any]], body: str | int = OK_SSE) -> AnthropicProvider:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         captured.append(json.loads(request.content.decode()))
         if isinstance(body, int):
-            return httpx.Response(body, text="{}")
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(body, text="{}")
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
     return AnthropicProvider(
         AnthropicConfig(api_key="test", base_url="https://example.test/v1", max_retries=0),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
 
@@ -116,7 +116,7 @@ async def test_a_provider_that_caches_nothing_sends_no_refresh() -> None:
             max_retries=0,
             cache_retention="none",
         ),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: captured.append(r))),  # type: ignore[arg-type,return-value]
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda r: captured.append(r))),  # type: ignore[arg-type,return-value]
     )
 
     assert (
@@ -150,12 +150,12 @@ async def test_a_refresh_stops_reading_at_message_start() -> None:
         read.append(b"after start")
         yield b'data: {"type":"content_block_delta"}\n\n'
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=chunks(), headers={"content-type": "text/event-stream"})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=chunks(), headers={"content-type": "text/event-stream"})
 
     provider = AnthropicProvider(
         AnthropicConfig(api_key="test", base_url="https://example.test/v1", max_retries=0),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
     usage = await provider.refresh_prompt_cache(
@@ -184,12 +184,12 @@ async def test_a_failed_refresh_returns_none_and_is_not_retried(body: str | int)
 
 @pytest.mark.anyio
 async def test_a_refresh_that_cannot_connect_returns_none() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("down", request=request)
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("down", request=request)
 
     provider = AnthropicProvider(
         AnthropicConfig(api_key="test", base_url="https://example.test/v1", max_retries=0),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
     assert (
@@ -212,7 +212,7 @@ async def test_a_refresh_whose_credentials_fail_returns_none() -> None:
             max_retries=0,
             credential_resolver=expired,
         ),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(500))),
     )
 
     usage = await provider.refresh_prompt_cache(

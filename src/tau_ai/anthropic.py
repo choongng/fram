@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Mapping
 from json import loads
 from typing import Any, cast
 
-import httpx
+import httpx2
 
 from tau_agent.cache_hints import conversation_long_lived
 from tau_agent.messages import (
@@ -47,7 +47,7 @@ from tau_ai.env import (
     CacheRetention,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
@@ -88,7 +88,7 @@ class AnthropicProvider:
         self,
         config: AnthropicConfig,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._client = client
@@ -180,7 +180,7 @@ class AnthropicProvider:
             ) as response:
                 if response.status_code >= 400:
                     return None
-                async for line in response.aiter_lines():
+                async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                     event = _parse_sse_line(line)
                     if event is None:
                         continue
@@ -369,7 +369,7 @@ class AnthropicProvider:
                         finish_reason: str | None = None
                         usage: Usage | None = None
 
-                        async for line in response.aiter_lines():
+                        async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                             if signal is not None and signal.is_cancelled():
                                 return
 
@@ -523,7 +523,7 @@ class AnthropicProvider:
 
         return iterator()
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> httpx2.AsyncClient:
         if self._client is None:
             self._client = create_async_client(timeout=self._config.timeout_seconds)
         return self._client

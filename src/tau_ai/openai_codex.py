@@ -8,7 +8,7 @@ from json import JSONDecodeError, dumps, loads
 from platform import machine, release, system
 from typing import Any, Literal, cast
 
-import httpx
+import httpx2
 
 from tau_agent.messages import (
     AgentMessage,
@@ -44,7 +44,7 @@ from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
 from tau_ai.http_errors import provider_http_error_message
 from tau_ai.model_catalog import RuntimeModel, RuntimeModelCatalog, RuntimeThinkingLevel
 from tau_ai.model_limits import RuntimeModelLimits
@@ -105,7 +105,7 @@ class OpenAICodexProvider:
         self,
         config: OpenAICodexConfig,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
         self._client = client
@@ -349,7 +349,7 @@ class OpenAICodexProvider:
 
         return iterator()
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> httpx2.AsyncClient:
         if self._client is None:
             self._client = create_async_client(timeout=self._config.timeout_seconds)
         return self._client
@@ -543,7 +543,7 @@ def _tool_to_codex(tool: AgentTool) -> dict[str, JSONValue]:
 
 
 async def _codex_provider_events(
-    response: httpx.Response,
+    response: httpx2.Response,
     *,
     signal: CancellationToken | None,
 ) -> AsyncIterator[ProviderEvent]:
@@ -718,9 +718,9 @@ async def _codex_provider_events(
     )
 
 
-async def _iter_sse_objects(response: httpx.Response) -> AsyncIterator[dict[str, JSONValue]]:
+async def _iter_sse_objects(response: httpx2.Response) -> AsyncIterator[dict[str, JSONValue]]:
     data_lines: list[str] = []
-    async for line in response.aiter_lines():
+    async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
         stripped = line.strip()
         if not stripped:
             if data_lines:

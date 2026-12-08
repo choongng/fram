@@ -3,7 +3,7 @@
 import json
 from collections.abc import Mapping
 
-import httpx
+import httpx2
 import pytest
 
 from pi_event_helpers import assistant_start, text_delta, tool_call_end
@@ -60,9 +60,9 @@ class _Server:
         self.bodies = bodies
         self.requests: list[dict[str, JSONValue]] = []
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text=_sse(self.bodies.pop(0)),
             headers={"content-type": "text/event-stream"},
@@ -93,7 +93,7 @@ async def _run(
     server: _Server, tools: list[AgentTool]
 ) -> tuple[list[AgentEvent], list[AgentMessage]]:
     messages: list[AgentMessage] = [UserMessage(content="Write the cases.")]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         provider = OpenAICompatibleProvider(
             OpenAICompatibleConfig(api_key="k", base_url="https://example.test/v1"),
             client=client,

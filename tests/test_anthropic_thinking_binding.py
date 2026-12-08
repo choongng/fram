@@ -13,7 +13,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from anthropic_transport_helpers import OK_SSE as _OK_SSE
@@ -174,7 +174,7 @@ def _thinking_history() -> list[Any]:
 
 
 def _provider(
-    responses: list[httpx.Response],
+    responses: list[httpx2.Response],
     captured: list[dict[str, Any]],
 ) -> AnthropicProvider:
     """Provider whose transport replays `responses`, then streams ok text.
@@ -183,11 +183,11 @@ def _provider(
     """
     queue = list(responses)
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         captured.append(json.loads(request.content.decode()))
         if queue:
             return queue.pop(0)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text=_OK_SSE,
             headers={"content-type": "text/event-stream"},
@@ -199,7 +199,7 @@ def _provider(
             base_url="https://example.test/v1",
             thinking_budget_tokens=1024,
         ),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
 
@@ -208,7 +208,7 @@ async def test_thinking_signature_400_retries_once_without_thinking() -> None:
     captured: list[dict[str, Any]] = []
     provider = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
@@ -272,7 +272,7 @@ async def test_unrelated_400_stays_terminal_without_retry() -> None:
     captured: list[dict[str, Any]] = []
     provider = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=json.dumps(
                     {
@@ -491,7 +491,7 @@ async def test_signature_400_is_retried_once_without_thinking_and_the_run_contin
     captured: list[dict[str, Any]] = []
     provider = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
@@ -523,12 +523,12 @@ async def test_recovery_does_not_loop_when_the_provider_rejects_again() -> None:
     captured: list[dict[str, Any]] = []
     provider = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
             ),
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
@@ -559,9 +559,9 @@ async def test_thinking_returns_at_the_next_user_message() -> None:
     sse = {"content-type": "text/event-stream"}
     provider = _provider(
         [
-            httpx.Response(400, text=_SIGNATURE_400, headers={"content-type": "application/json"}),
-            httpx.Response(200, text=_OK_SSE, headers=sse),
-            httpx.Response(200, text=_OK_SSE, headers=sse),
+            httpx2.Response(400, text=_SIGNATURE_400, headers={"content-type": "application/json"}),
+            httpx2.Response(200, text=_OK_SSE, headers=sse),
+            httpx2.Response(200, text=_OK_SSE, headers=sse),
         ],
         captured,
     )
@@ -584,7 +584,7 @@ async def test_recovery_sticks_across_requests_even_with_live_thinking_history()
     captured: list[dict[str, Any]] = []
     provider = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
@@ -655,7 +655,7 @@ async def test_thinking_replay_latch_is_per_provider_instance() -> None:
     latched_captured: list[dict[str, Any]] = []
     latched = _provider(
         [
-            httpx.Response(
+            httpx2.Response(
                 400,
                 text=_SIGNATURE_400,
                 headers={"content-type": "application/json"},
@@ -703,7 +703,7 @@ def _binding_provider(transport: _SignatureBindingTransport) -> AnthropicProvide
             base_url="https://example.test/v1",
             thinking_budget_tokens=1024,
         ),
-        client=httpx.AsyncClient(transport=transport),
+        client=httpx2.AsyncClient(transport=transport),
     )
 
 

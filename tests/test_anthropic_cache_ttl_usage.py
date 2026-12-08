@@ -8,7 +8,7 @@ write counts, so a hit or a miss can be read against the TTL that was used
 import json
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from tau_agent import UserMessage
@@ -42,15 +42,15 @@ def _provider(
 ) -> AnthropicProvider:
     body = _sse(usage or {"input_tokens": 1, "output_tokens": 1})
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         captured.append(json.loads(request.content.decode()))
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
     return AnthropicProvider(
         AnthropicConfig(
             api_key="test", base_url="https://example.test/v1", max_retries=0, **config
         ),
-        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
 
