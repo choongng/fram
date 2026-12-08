@@ -141,7 +141,15 @@ async def canonicalize_provider_stream(
             if isinstance(event, ProviderRetryEvent):
                 # Retries never become assistant content; they are surfaced as a
                 # transient status (AssistantRetryEvent -> ProviderRetryEvent) so a
-                # frontend can say why the agent is quiet between attempts.
+                # frontend can say why the agent is quiet between attempts. An
+                # attempt retried after it streamed only thinking leaves that
+                # thinking here: it is dropped, and the next attempt starts over.
+                dropped = channel_indices.get("thinking") if independent_channels else active_index
+                async for end_event in _end_active_block(partial, dropped):
+                    yield end_event
+                partial.content = []
+                active_index = active_kind = None
+                channel_indices = {}
                 yield AssistantRetryEvent(
                     attempt=event.attempt,
                     max_attempts=event.max_attempts,

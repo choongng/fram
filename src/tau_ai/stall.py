@@ -6,8 +6,10 @@ stopped sending: no stream event for
 per retry up to `STREAM_STALL_CAP_SECONDS`). A stall
 is raised as `StreamStallError`, a read timeout, so a provider's transport
 retry handles it like any other dropped connection: retried when no content
-has arrived yet, an error once some has. A slow but steady stream resets the
-timer with every event and is never stopped by it.
+has arrived yet, an error once some has. Thinking is not content here, for an
+OpenAI-compatible server: one can go quiet after it, before its answer, and a
+retry drops it and asks again, once. A slow but steady stream resets the timer
+with every event and is never stopped by it.
 
 The wait ramps with each retry because the first request after an idle can
 land on a model server still loading its weights: that request may neither

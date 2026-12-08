@@ -262,8 +262,8 @@ uses that model's configured fixed route or starts automatic routing again.
 metadata is available and `<provider> (fixed)` for an explicit route.
 
 Transient failures retain the normal provider-level retry rules: they retry the
-same wire model, and stream failures are not retried after model output has
-started. Automatic requests remain bare during those retries. Routes chosen
+same wire model, and stream failures are not retried after text or a tool call
+has started. Automatic requests remain bare during those retries. Routes chosen
 through `/hf route <provider>` or the `inference_providers` preference remain
 fixed so Tau never overrides explicit user intent. A fixed route can improve
 provider-local prefix-cache consistency, but cannot prevent eviction, TTL expiry,
@@ -705,8 +705,29 @@ before Tau reports an error. A steady stream, however slow, is never stopped. A
 `--timeout-seconds` above a try's wait raises that wait to match.
 
 Set `TAU_STREAM_STALL_SECONDS` to use one fixed wait on every try, or to `0` or
-`off` to turn the timer off. Once text, thinking or a tool call has arrived, a
-stall is reported as an error rather than retried.
+`off` to turn the timer off. Once text or a tool call has arrived, a stall is
+reported as an error rather than retried.
+
+A server can also go quiet after streaming only thinking, before any answer.
+Nothing has been said or done yet, so Tau retries such a stream once and starts
+the reply over: the first attempt's thinking is dropped, and a client that joins
+deltas by content index sees the thinking block begin again (see
+`AssistantRetryEvent` in `tau_agent.provider_events`). The status line then
+reads `after thinking, then <reason>`, for example
+`after thinking, then the server sent nothing for 60 s`. Only once, so a hosted
+model is not billed for its reasoning on every try.
+
+A chat completions stream that closes with neither a finish reason nor `[DONE]`
+(an empty finish reason counts as none), as a server dropping a request can, did
+not finish. Before any answer text it is retried like a dropped connection, with
+the reason `the stream ended before the model finished`. If it was writing a
+tool call, the reply ends as an error and the partial call does not run. Text
+that arrived without either marker is kept as the answer, since some servers
+send neither.
+
+An error the server sends inside the stream, or a plain JSON body from a server
+that ignores streaming, ends the reply as an error with the server's own message
+and is not retried.
 
 Each retry appears as a status line while Tau waits, and print mode writes it to
 stderr, so you can see that Tau is waiting, not hung.

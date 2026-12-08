@@ -21,6 +21,7 @@ from tau_agent.messages import (
     AssistantMessage,
     CustomMessage,
     TextContent,
+    ThinkingContent,
     ToolCall,
     UserMessage,
     reasoning_loop_cut,
@@ -101,6 +102,29 @@ TEXT_TOOL_CALL_NUDGE = (
     "Your last reply wrote a tool call as text, so it did not run. Make the call "
     "as a tool call, or answer without the markup."
 )
+
+#: The follow-up, once a run, to a reply that came back with nothing in it, no
+#: text, no tool call and no reasoning, though the model said it had stopped:
+#: what a busy local server can return. Asked again, it answers. Reasoning that
+#: is redacted or signed counts as reasoning even with no readable text: the
+#: model did think, and such a reply is handled as one that only reasoned.
+EMPTY_REPLY_NUDGE = "Your last reply came back empty: no text and no tool call. Reply again now."
+
+
+def is_empty_reply(message: object) -> bool:
+    """Whether `message` is a reply that stopped normally with nothing in it."""
+    return (
+        isinstance(message, AssistantMessage)
+        and message.stop_reason == "stop"
+        and not message.tool_calls
+        and not message.text.strip()
+        and not any(
+            isinstance(block, ThinkingContent)
+            and (block.thinking.strip() or block.redacted or block.thinking_signature)
+            for block in message.content
+        )
+    )
+
 
 #: A reply cut off at the output limit before it acted would end the run with
 #: nothing done, so the session asks once more. Bounded in a row, so a model that

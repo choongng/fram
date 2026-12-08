@@ -501,8 +501,11 @@ async def _assistant_events(
                 yield MessageStartEvent(message=event.error)
             yield MessageEndEvent(message=event.error)
         elif isinstance(event, AssistantRetryEvent):
-            # A transient retry between attempts: no assistant content exists,
-            # so it is surfaced as its own status event for frontends to show.
+            # A transient retry between attempts: the failed attempt left no
+            # content, or only thinking that the retry drops, so it is surfaced
+            # as its own status event for frontends to show. The time to first
+            # output is taken from the attempt whose output is kept.
+            first_output_elapsed_ns = None
             yield ProviderRetryEvent(
                 attempt=event.attempt,
                 max_attempts=event.max_attempts,

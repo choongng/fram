@@ -121,7 +121,13 @@ from tau_coding.extensions.api import SessionLifecycleReason
 from tau_coding.extensions.provider_registry import DynamicProviderRegistry
 from tau_coding.extensions.providers import CreatedModelProvider, DynamicProvider, ProviderModel
 from tau_coding.extensions.runtime import ExtensionRuntime
-from tau_coding.guards import TEXT_TOOL_CALL_NUDGE, OutputLimitNudges, ToolCallGuards
+from tau_coding.guards import (
+    EMPTY_REPLY_NUDGE,
+    TEXT_TOOL_CALL_NUDGE,
+    OutputLimitNudges,
+    ToolCallGuards,
+    is_empty_reply,
+)
 from tau_coding.history_index import (
     INDEX_MAX_CHARS,
     IndexNode,
@@ -910,7 +916,10 @@ class CodingSession:
         self._recall_source = LateRecallSource()
         self._tool_call_source = LateSession()
         self._tool_call_source.bind(self)
-        self._text_call_nudge: UserMessage | None = None
+        # The run's waiting follow-up about the last reply (empty, or a tool
+        # call written as text), withdrawn if the run ends before sending it.
+        self._reply_nudge: UserMessage | None = None
+        self._empty_retried = False
         self._output_limit_nudges = OutputLimitNudges(
             queued=lambda: self._harness.queued_messages.follow_up
         )
@@ -3064,6 +3073,7 @@ class CodingSession:
         if isinstance(event, AgentStartEvent):
             self._tool_guards.reset()
             self._output_limit_nudges.reset()
+            self._empty_retried = False
         elif isinstance(event, MessageEndEvent):
             self._output_limit_nudges.sent(event.message)
         elif isinstance(event, TurnEndEvent):
@@ -3072,7 +3082,8 @@ class CodingSession:
             self._drop_undelivered_nudge()
 
     def _follow_up_unfinished_turn(self, event: TurnEndEvent) -> None:
-        """Ask again when a reply was cut off, or wrote its tool call as text."""
+        """Ask again when a reply was cut off, came back empty, or wrote its tool
+        call as text."""
         message = event.message
         if not isinstance(message, AssistantMessage) or self._harness.cancel_requested:
             return
@@ -3087,11 +3098,18 @@ class CodingSession:
         if nudge is not None:
             self._record_message_origin(nudge, delivery="follow_up", source="extension")
             self._harness.follow_up_message(nudge)
-        if self._tool_guards.wants_text_call_follow_up(message):
+        if is_empty_reply(message) and not self._empty_retried:
+            # Once a run: a second empty reply ends it, as before.
+            self._empty_retried = True
+            nudge = UserMessage(content=EMPTY_REPLY_NUDGE)
+            self._record_message_origin(nudge, delivery="follow_up", source="extension")
+            self._harness.follow_up_message(nudge)
+            self._reply_nudge = nudge
+        elif self._tool_guards.wants_text_call_follow_up(message):
             nudge = UserMessage(content=TEXT_TOOL_CALL_NUDGE)
             self._record_message_origin(nudge, delivery="follow_up", source="extension")
             self._harness.follow_up_message(nudge)
-            self._text_call_nudge = nudge
+            self._reply_nudge = nudge
 
     def _drop_undelivered_nudge(self) -> None:
         """Withdraw a follow-up the run ended without sending.
@@ -3100,9 +3118,9 @@ class CodingSession:
         or on a cancel. Left queued, it would reach the next run and describe
         a reply that is no longer the last one.
         """
-        if self._text_call_nudge is not None:
-            self._withdraw_follow_up(self._text_call_nudge)
-            self._text_call_nudge = None
+        if self._reply_nudge is not None:
+            self._withdraw_follow_up(self._reply_nudge)
+            self._reply_nudge = None
         if (nudge := self._output_limit_nudges.undelivered()) is not None:
             self._withdraw_follow_up(nudge)
 

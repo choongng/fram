@@ -235,6 +235,13 @@ with nothing done. Tau asks the model to act on its reasoning so far, up to
 twice in a row. Replies that don't act on the request count toward a limit of
 six per run.
 
+## Empty replies
+
+A busy local server can return a reply that ended normally but holds no text, no
+tool call and no reasoning, which would leave you with no answer. Tau asks the
+model to reply again, once per run, so a model that keeps answering empty still
+stops.
+
 ## Runaway reasoning
 
 When a model exposes its reasoning, Tau watches it as it streams. If the

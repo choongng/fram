@@ -117,18 +117,20 @@ async def test_a_report_under_the_threshold_is_returned_as_written(
     assert result.text.endswith(report) and "condensed" not in result.text
 
 
+# An empty condense answer is asked once more for a reply (three calls): with
+# no stream left for that, the fake provider raises.
 @pytest.mark.parametrize(
-    "answer",
+    ("answer", "calls"),
     [
-        pytest.param(_error_stream(), id="provider-error"),
-        pytest.param(_text_stream(""), id="empty"),
-        pytest.param(_text_stream("y" * 12_000), id="still-too-long"),
-        pytest.param(_text_stream("Done. " * 49), id="a-remark"),
-        pytest.param(None, id="raises"),
+        pytest.param(_error_stream(), 2, id="provider-error"),
+        pytest.param(_text_stream(""), 3, id="empty"),
+        pytest.param(_text_stream("y" * 12_000), 2, id="still-too-long"),
+        pytest.param(_text_stream("Done. " * 49), 2, id="a-remark"),
+        pytest.param(None, 2, id="raises"),
     ],
 )
 async def test_a_failed_condense_turn_leaves_the_original_report(
-    tmp_path: Path, answer: list[object] | None
+    tmp_path: Path, answer: list[object] | None, calls: int
 ) -> None:
     # With no second stream the fake provider raises when asked again.
     streams = [_text_stream(LONG)] + ([answer] if answer is not None else [])
@@ -138,7 +140,7 @@ async def test_a_failed_condense_turn_leaves_the_original_report(
         "call-1", {"prompt": "p", "description": "d"}
     )
 
-    assert len(provider.calls) == 2
+    assert len(provider.calls) == calls
     assert "[completed]" in result.text
     assert result.text.endswith(LONG) and "condensed" not in result.text
 

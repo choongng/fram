@@ -54,7 +54,11 @@ from tau_ai.content import (
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
 from tau_ai.http import create_async_client
-from tau_ai.http_errors import provider_http_error_message
+from tau_ai.http_errors import (
+    provider_error_detail_from_mapping,
+    provider_http_error_detail,
+    provider_http_error_message,
+)
 from tau_ai.loop_cuts import looping_tool_arguments_cut
 from tau_ai.openai_cache import is_direct_openai_url, openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
@@ -304,6 +308,10 @@ class OpenAICompatibleProvider:
             # at least as long, so a long prefill before the first token is not
             # taken for a stall.
             attempt = 0
+            # Attempts already dropped after thinking: one is asked again, so a
+            # hosted model that thinks quietly past the stall is not billed for
+            # its reasoning on every retry.
+            thought_drops = 0
             while True:
                 parser = parser_factory()
                 stall = (
@@ -361,6 +369,22 @@ class OpenAICompatibleProvider:
                             )
                             return
 
+                        if _is_json_response(response):
+                            # A server that ignores `stream: true` (or answers
+                            # an error as plain JSON) sends no events; read as
+                            # a stream, it would look cut short and be retried
+                            # to no purpose, losing what the server said.
+                            body_text = (await response.aread()).decode(errors="replace")
+                            yield ProviderErrorEvent(
+                                message=(
+                                    f"{self._config.provider_name} answered with JSON, "
+                                    f"not an event stream: {provider_http_error_detail(body_text)}"
+                                ),
+                                data={"body": body_text, "attempts": attempt + 1},
+                                response_provider=response_provider,
+                            )
+                            return
+
                         yield ProviderResponseStartEvent(
                             model=model,
                             response_provider=response_provider,
@@ -380,6 +404,17 @@ class OpenAICompatibleProvider:
 
                         if parser.fatal:
                             return
+                        if parser.cut_short:
+                            if parser.emitted_content:
+                                # A tool call was still being written: what
+                                # arrived must not run, and asking again
+                                # would repeat what was already said.
+                                yield ProviderErrorEvent(
+                                    message=STREAM_CUT_IN_TOOL_CALL,
+                                    data={"attempts": attempt + 1},
+                                )
+                                return
+                            raise StreamCutShortError
                         final_events = parser.finalize()
                         observer = self._config.response_headers_observer
                         if observer is not None:
@@ -400,7 +435,11 @@ class OpenAICompatibleProvider:
                         and not isinstance(exc, StreamStallError)
                     ):
                         exc = StreamStallError(max(self._config.timeout_seconds, stall))
-                    if not parser.emitted_content and self._should_retry(attempt):
+                    retryable = not parser.emitted_content and (
+                        not parser.emitted_thinking or thought_drops < 1
+                    )
+                    if retryable and self._should_retry(attempt):
+                        thought_drops += int(parser.emitted_thinking)
                         delay = retry_delay_seconds(
                             attempt,
                             max_delay_seconds=self._config.max_retry_delay_seconds,
@@ -409,9 +448,14 @@ class OpenAICompatibleProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason=str(exc)
-                            if isinstance(exc, StreamStallError)
-                            else "network error",
+                            # Said, so a log or a frontend can tell this case
+                            # from a server that never answered.
+                            reason=("thinking, then " if parser.emitted_thinking else "")
+                            + (
+                                str(exc)
+                                if isinstance(exc, (StreamStallError, StreamCutShortError))
+                                else "network error"
+                            ),
                             data={
                                 "error": str(exc),
                                 "error_type": type(exc).__name__,
@@ -546,12 +590,22 @@ def _append_response_observer_diagnostic(
 class _StreamParser(Protocol):
     """Per-endpoint SSE handler driven by the shared streaming envelope."""
 
-    # True once any model output (text/thinking/tool args) has been emitted;
-    # the envelope uses it to decide whether a mid-stream drop is retryable.
+    # True once text or tool arguments have been emitted; the envelope uses it
+    # to decide whether a mid-stream drop is retryable. Thinking alone does not
+    # count: nothing has been said or done yet, so a retry drops it and asks
+    # again (a server can go quiet after thinking, before its answer).
     emitted_content: bool
+    # True once thinking has been emitted: such a drop is retried once.
+    emitted_thinking: bool
     # True when the parser already emitted a terminal error event and the
     # envelope must not call finalize().
     fatal: bool
+
+    @property
+    def cut_short(self) -> bool:
+        """Whether the stream ended before the model finished, in a way that
+        is not an answer. Read once the stream has ended."""
+        ...
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         """Consume one SSE ``data:`` payload, returning (events, should_stop)."""
@@ -567,6 +621,7 @@ class _ChatStreamParser:
 
     def __init__(self, *, parse_openrouter_metadata: bool = False) -> None:
         self.emitted_content = False
+        self.emitted_thinking = False
         self.fatal = False
         # Read as the response starts: by then the request has left any queue,
         # in the context of the caller reading the stream.
@@ -576,19 +631,41 @@ class _ChatStreamParser:
         self._thinking_signature: str | None = None
         self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
         self._finish_reason: str | None = None
+        self._done = False
         self._loop_cut: AssistantMessageDiagnostic | None = None
         self._usage: Usage | None = None
         self._parse_openrouter_metadata = parse_openrouter_metadata
         self._selected_openrouter_providers: set[str] = set()
 
+    @property
+    def cut_short(self) -> bool:
+        """Whether the stream ended before the model finished, with no `[DONE]`
+        and no finish reason, and before anything usable: with nothing but
+        thinking, or with a tool call still being written. A server that drops
+        a request (a local one making room for another, say) closes the stream
+        so. Text with neither marker is taken as a finished answer, since some
+        servers omit both."""
+        if self._done or self._finish_reason:
+            return False
+        return not self._content_parts or bool(self._tool_call_builders)
+
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
+            self._done = True
             return [], True
 
         chunk = _loads_object(event)
         if chunk is None:
             self.fatal = True
             return [ProviderErrorEvent(message="Provider returned invalid JSON chunk")], True
+
+        if chunk.get("error"):
+            # An error sent in the stream, as some servers do once they have
+            # started one: the server's own text, so a context overflow can be
+            # recognised, and no retry of what it refused.
+            self.fatal = True
+            message = provider_error_detail_from_mapping(chunk) or "Provider stream error"
+            return [ProviderErrorEvent(message=message, data={"event": chunk})], True
 
         if self._parse_openrouter_metadata:
             self._selected_openrouter_providers.update(
@@ -627,7 +704,7 @@ class _ChatStreamParser:
         thinking = _thinking_delta(delta)
         if thinking is not None:
             field_name, text = thinking
-            self.emitted_content = True
+            self.emitted_thinking = True
             self._thinking_parts.append(text)
             self._thinking_signature = self._thinking_signature or field_name
             events.append(ProviderThinkingDeltaEvent(delta=text))
@@ -682,8 +759,13 @@ class _ChatStreamParser:
 class _ResponsesStreamParser:
     """Parser for OpenAI `/v1/responses` SSE events."""
 
+    # A Responses stream ends on its own terminal event; finalize() reports one
+    # that never came.
+    cut_short = False
+
     def __init__(self) -> None:
         self.emitted_content = False
+        self.emitted_thinking = False
         self.fatal = False
         self._content_parts: list[str] = []
         self._thinking_parts: list[str] = []
@@ -719,7 +801,7 @@ class _ResponsesStreamParser:
         ):
             delta = chunk.get("delta")
             if isinstance(delta, str) and delta:
-                self.emitted_content = True
+                self.emitted_thinking = True
                 self._thinking_parts.append(delta)
                 return [ProviderThinkingDeltaEvent(delta=delta)], False
 
@@ -1445,6 +1527,23 @@ def _tool_call_to_openai(tool_call: ToolCall) -> dict[str, JSONValue]:
             "arguments": dumps(tool_call.arguments),
         },
     }
+
+
+class StreamCutShortError(httpx.RemoteProtocolError):
+    """A chat stream ended with no `[DONE]` and no finish reason, before any
+    answer. Retried like a dropped connection."""
+
+    def __init__(self) -> None:
+        super().__init__("the stream ended before the model finished")
+
+
+#: The error for a chat stream that ended while a tool call was being written.
+STREAM_CUT_IN_TOOL_CALL = "the stream ended in the middle of a tool call"
+
+
+def _is_json_response(response: httpx.Response) -> bool:
+    content_type = str(response.headers.get("content-type", ""))
+    return content_type.split(";")[0].strip().lower() == "application/json"
 
 
 async def _response_lines(response: httpx.Response) -> AsyncGenerator[str]:
