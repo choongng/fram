@@ -62,3 +62,20 @@ async def test_with_httpx2_s_default_limit_the_same_event_fails(
     monkeypatch.setattr(openai_compatible, "PROVIDER_LINE_LIMIT", 1024 * 1024)
     events = await _reply()
     assert isinstance(events[-1], AssistantErrorEvent)
+    assert "line" in (events[-1].error.error_message or "").lower()
+
+
+def test_every_provider_stream_passes_the_provider_line_limit() -> None:
+    """A provider stream that forgets the limit fails only on a long event,
+    which no other test sends, so check each read here."""
+    import re
+    from pathlib import Path
+
+    import tau_ai
+
+    reads = 0
+    for path in Path(tau_ai.__file__).parent.glob("*.py"):
+        for call in re.findall(r"aiter_lines\(([^)]*)\)", path.read_text()):
+            reads += 1
+            assert call == "max_line_length=PROVIDER_LINE_LIMIT", path.name
+    assert reads >= 6

@@ -232,7 +232,9 @@ async def watch_router_download_progress(
         _raise_http(response, "watching model progress")
         data_lines: list[str] = []
         data_size = 0
-        async for line in response.aiter_lines():
+        # No line limit from httpx2: an event past the bound below is skipped and
+        # the stream read on, where httpx2's own limit would end it.
+        async for line in response.aiter_lines(max_line_length=None):
             if line:
                 if line.startswith("data:"):
                     value = line[5:].lstrip()
