@@ -1,0 +1,21 @@
+# The workload image of `tau --workspace sandbox`: what the executor and the
+# model's commands run in, under gVisor, with no network. Whatever the model
+# should be able to run must be here, since nothing can be installed from
+# inside. Its Python must be the one Tau runs on, since the executor's
+# compiled dependencies are mounted from Tau's own environment:
+#
+#   podman build --build-arg PYTHON=3.12 -t localhost/fram-workload:3.12 deploy/workload
+#
+# The base is named by tag, not digest, because it has one digest per Python
+# version and architecture, and you build it yourself, from a registry you
+# trust. To build from a digest you have checked, name it:
+#
+#   podman build --build-arg BASE=docker.io/library/python@sha256:... ...
+ARG PYTHON=3.13
+ARG BASE=docker.io/library/python:${PYTHON}-slim
+FROM ${BASE}
+
+# The tools a coding agent reaches for first. Add your project's own here.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ripgrep \
+    && rm -rf /var/lib/apt/lists/*
