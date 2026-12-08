@@ -1446,13 +1446,18 @@ tau.send_custom_message(
   (e.g. `"[bold]text[/bold]"`). Returning a Textual widget is not supported —
   this keeps extensions free of any TUI toolkit.
 - `send_custom_message(content, *, custom_type, details=None,
-  deliver_as="follow_up", trigger_turn=True)` behaves like
-  `send_user_message` (the `content` still enters the model's context), but the
-  transcript renders it through the matching renderer. `trigger_turn=False`
-  queues it **in-memory** for the next run instead of starting one when idle —
-  the message is not shown or persisted until that run happens, and is lost if
-  the session exits first. Use `append_entry` alongside if you need a durable
-  record without triggering a turn.
+  deliver_as="follow_up", trigger_turn=True, exclude_from_context=False)`
+  behaves like `send_user_message` (the `content` still enters the model's
+  context), but the transcript renders it through the matching renderer.
+  During a run it is queued, as `deliver_as` says. On an idle session
+  `trigger_turn=True` starts a turn, and `trigger_turn=False` adds the message
+  to the conversation and saves it at once, without a turn. Sent from an
+  `input` handler, it is shown at once too; sent at another time, it is shown
+  with the next prompt's output.
+- `exclude_from_context=True` makes the message the person's alone: it is
+  shown and kept in the session, and survives `/resume`, but it is never sent
+  to the model, and neither compaction nor the `history` tool sees it. Such a
+  message starts no turn.
 - First registration per `custom_type` wins. If no renderer is registered, or a
   renderer raises or returns a non-string, the message falls back to its raw
   `content` — a broken renderer never crashes the UI.

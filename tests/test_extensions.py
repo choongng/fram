@@ -4399,6 +4399,67 @@ def test_send_custom_message_without_trigger_turn_queues(tmp_path: Path) -> None
     assert session.queued_custom == [("body", "c", None)]
 
 
+class AppendingSession(RecordingSession):
+    """A session that adds a message without a turn when it is idle, as `CodingSession` does."""
+
+    def __init__(self, tmp_path: Path, *, running: bool = False) -> None:
+        super().__init__(tmp_path, running=running)
+        self.appended: list[tuple[str, str, dict[str, JSONValue] | None, bool]] = []
+        self.excluded_queued: list[bool] = []
+
+    def append_custom_message(
+        self,
+        content: str,
+        *,
+        custom_type: str,
+        details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
+    ) -> None:
+        self.appended.append((content, custom_type, details, exclude_from_context))
+
+    def queue_follow_up_message(
+        self,
+        content: str,
+        *,
+        custom_type: str | None = None,
+        details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
+    ) -> None:
+        super().queue_follow_up_message(content, custom_type=custom_type, details=details)
+        self.excluded_queued.append(exclude_from_context)
+
+
+def test_send_custom_message_without_trigger_turn_joins_an_idle_session_now(
+    tmp_path: Path,
+) -> None:
+    runtime = ExtensionRuntime()
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
+    session = AppendingSession(tmp_path, running=False)
+    runtime.bind(session)
+    runtime.set_turn_requested_callback(
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no turn"))
+    )
+
+    api.send_custom_message("body", custom_type="c", details={"k": 1}, trigger_turn=False)
+    api.send_custom_message("mine", custom_type="c", exclude_from_context=True)
+
+    assert session.appended == [("body", "c", {"k": 1}, False), ("mine", "c", None, True)]
+    assert session.queued_custom == []
+
+
+def test_send_custom_message_during_a_run_is_queued_with_its_exclusion(tmp_path: Path) -> None:
+    runtime = ExtensionRuntime()
+    api = cast(LoopAPI, _register_inline_extension(runtime, "notifier"))
+    session = AppendingSession(tmp_path, running=True)
+    runtime.bind(session)
+
+    api.send_custom_message("mine", custom_type="c", exclude_from_context=True)
+
+    assert session.appended == []
+    assert session.queued_custom == [("mine", "c", None)]
+    assert session.excluded_queued == [True]
+
+
 def _loaded_extension_module(name: str) -> object:
     candidates = [
         module

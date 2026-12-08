@@ -1797,14 +1797,22 @@ class LoopAPI:
         details: dict[str, JSONValue] | None = None,
         deliver_as: DeliverAs = "follow_up",
         trigger_turn: bool = True,
+        exclude_from_context: bool = False,
     ) -> None:
         """Send a custom message that renders via a registered renderer.
 
-        Ports Pi's ``sendMessage``: ``content`` still enters LLM context, while
+        Ports Pi's ``sendMessage``: ``content`` enters LLM context, while
         ``custom_type``/``details`` let a registered renderer format the
-        transcript block. With ``trigger_turn`` (the default) the message starts
-        a turn when the session is idle, mirroring ``send_user_message``; set it
-        to ``False`` to only queue for the next run.
+        transcript block. During a run the message is queued for it, as
+        ``deliver_as`` says. On an idle session, with ``trigger_turn`` (the
+        default) the message starts a turn, mirroring ``send_user_message``;
+        with ``trigger_turn=False`` it is added to the conversation at once,
+        without one, and the model reads it with the next prompt. Sent from
+        an ``input`` handler, it is shown at once too (see
+        `CodingSession.append_custom_message`).
+
+        With ``exclude_from_context`` the message is shown and kept in the
+        session, but never sent to the model, and starts no turn.
         """
         self._generation.assert_active()
         self._runtime.send_custom_message(
@@ -1813,6 +1821,7 @@ class LoopAPI:
             details=details,
             deliver_as=deliver_as,
             trigger_turn=trigger_turn,
+            exclude_from_context=exclude_from_context,
         )
 
     async def append_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:

@@ -200,6 +200,7 @@ class BoundSession(Protocol):
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None: ...
 
     def queue_follow_up_message(
@@ -208,6 +209,7 @@ class BoundSession(Protocol):
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None: ...
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None: ...
@@ -1895,14 +1897,17 @@ class ExtensionRuntime:
         details: dict[str, JSONValue] | None = None,
         deliver_as: str = "follow_up",
         trigger_turn: bool = True,
+        exclude_from_context: bool = False,
     ) -> None:
         """Deliver a custom message carrying render metadata through the pipeline."""
         self._deliver_message(
             content,
             deliver_as=deliver_as,
-            trigger_turn=trigger_turn,
+            # The model would not see the message that started the run.
+            trigger_turn=trigger_turn and not exclude_from_context,
             custom_type=custom_type,
             details=details,
+            exclude_from_context=exclude_from_context,
         )
 
     def _deliver_message(
@@ -1913,22 +1918,43 @@ class ExtensionRuntime:
         trigger_turn: bool,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None:
         session = self.session_view
+        # Passed only when set, so a session that cannot keep a message from
+        # the model is called as it always was.
+        excluded: dict[str, bool] = {"exclude_from_context": True} if exclude_from_context else {}
         # Not `is_running`: a run that is ending still runs, but would leave
         # the message in its queue with nothing to deliver it.
         if session.can_queue_messages:
             if deliver_as == "steer":
-                session.queue_steering_message(content, custom_type=custom_type, details=details)
+                session.queue_steering_message(
+                    content, custom_type=custom_type, details=details, **excluded
+                )
             else:
-                session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+                session.queue_follow_up_message(
+                    content, custom_type=custom_type, details=details, **excluded
+                )
             return
         if trigger_turn and self._turn_requested is not None:
             self._turn_requested(content, custom_type, details)
             return
-        # No host run-path registered (print mode, tests) or trigger_turn=False:
-        # queue for whichever run happens next.
-        session.queue_follow_up_message(content, custom_type=custom_type, details=details)
+        append = getattr(session, "append_custom_message", None)
+        if (
+            not trigger_turn
+            and custom_type is not None
+            and callable(append)
+            and not session.is_running
+        ):
+            # Pi's `triggerTurn: false` on an idle session: in the
+            # conversation now, not held for a run that may be far off.
+            append(content, custom_type=custom_type, details=details, **excluded)
+            return
+        # No host run-path registered (print mode, tests), or a run that is
+        # ending: queue for whichever run happens next.
+        session.queue_follow_up_message(
+            content, custom_type=custom_type, details=details, **excluded
+        )
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:
         """Persist a `CustomEntry` through the bound session."""

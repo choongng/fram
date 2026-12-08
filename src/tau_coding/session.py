@@ -18,6 +18,7 @@ from tau_agent.events import (
     AgentEvent,
     AgentStartEvent,
     MessageEndEvent,
+    MessageStartEvent,
     ToolExecutionEndEvent,
     TurnEndEvent,
 )
@@ -910,6 +911,12 @@ class CodingSession:
         self._auto_naming: _AutoNaming | None = None
         self._settle_hooks_abandoned = False
         self._pending_message_writes: dict[int, _PendingMessageWrite] = {}
+        # Messages `append_custom_message` added: to save, in order, and to
+        # show with the events of the next prompt.
+        self._unsaved_appends: list[AgentMessage] = []
+        self._unshown_appends: list[AgentMessage] = []
+        self._append_save_lock = asyncio.Lock()
+        self._append_saver: asyncio.Task[None] | None = None
         self._prompt_cache_misses = PromptCacheMissDetector()
         self._recall_source = LateRecallSource()
         self._tool_call_source = LateSession()
@@ -921,7 +928,9 @@ class CodingSession:
         self._tool_guards = ToolCallGuards(
             tools=lambda: self._harness.config.tools, stop_run=lambda: self._harness.cancel()
         )
-        self._message_origins: dict[int, tuple[AgentMessage, MessageDelivery, MessageSource]] = {}
+        self._message_origins: dict[
+            int, tuple[AgentMessage, MessageDelivery | None, MessageSource]
+        ] = {}
         self._attach_harness_listener()
         self._stop_observing_queued_requests = observe_queued_requests(self._report_queued_request)
         self._restart_emits: set[asyncio.Task[None]] = set()
@@ -1858,6 +1867,8 @@ class CodingSession:
         if not _is_branchable_tree_entry(selected_entry):
             raise ValueError(f"Session entry cannot be branched from: {entry_id}")
 
+        # Messages added on the branch being left are not shown on the new one.
+        self._unshown_appends.clear()
         target_id: str | None = entry_id
         input_prefill: str | None = None
         summary_entry: BranchSummaryEntry | None = None
@@ -2076,7 +2087,11 @@ class CodingSession:
         if self._context_usage_cache is None:
             self._context_usage_cache = estimate_context_usage(
                 system=self._harness.config.system,
-                messages=self._harness.messages,
+                messages=tuple(
+                    message
+                    for message in self._harness.messages
+                    if not getattr(message, "exclude_from_context", False)
+                ),
                 tools=tuple(self._harness.config.tools),
                 chars_per_token=self._context_chars_per_token(),
             )
@@ -2890,10 +2905,16 @@ class CodingSession:
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None:
         """Queue a steering user message (extension runtime seam)."""
         message: AgentMessage = (
-            CustomMessage(custom_type=custom_type, content=content, details=details)
+            CustomMessage(
+                custom_type=custom_type,
+                content=content,
+                details=details,
+                exclude_from_context=exclude_from_context or None,
+            )
             if custom_type is not None
             else UserMessage(content=content)
         )
@@ -2906,15 +2927,81 @@ class CodingSession:
         *,
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
     ) -> None:
         """Queue a follow-up user message (extension runtime seam)."""
         message: AgentMessage = (
-            CustomMessage(custom_type=custom_type, content=content, details=details)
+            CustomMessage(
+                custom_type=custom_type,
+                content=content,
+                details=details,
+                exclude_from_context=exclude_from_context or None,
+            )
             if custom_type is not None
             else UserMessage(content=content)
         )
         self._record_message_origin(message, delivery="follow_up", source="extension")
         self._harness.follow_up_message(message)
+
+    def append_custom_message(
+        self,
+        content: str,
+        *,
+        custom_type: str,
+        details: dict[str, JSONValue] | None = None,
+        exclude_from_context: bool = False,
+    ) -> None:
+        """Add an extension's message to the conversation now, starting no run.
+
+        Pi's `sendMessage` with `triggerTurn: false` on an idle session. The
+        message is in the conversation at once, and is saved in the background,
+        in the order such messages were added; the next action that writes the
+        session waits for that. It is shown with the events of the next
+        prompt: at once when the `input` hook of that prompt added it, as for
+        a command that the hook runs and answers itself.
+
+        Raises `RuntimeError` while a run is going on: the run's own messages
+        are being added then, and an extension queues for it instead.
+        """
+        if self._harness.is_running:
+            raise RuntimeError("A message is added now only when no run is going on.")
+        message = CustomMessage(
+            custom_type=custom_type,
+            content=content,
+            details=details,
+            exclude_from_context=exclude_from_context or None,
+        )
+        self._message_origins[id(message)] = (message, None, "extension")
+        self._harness.append_message(message)
+        self._invalidate_context_usage_cache()
+        self._unsaved_appends.append(message)
+        self._unshown_appends.append(message)
+        if self._append_saver is None or self._append_saver.done():
+            self._append_saver = asyncio.ensure_future(self._save_appends_in_background())
+
+    async def _save_appends(self) -> None:
+        """Save the messages `append_custom_message` added, oldest first.
+
+        One at a time under a lock, so a background save and a flush before
+        another write never save the same message twice. A message that fails
+        stays first in line, and the next call tries it again.
+        """
+        async with self._append_save_lock:
+            while self._unsaved_appends:
+                await self._persist_message(self._unsaved_appends[0])
+                self._unsaved_appends.pop(0)
+
+    async def _save_appends_in_background(self) -> None:
+        try:
+            await self._save_appends()
+        except Exception as exc:  # noqa: BLE001 - nothing awaits this task
+            # Tried again before the next write of the session.
+            self._log_persistence_failure(context=self._diagnostic_context(), exc=exc)
+
+    def _take_unshown_appends(self) -> tuple[AgentMessage, ...]:
+        messages = tuple(self._unshown_appends)
+        self._unshown_appends.clear()
+        return messages
 
     async def append_custom_entry(self, namespace: str, data: dict[str, JSONValue]) -> None:
         """Persist an extension-owned custom entry on the active branch path.
@@ -5234,6 +5321,8 @@ class CodingSession:
         replacement instance.
         """
         await self._stop_background_requests()
+        # Messages added to the old conversation are not shown in the new one.
+        self._unshown_appends.clear()
         old_runtime = self._extension_runtime
         # What `remove_tools` took belongs to this session, not another one.
         # Two sessions with no id are not known to be one.
@@ -5529,6 +5618,11 @@ class CodingSession:
         """Run the sole close pass, continuing after individual failures."""
         self._stop_observing_queued_requests()
         self._stop_observing_restarts()
+        try:
+            # A message added just before closing is still being saved.
+            await self._save_appends()
+        except Exception as exc:  # noqa: BLE001 - closing goes on; the failure is logged
+            self._log_persistence_failure(context=self._diagnostic_context(), exc=exc)
         error: BaseException | None = None
         try:
             await self._idle_cache.close()
@@ -5738,7 +5832,12 @@ class CodingSession:
             expanded_content = await self._prepare_prompt_input(
                 content, source=source, streaming_behavior=streaming_behavior, context=context
             )
+        # What an `input` hook added to the conversation, it is shown now.
+        for message in self._take_unshown_appends():
+            yield MessageStartEvent(message=message)
+            yield MessageEndEvent(message=message)
         if expanded_content is None:
+            await self._save_appends()
             return
 
         if self._harness.is_running:
@@ -6292,6 +6391,7 @@ class CodingSession:
 
     async def _flush_pending_message_writes(self, *, context: AgentCallDiagnosticContext) -> None:
         """Finish earlier partial writes before another storage-dependent action."""
+        await self._save_appends()
         harness_message_ids = {id(message) for message in self._harness.messages}
         for pending in tuple(self._pending_message_writes.values()):
             if id(pending.message) not in harness_message_ids:
@@ -6813,10 +6913,19 @@ class CodingSession:
                 send_kept_tail=send_kept_tail,
             )
         if generated is None:
-            summarized_ids = self._state.context_entry_ids[: len(plan.messages_to_summarize)]
+            # The continuation is sent what the model saw; this request is
+            # sent the messages, so those the model never sees are left out.
+            pairs = [
+                (message, entry_id)
+                for message, entry_id in zip(
+                    plan.messages_to_summarize, self._state.context_entry_ids, strict=False
+                )
+                if not getattr(message, "exclude_from_context", False)
+            ]
+            summarized_ids = [entry_id for _message, entry_id in pairs]
             refs = [numbers[entry_id] for entry_id in summarized_ids if entry_id in numbers]
             generated = await self._separate_request_summary(
-                _without_index(plan.messages_to_summarize),
+                _without_index(tuple(message for message, _entry_id in pairs)),
                 custom_instructions=instructions,
                 caption_request=asks,
                 refs=refs if len(refs) == len(summarized_ids) else None,
@@ -7431,6 +7540,7 @@ def _session_entry_for_message(
             details=message.details,
             delivery=delivery,
             source=source,
+            exclude_from_context=message.exclude_from_context,
         )
     return MessageEntry(parent_id=parent_id, message=message, delivery=delivery, source=source)
 
@@ -7639,7 +7749,7 @@ def _messages_after_entry_on_active_path(
     for entry in active_path[target_index + 1 :]:
         if entry.type == "message":
             messages.append(entry.message)
-        elif entry.type == "custom_message":
+        elif entry.type == "custom_message" and not entry.exclude_from_context:
             messages.append(_custom_message_from_entry(entry))
     return tuple(messages)
 
@@ -7651,6 +7761,7 @@ def _custom_message_from_entry(entry: CustomMessageEntry) -> CustomMessage:
         display=entry.display,
         details=entry.details,
         timestamp=round(entry.timestamp * 1000),
+        exclude_from_context=entry.exclude_from_context,
     )
 
 
