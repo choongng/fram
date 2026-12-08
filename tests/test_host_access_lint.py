@@ -55,6 +55,9 @@ HOST_PROCESS_MODULES = frozenset(
         "tau_coding/oauth_anthropic.py",
         # Podman, on the host, starts the container the executor runs in.
         "tau_coding/sandbox/podman.py",
+        # The sandbox's egress proxy, `tau-egress`, a process of its own beside
+        # the container.
+        "tau_coding/sandbox/egress.py",
     }
 )
 

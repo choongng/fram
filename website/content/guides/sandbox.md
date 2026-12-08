@@ -57,8 +57,9 @@ The image is Debian's Python image with `git`, `ripgrep` and IPython (for the
 [`ipython` tool](/reference/tools/#ipython)), named by its tag; to build from a
 digest you have checked, pass
 `--build-arg BASE=docker.io/library/python@sha256:...`. The sandbox has no
-network, so nothing can be installed from inside it: add what your projects need
-to `deploy/workload/Containerfile` and build again. Tau never pulls an image; it
+network, so nothing can be installed from inside it unless you turn
+[egress](#installing-packages-egress) on: add what your projects need to
+`deploy/workload/Containerfile` and build again. Tau never pulls an image; it
 uses the one in your image store.
 
 ## What the sandbox can see
@@ -188,18 +189,182 @@ your network. To keep it that way:
 - **Keep secrets out of it**: no `.env`, no credentials, and no remote URL with
   a token in it. Clone over HTTPS from a public URL, and set no `user.email` you
   would not publish.
-- **Keep the network off.** The sandbox has none, and has no setting to give it
-  one.
-- **Leave `sandbox.hostTools` off**, and do not trust the project
-  (`--no-approve`, or answer no when asked): its `AGENTS.md`, skills and prompts
-  would otherwise be read as your instructions. Even trusted, the project's
-  extensions do not load in a sandboxed session.
+- **Keep the network off, or use an exit.** The sandbox has none unless you turn
+  [egress](#installing-packages-egress) on. If the pull request must install
+  packages, use `exit` mode with `"untrusted": true`, never `local` mode, which
+  shows the code your home's address.
+- **Leave `sandbox.hostTools` off** (`"untrusted": true` refuses it), and do not
+  trust the project (`--no-approve`, or answer no when asked): its `AGENTS.md`,
+  skills and prompts would otherwise be read as your instructions. Even trusted,
+  the project's extensions do not load in a sandboxed session.
 - **Read the result before you use it.** Copy out what you want, a diff or a
   test report, and review it before it goes anywhere else.
 
 What stays exposed is in the list above: your disk, through the project and
 `/run/tau`; gVisor's own bugs; what the model tells its provider; and the facts
 about your hardware.
+
+## Installing packages: egress
+
+With no network, `pip install`, `npm install` and `cargo build` cannot fetch
+anything. The `sandbox.egress` setting, in `~/.tau/settings.json` only (never a
+project's), gives the sandbox's programs a way out: an HTTPS proxy outside the
+sandbox that decides where they may go. The sandbox still has no network
+interface of its own. Inside, `HTTPS_PROXY` points at `127.0.0.1:4750`, where
+Tau's executor passes each connection out over a socket to the proxy, a
+`tau-egress` process Tau starts for each container, with an empty environment.
+
+```json
+{
+  "sandbox": {
+    "egress": { "mode": "local", "allow": ["registries"] }
+  }
+}
+```
+
+The proxy allows only `CONNECT` to port 443 of a name in `allow`, never an IP
+address. It resolves the name itself and refuses every address that is not
+public: loopback, your LAN, the other special-purpose ranges, and any network
+your machine reaches other than through its default route, such as a VPN, a
+Tailscale or WireGuard network, or another routing table's. A refused name gets
+its own answer; a name that resolves somewhere refused, does not resolve, or
+cannot be reached gets one and the same `502`, after the same delay, so the code
+cannot use the proxy to map your network.
+
+`allow` is required: there is no default. `"registries"` is PyPI, npm, Yarn,
+crates.io, the Go module proxy, Maven Central, RubyGems, NuGet, and GitHub and
+GitLab over HTTPS; add other names, `"*.example.org"` for the names under one,
+or `"*"` for every public name.
+
+Two modes:
+
+- **`local`**: the proxy connects from your machine. Use it for code you trust,
+  such as your own. Every site the code reaches sees your machine's public
+  address, and your resolver answers its lookups, so `local` is refused when
+  `"untrusted": true`.
+- **`exit`**: the proxy on your machine resolves and connects to nothing but an
+  exit you run elsewhere, a small cloud host, by its IP address, over mutual
+  TLS. The exit applies the same checks on its own network. The code, and the
+  sites it reaches, see the exit's address, not yours. If the exit cannot be
+  reached, the sandbox gets the same `502`, and nothing goes out another way.
+  `"untrusted": true` also refuses `sandbox.hostTools`, whose tools run in Tau's
+  own process and reach the network from your machine.
+
+Your machine's routes do not show every address of your own that is not on the
+internet proper: your router's public address, which it may forward back in
+(hairpin NAT), and the rest of an IPv6 prefix your ISP delegated to you. The
+proxy refuses the /64 of each public IPv6 address your machine has. For the
+rest, list them in `deny`, addresses or CIDRs refused after DNS:
+
+```json
+{ "mode": "local", "allow": ["registries"], "deny": ["203.0.113.7", "2001:db8:1200::/48"] }
+```
+
+If the proxy cannot read your machine's routing tables, it does not start.
+
+### Setting an exit up
+
+On your machine, make the certificate authority that vouches for your sandboxes:
+
+```bash
+tau-egress init-ca ~/.tau/sandbox/egress
+```
+
+On the exit host, with Tau installed (the exit needs only the `tau_egress`
+package and Python), make the exit's key, and copy `ca.pem` from your machine
+beside it:
+
+```bash
+tau-egress init-exit /srv/tau-exit        # prints the exit's pin
+scp you@home:.tau/sandbox/egress/ca.pem /srv/tau-exit/
+```
+
+Then write its configuration and run it, under a service manager of your choice,
+as a user of its own that can read `/srv/tau-exit` and nothing else of note:
+
+```json
+{ "listen": "0.0.0.0:4443", "directory": "/srv/tau-exit", "allow": ["registries"] }
+```
+
+Only a relay with a certificate from your authority gets past the handshake, but
+anyone who can reach the port can make the exit start one. Firewall the port so
+that only your machine's public address reaches it, and listen on one address
+rather than `0.0.0.0` if the host has several. The exit holds at most
+`maxConnections` connections (256 by default for an exit), of which 64 may be in
+their handshake, and ends a handshake not done in 10 seconds.
+
+```bash
+tau-egress exit --config /srv/tau-exit/exit.json
+```
+
+It writes one JSON line for each connection to its standard output. Then, on
+your machine:
+
+```json
+{
+  "sandbox": {
+    "egress": {
+      "mode": "exit",
+      "allow": ["registries"],
+      "exit": "203.0.113.7:4443",
+      "pin": "sha256:<what init-exit printed>",
+      "untrusted": true
+    }
+  }
+}
+```
+
+Each sandbox gets a certificate of its own, named for its container, valid for
+`certHours` (12 by default) and renewed at about half that. The key never leaves
+the proxy's process, and nothing of it is in the sandbox. When the session ends,
+its certificate is not renewed. Keep `ca.key` safe: anyone with it can use your
+exit.
+
+### What egress does not protect against
+
+- **Sending data out.** Code that can reach an allowed site can send it what it
+  read: a package registry or GitHub accepts uploads. With `"*"`, anywhere can.
+  The byte cap and the log limit and record it; they do not stop it.
+- **Sites behind a shared CDN.** An allowed name and a site you did not allow
+  may share a CDN's addresses. The proxy checks the name the code asks for, not
+  what the TLS inside the tunnel names, so code can reach other sites on the
+  same CDN.
+- **Your address, in `local` mode**, as above, and timing: how long requests
+  take says something about where the proxy is.
+- **Services on public addresses** that trust your address, such as a work
+  service that admits your home's IP, in `local` mode.
+- **Anything but HTTPS**: plain HTTP, SSH and other protocols do not go through.
+  For git over SSH, rewrite to HTTPS in the project's or the image's git config:
+  `git config url."https://github.com/".insteadOf git@github.com:`.
+- **Private registries**: the proxy adds no credentials, so a registry that
+  needs them does not work.
+- **The model's provider**, which Tau reaches from your machine as usual.
+- **Your own public addresses that your routes do not show**, in `local` mode:
+  your router's public address, which it may forward back to services on your
+  LAN, and the rest of your ISP's IPv6 prefix beyond your machine's own /64s.
+  List them in `deny`.
+- **Tools that run in Tau's own process**: extension tools offered with
+  `sandbox.hostTools` reach the network from your machine, which is why
+  `"untrusted": true` refuses them.
+
+### Limits and the log
+
+Each sandbox may move `maxMb` (4096) MiB through the proxy in any
+`windowMinutes` (60); after that, new connections get `429`, which the program's
+output shows, and the session logs a warning. A connection idle for
+`idleSeconds` (300) is closed, and at most `maxConnections` (32) are open at
+once; more wait. An exit has one window of its own for every sandbox that uses
+it, set in its configuration: one sandbox can fill it for the others. Each
+connection is logged, with its container, in `~/.tau/sandbox/egress.log`: the
+entry of `allow` it matched, or, under `"*"`, a keyed hash of the name, never
+what the code typed.
+
+The log is readable by you alone. Refused requests are counted and logged
+together every 10 seconds, and each sandbox's proxy logs at most about 20 lines
+a second, noting how many it left out; at 8 MiB the log is moved to
+`egress.log.1`. If a sandbox's proxy stops while the session runs, the session
+logs a warning: the sandbox's programs cannot reach the network until a new
+sandbox starts.
 
 ## Limits
 
@@ -261,7 +426,9 @@ is left alone.
 
 - Extension tools registered in `setup_loop` run in Tau's own process, outside
   the sandbox, and a sandboxed session leaves them out, with a warning that
-  names them. Set `"hostTools": true` under `sandbox` to offer them.
+  names them. Set `"hostTools": true` under `sandbox` to offer them; with
+  `sandbox.egress.untrusted` set, Tau refuses to start instead, since those
+  tools reach the network from your machine.
 - Project extensions do not load, even with `--project-extensions` and the
   project trusted; the session says so with a warning. They are found with the
   project's other extensions, which would run in Tau's own process.

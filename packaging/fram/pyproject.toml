@@ -39,6 +39,8 @@ fram = "fram.cli:main"
 tau-job = "tau_subagents.job_run:main"
 # The executor daemon (src/tau_exec/daemon.py), the same program as tau's.
 tau-exec = "tau_exec.daemon:main"
+# The sandbox's egress proxy (src/tau_egress/main.py), the same program as tau's.
+tau-egress = "tau_egress.main:main"
 
 # Tau reads its display name, command and marks from this (see
 # src/tau_coding/branding.py).
@@ -71,6 +73,7 @@ packages = ["src/fram"]
 "../../src/tau_agent" = "tau_agent"
 "../../src/tau_wire" = "tau_wire"
 "../../src/tau_exec" = "tau_exec"
+"../../src/tau_egress" = "tau_egress"
 "../../src/tau_coding" = "tau_coding"
 "../../vendor/tau-subagents/src/tau_subagents" = "tau_subagents"
 "../../vendor/tau-subagents/LICENSE" = "tau_subagents/LICENSE"

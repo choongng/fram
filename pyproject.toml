@@ -32,6 +32,7 @@ Issues = "https://github.com/huggingface/tau/issues"
 [project.scripts]
 tau = "tau_coding.cli:app"
 tau-exec = "tau_exec.daemon:main"
+tau-egress = "tau_egress.main:main"
 
 [project.entry-points."tau_coding.optional_extensions"]
 ipython = "tau_coding.ipython_extension"
@@ -46,7 +47,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tau_ai", "src/tau_agent", "src/tau_wire", "src/tau_exec", "src/tau_coding"]
+packages = ["src/tau_ai", "src/tau_agent", "src/tau_wire", "src/tau_exec", "src/tau_egress", "src/tau_coding"]
 
 [tool.ruff]
 line-length = 100
@@ -65,7 +66,7 @@ indent-style = "space"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["tau_ai", "tau_agent", "tau_wire", "tau_exec", "tau_coding"]
+packages = ["tau_ai", "tau_agent", "tau_wire", "tau_exec", "tau_egress", "tau_coding"]
 
 [[tool.mypy.overrides]]
 module = "pygments.*"

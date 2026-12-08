@@ -52,6 +52,7 @@ from typing import Any, Protocol
 
 from tau_exec.bash_tool import DEFAULT_BASH_TIMEOUT_SECONDS
 from tau_exec.builtin_tools import register_builtin_tools
+from tau_exec.egress_forwarder import Forwarder
 from tau_exec.executor import LocalExecutor
 from tau_exec.extension_host import ExtensionGeneration, ExtensionGenerationCalls
 from tau_exec.local import LocalWorkspace
@@ -281,6 +282,10 @@ class SocketInUse(Exception):
     """The socket path is taken: another daemon answers there, or it is not a socket."""
 
 
+class ForwarderFailed(Exception):
+    """The egress forwarder could not listen: in gVisor, a sandbox with no loopback."""
+
+
 def _clear_socket_path(path: Path) -> None:
     """Remove a socket a daemon that died left at `path`; refuse anything else."""
     try:
@@ -325,6 +330,17 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
         "--socket",
         type=Path,
         help="listen on a Unix socket at this path until SIGTERM or SIGINT",
+    )
+    parser.add_argument(
+        "--egress-socket",
+        type=Path,
+        help="with --socket: bind this Unix socket for the host's egress proxy to connect to",
+    )
+    parser.add_argument(
+        "--egress-port",
+        type=int,
+        default=0,
+        help="with --egress-socket: the loopback port the sandbox's programs use as their proxy",
     )
     parser.add_argument(
         "--log-file",
@@ -372,16 +388,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         asyncio.run(descriptor())
         return 0
 
+    if args.egress_socket is not None and not 0 < args.egress_port < 65536:
+        print("tau-exec: --egress-socket needs --egress-port", file=sys.stderr)
+        return 2
+
     async def listen() -> None:
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(signum, stop.set)
-        await serve_socket(args.socket, stop)
+        egress: asyncio.Task[None] | None = None
+        if args.egress_socket is not None:
+            # In a sandbox: the programs' way out, through the host (see
+            # `tau_exec.egress_forwarder`).
+            forwarder = Forwarder(args.egress_socket, args.egress_port)
+            ready = asyncio.Event()
+            egress = asyncio.create_task(forwarder.serve(ready), name="tau-exec-egress")
+            waiting = asyncio.create_task(ready.wait())
+            await asyncio.wait({egress, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            waiting.cancel()
+            if egress.done():
+                # No way out is a sandbox that cannot do what it was made for:
+                # say so, rather than serve programs whose proxy is not there.
+                raise ForwarderFailed(f"the egress forwarder did not start: {egress.exception()}")
+        try:
+            await serve_socket(args.socket, stop)
+        finally:
+            if egress is not None:
+                egress.cancel()
+                await asyncio.gather(egress, return_exceptions=True)
 
     try:
         asyncio.run(listen())
-    except SocketInUse as error:
+    except (SocketInUse, ForwarderFailed) as error:
         _log.error("%s", error)
         print(f"tau-exec: {error}", file=sys.stderr)
         return 1

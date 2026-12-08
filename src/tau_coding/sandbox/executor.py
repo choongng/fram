@@ -15,8 +15,6 @@ import hmac
 import importlib.metadata
 import json
 import os
-import socket
-import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +22,8 @@ from pathlib import Path
 import tau_exec
 import tau_wire
 from tau_coding.branding import BRANDING
+from tau_coding.sandbox import egress as sandbox_egress
+from tau_coding.sandbox.egress import EgressProcess
 from tau_coding.sandbox.podman import (
     STATE,
     WORKSPACE,
@@ -39,9 +39,12 @@ from tau_coding.sandbox.podman import (
     private_dir,
     remove,
     run_podman,
+    start_argv,
     sweep,
     write_accounts,
 )
+from tau_egress.pool import NotASocketError
+from tau_egress.pool import connect_socket as guest_socket
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import LocalProcessWorkspace, attach
 from tau_exec.remote import Vouched
@@ -107,21 +110,14 @@ async def connect_socket(path: Path) -> tuple[asyncio.StreamReader, asyncio.Stre
 
     The path is opened without following a link and checked, and the
     connection is made through that open file, so the workload, which can
-    replace what its socket directory holds, cannot point Tau anywhere else.
+    replace what its socket directory holds, cannot point Tau anywhere else
+    (`tau_egress.pool.connect_socket`, which the egress proxy dials the
+    guest with too).
     """
-    handle = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        if not stat.S_ISSOCK(os.fstat(handle).st_mode):
-            raise NotASocket(f"{path} is not a socket")
-        sock.setblocking(False)
-        await asyncio.get_running_loop().sock_connect(sock, f"/proc/self/fd/{handle}")
-        return await asyncio.open_unix_connection(sock=sock)
-    except BaseException:
-        sock.close()
-        raise
-    finally:
-        os.close(handle)
+        return await guest_socket(path)
+    except NotASocketError as error:
+        raise NotASocket(str(error)) from error
 
 
 @dataclass(slots=True)
@@ -134,6 +130,8 @@ class SandboxPeer:
     settings: SandboxSettings
     run: Runner
     removed: bool = False
+    egress: EgressProcess | None = None
+    """Its egress proxy, when ``sandbox.egress`` is on."""
     _exit: str | None = field(default=None)
 
     @property
@@ -169,13 +167,16 @@ class SandboxPeer:
                     self._exit = f"{self.name} {_how_it_ended(state, self.settings)}"
 
     async def stop(self, seconds: float) -> None:
-        """Remove the container, and then its socket directory.
+        """Stop its egress proxy, remove the container, and then its socket directory.
 
         A container that cannot be removed may still be writing there: its
         directory is left for the sweep that removes it later.
         """
         if self.removed:
             return
+        if self.egress is not None:
+            # First, so that it signs nothing more for this attempt.
+            await self.egress.stop()
         await remove(self.settings, self.run, self.container)
         self.removed = True
         await asyncio.to_thread(delete_tree, self.directory)
@@ -213,6 +214,7 @@ class _Sandbox:
     code: Mapping[str, Path]
     run: Runner
     owner: Owner
+    home: Path
 
     async def open(self) -> tuple[Link, SandboxPeer]:
         """Start a container and connect to its executor."""
@@ -237,10 +239,24 @@ class _Sandbox:
             )
             ran = await self.run([self.settings.podman, *argv], 30.0)
             if ran.code == 0:
-                ran = await self.run([self.settings.podman, "start", name], START_SECONDS)
+                ran = await self.run(
+                    [self.settings.podman, *start_argv(self.settings, name)], START_SECONDS
+                )
             if ran.code != 0:
                 raise SandboxError(f"the sandbox's container did not start: {ran.said}")
             reader, writer = await self._connect(peer, sockets / "exec")
+            if self.settings.egress.on:
+                try:
+                    peer.egress = await EgressProcess.start(
+                        self.settings.egress,
+                        guest_socket=sockets / "egress",
+                        state=directory / "egress",
+                        home=self.home,
+                        attempt=name,
+                    )
+                except BaseException:
+                    writer.close()
+                    raise
         except BaseException:
             with contextlib.suppress(Exception):
                 await peer.stop(0)
@@ -283,6 +299,7 @@ async def start_sandbox(
     """
     project = project.resolve()
     _refuse_project(project, home)
+    sandbox_egress.check(settings.egress, home)
     uid, gid = os.getuid(), os.getgid()
     await check_runtime(settings, run, uid=uid)
     run_dir = home / "sandbox" / "run"
@@ -306,7 +323,7 @@ async def start_sandbox(
         finally:
             await asyncio.to_thread(delete_tree, run_dir / name)
         _checked.add((settings.image, settings.runtime))
-    sandbox = _Sandbox(settings, project, run_dir, label, code_mounts(), run, owner)
+    sandbox = _Sandbox(settings, project, run_dir, label, code_mounts(), run, owner, home)
     identity = workspace_id(project)
     options = WorkspaceOptions(
         root=WsPath(WORKSPACE),

@@ -19,10 +19,11 @@ import shutil
 import stat
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tau_coding.branding import BRANDING
+from tau_coding.sandbox.egress_settings import EgressSettings
 from tau_exec.launcher import LaunchError
 
 _log = logging.getLogger(__name__)
@@ -41,6 +42,12 @@ SOCKETS = "/run/tau"
 """Where the socket directory of one container is mounted."""
 SOCKET = f"{SOCKETS}/exec"
 """Where the executor listens, in the container."""
+EGRESS_SOCKET = f"{SOCKETS}/egress"
+"""Where the executor's egress forwarder binds the socket Tau's proxy dials,
+when ``sandbox.egress`` is on."""
+EGRESS_PORT = 4750
+"""The loopback port in the container the forwarder listens on: the proxy
+programs there are pointed at."""
 STATE = "/tmp/tau-exec"
 """The executor's own files: on the container's scratch, gone with it."""
 
@@ -65,6 +72,30 @@ None of the host's is passed: not its credentials, its tokens, nor its proxy
 settings, which Podman would otherwise pass on its own (``--http-proxy``).
 Nor its time zone: ``TZ`` is UTC whatever the host's is.
 """
+
+
+def egress_environment(port: int = EGRESS_PORT) -> dict[str, str]:
+    """What points the sandbox's programs at its egress proxy.
+
+    HTTPS alone: the proxy carries ``CONNECT`` to port 443 and nothing else,
+    so no plain-HTTP proxy is set, and a program that ignores these has no
+    network at all. Node reads the variables only when told to
+    (``NODE_USE_ENV_PROXY``), and Java only from its own properties.
+    """
+    proxy = f"http://127.0.0.1:{port}"
+    local = "localhost,127.0.0.1,::1"
+    return {
+        "HTTPS_PROXY": proxy,
+        "https_proxy": proxy,
+        "NO_PROXY": local,
+        "no_proxy": local,
+        "npm_config_https_proxy": proxy,
+        "YARN_HTTPS_PROXY": proxy,
+        "CARGO_HTTP_PROXY": proxy,
+        "NODE_USE_ENV_PROXY": "1",
+        "JAVA_TOOL_OPTIONS": f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={port}",
+    }
+
 
 PODMAN_SECONDS = 30.0
 CHECK_SECONDS = 300.0
@@ -153,14 +184,23 @@ class SandboxSettings:
     host_tools: bool = False
     """Whether a sandboxed session offers the extension tools that run in
     Tau's own process, outside the sandbox."""
+    egress: EgressSettings = field(default_factory=EgressSettings)
+    """Whether the sandbox's HTTPS goes out, through a proxy, and where to."""
 
     def __post_init__(self) -> None:
         if not self.image:
             object.__setattr__(self, "image", default_image())
         if self.image.startswith("-") or any(c.isspace() for c in self.image):
             raise ValueError(f"the sandbox's image {self.image!r} is not an image name")
+        if not isinstance(self.egress, EgressSettings):
+            raise ValueError("the sandbox's egress must be EgressSettings")
         if not isinstance(self.host_tools, bool):
             raise ValueError("the sandbox's host_tools must be true or false")
+        if self.host_tools and self.egress.untrusted:
+            raise ValueError(
+                "the sandbox's host_tools cannot be true while sandbox.egress.untrusted is:"
+                " tools that run outside the sandbox reach the network from this machine"
+            )
         for name in ("memory_mb", "pids", "tmp_mb"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -278,10 +318,33 @@ def create_argv(
     ]  # fmt: skip
     for source, target, options in mounts:
         argv += ["--mount", f"type=bind,source={_mountable(source)},target={target}{options}"]
-    for key, value in ENVIRONMENT.items():
+    environment = dict(ENVIRONMENT)
+    daemon = ["--socket", SOCKET]
+    if settings.egress.on:
+        # The network stays off (`locked_down`): the executor forwards the
+        # proxy's port over a socket in the mounted directory, which Tau's
+        # proxy, on the host, dials.
+        environment.update(egress_environment())
+        daemon += ["--egress-socket", EGRESS_SOCKET, "--egress-port", str(EGRESS_PORT)]
+    for key, value in environment.items():
         argv += ["--env", f"{key}={value}"]
-    argv += [settings.image, settings.python, "-P", "-m", "tau_exec.daemon", "--socket", SOCKET]
+    argv += [settings.image, settings.python, "-P", "-m", "tau_exec.daemon", *daemon]
     return argv
+
+
+def start_argv(settings: SandboxSettings, name: str) -> list[str]:
+    """The ``podman start`` arguments of the container `create_argv` made.
+
+    With egress on, gVisor gets a network of its own with nothing in it but
+    loopback (``--network=none`` to runsc), where the executor listens for
+    the sandbox's programs. Without it, runsc copies the interfaces of
+    Podman's empty network namespace, whose loopback is down, and the
+    sandbox has none. Podman passes a runtime flag to the runtime only for
+    the one podman command, so it is given here, where the runtime starts.
+    """
+    if settings.egress.on:
+        return ["--runtime-flag", "network=none", "start", name]
+    return ["start", name]
 
 
 def write_accounts(directory: Path, uid: int, gid: int) -> None:
@@ -562,5 +625,6 @@ __all__ = [
     "private_dir",
     "remove",
     "run_podman",
+    "start_argv",
     "sweep",
 ]
