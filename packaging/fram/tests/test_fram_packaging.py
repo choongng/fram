@@ -20,7 +20,11 @@ from fram.cli import (
 from rich.cells import cell_len
 
 from tau_coding.branding import ENTRY_POINT_GROUP, Branding
-from tau_coding.extensions.loader import DISABLE_PACKAGE_EXTENSIONS_ENV, PACKAGE_EXTENSION_GROUP
+from tau_coding.extensions.loader import (
+    DISABLE_PACKAGE_EXTENSIONS_ENV,
+    OPTIONAL_PACKAGE_EXTENSION_GROUP,
+    PACKAGE_EXTENSION_GROUP,
+)
 
 PACKAGING = Path(__file__).resolve().parents[1]
 REPO = PACKAGING.parents[1]
@@ -77,10 +81,24 @@ def test_wheel_declares_tau_subagents_under_the_name_a_checkout_gets() -> None:
     # A tau-subagents checkout loaded with -e is named after its package
     # directory; sharing that name is what lets the checkout replace this copy.
     assert (REPO / "vendor" / "tau-subagents" / "src" / SUBAGENTS_EXTENSION).is_dir()
-    assert project["entry-points"][PACKAGE_EXTENSION_GROUP] == {
-        SUBAGENTS_EXTENSION: "tau_subagents.extension"
-    }
+    assert project["entry-points"][PACKAGE_EXTENSION_GROUP][SUBAGENTS_EXTENSION] == (
+        "tau_subagents.extension"
+    )
     assert project["scripts"]["tau-job"] == "tau_subagents.job_run:main"
+
+
+def test_wheel_declares_the_package_extensions_tau_declares() -> None:
+    """A wheel carries only its own entry points, so Fram repeats Tau's."""
+    project = _pyproject(PACKAGING / "pyproject.toml")["project"]
+    tau = _pyproject(REPO / "pyproject.toml")["project"]
+    assert isinstance(project, dict) and isinstance(tau, dict)
+    declared = 0
+    for group in (PACKAGE_EXTENSION_GROUP, OPTIONAL_PACKAGE_EXTENSION_GROUP):
+        theirs = tau["entry-points"].get(group, {})
+        ours = project["entry-points"].get(group, {})
+        assert {name: ours.get(name) for name in theirs} == theirs, group
+        declared += len(theirs)
+    assert declared
 
 
 def test_wheel_installs_the_executor_daemon_tau_installs() -> None:
@@ -276,9 +294,11 @@ def test_wheel_installs_a_working_fram_from_a_local_index(tmp_path: Path) -> Non
         text=True,
         env=env,
     )
-    assert loads.stdout.split("\n")[:2] == ["[('tau_subagents', 'package')] []", "True"], (
-        loads.stderr
-    )
+    assert loads.stdout.split("\n")[:2] == [
+        # `ipython` is installed too, but optional and not switched on.
+        "[('tau_subagents', 'package')] []",
+        "True",
+    ], loads.stderr
     off = subprocess.run(
         [python, "-c", subagents_probe, tmp_path / "empty-home"],
         capture_output=True,

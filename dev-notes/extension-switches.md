@@ -24,7 +24,8 @@ back.
   of `tau_coding.extensions`. It is installed but off by default
   (`DiscoveredExtension.on_by_default` is False), and loads only when its name
   is in `enabled`. It suits an extension that needs something installed before
-  it works. A name in `disabled` wins over one in `enabled`.
+  it works, such as `ipython`, whose kernel needs a Python with IPython. A name
+  in `disabled` wins over one in `enabled`.
 - Discovery leaves out an entry whose name is in that list, but only for the
   `user` and `package` sources (`SWITCHABLE_EXTENSION_SOURCES`), and before the
   entry claims its name, so a same-named extension from another source still

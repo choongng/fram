@@ -200,6 +200,11 @@ same name, and the installed copy is skipped with a duplicate-name diagnostic.
 To skip installed extensions without uninstalling them, list their names in
 `TAU_DISABLE_PACKAGE_EXTENSIONS`, separated by commas.
 
+Fram ships one itself: `ipython`, which adds the [`ipython`
+tool](/reference/tools/#ipython), a persistent Python kernel, and the `%` prompt
+prefix that runs a cell in it. It is optional, so switch it on with
+`/extensions on ipython`.
+
 The module imports under its own package name, like any installed package, so
 `/reload` re-runs its entry points but does not re-import its code. Their source
 is `package` and their source ID `package:<module>`.

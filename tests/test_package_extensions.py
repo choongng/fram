@@ -20,6 +20,7 @@ from tau_coding.extension_settings import (
 )
 from tau_coding.extensions import ExtensionRuntime, discover_extensions, load_extensions
 from tau_coding.extensions import loader as loader_module
+from tau_coding.extensions import runtime as runtime_module
 from tau_coding.extensions.loader import (
     DISABLE_PACKAGE_EXTENSIONS_ENV,
     OPTIONAL_PACKAGE_EXTENSION_GROUP,
@@ -254,3 +255,49 @@ async def test_the_session_switches_an_optional_package_extension(
     finally:
         await session.aclose()
         sys.modules.pop("pkgopt", None)
+
+
+class _Registered:
+    """Stands in for `ExecutorAPI`, keeping the tools registered with it."""
+
+    def __init__(self) -> None:
+        self.tools: list[str] = []
+
+    def register_tool(self, spec: object, execute: object) -> None:
+        self.tools.append(getattr(spec, "name", ""))
+
+
+def test_fram_ships_the_ipython_tool_as_a_package_extension_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(DISABLE_PACKAGE_EXTENSIONS_ENV, raising=False)
+    paths = _paths(tmp_path)
+    assert "ipython" not in [extension.name for extension in load_extensions(paths).extensions]
+
+    write_extension_switches(paths.root, ExtensionSwitches(enabled=frozenset({"ipython"})))
+    result = load_extensions(paths)
+    found = {extension.name: extension for extension in result.extensions}
+    registered = _Registered()
+    setup = found["ipython"].setup_executor
+    assert setup is not None
+    setup(registered)
+
+    assert found["ipython"].source == "package"
+    assert registered.tools == ["ipython"]
+    # An executor process names it by module, and a sandbox's has `tau_exec`
+    # but not `tau_coding`.
+    request = runtime_module._executor_request(found["ipython"], [])
+    assert not isinstance(request, str)
+    assert (request.module, request.attribute) == ("tau_exec.ipython_tool", "setup_executor")
+
+
+def test_the_environment_leaves_out_the_ipython_extension_even_switched_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DISABLE_PACKAGE_EXTENSIONS_ENV, "ipython")
+    paths = _paths(tmp_path)
+    write_extension_switches(paths.root, ExtensionSwitches(enabled=frozenset({"ipython"})))
+
+    result = load_extensions(paths)
+
+    assert "ipython" not in [extension.name for extension in result.extensions]

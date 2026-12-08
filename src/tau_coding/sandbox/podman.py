@@ -271,6 +271,9 @@ def create_argv(
     argv = [
         "create", "--name", name, "--label", f"{LABEL}={label}",
         *locked_down(settings, uid, gid),
+        # A small init as PID 1, which reaps what is orphaned in the container
+        # (a restarted kernel's commands): the executor would leave zombies.
+        "--init",
         "--workdir", WORKSPACE,
     ]  # fmt: skip
     for source, target, options in mounts:
@@ -353,10 +356,16 @@ async def check_runtime(settings: SandboxSettings, run: Runner, *, uid: int) -> 
 _CHECK = """\
 import platform, socket, sys
 socket.socket(socket.AF_UNIX).bind('/run/tau/check')
-print('%d.%d' % sys.version_info[:2], platform.release())
+try:
+    import IPython
+    ipy = 'ipython' if IPython.version_info >= (8,) else '-'
+except Exception:
+    ipy = '-'
+print('%d.%d' % sys.version_info[:2], ipy, platform.release())
 """
-"""The image check: its Python's version, the kernel it runs on, and a socket
-made where the host can see it."""
+"""The image check: its Python's version, whether it has the IPython the
+`ipython` tool's kernel needs, the kernel it runs on, and a socket made where
+the host can see it."""
 
 
 async def check_image(
@@ -370,7 +379,8 @@ async def check_image(
     gid: int,
 ) -> None:
     """Prove that the image runs under gVisor, can make a socket the host
-    reaches, and has this Python's version.
+    reaches, and has this Python's version; warn when it has no IPython for
+    the `ipython` tool.
 
     `sockets` is a fresh, private directory, mounted where the check binds
     its socket; the caller deletes it. The image must be here already: it is
@@ -401,7 +411,7 @@ async def check_image(
         raise SandboxError(f"the image {settings.image} did not run its check: {ran.said}")
     made = sockets / "check"
     host_socket = os.path.lexists(made) and stat.S_ISSOCK(made.lstat().st_mode)
-    version, _, kernel = ran.out.strip().partition(" ")
+    version, has_ipython, kernel = (ran.out.strip().split(" ", 2) + ["", ""])[:3]
     if "gvisor" not in kernel:
         raise SandboxError(
             f"{settings.runtime} ran {settings.image} on the kernel {kernel or '?'}, not gVisor's"
@@ -416,6 +426,14 @@ async def check_image(
         raise SandboxError(
             f"the image {settings.image} has Python {version}, but this runs on {wanted}:"
             " the executor's packages are this Python's"
+        )
+    if has_ipython != "ipython":
+        # A warning only: the sandbox does not know which tools the session
+        # uses. It has no network, so nothing can be installed from inside it.
+        _log.warning(
+            "the image %s has no IPython 8 or later: the ipython tool cannot run in it"
+            " (deploy/workload builds one that has it)",
+            settings.image,
         )
 
 

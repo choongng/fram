@@ -118,6 +118,11 @@ which name the user `user` with the user's ids; git needs some name to look up.
 The image check, which needs none, runs with `--passwd=false`, a flag
 `podman create` does not have.
 
+The executor's container also runs with `--init`: Podman's small init is PID 1
+and reaps what is orphaned in the container. The executor, as PID 1, would not,
+and the commands a restarted `ipython` kernel left running would stay as
+zombies.
+
 Three bind mounts: the project at `/workspace` (read-write), a private socket
 directory at `/run/tau` (read-write), and the executor's own packages
 (`tau_exec`, `tau_wire` and the compiled ones they import) at `/opt/tau`,
@@ -222,6 +227,14 @@ only make it ask for limits on a command that needed none, while finding the
 subcommand by position would need runsc's table of global flags, and a mistake
 there would start a sandbox without its limits. The workload image is named by
 tag, with a `BASE` build argument for a digest the user has checked.
+
+The image has IPython 8 or later, for the `ipython` tool's kernel, since the
+sandbox has no network and nothing can install it there later. The image check
+also asks for it, and a missing one is a logged warning, not a refusal: the
+sandbox does not know which tools a session uses. The tool's own message says
+that a sandbox's image must have IPython. The extension's `setup_executor` lives
+in `tau_exec.ipython_tool`, which the executor in the container can import,
+since `tau_coding` is not mounted there.
 
 ## What was left out
 

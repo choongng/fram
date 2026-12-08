@@ -179,6 +179,8 @@ def test_the_container_runs_the_executor_on_its_socket() -> None:
     ]  # fmt: skip
     assert _flag(argv, "--label") == [f"{LABEL}=home"]
     assert _flag(argv, "--workdir") == ["/workspace"]
+    # An init as PID 1 reaps what is orphaned: the executor would leave zombies.
+    assert "--init" in argv
 
 
 def test_a_path_that_would_split_the_mount_option_is_refused() -> None:
@@ -276,10 +278,18 @@ async def test_a_podman_that_is_not_rootless_is_refused() -> None:
 class Checked(FakePodman):
     """Runs the image check as an image that says `release`, and makes its socket or not."""
 
-    def __init__(self, release: str, *, python: str = PYTHON, socket_made: bool = True) -> None:
+    def __init__(
+        self,
+        release: str,
+        *,
+        python: str = PYTHON,
+        ipython: str = "ipython",
+        socket_made: bool = True,
+    ) -> None:
         super().__init__()
         self.release = release
         self.python = python
+        self.ipython = ipython
         self.socket_made = socket_made
 
     async def __call__(self, argv: Sequence[str], seconds: float) -> Ran:
@@ -294,7 +304,7 @@ class Checked(FakePodman):
                 made.bind(str(path))
         else:
             path.write_text("")
-        return Ran(0, f"{self.python} {self.release}\n", "")
+        return Ran(0, f"{self.python} {self.ipython} {self.release}\n", "")
 
 
 async def _check(podman: FakePodman, short_path: Path) -> None:
@@ -327,6 +337,18 @@ async def test_a_runtime_without_host_sockets_is_refused(short_path: Path) -> No
 async def test_an_image_with_another_python_is_refused(short_path: Path) -> None:
     with pytest.raises(SandboxError, match="Python 2.7"):
         await _check(Checked("4.19.0-gvisor", python="2.7"), short_path)
+
+
+async def test_an_image_without_ipython_is_used_with_a_warning(
+    short_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (short_path / "with").mkdir()
+    (short_path / "without").mkdir()
+    await _check(Checked("4.19.0-gvisor"), short_path / "with")
+    assert "IPython" not in caplog.text
+
+    await _check(Checked("4.19.0-gvisor", ipython="-"), short_path / "without")
+    assert "has no IPython 8 or later" in caplog.text
 
 
 async def test_an_image_that_is_not_here_is_not_pulled(short_path: Path) -> None:

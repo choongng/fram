@@ -19,3 +19,7 @@ FROM ${BASE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ripgrep \
     && rm -rf /var/lib/apt/lists/*
+
+# IPython, for the `ipython` tool's kernel (IPython 8 or later), when the
+# session switches the ipython extension on.
+RUN pip install --no-cache-dir --root-user-action=ignore 'ipython>=8'

@@ -136,6 +136,80 @@ default was hit so the model can retry with a larger value. Set
 non-numeric or non-positive value keeps 600). Commands you type yourself with
 `!` have no default timeout.
 
+## `ipython`
+
+Runs Python in a kernel that stays up between calls, so variables, imports and
+loaded data carry over from one call to the next. It comes from the `ipython`
+package extension, which Fram installs but leaves off, since the kernel needs a
+Python set up for it. Switch it on with `/extensions on ipython`.
+
+```json
+{ "code": "import csv\nrows = list(csv.DictReader(open('data.csv')))\nlen(rows)" }
+```
+
+| Argument | Required | Type | Description |
+| --- | --- | --- | --- |
+| `code` | yes | string | Python to run. |
+| `timeout` | no | number | Seconds the cell may run. Default `120`. |
+| `restart` | no | boolean | Start a fresh kernel first, forgetting everything defined so far. |
+
+The result is what the cell printed, then the value of its last line if that
+line is an expression, then a traceback if the cell raised. A traceback makes
+the result an error. Output written by C code and by the commands a cell runs is
+captured too, in order. Output over 400 KB keeps its head and tail. Images the
+cell displays (a matplotlib figure, `IPython.display.Image`) are sent to the
+model; a model that does not take images is told they were left out.
+
+The kernel is IPython 8 or later, running from the working directory, so
+IPython's syntax works: magics such as `%timeit` and `%time`, `!command`,
+`files = !ls`, and top-level `await`. Modules are reloaded when their files
+change (`%autoreload 2`), and matplotlib draws inline when it is installed.
+Nobody is at the keyboard, so `input()` and `breakpoint()` raise at once. Two
+helpers are defined:
+
+- `bash("cmd", timeout=None)` returns a command's output as a string, with its
+  exit status as `.code`, once its shell exits, so `bash("server &")` returns
+  while the server runs on;
+- `show(image)` displays an image: a file path, image bytes, a PIL image, or a
+  matplotlib figure.
+
+When `TAU_IPYTHON_PYTHON` names a Python, the tool runs the kernel with it, and
+a call fails if that Python has no IPython. Otherwise it takes the first of
+these that has IPython:
+
+1. the project's `.venv/bin/python`, so cells see the project's packages;
+2. `python3` from `PATH`.
+
+When neither has it, the call fails and says what to do:
+`apt install python3-ipython`, `uv add --dev ipython` in the project, or setting
+`TAU_IPYTHON_PYTHON`. The variable is read where the tool runs; in a sandbox
+that is the container, which does not see the host's environment.
+
+A cell past its timeout gets a `KeyboardInterrupt`. The kernel and everything it
+holds survive, and the result says the timeout was hit. Stopping the run
+interrupts the cell the same way. A cell that catches the interrupt and keeps
+running ends the kernel after 10 more seconds, and one stuck in a C call that
+cannot be interrupted ends it 5 seconds after that. A command the cell is
+waiting on is killed with the cell. One left running in the background
+(`!server > server.log 2>&1 &`) runs until the kernel ends; give it a file for
+its output, since what it writes to the cell's output after the cell is done is
+dropped.
+
+You can run a cell in the same kernel yourself: `%code` at the prompt adds it to
+the conversation, and `%%code` keeps it from the model. See [Running Python
+directly](/guides/tui/#running-python-directly).
+
+Only one cell runs at a time. Sessions that share a workspace, such as a child
+session and its parent, share one kernel: while a cell of one runs, the other's
+calls are told the kernel is busy, and a restart from either wipes what both
+defined. When the kernel has been replaced without being asked, after a crash or
+an hour with no cells, the next result starts with
+`Started a new Python kernel`, so the model knows its earlier variables are
+gone. The kernel lives as long as the session's workspace, and `/new` ends it,
+so a new conversation starts with an empty one. In a [sandbox](/guides/sandbox/)
+the kernel runs in the container, which has no network, so the workload image
+must have IPython; the one `deploy/workload` builds does.
+
 ## `history`
 
 Reads earlier entries of the current session branch from the session file,
@@ -175,3 +249,5 @@ session file for the model to read again.
 - **`write`** — new files or complete rewrites.
 - **`edit`** — precise changes to an existing file.
 - **`bash`** — tests, linters, searches, project inspection.
+- **`ipython`** — multi-step computation and data work, where loading something
+  once and keeping it saves calls.
