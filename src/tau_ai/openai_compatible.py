@@ -53,7 +53,7 @@ from tau_ai.content import (
 )
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client, is_json_response
 from tau_ai.http_errors import (
     provider_error_detail_from_mapping,
     provider_http_error_detail,
@@ -372,7 +372,7 @@ class OpenAICompatibleProvider:
                             )
                             return
 
-                        if _is_json_response(response):
+                        if is_json_response(response):
                             # A server that ignores `stream: true` (or answers
                             # an error as plain JSON) sends no events; read as
                             # a stream, it would look cut short and be retried
@@ -1555,11 +1555,6 @@ def _tool_call_to_openai(tool_call: ToolCall) -> dict[str, JSONValue]:
             "arguments": dumps(tool_call.arguments),
         },
     }
-
-
-def _is_json_response(response: httpx2.Response) -> bool:
-    content_type = str(response.headers.get("content-type", ""))
-    return content_type.split(";")[0].strip().lower() == "application/json"
 
 
 async def _response_lines(response: httpx2.Response) -> AsyncGenerator[str]:

@@ -327,3 +327,35 @@ async def test_anthropic_provider_retries_a_stream_cut_short_after_only_thinking
     assert "thinking, then the stream ended before the model finished" in retry.message
     assert isinstance(events[-1], AssistantDoneEvent)
     assert events[-1].message.text == "ok"
+
+
+@pytest.mark.anyio
+async def test_a_json_answer_is_an_error_with_its_message_not_a_cut_stream() -> None:
+    requests = 0
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        return httpx2.Response(
+            200,
+            json={"error": {"type": "gateway", "message": "quota exhausted"}},
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = AnthropicProvider(
+            AnthropicConfig(api_key="test-key", base_url="https://example.test/v1"),
+            client=client,
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="claude-test",
+                system="You are Tau.",
+                messages=[UserMessage(content="Go")],
+                tools=[],
+            )
+        )
+
+    assert requests == 1
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert "quota exhausted" in (events[-1].error.error_message or "")
+    assert not any(isinstance(event, AssistantRetryEvent) for event in events)

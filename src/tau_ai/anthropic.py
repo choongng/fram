@@ -47,8 +47,8 @@ from tau_ai.env import (
     CacheRetention,
 )
 from tau_ai.events import AssistantMessageEvent
-from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client
-from tau_ai.http_errors import provider_http_error_message
+from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client, is_json_response
+from tau_ai.http_errors import provider_http_error_detail, provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
@@ -361,6 +361,20 @@ class AnthropicProvider:
                                     "body": body_text,
                                     "attempts": attempt + 1,
                                 },
+                            )
+                            return
+
+                        if is_json_response(response):
+                            # A gateway answering plain JSON sends no events;
+                            # read as a stream it would look cut short and be
+                            # retried, losing what it said.
+                            body_text = (await response.aread()).decode(errors="replace")
+                            yield ProviderErrorEvent(
+                                message=(
+                                    f"{self._config.provider_name} answered with JSON, "
+                                    f"not an event stream: {provider_http_error_detail(body_text)}"
+                                ),
+                                data={"body": body_text, "attempts": attempt + 1},
                             )
                             return
 

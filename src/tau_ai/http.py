@@ -67,6 +67,13 @@ def normalized_proxy_environment() -> Iterator[None]:
                     os.environ[name] = value
 
 
+def is_json_response(response: httpx2.Response) -> bool:
+    """Whether a provider answered with plain JSON, not the event stream it was
+    asked for: a server that ignores `stream: true`, or a gateway's error."""
+    content_type = str(response.headers.get("content-type", ""))
+    return content_type.split(";")[0].strip().lower() == "application/json"
+
+
 def create_async_client(**kwargs: Any) -> httpx2.AsyncClient:
     """Create an ``httpx2.AsyncClient`` with Tau's proxy normalization applied."""
 
