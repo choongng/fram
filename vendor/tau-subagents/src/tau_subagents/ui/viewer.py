@@ -71,6 +71,8 @@ def run_messages(run: AgentRun) -> tuple:
     Mirrors the old ``run_transcript_source.messages()`` policy so the viewer
     keeps showing a finished run's story after its session closes.
     """
+    if run.external is not None:
+        return run.external.messages
     session = run.session
     if session is not None:
         try:
@@ -249,10 +251,11 @@ class ConversationViewer(Vertical):
     # ---- Steer / stop capability -----------------------------------------
 
     def _can_steer(self) -> bool:
-        return self._run.status in ACTIVE_STATUSES
+        # An external run's process belongs to the extension that started it.
+        return self._run.status in ACTIVE_STATUSES and self._run.external is None
 
     def _is_stoppable(self) -> bool:
-        return self._run.status in ACTIVE_STATUSES
+        return self._run.status in ACTIVE_STATUSES and self._run.external is None
 
     # ---- Mouse ------------------------------------------------------------
 

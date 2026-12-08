@@ -1554,6 +1554,16 @@ an earlier release left in the project's `.tau/subagent-schedules/` is carried
 over the first time its session starts again, if the project is trusted, and the
 old file is left where it was.
 
+Another extension that runs agents in processes of its own can show them in the
+agent strip and `/agents` as well, without importing tau-subagents: it emits
+`subagents:external_start` on `tau.events` with its own name as `source`, the
+agent's `id` and the absolute path of its session `transcript`, and
+`subagents:external_end` with the same `source` and `id` and `ok` when the agent
+is done. The viewer follows the transcript as it grows; such a run cannot be
+steered or stopped from there, but `/agents` can dismiss one whose end never
+came. The fields and limits are listed under "Agents other extensions run" in
+`vendor/tau-subagents/README.md`.
+
 ## Porting from `setup()`
 
 Earlier versions of Tau called one function, `setup(tau)`, and handed it one

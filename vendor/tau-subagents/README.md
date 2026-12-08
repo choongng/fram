@@ -126,6 +126,58 @@ The UI installs defensively on every `session_start` (any stale controller is
 torn down and fresh widgets mounted), so `/new`, `/resume`, and session
 rebinds always land exactly one strip.
 
+### Agents other extensions run
+
+An extension that runs agents in processes of its own (a `tau -p` child, say)
+can list them in the strip and `/agents` too, without importing this package. It
+says on `tau.events` when each agent starts and ends:
+
+```python
+def setup_loop(tau):
+    ...
+    tau.events.emit(
+        "subagents:external_start",
+        {
+            "source": "my-ext",  # the emitting extension's name
+            "id": "build-1",  # unique among my-ext's runs
+            "transcript": "/abs/path/to/the/agent/session.jsonl",
+            "task": "Fix the failing build",  # optional: the run's description
+            "role": "builder",  # optional: shown as its agent type
+            "model": "some-model",  # optional
+        },
+    )
+    ...
+    tau.events.emit(
+        "subagents:external_end",
+        {"source": "my-ext", "id": "build-1", "ok": False, "problem": "ran out of turns"},
+    )
+```
+
+`source`, `id` and `transcript` are required, as non-empty strings. The run is
+listed as `my-ext:build-1`, so two extensions cannot reuse each other's ids and
+none can take the id of an agent this extension spawned. `transcript` is the
+agent's Tau session file and need not exist yet; give an absolute path, since a
+relative one is resolved against the current directory when the start arrives.
+The run is listed under its `role` (or `external`) and `task` (or `id`), and its
+viewer follows the transcript as the other process appends to it, read in a
+worker thread a few times a second.
+
+Send the end once the agent is done, with `ok` set to `True` for success
+(anything else is a failure) and an optional `problem`. An end for a run not
+listed, or already ended, is ignored. A start for a `source` and `id` already
+listed ends the old run and replaces it, as when an agent is resumed. Emit both
+from the event loop's thread, as `setup_loop` handlers and tasks do.
+
+These runs cannot be steered or stopped from here, since their process belongs
+to the extension that started it, and no tool of this extension sees them. In
+`/agents` a run offers its conversation, its result and Dismiss, which drops it
+from the list (for a run whose end never came). At most 16 are listed as live at
+once: a start past that ends the oldest live one. The last 30 finished ones stay
+in `/agents`. They stay listed across `/new`, `/resume` and branching, since the
+other process goes on running, and are dropped on quit and reload.
+`src/tau_subagents/external.py` defines the channels (`EXTERNAL_START`,
+`EXTERNAL_END`), the fields and the limits.
+
 ## Agent types
 
 Three built-in types ship with the extension:

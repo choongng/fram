@@ -53,9 +53,20 @@ from .agents import (
     load_user_agent_definitions,
 )
 from .agents_menu import (
+    ACTIVE_STATUSES,
     show_agents_menu,
     stop_run,
     supports_menu,
+)
+from .external import (
+    EXTERNAL_END,
+    EXTERNAL_LIVE_MAX,
+    EXTERNAL_POLL_SECONDS,
+    EXTERNAL_RUNS_KEPT,
+    EXTERNAL_START,
+    ExternalTranscript,
+    parse_end,
+    parse_start,
 )
 from .fork import ForkCapture, build_fork_entries, capture_fork, wrap_fork_task
 from .group_join import DEFAULT_TIMEOUT, STRAGGLER_TIMEOUT, GroupJoinManager
@@ -142,6 +153,9 @@ STOP_WAIT_SECONDS = 5.0
 GROUP_TIMEOUT_SECONDS = DEFAULT_TIMEOUT
 STRAGGLER_TIMEOUT_SECONDS = STRAGGLER_TIMEOUT
 STALE_AFTER_SECONDS = 600.0
+#: Session switches that keep external runs listed: their processes belong to
+#: another extension, not to the transcript being left, and go on running.
+EXTERNAL_KEPT_ACROSS = ("new", "resume", "branch")
 TERMINAL_STATUSES = (
     "completed",
     "completed_no_report",
@@ -409,6 +423,10 @@ class AgentRun:
     # call widget methods from here because runs are asyncio tasks on the TUI
     # event loop (see the design's push-refresh invariant).
     listeners: list[Callable[[], None]] = field(default_factory=list)
+    # Set for a run another extension started in its own process (see
+    # external.py): its messages come from this transcript, and it cannot be
+    # steered or stopped from here.
+    external: ExternalTranscript | None = None
 
     @property
     def has_usage(self) -> bool:
@@ -446,6 +464,17 @@ class SubagentManager:
         # nudge timers; flushed as steering at the parent's next turn_end.
         self._outbox: dict[str, Callable[[DeliverAs], None]] = {}
         self._stall_timer: asyncio.TimerHandle | None = None
+        # Runs other extensions started in their own processes, announced on
+        # tau.events (see external.py), and the task that follows their
+        # transcripts while any is live. Kept apart from _runs: no tool,
+        # stall notice or shutdown path may act on a process this does not own.
+        self._external: dict[str, AgentRun] = {}
+        self._external_task: asyncio.Task[None] | None = None
+        # Runs ended since the last poll, whose transcript gets one last read.
+        self._external_final: list[AgentRun] = []
+        # One poll at a time: the follow task and a direct call must not read
+        # the same transcript in two threads at once.
+        self._external_poll_lock = asyncio.Lock()
         # Roster change signal: fired when the run list or a run's status
         # changes. On the component seam it is wired (by the frontend) to the UI
         # controller's on_change, which refreshes the extension's own strip
@@ -478,6 +507,166 @@ class SubagentManager:
     @property
     def runs(self) -> dict[str, AgentRun]:
         return self._runs
+
+    def viewable_runs(self) -> list[AgentRun]:
+        """Every run the strip and /agents show: spawned ones, then external ones."""
+        return [*self._runs.values(), *self._external.values()]
+
+    def add_external(self, data: object) -> None:
+        """List an agent another extension started (an ``EXTERNAL_START``)."""
+        start = parse_start(data)
+        if start is None:
+            return
+        old = self._external.pop(start.key, None)
+        if old is not None and old.status in ACTIVE_STATUSES:
+            # A resumed agent is announced again under its id: end the old run
+            # so a viewer still open on it does not show it running forever.
+            self._finish_external(old, "cancelled", "replaced by a new start")
+        now = time.monotonic()
+        self._external[start.key] = AgentRun(
+            agent_id=start.key,
+            agent_type=start.role or "external",
+            description=start.task or start.id,
+            prompt="",
+            background=True,
+            started_at=now,
+            last_event_at=now,
+            phase=PHASE_AWAITING_MODEL,
+            phase_since=now,
+            model=start.model or None,
+            external=ExternalTranscript(start.transcript),
+        )
+        live = [run for run in self._external.values() if run.status in ACTIVE_STATUSES]
+        for run in live[: max(0, len(live) - EXTERNAL_LIVE_MAX)]:
+            self._finish_external(
+                run,
+                "cancelled",
+                f"no end arrived before {EXTERNAL_LIVE_MAX} newer external runs"
+                " started",
+            )
+        self._trim_external()
+        self._follow_external()
+        self._notify_sources()
+
+    def end_external(self, data: object) -> None:
+        """Mark an external agent finished (an ``EXTERNAL_END``)."""
+        end = parse_end(data)
+        run = self._external.get(end.key) if end is not None else None
+        if end is None or run is None or run.status not in ACTIVE_STATUSES:
+            return
+        if end.ok:
+            self._finish_external(run, "completed", "")
+        else:
+            self._finish_external(run, "error", end.problem or "ended without a report")
+        self._trim_external()
+        self._follow_external()
+        self._notify_sources()
+
+    def dismiss_external(self, agent_id: str) -> bool:
+        """Drop an external run from the list, ending it here if it is live."""
+        run = self._external.pop(agent_id, None)
+        if run is None:
+            return False
+        if run.status in ACTIVE_STATUSES:
+            self._finish_external(run, "cancelled", "dismissed in /agents")
+        self._notify_sources()
+        return True
+
+    def clear_external(self) -> None:
+        if self._external_task is not None:
+            self._external_task.cancel()
+            self._external_task = None
+        self._external.clear()
+        self._external_final.clear()
+
+    def _finish_external(self, run: AgentRun, status: str, error: str) -> None:
+        run.status = status
+        if error:
+            run.error = error
+        run.result_text = run.last_text
+        run.completed_at = time.monotonic()
+        run.current_tool = None
+        run.current_tool_started_at = None
+        run.revision += 1
+        # The agent may have written its last lines since the last poll.
+        self._external_final.append(run)
+        self._notify_run(run)
+
+    def _trim_external(self) -> None:
+        finished = [
+            run for run in self._external.values() if run.status not in ACTIVE_STATUSES
+        ]
+        for run in finished[: max(0, len(finished) - EXTERNAL_RUNS_KEPT)]:
+            del self._external[run.agent_id]
+
+    def _follow_external(self) -> None:
+        """Start the task that polls external transcripts, unless it runs."""
+        if self._external_task is not None and not self._external_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._external_task = loop.create_task(self._follow_external_loop())
+
+    async def _follow_external_loop(self) -> None:
+        while await self.poll_external():
+            await asyncio.sleep(EXTERNAL_POLL_SECONDS)
+
+    async def poll_external(self) -> bool:
+        """Read external transcripts' growth once; True while there is more to follow.
+
+        The reads run in a worker thread, so a slow file system does not stall
+        the event loop. Live runs are read, and each run that ended since the
+        last poll gets one last read for the lines it wrote before its end.
+        Polls run one at a time.
+        """
+        async with self._external_poll_lock:
+            return await self._poll_external_once()
+
+    async def _poll_external_once(self) -> bool:
+        finals, self._external_final = self._external_final, []
+        live = [run for run in self._external.values() if run.status in ACTIVE_STATUSES]
+        changed = False
+        followed: list[AgentRun] = []
+        for run in [*live, *finals]:
+            if any(run is seen for seen in followed):
+                continue
+            followed.append(run)
+            transcript = run.external
+            if transcript is None or not await asyncio.to_thread(transcript.refresh):
+                continue
+            self._apply_external_view(run, transcript)
+            changed = True
+        if changed:
+            self._notify_sources()
+        return bool(self._external_final) or any(
+            run.status in ACTIVE_STATUSES for run in self._external.values()
+        )
+
+    def _apply_external_view(
+        self, run: AgentRun, transcript: ExternalTranscript
+    ) -> None:
+        view = transcript.view
+        now = time.monotonic()
+        run.last_event_at = now
+        run.turns = view.turns
+        run.tool_calls = view.tool_calls
+        if view.last_text:
+            run.last_text = view.last_text
+        if run.status not in ACTIVE_STATUSES:
+            run.result_text = run.last_text
+        elif view.current_tool is not None:
+            if run.current_tool != view.current_tool or run.phase != PHASE_IN_TOOL:
+                run.current_tool = view.current_tool
+                run.current_tool_started_at = now
+                _set_phase(run, PHASE_IN_TOOL, now)
+        elif run.phase != PHASE_AWAITING_MODEL:
+            run.current_tool = None
+            run.current_tool_started_at = None
+            _set_phase(run, PHASE_AWAITING_MODEL, now)
+        run.revision += 1
+        self._notify_run(run)
 
     @property
     def max_concurrent(self) -> int:
@@ -2695,10 +2884,10 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
     async def agents_summary() -> str:
         definitions = await manager.definitions()
         lines = ["Agent types:", format_agent_type_list(definitions)]
-        if manager.runs:
+        if manager.viewable_runs():
             lines.append("")
             lines.append("Runs:")
-            lines.extend(format_run_summary(run) for run in manager.runs.values())
+            lines.extend(format_run_summary(run) for run in manager.viewable_runs())
         else:
             lines.append("")
             lines.append("No agents have been spawned in this session.")
@@ -2728,6 +2917,9 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
         ui.detach()
         await manager.shutdown()
         manager.runs.clear()
+        if event.reason not in EXTERNAL_KEPT_ACROSS:
+            # Quit or reload: nothing will show these runs again.
+            manager.clear_external()
         manager._notify_sources()  # noqa: SLF001 - same-module teardown signal
 
     type_list = format_agent_type_list(load_user_agent_definitions())
@@ -2954,6 +3146,9 @@ def _register_loop(tau, *, ui) -> None:  # noqa: ANN001
     tau.on("session_shutdown", on_shutdown)
     tau.on("turn_end", on_parent_turn_end)
     tau.on("agent_settled", on_parent_settled)
+    # Agents other extensions run in their own processes (external.py).
+    tau.events.on(EXTERNAL_START, manager.add_external)
+    tau.events.on(EXTERNAL_END, manager.end_external)
 
 
 def _foreground_result(run: AgentRun) -> AgentToolResult:

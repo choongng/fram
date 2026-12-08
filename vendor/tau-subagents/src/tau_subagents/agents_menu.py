@@ -67,7 +67,7 @@ async def show_agents_menu(
 ) -> None:
     """Top-level menu (pi's showAgentsMenu): runs, agent types, scheduled jobs."""
     while True:
-        runs = list(manager.runs.values())
+        runs = manager.viewable_runs()
         definitions = await manager.definitions()
         options: list[str] = []
         if runs:
@@ -102,7 +102,7 @@ async def show_running_agents(
 ) -> bool:
     """Run list (pi's showRunningAgents); True when the whole menu should close."""
     while True:
-        runs = list(manager.runs.values())
+        runs = manager.viewable_runs()
         if not runs:
             ui.notify("No agents.", "info")
             return False
@@ -117,6 +117,10 @@ async def show_running_agents(
             return False
         index = options.index(choice)
         run = runs[index]
+        if run.external is not None:
+            if await show_external_actions(manager, ui, run, controller=controller):
+                return True
+            continue
         outcome = view_run_conversation(run, controller)
         if outcome == "exit":
             return True
@@ -153,13 +157,46 @@ def run_snapshot_messages(run: AgentRun) -> tuple[AgentMessage, ...]:
     )
 
 
+async def show_external_actions(
+    manager: SubagentManager,
+    ui: DialogUi,
+    run: AgentRun,
+    *,
+    controller: SubagentUiController | None = None,
+) -> bool:
+    """Actions for a run another extension started; True when the menu should close.
+
+    Its process is not this extension's to steer or stop, but a person can
+    still read it, and dismiss it from the list, for one whose end never came.
+    """
+    options: list[str] = []
+    if controller is not None:
+        options.append("View conversation")
+    if run.status not in ACTIVE_STATUSES or controller is None:
+        options.append("View result")
+    options.extend(("Dismiss", "Back"))
+    choice = await ui.select(
+        f"{run.agent_id} [{run.status}] {run.description}", options
+    )
+    if choice == "View conversation":
+        return view_run_conversation(run, controller) == "exit"
+    if choice == "View result":
+        body = run.error if run.status == "error" else run.result_text or run.last_text
+        preview = (body or "(no output yet)")[:RESULT_PREVIEW_CHARS]
+        ui.notify(f"{run.agent_id} [{run.status}]: {preview}", "info")
+    elif choice == "Dismiss":
+        manager.dismiss_external(run.agent_id)
+        ui.notify(f"Dismissed {run.agent_id} from the list.", "info")
+    return False
+
+
 async def show_run_actions(ui: DialogUi, run: AgentRun) -> None:
     """Action submenu for one run: steer / stop while active, else view result."""
     active = run.status in ACTIVE_STATUSES
     options: list[str] = []
     if not active:
         options.append("View result")
-    else:
+    elif run.external is None:  # another extension's process: not ours to steer
         options.extend(("Steer…", "Stop"))
     options.append("Back")
     choice = await ui.select(

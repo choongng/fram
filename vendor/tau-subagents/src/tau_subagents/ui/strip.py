@@ -142,7 +142,7 @@ class AgentStripWidget(Static):
         now = time.monotonic()
         runs = [
             run
-            for run in self._manager.runs.values()
+            for run in self._manager.viewable_runs()
             if run.status in ACTIVE_STATUSES
             or run.agent_id == self.viewing_id
             or (
