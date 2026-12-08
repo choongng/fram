@@ -1,4 +1,4 @@
-"""Custom messages kept out of context, those an `input` hook adds, and `run_tool`."""
+"""Custom messages kept out of context, those an `input` hook adds, `run_tool`, and `%`."""
 
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
 from tau_ai.events import AssistantMessageEvent
 from tau_coding import CodingSession, CodingSessionConfig, SessionManager, TauPaths, tool_proxy
+from tau_coding.extensions import CustomMessageView, MessageRenderOptions
 from tau_coding.extensions import runtime as runtime_module
 from tau_coding.extensions.loader import unload_extension_modules
+from tau_coding.ipython_extension import (
+    CELL_MESSAGE_TYPE,
+    cell_message,
+    render_cell,
+)
 from tau_coding.resources import TauResourcePaths
 
 pytestmark = pytest.mark.anyio
@@ -481,3 +487,86 @@ async def test_cancelling_run_tool_waits_a_bounded_time(
     assert done and call.cancelled()
     assert module.STATE[kind] == ("ignored a cancel" if kind == "loop" else "signalled")
     await session.aclose()
+
+
+# -- % and %% ----------------------------------------------------------------------
+
+
+def test_cell_message_cuts_long_output() -> None:
+    message = cell_message("print('x' * 10**6)", "x" * 10**6)
+    assert len(message) < 25_000
+    assert "characters cut" in message
+
+
+def test_render_cell() -> None:
+    view = CustomMessageView(
+        custom_type=CELL_MESSAGE_TYPE,
+        content="",
+        details={
+            "code": "[bold]",
+            "output": "\n".join(str(n) for n in range(40)),
+            "ok": True,
+            "images": 0,
+            "added_to_context": False,
+        },
+    )
+    short = render_cell(view, MessageRenderOptions(expanded=False))
+    assert short.splitlines()[0].endswith("python · not sent to the model")
+    assert "\\[bold]" in short
+    assert "28 more lines" in short
+    assert "39" in render_cell(view, MessageRenderOptions(expanded=True))
+
+
+IPYTHON_EXTENSION = "from tau_coding.ipython_extension import setup_executor, setup_loop\n"
+
+
+async def test_percent_runs_python_in_the_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAU_IPYTHON_PYTHON", sys.executable)  # The tests' Python has IPython.
+    provider = FakeProvider([[*_reply("ok")]])
+    session = await CodingSession.load(_config(tmp_path, provider, IPYTHON_EXTENSION))
+    try:
+        assert [prefix.completes for prefix in session.prompt_prefixes if prefix.prefix == "%"] == [
+            True
+        ]
+        results = [
+            await session.run_prompt_prefix("%", "x = 41", private=False),
+            await session.run_prompt_prefix("%", "x + 1", private=False),
+            await session.run_prompt_prefix("%", "print('secret', x)", private=True),
+            await session.run_prompt_prefix("%", "1/0", private=False),
+        ]
+        timed = await session.run_prompt_prefix("%", "%timeit -n1 -r1 x", private=True)
+        code = "  x.bit_l"
+        completion = await session.complete_prompt_prefix("%", code, len(code))
+
+        assert all(result.ok and len(result.messages) == 1 for result in results)
+        assert "per loop" in str(_details(_custom(timed.messages)[0])["output"])
+        # The kernel completes the text after `%`, white space and all.
+        assert completion is not None
+        assert "  x.bit_length" in {
+            code[: completion.start] + match.text + code[completion.end :]
+            for match in completion.matches
+        }
+
+        cells = _custom(session.messages)
+        assert [_details(cell)["code"] for cell in cells] == [
+            "x = 41",
+            "x + 1",
+            "print('secret', x)",
+            "1/0",
+            "%timeit -n1 -r1 x",
+        ]
+        assert "42" in cells[1].text
+        assert cells[2].exclude_from_context is True
+        assert "secret 41" in str(_details(cells[2])["output"])
+        assert _details(cells[3])["ok"] is False
+        assert "ZeroDivisionError" in cells[3].text
+        assert provider.calls == []
+
+        _ = [event async for event in session.prompt("what is x?")]
+        sent = "\n".join(getattr(message, "text", "") for message in provider.calls[0][2])
+        assert "x + 1" in sent
+        assert "secret" not in sent
+    finally:
+        await session.aclose()

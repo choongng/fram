@@ -170,6 +170,9 @@ OUTPUT_LIMIT_NUDGE = (
     "step now with a tool call, or answer briefly."
 )
 
+#: Tools that may change anything without saying so: judged by their results.
+_SHELLS = frozenset({"bash", "ipython"})
+
 #: Words that run in a shell without being a program on PATH.
 _SHELL_BUILTINS = frozenset(
     [
@@ -544,8 +547,8 @@ class ToolCallGuards:
         # One whose result differs from its last run is taken as a change; one
         # that gives the same as before is not, so a pair of commands taken in
         # turn with unchanging results is still caught.
-        bash_changed = call.name == "bash" and self._bash_digests.get(key) != digest
-        if call.name == "bash":
+        bash_changed = call.name in _SHELLS and self._bash_digests.get(key) != digest
+        if call.name in _SHELLS:
             self._bash_digests[key] = digest
         # Only a changing tool counts here: a shell command's result moves with
         # every test run or timing, and counting it would let a write repeated

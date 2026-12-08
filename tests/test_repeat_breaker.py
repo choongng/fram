@@ -176,15 +176,16 @@ async def test_a_workspace_change_forgets_earlier_results(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
-async def test_a_new_bash_result_forgets_earlier_results(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shell", ["bash", "ipython"])
+async def test_a_new_bash_result_forgets_earlier_results(tmp_path: Path, shell: str) -> None:
     ran: list[str] = []
     test: Args = {"command": "pytest -q"}
     fixes: list[Args] = [{"command": f"sed -i 's/a/b/' f{n}.py"} for n in range(3)]
     calls = [("check", test)]
     for fix in fixes:
-        calls += [("bash", fix), ("check", test)]
+        calls += [(shell, fix), ("check", test)]
     counter = iter(range(100))
-    bash = _tool("bash", ran)
+    bash = _tool(shell, ran)
 
     async def execute(
         tool_call_id: object, arguments: object, signal: object = None, on_update: object = None

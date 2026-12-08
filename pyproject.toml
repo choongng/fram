@@ -33,6 +33,9 @@ Issues = "https://github.com/huggingface/tau/issues"
 tau = "tau_coding.cli:app"
 tau-exec = "tau_exec.daemon:main"
 
+[project.entry-points."tau_coding.optional_extensions"]
+ipython = "tau_coding.ipython_extension"
+
 [dependency-groups]
 dev = [
     "ipython>=8",

@@ -70,6 +70,10 @@ def isolate_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Path.home() resolves via USERPROFILE on Windows, so HOME alone does not
     # isolate tests from the developer's real ~/.tau settings.
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    # The package extensions Fram ships (`ipython`) would appear in every
+    # discovery, and in every session once switched on; a test that wants one
+    # loads it itself.
+    monkeypatch.setenv("TAU_DISABLE_PACKAGE_EXTENSIONS", "ipython")
 
 
 @pytest.fixture(autouse=True)

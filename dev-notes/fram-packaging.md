@@ -167,6 +167,13 @@ there.
 **Versioning.** A change to the bundled copy does not need its own Fram release;
 it goes out with the next one.
 
+**Tau's own package extensions.** A wheel carries only the entry points its own
+`pyproject.toml` declares, so the ones in Tau's `pyproject.toml` (today
+`ipython`, in the optional group) are repeated here, in the same groups. Without
+them a Fram install has the code but never loads it.
+`test_wheel_declares_the_package_extensions_tau_declares` fails when the two
+lists drift apart.
+
 **Its tests.** `fram-ci.yml` runs `vendor/tau-subagents/tests` against Fram's
 Tau through `scripts/test_vendored_subagents.py`, so a change to Fram's Tau that
 breaks the extension fails CI. The suite is this repository's responsibility in

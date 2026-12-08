@@ -51,6 +51,12 @@ fram = "fram.branding:BRANDING"
 [project.entry-points."tau_coding.extensions"]
 tau_subagents = "tau_subagents.extension"
 
+# The package extensions Tau's own pyproject.toml declares, which this wheel
+# must repeat: a wheel carries only its own entry points. These are optional:
+# installed, but off until switched on with /extensions.
+[project.entry-points."tau_coding.optional_extensions"]
+ipython = "tau_coding.ipython_extension"
+
 [tool.hatch.version]
 path = "src/fram/__init__.py"
 

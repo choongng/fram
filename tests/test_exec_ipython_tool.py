@@ -11,6 +11,8 @@ import sys
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -630,3 +632,37 @@ async def test_a_stopped_kernel_is_replaced_by_an_empty_one(workspace: LocalWork
 
     assert _text(after).startswith("Started a new Python kernel")
     assert _text(after).endswith("False")
+
+
+class _Loop:
+    def __init__(self) -> None:
+        self.handlers: dict[str, Any] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+    def register_prompt_prefix(self, prefix: str, handler: Any, **_: Any) -> None:
+        self.handlers[prefix] = handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("reason", "kept"), [("new", "False"), ("resume", "True")])
+async def test_the_extension_ends_the_kernel_for_a_new_conversation_only(
+    workspace: LocalWorkspace, monkeypatch: pytest.MonkeyPatch, reason: str, kept: str
+) -> None:
+    from tau_coding import ipython_extension
+    from tau_coding.extensions import SessionStartEvent
+
+    # Read where the tool runs, not here: in a sandbox this path is the
+    # host's. Ending the kernel runs the Python the kernel recorded.
+    monkeypatch.setenv(ipython_tool_module.PYTHON_ENV, "/no/such/python")
+    loop = _Loop()
+    ipython_extension.setup_loop(loop)  # type: ignore[arg-type]
+    run = ipython_tool(python=sys.executable)
+    await run({"code": "kept = 1"}, _ctx(workspace))
+
+    context = SimpleNamespace(workspace=workspace)
+    await loop.handlers["session_start"](SessionStartEvent(reason=reason), context)  # type: ignore[arg-type]
+
+    after = await run({"code": "'kept' in globals()"}, _ctx(workspace))
+    assert _text(after).endswith(kept)

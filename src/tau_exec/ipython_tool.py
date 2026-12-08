@@ -27,11 +27,13 @@ import base64
 import contextlib
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from time import monotonic
+from typing import Protocol
 
 from tau_exec.errors import ToolInputError
 from tau_exec.executor import (
@@ -256,7 +258,7 @@ def ipython_tool_spec(*, default_timeout: float = DEFAULT_CELL_TIMEOUT_SECONDS) 
 
 #: Pythons tried in turn when none is named: the project's own, then the system's.
 PYTHON_CANDIDATES = (".venv/bin/python", "python3")
-#: The variable a named Python is read from.
+#: The variable `setup_executor` reads a named Python from, where the tool runs.
 PYTHON_ENV = "TAU_IPYTHON_PYTHON"
 
 
@@ -549,10 +551,29 @@ def _image(data: str, ctx: ToolCallContext) -> tuple[ImagePart | None, str | Non
     return ImagePart(data=encoded, mime_type=processed.mime_type), None
 
 
+class ToolRegistry(Protocol):
+    """What `setup_executor` needs of the API an extension's is handed."""
+
+    def register_tool(self, spec: ToolSpec, execute: ToolExecute) -> None: ...
+
+
+def setup_executor(tau: ToolRegistry) -> None:
+    """Register the `ipython` tool where the session's commands run.
+
+    The entry point of `tau_coding.ipython_extension`, defined here so that an
+    executor process that has `tau_exec` and not `tau_coding`, as a sandbox's
+    has, can import it. ``TAU_IPYTHON_PYTHON`` is read where the tool runs: in
+    a sandbox, the executor's environment, which has none of the host's.
+    """
+    python = os.environ.get(PYTHON_ENV, "").strip() or None
+    tau.register_tool(ipython_tool_spec(), ipython_tool(python=python))
+
+
 __all__ = [
     "DEFAULT_CELL_TIMEOUT_SECONDS",
     "NO_OUTPUT",
     "ipython_tool",
     "ipython_tool_spec",
     "kernel_source",
+    "setup_executor",
 ]
