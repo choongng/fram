@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,10 +19,17 @@ from tau_coding import CodingSession, CodingSessionConfig, TauResourcePaths
 from tau_coding.cli import print_mode_diagnostic_lines
 from tau_coding.paths import TauPaths
 from tau_coding.resources import ResourceDiagnostic
+from tau_coding.sandbox import SandboxError
 from tau_coding.session_manager import SessionManager
 from tau_coding.workspace_placement import WorkspaceDescriptor
-from tau_exec import LocalWorkspace
-from tau_exec.launcher import ExecutorProcessGone, LaunchError, LocalProcessWorkspace
+from tau_exec import LocalWorkspace, WsPath
+from tau_exec.daemon import WorkspaceOptions
+from tau_exec.launcher import (
+    ExecutorProcessGone,
+    LaunchError,
+    LocalProcessWorkspace,
+    launch_local_process,
+)
 from tau_exec.testing import FakeWorkspace
 
 pytestmark = pytest.mark.anyio
@@ -265,3 +275,431 @@ async def test_rpc_mode_says_why_the_workspace_is_here(
     captured = capsys.readouterr()
     assert "because the executor process could not be started: no python" in captured.err
     assert "no python" not in captured.out
+
+
+async def test_a_sandbox_that_cannot_be_used_stops_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(*_: object, **__: object) -> LocalProcessWorkspace:
+        raise SandboxError("the runtime /usr/local/runsc is not there")
+
+    monkeypatch.setattr("tau_coding.session.start_sandbox", refuse)
+    started: list[object] = []
+
+    async def launch(*args: object, **kwargs: object) -> LocalProcessWorkspace:
+        started.append(args)
+        raise AssertionError("no daemon outside the sandbox")
+
+    monkeypatch.setattr("tau_coding.session.launch_local_process", launch)
+
+    with pytest.raises(SandboxError, match="not there"):
+        await CodingSession.load(_config(tmp_path, workspace_placement="sandbox"))
+    assert started == []
+
+
+async def test_a_sandboxed_session_is_given_its_settings_and_the_home_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home-tau"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"sandbox": {"memoryMb": 640}}))
+    given: dict[str, Any] = {}
+
+    async def start(project: Path, **kwargs: Any) -> LocalProcessWorkspace:
+        given.update(kwargs, project=project)
+        # A daemon of its own stands in for the one in the container.
+        options = WorkspaceOptions(root=WsPath(str(project)), token_key=kwargs["home_key"])
+        return await launch_local_process(options)
+
+    monkeypatch.setattr("tau_coding.session.start_sandbox", start)
+    session = await CodingSession.load(_config(tmp_path, workspace_placement="sandbox"))
+    try:
+        assert given["project"] == tmp_path
+        assert given["home"] == home
+        assert given["settings"].memory_mb == 640
+        assert given["home_key"] == (home / "tau-exec.key").read_bytes()
+        assert session.workspace_descriptor == WorkspaceDescriptor(
+            placement="sandbox", root=str(tmp_path)
+        )
+        ran = await _tool(session, "bash").execute(
+            "call-1", {"description": "Testing", "command": "echo $PPID"}
+        )
+        assert ran.text == f"{session.workspace.pid}\n"  # type: ignore[attr-defined]
+    finally:
+        await session.aclose()
+
+
+def _refuse_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refuse(*_: object, **__: object) -> LocalProcessWorkspace:
+        raise SandboxError("asked for the sandbox")
+
+    monkeypatch.setattr("tau_coding.session.start_sandbox", refuse)
+
+
+async def test_a_session_naming_no_placement_keeps_the_sandbox_the_settings_ask_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home-tau"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"workspacePlacement": "sandbox"}))
+    _refuse_sandbox(monkeypatch)
+
+    with pytest.raises(SandboxError, match="asked for the sandbox"):
+        await CodingSession.load(_config(tmp_path, workspace_placement=None))
+
+
+async def test_a_session_naming_no_placement_otherwise_runs_here(tmp_path: Path) -> None:
+    home = tmp_path / "home-tau"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"workspacePlacement": "local-process"}))
+
+    session = await CodingSession.load(_config(tmp_path, workspace_placement=None))
+
+    assert isinstance(session.workspace, LocalWorkspace)
+    await session.aclose()
+
+
+def _sandboxed_record(tmp_path: Path) -> tuple[SessionManager, Any]:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    record = manager.create_session(
+        cwd=tmp_path,
+        model="fake",
+        workspace=WorkspaceDescriptor(placement="sandbox", root="/workspace"),
+    )
+    return manager, record
+
+
+@pytest.mark.parametrize("placement", ["in_process", "local_process"])
+async def test_a_session_that_ran_in_the_sandbox_is_not_resumed_outside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: str
+) -> None:
+    manager, record = _sandboxed_record(tmp_path)
+
+    async def launch(*args: object, **kwargs: object) -> LocalProcessWorkspace:
+        raise AssertionError("no daemon outside the sandbox")
+
+    monkeypatch.setattr("tau_coding.session.launch_local_process", launch)
+
+    with pytest.raises(SandboxError, match="ran in the sandbox: resume it with --workspace"):
+        await CodingSession.load(
+            _config(
+                tmp_path,
+                storage=JsonlSessionStorage(record.path),
+                session_id=record.id,
+                session_manager=manager,
+                workspace_placement=placement,
+            )
+        )
+
+
+async def test_a_session_that_ran_in_the_sandbox_resumes_in_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, record = _sandboxed_record(tmp_path)
+    _refuse_sandbox(monkeypatch)
+
+    with pytest.raises(SandboxError, match="asked for the sandbox"):
+        await CodingSession.load(
+            _config(
+                tmp_path,
+                storage=JsonlSessionStorage(record.path),
+                session_id=record.id,
+                session_manager=manager,
+                workspace_placement="sandbox",
+            )
+        )
+
+
+_HOST_TOOL_EXTENSION = """
+from tau_agent.tools import AgentTool, AgentToolResult
+from tau_agent.messages import TextContent
+
+
+async def _fetch(tool_call_id, arguments, signal=None, on_update=None):
+    return AgentToolResult(content=[TextContent(text="fetched")])
+
+
+def setup_loop(tau):
+    tau.register_tool(AgentTool(
+        name="fetch_url",
+        label="fetch_url",
+        description="Fetch a URL from the host.",
+        parameters={"type": "object", "properties": {}},
+        execute_fn=_fetch,
+    ))
+""".lstrip()
+
+
+@pytest.mark.parametrize(("setting", "offered"), [(None, False), (True, True)])
+async def test_a_sandboxed_session_offers_no_host_tool_unless_the_settings_allow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: bool | None, offered: bool
+) -> None:
+    home = tmp_path / "home-tau"
+    home.mkdir()
+    sandbox = {} if setting is None else {"hostTools": setting}
+    (home / "settings.json").write_text(json.dumps({"sandbox": sandbox}))
+    extension = tmp_path / "host_tool.py"
+    extension.write_text(_HOST_TOOL_EXTENSION)
+    _fake_sandbox(monkeypatch)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement="sandbox", extension_paths=(extension,))
+    )
+    try:
+        names = {tool.name for tool in session.tools}
+        assert "bash" in names
+        assert ("fetch_url" in names) is offered
+        notes = [d.message for d in session.resource_diagnostics]
+        assert any("`fetch_url` run outside the sandbox" in note for note in notes) is not offered
+        await session.reload()
+        assert ("fetch_url" in {tool.name for tool in session.tools}) is offered
+    finally:
+        await session.aclose()
+
+
+async def test_a_session_here_offers_its_host_tools(tmp_path: Path) -> None:
+    extension = tmp_path / "host_tool.py"
+    extension.write_text(_HOST_TOOL_EXTENSION)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement="in_process", extension_paths=(extension,))
+    )
+    try:
+        assert "fetch_url" in {tool.name for tool in session.tools}
+    finally:
+        await session.aclose()
+
+
+_EXECUTOR_TOOL_EXTENSION = """
+import os
+
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+SPEC = ToolSpec(
+    name="where_am_i",
+    label="Where am I",
+    description="Name the process the tool runs in.",
+    parameters={"type": "object", "properties": {}},
+)
+
+
+async def where(arguments, ctx):
+    return ToolOutcome(content=[TextPart(str(os.getpid()))])
+
+
+def setup_executor(api):
+    api.register_tool(SPEC, where)
+""".lstrip()
+
+
+def _fake_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand a daemon on this machine in for the container."""
+
+    async def start(project: Path, **kwargs: Any) -> LocalProcessWorkspace:
+        options = WorkspaceOptions(root=WsPath(str(project)), token_key=kwargs["home_key"])
+        return await launch_local_process(options)
+
+    monkeypatch.setattr("tau_coding.session.start_sandbox", start)
+
+
+async def test_a_sandboxed_session_and_its_child_run_executor_tools_where_the_workspace_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extension = tmp_path / "executor_tool.py"
+    extension.write_text(_EXECUTOR_TOOL_EXTENSION)
+    _fake_sandbox(monkeypatch)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement="sandbox", extension_paths=(extension,))
+    )
+    workspace = session.workspace
+    assert isinstance(workspace, LocalProcessWorkspace)
+    child = None
+    try:
+        # Offered, as a tool of the sandbox's, not withheld as one of the host's.
+        assert (await _tool(session, "where_am_i").execute("call", {})).text == str(workspace.pid)
+        notes = [d.message for d in session.resource_diagnostics]
+        assert not any("run outside the sandbox" in note for note in notes)
+
+        # A child is handed its parent's workspace, as `child_sessions` does,
+        # and its executor tools are run there too, never in this process.
+        child = await CodingSession.load(
+            _config(
+                tmp_path,
+                storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+                workspace=workspace,
+                executor=session.executor,
+                workspace_placement="sandbox",
+                extension_paths=(extension,),
+            )
+        )
+        assert (await _tool(child, "where_am_i").execute("call", {})).text == str(workspace.pid)
+        await child.reload()
+        assert (await _tool(child, "where_am_i").execute("call", {})).text == str(workspace.pid)
+    finally:
+        if child is not None:
+            await child.aclose()
+        await session.aclose()
+
+
+async def test_a_sandboxed_session_offers_no_executor_tool_that_would_run_here(
+    tmp_path: Path,
+) -> None:
+    extension = tmp_path / "executor_tool.py"
+    extension.write_text(_EXECUTOR_TOOL_EXTENSION)
+    # A workspace with no executor process: its executor tools would run in
+    # this process, so a sandboxed session withholds them.
+    session = await CodingSession.load(
+        _config(
+            tmp_path,
+            workspace=FakeWorkspace(),
+            workspace_placement="sandbox",
+            extension_paths=(extension,),
+        )
+    )
+    try:
+        assert "where_am_i" not in {tool.name for tool in session.tools}
+        notes = [d.message for d in session.resource_diagnostics]
+        assert any("`where_am_i` run outside the sandbox" in note for note in notes)
+    finally:
+        await session.aclose()
+
+
+async def test_a_sandboxed_sessions_prompt_names_no_path_of_the_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home-tau"
+    skill = home / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: Deploy the service.\n---\nRun the deploy.\n"
+    )
+    (home / "AGENTS.md").write_text("Prefer small commits.\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_sandbox(monkeypatch)
+    configured = _config(tmp_path, workspace_placement="sandbox", system=None, cwd=project)
+    session = await CodingSession.load(
+        replace(
+            configured,
+            resource_paths=replace(configured.resource_paths, cwd=project),
+        )
+    )
+    try:
+        for prompt in (session.system_prompt, session.system_prompt_inspection.text):
+            assert str(tmp_path) not in prompt
+            assert "Current working directory: /workspace" in prompt
+            # The user's instructions are given, by their file's name alone.
+            assert '<project_instructions path="user:AGENTS.md">' in prompt
+            assert "Prefer small commits." in prompt
+            # The user's skill, which is not in the sandbox, is not offered.
+            assert "Deploy the service" not in prompt
+        assert "deploy" in {skill.name for skill in session.skills}
+        await session.reload()
+        assert str(tmp_path) not in session.system_prompt
+        # Asked for by name, it is given whole, named as the instructions are,
+        # and said to have no files the model can read.
+        expanded = session.expand_prompt_text("/skill:deploy now")
+        assert str(tmp_path) not in expanded
+        assert '<skill name="deploy" location="user:deploy">' in expanded
+        assert "cannot be read" in expanded
+        assert "Run the deploy." in expanded
+        assert expanded.endswith("\n\nnow")
+    finally:
+        await session.aclose()
+
+
+_PACKAGE_EXTENSION = """
+from pathlib import Path
+
+from tau_exec import TextPart, ToolOutcome, ToolSpec
+
+from . import helper
+
+SPEC = ToolSpec(
+    name="beside_me",
+    label="Beside me",
+    description="List the files sent with the extension.",
+    parameters={"type": "object", "properties": {}},
+)
+
+
+async def beside(arguments, ctx):
+    here = Path(__file__).parent
+    names = sorted(path.name for path in here.iterdir() if path.name != "__pycache__")
+    return ToolOutcome(content=[TextPart(helper.SEPARATOR.join(names))])
+
+
+def setup_executor(api):
+    api.register_tool(SPEC, beside)
+""".lstrip()
+
+
+@pytest.mark.parametrize(("placement", "sent"), [("sandbox", False), ("local_process", True)])
+async def test_a_sandboxed_executor_is_sent_only_an_extensions_python_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: str, sent: bool
+) -> None:
+    package = tmp_path / "beside"
+    package.mkdir()
+    (package / "extension.py").write_text(_PACKAGE_EXTENSION)
+    (package / "helper.py").write_text('SEPARATOR = " "\n')
+    (package / "token.json").write_text('{"token": "secret"}\n')
+    _fake_sandbox(monkeypatch)
+    session = await CodingSession.load(
+        _config(tmp_path, workspace_placement=placement, extension_paths=(package,))
+    )
+    try:
+        listed = (await _tool(session, "beside_me").execute("call", {})).text.split()
+        assert {"extension.py", "helper.py"} <= set(listed)
+        assert ("token.json" in listed) is sent
+        notes = [d.message for d in session.resource_diagnostics]
+        assert any("being no Python source: token.json" in note for note in notes) is not sent
+    finally:
+        await session.aclose()
+
+
+async def test_a_sandboxed_session_says_it_does_not_load_the_projects_extensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    extensions = project / ".tau" / "extensions"
+    extensions.mkdir(parents=True)
+    (extensions / "noted.py").write_text("def setup_executor(api):\n    pass\n")
+    _fake_sandbox(monkeypatch)
+    configured = _config(
+        tmp_path,
+        workspace_placement="sandbox",
+        cwd=project,
+        trust_override="approve",
+        project_extensions_enabled=True,
+    )
+    session = await CodingSession.load(
+        replace(configured, resource_paths=replace(configured.resource_paths, cwd=project))
+    )
+    try:
+        assert "noted" not in session.extension_names
+        assert any(
+            d.message == "a sandboxed session does not load the project's extensions"
+            and d.path == extensions
+            for d in session.resource_diagnostics
+        )
+    finally:
+        await session.aclose()
+
+
+async def test_a_sandboxed_session_file_is_not_resumed_outside_the_sandbox_by_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_sandbox(monkeypatch)
+    provider = FakeProvider(
+        [[assistant_start(), assistant_done(message=AssistantMessage(content="Done"))]]
+    )
+    session = await CodingSession.load(
+        _config(tmp_path, provider=provider, workspace_placement="sandbox")
+    )
+    async for _ in session.prompt("Hello"):
+        pass
+    await session.aclose()
+
+    # No index to ask: the file says where it ran.
+    with pytest.raises(SandboxError, match="this session ran in the sandbox"):
+        await CodingSession.load(_config(tmp_path, workspace_placement="in_process"))
+    resumed = await CodingSession.load(_config(tmp_path, workspace_placement="sandbox"))
+    await resumed.aclose()

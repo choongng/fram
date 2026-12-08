@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from tau_coding import cli
 from tau_coding.cli import app
+from tau_coding.sandbox import SandboxSettings
 from tau_coding.shell_config import ShellConfigError, ShellSettings, shell_settings_from_json
 from tau_coding.workspace_placement import (
     TOKEN_KEY_BYTES,
@@ -26,6 +27,7 @@ from tau_coding.workspace_placement import (
         ("local-process", "local_process"),
         ("local_process", "local_process"),
         (" Local-Process ", "local_process"),
+        ("sandbox", "sandbox"),
     ],
 )
 def test_a_placement_is_spelled_with_a_hyphen_or_an_underscore(
@@ -35,7 +37,7 @@ def test_a_placement_is_spelled_with_a_hyphen_or_an_underscore(
 
 
 def test_an_unknown_placement_says_what_is_known() -> None:
-    with pytest.raises(ValueError, match="Use in-process or local-process"):
+    with pytest.raises(ValueError, match="Use in-process, local-process or sandbox"):
         parse_workspace_placement("remote")
 
 
@@ -169,3 +171,42 @@ def test_the_workspace_option_refuses_an_unknown_placement() -> None:
 
     assert result.exit_code != 0
     assert "Unknown workspace placement: remote" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "said"),
+    [
+        ({"memoryMb": 0}, "sandbox.memoryMb must be a positive whole number"),
+        ({"pids": True}, "sandbox.pids must be a positive whole number"),
+        ({"tmpMb": 1.5}, "sandbox.tmpMb must be a positive whole number"),
+        ({"cpus": "2"}, "sandbox.cpus must be a positive number"),
+        ({"image": ""}, "sandbox.image must be a non-empty string"),
+        ({"image": "-v"}, "sandbox.image '-v' is not an image name"),
+        ({"runtime": "/bin/sh"}, "sandbox.runtime is not a setting"),
+        ({"hostTools": "yes"}, "sandbox.hostTools must be true or false"),
+        ([], "sandbox must be a JSON object"),
+    ],
+)
+def test_a_sandbox_setting_that_cannot_be_used_says_which_key(sandbox: object, said: str) -> None:
+    with pytest.raises(ShellConfigError) as raised:
+        shell_settings_from_json({"sandbox": sandbox})
+
+    assert said in str(raised.value)
+
+
+def test_the_sandbox_setting_is_read_and_its_limits_kept() -> None:
+    settings = shell_settings_from_json(
+        {"workspacePlacement": "sandbox", "sandbox": {"memoryMb": 512, "image": "localhost/x:1"}}
+    )
+
+    assert settings.workspace_placement == "sandbox"
+    assert settings.sandbox.memory_mb == 512
+    assert settings.sandbox.image == "localhost/x:1"
+    assert settings.sandbox.pids == SandboxSettings().pids
+    assert settings.to_json()["sandbox"] == {"image": "localhost/x:1", "memoryMb": 512}
+    with pytest.raises(ShellConfigError, match=r"sandbox\.pids"):
+        shell_settings_from_json({"sandbox": {"pids": 0}})
+    assert settings.sandbox.host_tools is False
+    allowed = shell_settings_from_json({"sandbox": {"hostTools": True}})
+    assert allowed.sandbox.host_tools is True
+    assert allowed.to_json()["sandbox"] == {"hostTools": True}

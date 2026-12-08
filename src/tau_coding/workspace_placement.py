@@ -1,9 +1,10 @@
 """Where a session's workspace runs, how the session index records it, and its key.
 
-A session that makes its own workspace puts it, and the executor over it,
-either in this process (`in_process`) or in a `tau-exec` daemon of its own
-(`local_process`). The `--workspace` option chooses, and the
-``workspacePlacement`` setting gives the default.
+A session that makes its own workspace puts it, and the executor over it, in
+this process (`in_process`), in a `tau-exec` daemon of its own
+(`local_process`), or in a `tau-exec` daemon in a container under gVisor
+(`sandbox`, see `tau_coding.sandbox`). The `--workspace` option chooses, and
+the ``workspacePlacement`` setting gives the default.
 
 The session index records each session's workspace as a `WorkspaceDescriptor`:
 where it ran and its root. The session's `cwd` in the index is its label,
@@ -16,7 +17,9 @@ Persisted jobs
 A job a session persists is reclaimed by a token. A daemon signs the tokens it
 hands out, and reclaims only a token signed with its own key. Each daemon a
 session starts is given the same key, kept in the Tau home, so a job persisted
-under one Tau run can be reclaimed under the next, as it can in-process.
+under one Tau run can be reclaimed under the next, as it can in-process. A
+daemon in a sandbox is given a key derived from it for that project alone
+(`tau_coding.sandbox.workspace_token_key`), never the key itself.
 """
 
 from __future__ import annotations
@@ -28,21 +31,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-WorkspacePlacement = Literal["in_process", "local_process"]
+WorkspacePlacement = Literal["in_process", "local_process", "sandbox"]
 """Where a session that makes its own workspace puts it and the executor over it."""
 
-WORKSPACE_PLACEMENTS: tuple[WorkspacePlacement, ...] = ("in_process", "local_process")
+WORKSPACE_PLACEMENTS: tuple[WorkspacePlacement, ...] = ("in_process", "local_process", "sandbox")
 
 TOKEN_KEY_BYTES = 32
 
 _SPELLINGS: dict[str, WorkspacePlacement] = {
     "in-process": "in_process",
     "local-process": "local_process",
+    "sandbox": "sandbox",
 }
 
 
 def parse_workspace_placement(value: str) -> WorkspacePlacement:
-    """Return the placement `value` names: ``in-process`` or ``local-process``.
+    """Return the placement `value` names: ``in-process``, ``local-process`` or ``sandbox``.
 
     The option and the setting spell it with a hyphen; the underscore spelling
     is taken too.
@@ -52,7 +56,7 @@ def parse_workspace_placement(value: str) -> WorkspacePlacement:
         return _SPELLINGS[spelled]
     except KeyError:
         raise ValueError(
-            f"Unknown workspace placement: {value}. Use in-process or local-process."
+            f"Unknown workspace placement: {value}. Use in-process, local-process or sandbox."
         ) from None
 
 

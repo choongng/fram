@@ -151,8 +151,15 @@ async def read_skills(
     return sorted(skills_by_name.values(), key=lambda skill: skill.name), diagnostics
 
 
-def expand_skill_command(text: str, skills: Sequence[Skill]) -> str | None:
-    """Expand `/skill:name` prompt text, or return None for non-skill text."""
+def expand_skill_command(
+    text: str, skills: Sequence[Skill], *, host_files_unreadable: bool = False
+) -> str | None:
+    """Expand `/skill:name` prompt text, or return None for non-skill text.
+
+    With `host_files_unreadable`, as in a sandboxed session, a skill on the
+    loop's host is named `user:<name>`, not by its path, and the model is told
+    that the files it refers to cannot be read.
+    """
     stripped = text.strip()
     if not stripped.startswith("/skill:"):
         return None
@@ -170,17 +177,37 @@ def expand_skill_command(text: str, skills: Sequence[Skill]) -> str | None:
         raise ResourceError(f"Unknown skill: {name}")
 
     additional_instructions = request.strip() if request is not None else None
-    return format_skill_invocation(skill, additional_instructions)
+    return format_skill_invocation(
+        skill,
+        additional_instructions,
+        unreadable=host_files_unreadable and skill.origin == "host",
+    )
 
 
 def format_skill_invocation(
     skill: Skill,
     additional_instructions: str | None = None,
+    *,
+    unreadable: bool = False,
 ) -> str:
-    """Format a full skill invocation prompt."""
+    """Format a full skill invocation prompt.
+
+    An `unreadable` skill's files are not where the model's tools can read
+    them: it is named `user:<name>`, and the text says its references cannot be
+    opened, rather than giving a path.
+    """
+    if unreadable:
+        location = f"user:{skill.name}"
+        references = (
+            "This skill's files are not in the workspace: files it refers to"
+            " cannot be read, so work from this text alone."
+        )
+    else:
+        location = str(skill.model_path)
+        references = f"References are relative to {skill.model_path.parent}."
     skill_block = (
-        f'<skill name="{skill.name}" location="{skill.model_path}">\n'
-        f"References are relative to {skill.model_path.parent}.\n\n"
+        f'<skill name="{skill.name}" location="{location}">\n'
+        f"{references}\n\n"
         f"{skill.content.strip()}\n"
         "</skill>"
     )

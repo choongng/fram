@@ -361,8 +361,9 @@ def main(
         typer.Option(
             "--workspace",
             help=(
-                "Where the workspace and its tools run: in-process, or local-process"
-                " for a process of their own. Defaults to the workspacePlacement setting."
+                "Where the workspace and its tools run: in-process, local-process"
+                " for a process of their own, or sandbox for that process in a"
+                " gVisor container. Defaults to the workspacePlacement setting."
             ),
         ),
     ] = None,
@@ -1805,7 +1806,7 @@ async def run_print_mode(
     requested_model: str | None = None,
     session_provider_name: str | None = None,
     shell_command_prefix: str | None = None,
-    workspace_placement: WorkspacePlacement = "in_process",
+    workspace_placement: WorkspacePlacement | None = None,
     tool_result_inline_tokens: int | None = None,
     extension_paths: tuple[Path, ...] = (),
     extensions_enabled: bool = True,
