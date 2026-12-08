@@ -43,6 +43,7 @@ from tau_ai import (
     ToolCallEndEvent,
     openai_compatible_config_from_env,
 )
+from tau_ai import google as google_module
 from tau_ai.openai_compatible import llama_slot_for_session
 
 
@@ -1275,6 +1276,30 @@ async def test_google_provider_round_trips_thought_signature() -> None:
     second_payload = loads(requests[1].content)
     tool_call_part = second_payload["contents"][1]["parts"][0]
     assert tool_call_part["thoughtSignature"] == "sig-123"
+
+
+def test_google_replays_thinking_only_from_its_own_api() -> None:
+    # Another provider's signatures, and its redacted thinking data, are opaque
+    # state Gemini cannot use: a mid-session switch sent them as thoughtSignature.
+    def assistant(api: str) -> AssistantMessage:
+        return AssistantMessage(
+            content=[
+                ThinkingContent(thinking="plan", thinking_signature="sig"),
+                ThinkingContent(thinking="", thinking_signature="opaque", redacted=True),
+                TextContent(text="done"),
+            ],
+            api=api,
+        )
+
+    foreign = google_module._messages_to_google(
+        assistant("anthropic-messages"), model="gemini-2.5-flash", supports_images=True
+    )
+    own = google_module._messages_to_google(
+        assistant("google-generative-ai"), model="gemini-2.5-flash", supports_images=True
+    )
+
+    assert foreign == [{"role": "model", "parts": [{"text": "done"}]}]
+    assert own[0]["parts"][0] == {"text": "plan", "thought": True, "thoughtSignature": "sig"}
 
 
 @pytest.mark.anyio

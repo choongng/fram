@@ -49,6 +49,8 @@ from tau_ai.retry import (
 from tau_ai.stream import canonicalize_provider_stream
 from tau_ai.tool_call_ids import fallback_tool_call_id, portable_tool_call_id
 
+GOOGLE_API = "google-generative-ai"
+
 
 class GoogleGenerativeAIProvider:
     """Provider adapter for Google's Generative Language streaming API."""
@@ -85,7 +87,7 @@ class GoogleGenerativeAIProvider:
             model=model, system=system, messages=messages, tools=tools, signal=signal
         )
         return canonicalize_provider_stream(
-            raw, api="google-generative-ai", provider="google", model=model
+            raw, api=GOOGLE_API, provider="google", model=model
         )
 
     def _stream_provider_events(
@@ -499,6 +501,11 @@ def _messages_to_google(
             if isinstance(block, TextContent):
                 parts.append({"text": block.text})
             elif isinstance(block, ThinkingContent):
+                # A signature is opaque state owned by the provider that made it,
+                # and another provider's thinking can be redacted data with no
+                # text: replay thinking only to the API that produced it.
+                if message.api != GOOGLE_API:
+                    continue
                 part: dict[str, JSONValue] = {"text": block.thinking, "thought": True}
                 if block.thinking_signature is not None:
                     part["thoughtSignature"] = block.thinking_signature
