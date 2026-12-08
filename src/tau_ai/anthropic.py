@@ -299,7 +299,10 @@ class AnthropicProvider:
             attempt = 0
             thought_drops = 0
             while True:
+                # An answer already sent (text or a tool call) is never asked for
+                # again; thinking alone is, once, as for a stream cut short.
                 emitted_content = False
+                emitted_thinking = False
                 try:
                     async with client.stream(
                         "POST", url, json=payload, headers=headers
@@ -385,12 +388,18 @@ class AnthropicProvider:
                         tool_builders: dict[int, _AnthropicToolBuilder] = {}
                         finish_reason: str | None = None
                         stopped = False
+                        done = False
                         usage: Usage | None = None
 
                         async for line in response.aiter_lines(max_line_length=PROVIDER_LINE_LIMIT):
                             if signal is not None and signal.is_cancelled():
                                 return
 
+                            if _is_done_line(line):
+                                # A gateway's end of stream, in place of message_stop:
+                                # the end of an answer that is whole (see below).
+                                done = True
+                                break
                             event = _parse_sse_line(line)
                             if event is None:
                                 continue
@@ -418,7 +427,7 @@ class AnthropicProvider:
                                         signature=_string_or_empty(block.get("data")),
                                         redacted=True,
                                     )
-                                    emitted_content = True
+                                    emitted_thinking = True
                                     yield ProviderThinkingDeltaEvent(delta="", new_block=True)
                                 elif isinstance(block, Mapping) and block.get("type") == "thinking":
                                     # Open the block now, not at its first text: one
@@ -426,6 +435,7 @@ class AnthropicProvider:
                                     # of its own, or later signatures land one off.
                                     index = int(chunk.get("index", 0))
                                     thinking_blocks.setdefault(index, _AnthropicThinkingBuilder())
+                                    emitted_thinking = True
                                     yield ProviderThinkingDeltaEvent(delta="", new_block=True)
                                 elif isinstance(block, Mapping) and block.get("type") == "tool_use":
                                     index = int(chunk.get("index", 0))
@@ -449,7 +459,7 @@ class AnthropicProvider:
                                 elif delta_type == "thinking_delta":
                                     thinking = _string_or_empty(delta.get("thinking"))
                                     if thinking:
-                                        emitted_content = True
+                                        emitted_thinking = True
                                         index = int(chunk.get("index", 0))
                                         new_block = index not in thinking_blocks
                                         thinking_blocks.setdefault(
@@ -461,6 +471,7 @@ class AnthropicProvider:
                                 elif delta_type == "signature_delta":
                                     signature = _string_or_empty(delta.get("signature"))
                                     if signature:
+                                        emitted_thinking = True
                                         index = int(chunk.get("index", 0))
                                         thinking_builder = thinking_blocks.setdefault(
                                             index, _AnthropicThinkingBuilder()
@@ -490,9 +501,11 @@ class AnthropicProvider:
                                 error_type, message = _anthropic_stream_error_details(chunk)
                                 if (
                                     not emitted_content
+                                    and (not emitted_thinking or thought_drops < 1)
                                     and self._should_retry(attempt)
                                     and _retryable_anthropic_stream_error(error_type)
                                 ):
+                                    thought_drops += int(emitted_thinking)
                                     stream_error = chunk
                                     break
                                 yield ProviderErrorEvent(
@@ -511,7 +524,8 @@ class AnthropicProvider:
                                 attempt=attempt,
                                 max_retries=self._config.max_retries,
                                 delay_seconds=delay,
-                                reason=f"stream error ({error_type or 'unknown'})",
+                                reason=("thinking, then " if emitted_thinking else "")
+                                + f"stream error ({error_type or 'unknown'})",
                                 data={"event": stream_error},
                             )
                             attempt += 1
@@ -519,7 +533,11 @@ class AnthropicProvider:
                                 return
                             continue
 
-                        if finish_reason is None and not stopped:
+                        if (
+                            finish_reason is None
+                            and not stopped
+                            and not (done and _answer_is_whole(content_parts, tool_builders))
+                        ):
                             # The stream ended before the model finished. Text or
                             # a tool call already sent is not asked for again, and
                             # a partial call must not run: an error keeping what
@@ -580,7 +598,12 @@ class AnthropicProvider:
                         )
                         return
                 except RETRYABLE_TRANSPORT_ERRORS as exc:
-                    if not emitted_content and self._should_retry(attempt):
+                    if (
+                        not emitted_content
+                        and (not emitted_thinking or thought_drops < 1)
+                        and self._should_retry(attempt)
+                    ):
+                        thought_drops += int(emitted_thinking)
                         delay = retry_delay_seconds(
                             attempt,
                             max_delay_seconds=self._config.max_retry_delay_seconds,
@@ -589,7 +612,8 @@ class AnthropicProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason="network error",
+                            reason=("thinking, then " if emitted_thinking else "")
+                            + "network error",
                             data={
                                 "error": str(exc),
                                 "error_type": type(exc).__name__,
@@ -661,6 +685,10 @@ class _AnthropicToolBuilder:
         self.id = ""
         self.name = ""
         self.arguments_parts: list[str] = []
+
+    def arguments_complete(self) -> bool:
+        arguments_text = "".join(self.arguments_parts)
+        return not arguments_text or _loads_object(arguments_text) is not None
 
     def build(self) -> ToolCall:
         arguments_text = "".join(self.arguments_parts)
@@ -1106,6 +1134,21 @@ def _anthropic_tool(
     if cache_control is not None:
         payload["cache_control"] = dict(cache_control)
     return payload
+
+
+def _answer_is_whole(
+    content_parts: list[str], tool_builders: dict[int, _AnthropicToolBuilder]
+) -> bool:
+    """Whether `[DONE]` can end the reply: an answer arrived, and every tool call
+    in it has arguments that parse, so none is cut off part way."""
+    if not content_parts and not tool_builders:
+        return False
+    return all(builder.arguments_complete() for builder in tool_builders.values())
+
+
+def _is_done_line(line: str) -> bool:
+    line = line.strip()
+    return line.startswith("data:") and line.removeprefix("data:").strip() == "[DONE]"
 
 
 def _parse_sse_line(line: str) -> str | None:

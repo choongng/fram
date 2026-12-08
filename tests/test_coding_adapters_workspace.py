@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -247,6 +248,17 @@ def test_an_edit_whose_old_text_overlaps_itself_is_not_unique(root: Path) -> Non
     with pytest.raises(WorkspaceRefused, match="occurs 2 times"):
         ConfinedWorkspace(root).edit("braces.txt", "}\n}", "")
     assert (root / "braces.txt").read_text(encoding="utf-8") == "}\n}\n}\n"
+
+
+def test_the_uniqueness_check_stays_fast_on_a_repetitive_file(root: Path) -> None:
+    # Walking every overlapping match costs matches x old-text length, minutes
+    # here, and an adapter's edit runs on the event loop.
+    (root / "a.txt").write_text("a" * 400_000, encoding="utf-8")
+    started = monotonic()
+
+    with pytest.raises(WorkspaceRefused, match="occurs 2 times"):
+        ConfinedWorkspace(root).edit("a.txt", "a" * 200_000, "")
+    assert monotonic() - started < 5
 
 
 def test_an_edit_keeps_line_endings(root: Path) -> None:

@@ -59,15 +59,16 @@ reply's time to first output from the attempt that was kept.
 
 A chat completions stream can also close cleanly with neither `[DONE]` nor a
 `finish_reason` (an empty one counts as none), as a server does when it drops a
-request. `_ChatStreamParser.cut_short`, on the `_StreamParser` protocol (a
-Responses stream ends on its own terminal event, so it is always false there),
-says whether that happened before anything usable. With nothing but thinking,
-the envelope raises `StreamCutShortError`, a `httpx.RemoteProtocolError`, and it
-takes the retry path of a dropped connection with its own reason,
-`the stream ended before the model finished`. With a tool call still being
-written, the reply ends as an error and the partial call never runs. Text that
-arrived with neither marker is kept as the answer, as before, since some servers
-send neither.
+request. `_ChatStreamParser.cut_short`, on the `_StreamParser` protocol, says
+whether that happened before anything usable. (A Responses stream ends on its
+own terminal event, so there `cut_short` is true whenever that event is missing,
+and an answer under way ends as an error that keeps it.) With nothing but
+thinking, the envelope raises `StreamCutShortError`, a
+`httpx2.RemoteProtocolError`, and it takes the retry path of a dropped
+connection with its own reason, `the stream ended before the model finished`.
+With a tool call still being written, the reply ends as an error and the partial
+call never runs. Text that arrived with neither marker is kept as the answer, as
+before, since some servers send neither.
 
 Two server answers that used to look like a cut are errors in their own right. A
 top-level `error` in a chat stream chunk becomes a `ProviderErrorEvent` with the

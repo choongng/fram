@@ -53,10 +53,11 @@ tidied either.
 Errors are the built-in ones a local file call would raise (`FileNotFoundError`,
 `IsADirectoryError`, `NotADirectoryError`, `ValueError`), and `edit_file` raises
 `ToolInputError` with the message the `edit` tool shows today. `edit_file` reads
-and writes the file as text, as the tool does, so a file with Windows line
-endings is written back with the platform's own. A write or an edit whose caller
-is cancelled still lands, since the thread doing it cannot be stopped; the path
-stays locked until it has, so the next change waits for it.
+the file's bytes and writes without newline translation, as the tool does, so a
+file with Windows line endings keeps them: the ending of its first line is
+written on every line. A write or an edit whose caller is cancelled still lands,
+since the thread doing it cannot be stopped; the path stays locked until it has,
+so the next change waits for it.
 
 `exec` returns a `Process` as soon as the command has started. Output goes to
 the caller's `Sink` in chunks, with stderr merged into stdout. A timeout, or

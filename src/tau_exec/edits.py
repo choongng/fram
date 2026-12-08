@@ -162,14 +162,15 @@ def _validate_non_overlapping(spans: list[tuple[int, int, str]]) -> None:
 def _count_occurrences(content: str, text: str) -> int:
     # Overlapping matches count too: "  }\n  }" occurs twice in three closing braces,
     # and an edit that cannot say which one it means is not unique.
-    count = 0
-    start = 0
-    while True:
-        index = content.find(text, start)
-        if index == -1:
-            return count
-        count += 1
-        start = index + 1
+    # Two finds settle uniqueness in linear time; walking every overlapping match
+    # is quadratic in a repetitive file, so past one the count is the larger of
+    # two and the non-overlapping count, which is all the error message needs.
+    first = content.find(text)
+    if first == -1:
+        return 0
+    if content.find(text, first + 1) == -1:
+        return 1
+    return max(2, content.count(text))
 
 
 def strip_bom(content: str) -> tuple[str, str]:
