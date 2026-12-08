@@ -6800,7 +6800,7 @@ class TauTuiApp(RowKeys, App[None]):
                 await self._set_thinking_level(command.thinking_level)
             if command.theme is not None:
                 self._set_tui_theme(command.theme)
-            self.state.set_skills(self.session_state.skills)
+            self._sync_state_session_context()
             settings_row = command_row(text)
             if settings_row is not None:
                 # A setting's command given no arguments: the list opens at
@@ -6987,8 +6987,14 @@ class TauTuiApp(RowKeys, App[None]):
         self._prompt_history = (*self._prompt_history, text)
         self._prompt_history_return_value = None
 
+    def _sync_state_session_context(self) -> None:
+        """Update display context that may change with the active session."""
+        self.state.set_skills(self.session_state.skills)
+        self.state.cwd = Path(self.session_state.cwd)
+
     def _load_session_messages_from_session(self) -> None:
         """Load visible session messages and reseed prompt history from them."""
+        self._sync_state_session_context()
         self.state.load_messages(self.session_state.messages)
         typed = (
             typed_prompt_text(message.text)
@@ -7042,7 +7048,6 @@ class TauTuiApp(RowKeys, App[None]):
                 self._compaction_worker = None
                 self._refresh_chrome_if_mounted()
         self.state.clear()
-        self.state.set_skills(self.session_state.skills)
         self._load_session_messages_from_session()
         self._notify(compact_message)
         self._refresh()
@@ -8439,7 +8444,6 @@ class TauTuiApp(RowKeys, App[None]):
         self._compaction_worker = None
         self._compacting = False
         self.state.clear()
-        self.state.set_skills(self.session_state.skills)
         self._load_session_messages_from_session()
         self._refresh()
         if notify:
@@ -8824,7 +8828,7 @@ class TauTuiApp(RowKeys, App[None]):
                 severity="error",
             )
         else:
-            self.state.set_skills(self.session_state.skills)
+            self._sync_state_session_context()
             self._completion_state = self._build_completion_state("")
             self._refresh()
             self._notify(f"Saved /{template.name} and reloaded resources.")
@@ -9051,7 +9055,6 @@ class TauTuiApp(RowKeys, App[None]):
             resume_message = await self.client.resume(session_id)
             await self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
             current_cwd = Path(self.session_state.cwd).resolve()
             if current_cwd != previous_cwd:
@@ -9130,7 +9133,6 @@ class TauTuiApp(RowKeys, App[None]):
                 custom_instructions=custom_instructions,
             )
             self.state.clear()
-            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
             if isinstance(result, SessionTreeBranchResult):
                 if result.input_prefill is not None:
@@ -9154,7 +9156,6 @@ class TauTuiApp(RowKeys, App[None]):
             await self.client.new_session()
             await self._reload_session_themes()
             self.state.clear()
-            self.state.set_skills(self.session_state.skills)
             self._load_session_messages_from_session()
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
             self._notify(f"Error: {exc}", severity="error")
