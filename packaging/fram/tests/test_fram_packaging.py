@@ -101,11 +101,13 @@ def test_wheel_declares_the_package_extensions_tau_declares() -> None:
     assert declared
 
 
-def test_wheel_installs_the_executor_daemon_tau_installs() -> None:
+def test_wheel_installs_the_executor_daemon_and_egress_proxy_tau_installs() -> None:
     project = _pyproject(PACKAGING / "pyproject.toml")["project"]
     tau = _pyproject(REPO / "pyproject.toml")["project"]
     assert isinstance(project, dict) and isinstance(tau, dict)
     assert project["scripts"]["tau-exec"] == tau["scripts"]["tau-exec"] == "tau_exec.daemon:main"
+    egress = "tau_egress.main:main"
+    assert project["scripts"]["tau-egress"] == tau["scripts"]["tau-egress"] == egress
 
 
 @pytest.mark.parametrize(

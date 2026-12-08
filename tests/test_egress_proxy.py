@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from tau_egress.policy import Allow, IPAddress, LocalRoutes, Policy
+from egress_helpers import Names, Origins, Streams, pair
+from tau_egress.policy import Allow, LocalRoutes, Policy
 from tau_egress.proxy import ByteWindow, Gate, Limits, PolicyProxy, Resolver
 from tau_egress.wire import CAPPED, ESTABLISHED, RESPONSES, UNAVAILABLE
 
@@ -17,58 +18,10 @@ pytestmark = pytest.mark.anyio
 
 FLOOR = 0.3
 
-Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
-
 
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
-
-
-async def _pair() -> tuple[Streams, Streams]:
-    a, b = socket.socketpair()
-    return await asyncio.open_connection(sock=a), await asyncio.open_connection(sock=b)
-
-
-class Origins:
-    """Fake origin servers: each connection echoes what it is sent, upper-cased."""
-
-    def __init__(self, refuse: set[str] | None = None) -> None:
-        self.connected: list[tuple[str, int]] = []
-        self.refuse = refuse or set()
-        self.tasks: list[asyncio.Task[None]] = []
-
-    async def __call__(self, address: IPAddress, port: int) -> Streams:
-        self.connected.append((str(address), port))
-        if str(address) in self.refuse:
-            raise ConnectionRefusedError
-        ours, theirs = await _pair()
-
-        async def echo() -> None:
-            reader, writer = theirs
-            while data := await reader.read(1024):
-                writer.write(data.upper())
-                await writer.drain()
-            writer.close()
-
-        self.tasks.append(asyncio.create_task(echo()))
-        return ours
-
-
-class Names:
-    """A fake resolver over a fixed table; a name not in it does not exist."""
-
-    def __init__(self, table: dict[str, list[str]], delay: float = 0.0) -> None:
-        self.table = table
-        self.delay = delay
-        self.asked: list[str] = []
-
-    async def __call__(self, name: str, port: int) -> list[IPAddress]:
-        self.asked.append(name)
-        await asyncio.sleep(self.delay)
-        if name not in self.table:
-            raise socket.gaierror(socket.EAI_NONAME, "no such name")
-        return [ipaddress.ip_address(a) for a in self.table[name]]
 
 
 def _proxy(
@@ -90,7 +43,7 @@ def _proxy(
 
 
 async def _serve(proxy: PolicyProxy) -> tuple[Streams, asyncio.Task[None]]:
-    client, server = await _pair()
+    client, server = await pair()
     return client, asyncio.create_task(proxy.handle(*server))
 
 

@@ -32,6 +32,7 @@ Issues = "https://github.com/huggingface/tau/issues"
 [project.scripts]
 tau = "tau_coding.cli:app"
 tau-exec = "tau_exec.daemon:main"
+tau-egress = "tau_egress.main:main"
 
 [project.entry-points."tau_coding.optional_extensions"]
 ipython = "tau_coding.ipython_extension"

@@ -15,8 +15,6 @@ import hmac
 import importlib.metadata
 import json
 import os
-import socket
-import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +40,8 @@ from tau_coding.sandbox.podman import (
     sweep,
     write_accounts,
 )
+from tau_egress.pool import NotASocketError
+from tau_egress.pool import connect_socket as guest_socket
 from tau_exec.daemon import WorkspaceOptions
 from tau_exec.launcher import LocalProcessWorkspace, attach
 from tau_exec.remote import Vouched
@@ -107,21 +107,14 @@ async def connect_socket(path: Path) -> tuple[asyncio.StreamReader, asyncio.Stre
 
     The path is opened without following a link and checked, and the
     connection is made through that open file, so the workload, which can
-    replace what its socket directory holds, cannot point Tau anywhere else.
+    replace what its socket directory holds, cannot point Tau anywhere else
+    (`tau_egress.pool.connect_socket`, which the egress proxy dials the
+    guest with too).
     """
-    handle = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        if not stat.S_ISSOCK(os.fstat(handle).st_mode):
-            raise NotASocket(f"{path} is not a socket")
-        sock.setblocking(False)
-        await asyncio.get_running_loop().sock_connect(sock, f"/proc/self/fd/{handle}")
-        return await asyncio.open_unix_connection(sock=sock)
-    except BaseException:
-        sock.close()
-        raise
-    finally:
-        os.close(handle)
+        return await guest_socket(path)
+    except NotASocketError as error:
+        raise NotASocket(str(error)) from error
 
 
 @dataclass(slots=True)
