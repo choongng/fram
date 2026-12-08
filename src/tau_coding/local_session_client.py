@@ -25,11 +25,12 @@ from tau_agent.messages import AssistantMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.session.entries import SessionEntry
 from tau_agent.types import JSONValue
-from tau_coding import provider_login
+from tau_coding import provider_admin, provider_login
 from tau_coding.commands import CommandResult, resolve_command_message
 from tau_coding.credentials import OAuthCredential
 from tau_coding.extensions.api import NotifyLevel, NullUiBridge, Placement, confirm_options
 from tau_coding.paths import TauPaths
+from tau_coding.provider_admin import ProviderEdit, ProviderInfo, ProviderProbe, ServedModel
 from tau_coding.provider_config import (
     AnthropicProviderConfig,
     OpenAICompatibleProviderConfig,
@@ -863,6 +864,29 @@ class LocalSessionClient:
             reload_error = str(exc) or type(exc).__name__
         await self.publish()
         return LogoutResult(removed=True, reload_error=reload_error)
+
+    async def list_providers(self) -> tuple[ProviderInfo, ...]:
+        return provider_admin.list_providers(self._home())
+
+    async def save_provider_edit(self, edit: ProviderEdit) -> None:
+        self._refuse_provider_write()
+        provider_admin.save_provider_edit(edit, paths=self._home())
+        await self.reload_provider_settings()
+
+    async def probe_provider_models(self, provider_name: str) -> ProviderProbe:
+        return await provider_admin.probe_provider_models(provider_name, paths=self._home())
+
+    async def add_provider_models(self, provider_name: str, served: Sequence[ServedModel]) -> None:
+        self._refuse_provider_write()
+        provider_admin.add_provider_models(provider_name, served, paths=self._home())
+        await self.reload_provider_settings()
+
+    def _refuse_provider_write(self) -> None:
+        """Refuse a provider edit, having written nothing, where a login is
+        refused, and during a run, whose provider the reload would change."""
+        self._refuse_login_unless_saving()
+        if getattr(self._session, "is_running", False):
+            raise ProviderConfigError("Providers can be changed only between runs.")
 
     async def refresh_model_catalogs(self) -> None:
         refresh = getattr(self._session, "refresh_model_catalogs", None)

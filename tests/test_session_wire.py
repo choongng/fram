@@ -23,12 +23,14 @@ from pi_event_helpers import assistant_done, assistant_start
 from tau_agent.messages import UserMessage
 from tau_agent.session import JsonlSessionStorage
 from tau_ai import FakeProvider
+from tau_coding import provider_admin
 from tau_coding.catalog_loader import save_user_catalog_entries, user_catalog_path
 from tau_coding.command_args import CommandArgs
 from tau_coding.credentials import FileCredentialStore, OAuthCredential, credentials_path
 from tau_coding.extensions.builtins.llama_cpp.state import LLAMA_CPP_CREDENTIAL_PREFIX
 from tau_coding.local_session_client import LocalSessionClient
 from tau_coding.paths import TauPaths
+from tau_coding.provider_admin import ProviderEdit, ProviderInfo, ServedModel
 from tau_coding.provider_catalog import ProviderCatalogEntry
 from tau_coding.provider_config import ProviderConfigError, load_provider_settings
 from tau_coding.provider_login import (
@@ -610,6 +612,66 @@ async def test_a_login_is_kept_in_the_served_sessions_home_not_the_attaching_one
 
 
 @pytest.mark.anyio
+async def test_providers_are_managed_in_the_served_sessions_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attaching_home = tmp_path / "attaching-home"
+    monkeypatch.setenv("TAU_HOME", str(attaching_home))
+    served_home = tmp_path / "served-home"
+    session = await _session_with_home(tmp_path, served_home)
+    served_paths = TauPaths(home=served_home)
+
+    async def fetch(base_url: str, **_: object) -> dict[str, int | None]:
+        return {"m1": None, "m2": 4096}
+
+    monkeypatch.setattr(provider_admin, "fetch_served_models", fetch)
+    async with served(LocalSessionClient(session)) as remote:
+        await remote.save_custom_provider(
+            CustomProviderLogin(
+                provider_name="box",
+                display_name="Box",
+                base_url="http://box:8080/v1",
+                api_key_env="BOX_KEY",
+                models=("m1",),
+                default_model="m1",
+                api_key="sk-box",
+            )
+        )
+        box = next(info for info in await remote.list_providers() if info.name == "box")
+        assert box == ProviderInfo(
+            name="box",
+            display_name="Box",
+            kind="openai-compatible",
+            base_url="http://box:8080/v1",
+            api_key_env="BOX_KEY",
+            models=("m1",),
+            default_model="m1",
+            custom=True,
+            has_key=True,
+            takes_key=True,
+            probeable=True,
+        )
+        probe = await remote.probe_provider_models("box")
+        assert probe.new == ("m2",) and probe.served[1] == ServedModel("m2", 4096)
+        await remote.add_provider_models("box", probe.served)
+        await remote.save_provider_edit(
+            ProviderEdit(
+                name="box",
+                display_name="Box",
+                base_url="http://box:9090/v1",
+                api_key_env="BOX_KEY",
+                default_model="m2",
+            )
+        )
+        settings = load_provider_settings(served_paths)
+        provider = settings.get_provider("box")
+        assert provider.models == ("m1", "m2") and provider.default_model == "m2"
+        assert provider.base_url == "http://box:9090/v1"
+    assert not attaching_home.exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("change", "refusal"),
     [
@@ -1017,6 +1079,115 @@ async def test_a_custom_provider_is_saved_as_it_was_checked_its_values_stripped(
     catalog = user_catalog_path(served_paths).read_text("utf-8")
     assert 'name = "nebius"' in catalog and 'display_name = "nebius"' in catalog
     await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("over_the_wire", [False, True])
+async def test_a_session_that_saves_no_provider_settings_refuses_provider_edits(
+    tmp_path: Path, over_the_wire: bool
+) -> None:
+    home = tmp_path / "home"
+    paths = TauPaths(home=home)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "child.jsonl"),
+            cwd=tmp_path,
+            resource_paths=TauResourcePaths(paths=paths),
+            persist_provider_settings=False,
+        )
+    )
+    local = LocalSessionClient(session)
+    openai = next(info for info in await local.list_providers() if info.name == "openai")
+    edit = ProviderEdit(
+        name="openai",
+        display_name=openai.display_name,
+        base_url=openai.base_url,
+        api_key_env=openai.api_key_env,
+        default_model=openai.models[-1],
+        api_key="sk-openai",
+    )
+
+    async def refused(client: SessionClient) -> None:
+        for write in (
+            client.save_provider_edit(edit),
+            client.add_provider_models("openai", [ServedModel("m2")]),
+        ):
+            with pytest.raises(ValueError, match="does not save provider settings"):
+                await write
+
+    if over_the_wire:
+        async with served(local) as remote:
+            await refused(remote)
+    else:
+        await refused(local)
+    assert not credentials_path(paths).exists()
+    assert not (home / "providers.json").exists()
+    assert not user_catalog_path(paths).exists()
+    await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_providers_are_not_edited_during_a_run(tmp_path: Path) -> None:
+    session = _Session(tmp_path)
+    session.is_running = True
+    local = LocalSessionClient(session)
+    edit = ProviderEdit(
+        name="box", display_name="Box", base_url="http://box/v1", api_key_env="K", default_model="m"
+    )
+    with pytest.raises(ValueError, match="only between runs"):
+        await local.save_provider_edit(edit)
+    with pytest.raises(ValueError, match="only between runs"):
+        await local.add_provider_models("box", [ServedModel("m")])
+
+
+@pytest.mark.anyio
+async def test_a_server_without_the_provider_calls_says_so(tmp_path: Path) -> None:
+    provider_calls = {
+        "list_providers",
+        "save_provider_edit",
+        "probe_provider_models",
+        "add_provider_models",
+    }
+
+    class OlderSessionCalls(session_wire.SessionCalls, Protocol):
+        """The session's calls as a build before the provider calls had them."""
+
+    older = interface(
+        OlderSessionCalls,
+        methods=tuple(name for name in session_wire._SESSION_METHODS if name not in provider_calls),
+        name=session_wire.SESSION.name,
+    )
+
+    def root(connection: Any) -> Served[Any]:
+        server = session_wire.SessionServer(
+            LocalSessionClient(_Session(tmp_path)), connection=connection
+        )
+        return Served(server, older)
+
+    near, far = await make_links("memory")
+    acceptor = Acceptor(roots={older.name: root}, version=session_wire.session_wire_version())
+    accepting = asyncio.create_task(acceptor.accept(far))
+    remote = await connect_session(near)
+    await accepting
+    edit = ProviderEdit(
+        name="box", display_name="Box", base_url="http://box/v1", api_key_env="K", default_model="m"
+    )
+    try:
+        for call in (
+            remote.list_providers(),
+            remote.save_provider_edit(edit),
+            remote.probe_provider_models("box"),
+            remote.add_provider_models("box", [ServedModel("m")]),
+        ):
+            with pytest.raises(NotImplementedError, match="cannot manage providers"):
+                await call
+    finally:
+        await remote.aclose()
+        await acceptor.aclose()
+        await no_stray_tasks()
 
 
 @pytest.mark.anyio
