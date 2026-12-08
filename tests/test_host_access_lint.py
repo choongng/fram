@@ -53,6 +53,8 @@ HOST_PROCESS_MODULES = frozenset(
         # workspace is.
         "tau_coding/oauth.py",
         "tau_coding/oauth_anthropic.py",
+        # Podman, on the host, starts the container the executor runs in.
+        "tau_coding/sandbox/podman.py",
     }
 )
 
