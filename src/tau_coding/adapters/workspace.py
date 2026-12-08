@@ -160,7 +160,7 @@ class ConfinedWorkspace:
         if len(data) > MAX_EDIT_BYTES:
             raise WorkspaceRefused(f"{relative!r} is over {MAX_EDIT_BYTES} bytes")
         text = data.decode("utf-8")
-        count = text.count(old)
+        count = _occurrences(text, old)
         if count != 1:
             raise WorkspaceRefused(f"old text occurs {count} times in {relative!r}, not once")
         self.write(relative, text.replace(old, new, 1))
@@ -178,6 +178,17 @@ class ConfinedWorkspace:
                 names.append(f"[stopped at {MAX_LIST} entries]")
                 break
         return names
+
+
+def _occurrences(text: str, old: str) -> int:
+    """How often `old` occurs in `text`, overlapping matches included: in three
+    closing braces "}\\n}" occurs twice, and an edit cannot say which it means."""
+    count = 0
+    start = text.find(old)
+    while start != -1:
+        count += 1
+        start = text.find(old, start + 1)
+    return count
 
 
 def _open_regular(path: Path, flags: int) -> int:
