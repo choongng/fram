@@ -48,8 +48,11 @@ from tau_exec.remote import Vouched
 pytestmark = pytest.mark.anyio
 
 PYTHON = f"{sys.version_info[0]}.{sys.version_info[1]}"
-INSTALLED = "/usr/bin/true"
-"""A program root installed, with root's directories above it, standing in for the runtime."""
+INSTALLED = os.path.realpath("/usr/bin/true")
+"""A program root installed, with root's directories above it, standing in for the runtime.
+
+Resolved to the file itself, since ``check_installed`` refuses a link and
+``/usr/bin/true`` is one on some systems."""
 
 
 @pytest.fixture
