@@ -86,9 +86,7 @@ class GoogleGenerativeAIProvider:
         raw = self._stream_provider_events(
             model=model, system=system, messages=messages, tools=tools, signal=signal
         )
-        return canonicalize_provider_stream(
-            raw, api=GOOGLE_API, provider="google", model=model
-        )
+        return canonicalize_provider_stream(raw, api=GOOGLE_API, provider="google", model=model)
 
     def _stream_provider_events(
         self,
