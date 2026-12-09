@@ -342,7 +342,8 @@ class AdapterHost:
         policy = self._policies[ref.adapter]
         if event.title and self.store.load(ref).title != event.title:
             self.store.update(ref, title=event.title)
-        _logger.info("%s: %s", self._label(ref), brief(event.text))
+        # An event with no words, such as a card moved, is logged by its kind.
+        _logger.info("%s: %s", self._label(ref), brief(event.text) or f"[{event.kind}]")
         instance = self._shared.get(ref.adapter)
         if instance is not None:
             # One session holds every scope: no triage, hand-offs or runs.

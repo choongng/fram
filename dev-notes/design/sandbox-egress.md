@@ -57,10 +57,11 @@ socket directory cannot redirect it.
 
 The forwarder listens on loopback, so the sandbox needs one. Under rootless
 Podman with `--network none`, runsc copies the namespace's interfaces, whose
-loopback is down, and the sandbox has none; so with egress on, the container is
-started with `--runtime-flag network=none`, which gives gVisor a network stack
-of its own holding only loopback. The daemon refuses to run when the forwarder
-cannot listen.
+loopback is down, and the sandbox has none; so the container is started with
+`--runtime-flag network=none`, which gives gVisor a network stack of its own
+holding only loopback. That is done whatever the egress, since the sandbox's own
+programs need loopback too (`workspace-ssh.md`). The daemon refuses to run when
+the forwarder cannot listen.
 
 ## The policy
 

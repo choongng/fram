@@ -5,10 +5,11 @@ description: Run a session's tools in a rootless container under gVisor, with no
 
 With `--workspace sandbox`, the tools a session runs (`read`, `write`, `edit`,
 `bash`, and the tools extensions add to the workspace) run in a container under
-[gVisor](https://gvisor.dev), on your own machine. The container has no network,
-can write only to your project directory and its own scratch space, and is held
-to a cap on memory, CPU and processes. Tau talks to the tools in it over a Unix
-socket, and removes the container when the session ends.
+[gVisor](https://gvisor.dev), on your own machine. The container has no network
+but its own loopback, can write only to your project directory and its own
+scratch space, and is held to a cap on memory, CPU and processes. Tau talks to
+the tools in it over a Unix socket, and removes the container when the session
+ends.
 
 ```bash
 tau --workspace sandbox
@@ -72,11 +73,12 @@ uses the one in your image store.
 | `/opt/tau`       | The executor's own code, from Tau's environment, read-only                     |
 | everything else  | The image, read-only                                                           |
 
-The container runs as your user id, with no capabilities, no network, and an
-environment of its own: `HOME=/tmp` and a few fixed values. None of your
-environment variables, such as API keys or proxy settings, is passed in. Your
-home directory, Tau's home (`~/.tau`) and its credentials, SSH keys, and every
-other directory outside the project are not there.
+The container runs as your user id, with no capabilities, no network but
+loopback (so a test server and its client, or an app and its database, can talk
+inside it), and an environment of its own: `HOME=/tmp` and a few fixed values.
+None of your environment variables, such as API keys or proxy settings, is
+passed in. Your home directory, Tau's home (`~/.tau`) and its credentials, SSH
+keys, and every other directory outside the project are not there.
 
 Two of these are directories on your machine that the sandbox can write to: the
 project, and `/run/tau`, which is a directory of its own under

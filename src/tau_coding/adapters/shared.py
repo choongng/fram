@@ -95,6 +95,7 @@ from tau_coding.adapters.envelope import (
     render_conversation,
     render_event,
 )
+from tau_coding.adapters.files import write_atomic
 from tau_coding.adapters.host import RunFailure, ScopeHostMismatch
 from tau_coding.adapters.instances import CodingInstances
 from tau_coding.adapters.principals import PrincipalTable
@@ -253,10 +254,7 @@ class HandleTable:
                 for name, entry in self._handles.items()
             },
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(self.path)
+        write_atomic(self.path, json.dumps(data, indent=2) + "\n")
 
     def find(self, ref: ScopeRef) -> str | None:
         for name, entry in self._handles.items():
@@ -486,10 +484,7 @@ class SharedInstance:
         ]
 
     def _save_reports(self, reports: list[dict[str, str]]) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        temporary = self._reports_path.with_name(".reports.json.tmp")
-        temporary.write_text(json.dumps(reports, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(self._reports_path)
+        write_atomic(self._reports_path, json.dumps(reports, indent=2) + "\n")
 
     def _unsent_reports(self) -> list[dict[str, str]]:
         flying = {job for jobs in self._reports_in_flight.values() for job in jobs}

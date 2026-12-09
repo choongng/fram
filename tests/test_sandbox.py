@@ -429,6 +429,10 @@ class Containers(FakePodman):
 
     async def __call__(self, argv: Sequence[str], seconds: float) -> Ran:
         self.ran.append(list(argv))
+        if argv[1] == "--runtime-flag":
+            # gVisor's own network, with only loopback (`start_argv`).
+            assert argv[2:4] == ["network=none", "start"]
+            argv = [argv[0], *argv[3:]]
         command = argv[1]
         if command == "info":
             return Ran(0, "true\n", "")

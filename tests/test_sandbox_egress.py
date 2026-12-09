@@ -90,13 +90,11 @@ def test_with_egress_on_the_network_is_still_off_and_programs_are_pointed_at_the
                          "--egress-port", "4750"]  # fmt: skip
 
 
-def test_with_egress_on_gvisor_gets_a_network_of_only_loopback() -> None:
+def test_gvisor_always_gets_a_network_of_only_loopback() -> None:
     from tau_coding.sandbox.podman import start_argv
 
-    assert start_argv(_settings(), "n") == ["start", "n"]
-    assert start_argv(_settings(egress=LOCAL), "n") == [
-        "--runtime-flag", "network=none", "start", "n"
-    ]  # fmt: skip
+    for settings in (_settings(), _settings(egress=LOCAL)):
+        assert start_argv(settings, "n") == ["--runtime-flag", "network=none", "start", "n"]
 
 
 def _free_port() -> int:
@@ -114,11 +112,9 @@ class EgressContainers(Containers):
         self.forwarders: list[asyncio.Task[None]] = []
 
     async def __call__(self, argv: Sequence[str], seconds: float) -> Ran:
-        if argv[1] == "--runtime-flag":
-            # gVisor's own network, with only loopback (`start_argv`).
-            assert argv[2:4] == ["network=none", "start"]
-            argv = [argv[0], *argv[3:]]
         ran = await super().__call__(argv, seconds)
+        if argv[1] == "--runtime-flag":
+            argv = [argv[0], *argv[3:]]
         if argv[1] == "start" and "--egress-socket" in self.created[argv[-1]]:
             name = argv[-1]
             source = next(m for m in _flag(self.created[name], "--mount") if "/run/tau" in m)

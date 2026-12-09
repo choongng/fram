@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import cast
 
 from tau_agent.session import JsonlSessionStorage
+from tau_coding.adapters.files import write_atomic
 from tau_coding.adapters.policy import Disposition, WakeMode
 from tau_exec import JSONValue
 from tau_exec.adapters import InboundEvent, ScopeRef, Sender
@@ -97,16 +98,6 @@ def event_from_json(data: Mapping[str, object]) -> InboundEvent:
     )
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.tmp")
-    with temp.open("w", encoding="utf-8") as file:
-        file.write(text)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(temp, path)
-
-
 class ScopeStore:
     """The scopes' state on disk."""
 
@@ -130,7 +121,7 @@ class ScopeStore:
 
     def save_cursor(self, adapter: str, cursor: str | None) -> None:
         path = self._adapter_dir(adapter) / "cursor.json"
-        _write_atomic(path, json.dumps({"cursor": cursor}) + "\n")
+        write_atomic(path, json.dumps({"cursor": cursor}) + "\n")
 
     # The scope record.
 
@@ -161,7 +152,7 @@ class ScopeStore:
             "wakes": record.wakes,
             "mode": record.mode,
         }
-        _write_atomic(self.scope_dir(record.ref) / "scope.json", json.dumps(data, indent=2) + "\n")
+        write_atomic(self.scope_dir(record.ref) / "scope.json", json.dumps(data, indent=2) + "\n")
 
     def update(self, ref: ScopeRef, **changes: object) -> ScopeRecord:
         record = replace(self.load(ref), **changes)  # type: ignore[arg-type]
@@ -210,11 +201,11 @@ class ScopeStore:
                 delivered.remove(data)
             else:
                 rest.append(line)
-        _write_atomic(path, "".join(f"{line}\n" for line in rest))
+        write_atomic(path, "".join(f"{line}\n" for line in rest))
 
     def write_file(self, ref: ScopeRef, name: str, text: str) -> None:
         """Write a file of the scope's own, such as a pending hand-off, atomically."""
-        _write_atomic(self.scope_dir(ref) / name, text)
+        write_atomic(self.scope_dir(ref) / name, text)
 
     # The transcript.
 

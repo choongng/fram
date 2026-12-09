@@ -20,7 +20,6 @@ import asyncio
 import functools
 import json
 import logging
-import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -39,6 +38,7 @@ from tau_agent.tools import (
     ToolUpdateCallback,
 )
 from tau_agent.types import JSONValue
+from tau_coding.adapters.files import write_atomic
 from tau_coding.adapters.instances import CodingInstances
 from tau_coding.session import CodingSession
 from tau_coding.tool_proxy import tool_result
@@ -167,11 +167,8 @@ class _Table:
         return table
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"next": self.next, "jobs": {job.id: job.to_json() for job in self.jobs.values()}}
-        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(self.path)
+        write_atomic(self.path, json.dumps(data, indent=2) + "\n")
 
 
 class DelegationManager:
