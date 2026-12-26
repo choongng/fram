@@ -40,6 +40,7 @@ from tau_agent.messages import (
     UserMessage,
     reasoning_budget_cut,
     reasoning_loop_cut,
+    text_loop_cut,
     tool_call_loop_cut,
 )
 from tau_agent.provider import CancellationToken, ModelProvider
@@ -383,6 +384,9 @@ def provider_context(messages: list[AgentMessage]) -> list[AgentMessage]:
 
 
 LOOPED_TURN_TEXT = "[Reasoning stopped here because it had started to repeat.]"
+#: What stands as the text of a replayed turn whose text the guard cut for
+#: looping (`text_loop_cut`), in place of that text.
+LOOPED_TEXT = "[This reply was stopped and left out: it had started to repeat itself.]"
 #: What stands as the text of a replayed turn that has reasoning but no text and
 #: no tool call: one cut at its thinking budget, and any other.
 BUDGET_CUT_TURN_TEXT = "[Reasoning stopped here because it reached its budget.]"
@@ -418,7 +422,8 @@ def _reasoning(message: AssistantMessage) -> list[AssistantContent]:
 def _replayed(message: AgentMessage) -> AgentMessage:
     """`message` as a request carries it.
 
-    The reasoning of a turn the reasoning-loop guard cut is dropped.
+    The reasoning of a turn the reasoning-loop guard cut is dropped, and its
+    text too when that is what looped.
 
     A turn with no reply gets a line of text in place of any blank text.
     Providers carry reasoning beside a turn's content or not at all, so without
@@ -428,6 +433,10 @@ def _replayed(message: AgentMessage) -> AgentMessage:
     """
     if not isinstance(message, AssistantMessage):
         return message
+    if text_loop_cut(message):
+        # Sent back, the words it went round are copied again.
+        kept = [b for b in message.content if not isinstance(b, (ThinkingContent, TextContent))]
+        return message.model_copy(update={"content": [*kept, TextContent(text=LOOPED_TEXT)]})
     looped = reasoning_loop_cut(message)
     if not _is_assistant_without_reply(message):
         if not (looped and _reasoning(message)):

@@ -645,10 +645,12 @@ async def test_a_scope_s_session_compacts_its_transcript(tmp_path: Path) -> None
     chat = FakeChat()
     registry = AdapterRegistry(allow_credentialed=False)
     registry.add(chat)
+    # A reply long enough that the recent context a compaction keeps
+    # (2,000 tokens at least) leaves the first envelope to summarize. Varied,
+    # since one that repeats itself is cut as a loop.
+    long = " ".join(f"word{n}" for n in range(3000))
     provider = FakeProvider(
-        # A reply long enough that the recent context a compaction keeps
-        # (2,000 tokens at least) leaves the first envelope to summarize.
-        [_call("engage"), _say("one " * 3000), _say("Summary: they said first."), _say("two")]
+        [_call("engage"), _say(long), _say("Summary: they said first."), _say("two")]
     )
     host = AdapterHost(
         registry,

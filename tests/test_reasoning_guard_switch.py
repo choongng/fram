@@ -2,27 +2,36 @@
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx2
 import pytest
 
+from pi_event_helpers import assistant_done, assistant_start
 from tau_agent import AssistantMessage, UserMessage
+from tau_agent.loop import LOOPED_TEXT
 from tau_agent.messages import (
     REASONING_BUDGET_CUT,
     REASONING_LOOP_CUT,
     TOOL_CALL_LOOP_CUT,
+    TextContent,
     ThinkingContent,
+    ToolCall,
+    text_loop_cut,
 )
-from tau_agent.provider_events import AssistantDoneEvent
+from tau_agent.provider_events import AssistantDoneEvent, TextDeltaEvent, ToolCallStartEvent
 from tau_ai import FakeProvider, OpenAICompatibleConfig, OpenAICompatibleProvider
 from tau_ai.loop_cuts import looping_tool_arguments_cut
 from tau_coding import CodingSession
 from tau_coding.commands import create_default_command_registry
+from tau_coding.guards import TEXT_LOOP_CUT_NUDGE
 from tau_coding.reasoning_guard import (
     REASONING_GUARD_ENV,
     TURN_REASONING_CHARS_ENV,
     ReasoningGuardSetting,
     RequestGuard,
+    TextLoopDetector,
+    cut_looping_reasoning,
     parse_reasoning_guard,
     startup_reasoning_guard,
 )
@@ -168,6 +177,101 @@ async def test_reasoning_cut_for_looping_is_not_replayed(tmp_path: Path) -> None
     # The roles still alternate: the empty turn is not dropped.
     roles = [type(message) for message in replayed]
     assert roles[-3:] == [UserMessage, AssistantMessage, UserMessage]
+
+
+#: How a model that thinks in its reply goes round, up to the output limit.
+TEXT_ROUND = (
+    "I'll go with `write`.\n\nActually, I'll provide the summary of the report.\n\n"
+    "I'll also check if I should do anything else.\nNo.\n\n"
+)
+
+
+def _streamed_text(text: str, *, then: AssistantMessage, chunk: int = 9) -> list[object]:
+    """A response that streams `text` as its reply, then ends with `then`."""
+    deltas = [
+        TextDeltaEvent(
+            content_index=0,
+            delta=text[i : i + chunk],
+            partial=AssistantMessage(content=[TextContent(text=text[: i + chunk])]),
+        )
+        for i in range(0, len(text), chunk)
+    ]
+    return [assistant_start(), *deltas, assistant_done(message=then)]
+
+
+@pytest.mark.anyio
+async def test_a_reply_whose_text_loops_is_cut_and_not_replayed(tmp_path: Path) -> None:
+    looping = "I see that they asked me to try that again.\n\n" + TEXT_ROUND * 60
+    provider = FakeProvider([_streamed_text(looping, then=NEVER), _answers("Acted.")])
+    session = await _session(tmp_path, provider)
+    await _run(session)
+
+    [cut] = [
+        message
+        for message in session.messages
+        if isinstance(message, AssistantMessage) and text_loop_cut(message)
+    ]
+    # Cut early, well before its end.
+    assert len(cut.text) < len(looping) / 2
+    assert session.messages[-1].text == "Acted."
+    replayed = [m for m in provider.calls[-1][2] if isinstance(m, AssistantMessage)]
+    assert replayed[-1].text == LOOPED_TEXT
+    assert provider.calls[-1][2][-1].text == TEXT_LOOP_CUT_NUDGE
+
+
+@pytest.mark.anyio
+async def test_text_after_a_tool_call_began_is_not_watched() -> None:
+    call = ToolCall(id="a", name="read", arguments={})
+    begun = ToolCallStartEvent(content_index=0, partial=AssistantMessage(content=[call]))
+    start, *rest = _streamed_text(TEXT_ROUND * 60, then=NEVER)
+
+    async def source() -> AsyncIterator[Any]:
+        for event in (start, begun, *rest):
+            yield event
+
+    events = [event async for event in cut_looping_reasoning(source())]
+    assert isinstance(events[-1], AssistantDoneEvent) and events[-1].message == NEVER
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Here:\n```json\n" + '{\n"kind": "worker",\n"on": true\n},\n' * 60 + "```\n",
+        "```\n" + "the same comment is on every line.\n" * 100 + "```\n",
+        "<item>\n<kind>file</kind>\n<ok>true</ok>\n</item>\n" * 60,
+        "0 0 0 0 0 0 0 0\n" * 120,
+        "..#.....\n........\n....#...\n" * 40,
+        "weights = [" + "0.0, " * 600 + "]",
+        "Title\n" + "=" * 2500 + "\nBody",
+    ],
+    ids=["fenced-json", "fenced-prose", "xml", "matrix", "grid", "array", "rule"],
+)
+def test_repeated_data_and_code_in_a_reply_are_not_a_loop(text: str) -> None:
+    assert not _loops(text)
+    # What follows is still watched.
+    assert _loops(text + "\n" + TEXT_ROUND * 60)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["done.\n\nI'm done.\n\n" * 60, "Okay, I will go now. " * 200, "我再检查一下。\n好的。\n" * 60],
+)
+def test_short_sentences_going_round_in_a_reply_are_a_loop(text: str) -> None:
+    assert _loops(text)
+
+
+def _loops(text: str) -> bool:
+    detector = TextLoopDetector()
+    return any(detector.feed(text[i : i + 7]) for i in range(0, len(text), 7))
+
+
+@pytest.mark.anyio
+async def test_a_long_varied_reply_is_not_cut(tmp_path: Path) -> None:
+    provider = FakeProvider([_streamed_text(LONG, then=AssistantMessage(content=LONG))])
+    session = await _session(tmp_path, provider)
+    await _run(session)
+    assert not _cuts(session)
+    assert session.messages[-1].text == LONG
 
 
 @pytest.mark.anyio
