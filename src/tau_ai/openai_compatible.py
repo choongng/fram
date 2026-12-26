@@ -648,7 +648,8 @@ class _ChatStreamParser:
         self._content_parts: list[str] = []
         self._thinking_parts: list[str] = []
         self._thinking_signature: str | None = None
-        self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
+        # Each call with its index, in the order they began.
+        self._tool_calls: list[tuple[int, _ToolCallBuilder]] = []
         self._finish_reason: str | None = None
         self._done = False
         self._loop_cut: AssistantMessageDiagnostic | None = None
@@ -669,11 +670,35 @@ class _ChatStreamParser:
             return True
         if self._done or self._finish_reason:
             return False
-        return not self._content_parts or bool(self._tool_call_builders)
+        return not self._content_parts or bool(self._tool_calls)
 
     @property
     def writing_tool_call(self) -> bool:
-        return bool(self._tool_call_builders)
+        return bool(self._tool_calls)
+
+    def _tool_call_for(self, delta: Mapping[str, Any]) -> _ToolCallBuilder:
+        """The call `delta` goes on with, or a new one.
+
+        `index` says which, but some servers leave it out, send null, or number
+        every call of a reply 0, so a delta that plainly opens another call
+        gets one of its own."""
+        try:
+            index = int(delta["index"])
+        except (KeyError, TypeError, ValueError):
+            index = None
+        call_id = delta.get("id")
+        if index is not None:
+            same = [builder for at, builder in self._tool_calls if at == index]
+        else:
+            builders = [builder for _, builder in self._tool_calls]
+            same = [builder for builder in builders if call_id and builder.id == call_id]
+            same = same or builders
+            index = self._tool_calls[-1][0] if self._tool_calls else 0
+        if same and not same[-1].ended_before(delta):
+            return same[-1]
+        builder = _ToolCallBuilder()
+        self._tool_calls.append((index, builder))
+        return builder
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
@@ -737,8 +762,7 @@ class _ChatStreamParser:
 
         for tool_call_delta in _tool_call_deltas(delta):
             self.emitted_content = True
-            index = int(tool_call_delta.get("index", 0))
-            builder = self._tool_call_builders.setdefault(index, _ToolCallBuilder())
+            builder = self._tool_call_for(tool_call_delta)
             builder.add_delta(tool_call_delta)
             loop = builder.repeating() if self._cut_argument_loops else None
             if loop is not None:
@@ -751,7 +775,8 @@ class _ChatStreamParser:
         return events, False
 
     def finalize(self) -> list[ProviderEvent]:
-        tool_calls = [builder.build() for _, builder in sorted(self._tool_call_builders.items())]
+        in_order = sorted(self._tool_calls, key=lambda call: call[0])
+        tool_calls = [builder.build() for _, builder in in_order]
         events: list[ProviderEvent] = [
             ProviderToolCallEvent(tool_call=tool_call) for tool_call in tool_calls
         ]
@@ -976,6 +1001,24 @@ class _ToolCallBuilder:
             return None
         self._checked_at = self._chars
         return repeating_tail("".join(self.arguments_parts))
+
+    def ended_before(self, delta: Mapping[str, Any]) -> bool:
+        """Whether `delta` opens another call, this one being whole.
+
+        A new id alone does not say so: some servers send a fresh one with
+        every piece of the same call. It must name a tool too, after arguments
+        that are complete, or for another tool if there are none yet."""
+        call_id, function = delta.get("id"), delta.get("function")
+        name = function.get("name") if isinstance(function, Mapping) else None
+        if not name or not call_id or not self.id or call_id == self.id:
+            return False
+        last = next((part for part in reversed(self.arguments_parts) if part.strip()), None)
+        if last is None:
+            return bool(self.name) and name != self.name
+        # Checked first, so arguments still under way are not parsed each time.
+        return (
+            last.rstrip().endswith("}") and _loads_object("".join(self.arguments_parts)) is not None
+        )
 
     def add_delta(self, delta: Mapping[str, Any]) -> None:
         call_id = delta.get("id")
