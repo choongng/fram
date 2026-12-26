@@ -21,6 +21,8 @@ from tau_coding.guards import (
     REPEATED_CALL_STEP,
     REPEATED_CALL_STOP,
     REPEATED_OUTPUT_STEP,
+    REPEATED_WAIT_LIMIT,
+    REPEATED_WAIT_STEP,
     ToolCallGuards,
     call_key,
     command_heads,
@@ -894,3 +896,129 @@ async def test_repeat_refusal_head_is_first_line_for_an_uncut_result(tmp_path: P
     assert "It said: first line Running it again shows you the same output." in refusal
     assert "answer now" in refusal
     assert "Read cut" not in refusal
+
+
+def _bash(command: str) -> ToolCall:
+    return ToolCall(id="c", name="bash", arguments={"command": command})
+
+
+def _guards() -> ToolCallGuards:
+    return ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sleep 10; tail job.log",
+        "tail job.log && sleep 10",
+        "for i in 1 2 3; do sleep 5; tail job.log; done",
+    ],
+)
+def test_a_job_that_goes_on_can_be_waited_for_but_not_for_ever(command: str) -> None:
+    guards = _guards()
+
+    refused = [_step(guards, _bash(command), _out("building")) for _ in range(7)]
+
+    assert refused == [False] * REPEATED_WAIT_LIMIT + [True] * 2
+    problem = guards.problem(_bash(command))
+    assert problem is not None and problem.endswith(REPEATED_WAIT_STEP)
+
+
+def test_a_look_at_a_job_after_a_wait_of_its_own_is_no_repeat() -> None:
+    guards = _guards()
+    wait, look = _bash("sleep 30"), _bash("tail job.log")
+
+    refused = []
+    # The look's first result is new, which forgets the first wait.
+    for _ in range(REPEATED_WAIT_LIMIT + 1):
+        refused += [_step(guards, wait, _out("")), _step(guards, look, _out("building"))]
+
+    assert refused == [False] * 2 * (REPEATED_WAIT_LIMIT + 1)
+    # The wait is refused in the end, and with no wait between them so are the looks.
+    assert _step(guards, wait, _out("")) is True
+    assert _step(guards, look, _out("building")) is False
+    assert _step(guards, look, _out("building")) is True
+
+
+def test_two_waits_taken_in_turn_are_still_caught() -> None:
+    guards = _guards()
+    calls = [_bash("sleep 9; tail a.log"), _bash("sleep 9; tail b.log")]
+
+    refused = [_step(guards, call, _out("building")) for call in calls * 8]
+
+    assert any(refused)
+
+
+def test_waits_of_different_lengths_taken_in_turn_come_to_an_end() -> None:
+    guards = _guards()
+    calls = [_bash(f"sleep {n}; tail job.log") for n in (10, 20, 30)]
+
+    refused = [_step(guards, call, _out("building")) for call in calls * 8]
+
+    assert not any(refused[:9])
+    assert all(refused[12:])
+
+
+def test_changing_waits_do_not_let_another_call_repeat_for_ever() -> None:
+    guards = _guards()
+    look = _bash("cat a.py")
+
+    refused = []
+    for n in range(20):
+        refused.append(_step(guards, look, _out("same")))
+        _step(guards, _bash(f"sleep {n % 3}"), _out(""))
+
+    assert not any(refused[:9])
+    assert all(refused[-4:])
+
+
+def test_a_new_result_lets_a_job_be_waited_for_again() -> None:
+    guards = _guards()
+    poll = _bash("sleep 10; tail job.log")
+
+    refused = [
+        _step(guards, poll, _out(f"step {step}"))
+        for step in range(8)
+        for _ in range(REPEATED_WAIT_LIMIT - 1)
+    ]
+
+    assert not any(refused)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["time sleep 5", "timeout 60 sleep 5; tail job.log", "/bin/sleep 5 && tail job.log"],
+)
+def test_a_sleep_behind_another_word_is_a_wait(command: str) -> None:
+    guards = _guards()
+
+    refused = [_step(guards, _bash(command), _out("building")) for _ in range(4)]
+
+    assert not any(refused)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rn sleep src",
+        "echo 'a; sleep 3'",
+        "cat > run.sh <<'EOF'\nsleep 5\nEOF",
+    ],
+)
+def test_a_command_that_only_names_sleep_does_not_wait(command: str) -> None:
+    guards = _guards()
+
+    refused = [_step(guards, _bash(command), _out("a.py:1")) for _ in range(3)]
+
+    assert refused == [False, False, True]
+
+
+def test_the_same_check_runs_again_after_each_quiet_edit_in_the_shell() -> None:
+    guards = _guards()
+
+    refused = []
+    for n in range(4):
+        refused.append(_step(guards, _bash(f"sed -i s/{n}/x/ a.py"), _out("")))
+        refused.append(_step(guards, _bash("pytest -q"), _out("1 failed")))
+
+    assert refused == [False] * 8

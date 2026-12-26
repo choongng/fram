@@ -36,6 +36,13 @@ REPEATED_CALL_LIMIT = 2
 #: The runs are counted over this many of the latest calls, so two calls
 #: taken in turn repeat as surely as one call taken twice.
 REPEATED_CALL_WINDOW = 10
+#: The same limit for a shell command that waits (`sleep 30; tail job.log`): the
+#: same result says only that the job goes on.
+REPEATED_WAIT_LIMIT = 5
+#: Waits with no new result from any call, after which a wait counts as any
+#: other call does. It ends a run of waits taken in turn, each of which stays
+#: under its own limit.
+REPEATED_WAIT_RUN = 10
 #: Refusals in a row after which the run is stopped. A call that runs takes
 #: half a refusal off the count only when its result is new this run, and a
 #: call that gives a result seen before takes nothing off. So a model that
@@ -48,6 +55,10 @@ REPEATED_CALL_QUOTE = 300
 #: What a repeat refusal tells the model to do after quoting a result that
 #: asks for something: an error, a cut read, or a result that names a call.
 REPEATED_CALL_STEP = "Do what that result asks, or take a different step."
+#: The same, after a command that waited.
+REPEATED_WAIT_STEP = (
+    "If what you wait for is still running, wait longer in one command. If it is not, go on."
+)
 #: The same, after a result that only showed output, which asks nothing. A model
 #: that keeps re-running a search often has its answer already.
 REPEATED_OUTPUT_STEP = (
@@ -238,6 +249,13 @@ _SHELL_BUILTINS = frozenset(
 )
 
 _HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+#: A wait in a shell command, at the start of a command or of a loop's body, and
+#: one in Python.
+_SHELL_WAIT = re.compile(
+    r"(?:^|[;&|\n({]|\b(?:do|then|else)\b)[ \t]*"
+    r"(?:(?:time|sudo|timeout[ \t]+[\w.]+)[ \t]+)*(?:/[^\s;&|(){}]{0,200}/)?sleep[ \t]+[\d.$\"']"
+)
+_PYTHON_WAIT = re.compile(r"(?<!def )\bsleep\(")
 _QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", flags=re.DOTALL)
 
 
@@ -398,6 +416,10 @@ class ToolCallGuards:
         self._repeat_quoted: set[str] = set()
         #: The latest result digest of each `bash` command, kept across clears.
         self._bash_digests: dict[str, int] = {}
+        #: The recent calls that wait, which may repeat more often.
+        self._waits: set[str] = set()
+        #: Waits since a call last gave something new.
+        self._idle_waits = 0
         #: Counts the changes changing tools made this run, and holds each
         #: changing call's count as of its latest run: a change is only made
         #: already when no other change came after it.
@@ -435,6 +457,8 @@ class ToolCallGuards:
         self._recent_heads.clear()
         self._repeat_quoted.clear()
         self._bash_digests.clear()
+        self._waits.clear()
+        self._idle_waits = 0
         self._changes = 0
         self._changes_at.clear()
         self._stop_count = self._refused_total = 0
@@ -540,6 +564,9 @@ class ToolCallGuards:
             # that gives what it gave before takes nothing off.
             self._seen_digests.add(digest)
             self._stop_count = max(0, self._stop_count - 1)
+            self._idle_waits = 0
+        elif _waits(call):
+            self._idle_waits += 1
         if self._refused_digests.get(key, digest) != digest:
             # Its result changed since it was refused, so it is not a repeat.
             del self._refused_digests[key]
@@ -564,10 +591,24 @@ class ToolCallGuards:
             kept = [entry for entry in self._recent_calls if entry[0].split("\0", 1)[0] in changing]
             self._recent_calls.clear()
             self._recent_calls.extend(kept)
+        waits = _waits(call)
+        if waits and self._idle_waits < REPEATED_WAIT_RUN:
+            # Time has passed, so a look at a running job may give something
+            # else now. The waits stay on record, so waiting has an end.
+            self._waits.add(key)
+            kept = [
+                entry
+                for entry in self._recent_calls
+                if entry[0] in self._waits or entry[0].split("\0", 1)[0] in changing
+            ]
+            self._recent_calls.clear()
+            self._recent_calls.extend(kept)
         self._recent_calls.append((key, digest))
         self._repeat_quoted.discard(key)  # it ran again: its next repeat quotes anew
         head = self._quote(text, shown, result)
-        if text.strip() in ("", NO_OUTPUT):
+        if waits:
+            step = REPEATED_WAIT_STEP
+        elif text.strip() in ("", NO_OUTPUT):
             step = REPEATED_EMPTY_STEP
         elif call.name in changing and not is_error:
             step = REPEATED_CHANGE_STEP
@@ -586,6 +627,7 @@ class ToolCallGuards:
         for stale in [seen for seen in self._recent_heads if seen not in live]:
             del self._recent_heads[stale]
         self._repeat_quoted &= live
+        self._waits &= live
         for stale in [seen for seen in self._changes_at if seen not in live]:
             del self._changes_at[stale]
 
@@ -676,16 +718,22 @@ class ToolCallGuards:
         A model can lock onto one call, or a pair it takes in turn, and repeat
         it for as long as the run lasts. A call that ran `REPEATED_CALL_LIMIT`
         times among the latest `REPEATED_CALL_WINDOW`, with the same result each
-        time, is a repeat. A call whose result changes is not.
+        time, is a repeat. A call whose result changes is not. A shell command
+        that waits may run `REPEATED_WAIT_LIMIT` times, until `REPEATED_WAIT_RUN`
+        waits have brought nothing new.
         """
         key = call_key(call)
+        waits = _waits(call) and self._idle_waits < REPEATED_WAIT_RUN
+        limit = REPEATED_WAIT_LIMIT if waits else REPEATED_CALL_LIMIT
         results = [digest for seen, digest in self._recent_calls if seen == key]
-        latest = results[-REPEATED_CALL_LIMIT:]
+        latest = results[-limit:]
         # A call refused before that gave the same result again is a repeat
         # after one run. A new shell command clears the recent calls, since it
         # may have changed files, and must not buy the repeat two more runs.
-        refused_again = bool(results) and self._refused_digests.get(key) == results[-1]
-        if not refused_again and (len(latest) < REPEATED_CALL_LIMIT or len(set(latest)) > 1):
+        refused_again = (
+            not waits and bool(results) and self._refused_digests.get(key) == results[-1]
+        )
+        if not refused_again and (len(latest) < limit or len(set(latest)) > 1):
             return None
         if key in self._changes_at and self._changes_at[key] != self._changes:
             # Another change came after this one's last run, so the workspace
@@ -707,7 +755,7 @@ class ToolCallGuards:
         else:
             quoted = f" It said: {head}" if head else ""
             self._repeat_quoted.add(key)
-        if len(latest) == REPEATED_CALL_LIMIT and len(set(latest)) == 1:
+        if len(latest) == limit and len(set(latest)) == 1:
             ran = (
                 f"ran {len(results)} times in the last {len(self._recent_calls)} calls "
                 "with the same result each time"
@@ -794,11 +842,23 @@ def call_key(call: ToolCall) -> str:
     return f"{call.name}\0{json.dumps(arguments, sort_keys=True, default=str)}"
 
 
-def command_heads(command: str) -> list[str]:
-    """The first word of each command in a shell line, roughly.
+def _waits(call: ToolCall) -> bool:
+    """Whether `call` is a shell command that sleeps, as one that polls a job does."""
+    if call.name not in _SHELLS:
+        return False
+    command = call.arguments.get("command" if call.name == "bash" else "code")
+    if not isinstance(command, str) or "sleep" not in command:
+        return False
+    if call.name == "bash":
+        return _SHELL_WAIT.search(_unquoted(command)) is not None
+    return _PYTHON_WAIT.search(command) is not None
 
-    Heredoc bodies and quoted strings are taken out first: a commit message
-    in a heredoc has lines that begin with any word, and none of them runs.
+
+def _unquoted(command: str) -> str:
+    """A shell command without its heredoc bodies and quoted strings.
+
+    A commit message in a heredoc has lines that begin with any word, and none
+    of them runs.
     """
     lines: list[str] = []
     ends: list[tuple[str, bool]] = []
@@ -810,9 +870,13 @@ def command_heads(command: str) -> list[str]:
             continue
         lines.append(line)
         ends.extend((match[3], match[1] == "-") for match in _HEREDOC.finditer(line))
-    unquoted = _QUOTED.sub("''", "\n".join(lines))
+    return _QUOTED.sub("''", "\n".join(lines))
+
+
+def command_heads(command: str) -> list[str]:
+    """The first word of each command in a shell line, roughly."""
     heads: list[str] = []
-    for segment in re.split(r"&&|\|\||[;|\n]", unquoted):
+    for segment in re.split(r"&&|\|\||[;|\n]", _unquoted(command)):
         words = segment.split()
         if words:
             heads.append(words[0])
