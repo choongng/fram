@@ -1,7 +1,8 @@
 """Stops a model's streamed reasoning when it loops or runs past a budget.
 
 A reasoning model can go round the same lines until the output limit and end
-with no reply and no tool call. `RequestGuard` sits in front of a run's
+with no reply and no tool call. A small one does it in its reply's text too,
+and that is cut the same way. `RequestGuard` sits in front of a run's
 provider and ends such a response early, as a length stop, so the session's
 output-limit follow-up asks the model to act.
 
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from os import environ
 
 from tau_agent.messages import (
+    LOOP_IN_TEXT,
     REASONING_BUDGET_CUT,
     REASONING_LOOP_CUT,
     AgentMessage,
@@ -37,6 +39,8 @@ from tau_agent.provider_events import (
     AssistantDoneEvent,
     AssistantMessageEvent,
     AssistantRetryEvent,
+    TextDeltaEvent,
+    TextEndEvent,
     ThinkingDeltaEvent,
     ThinkingEndEvent,
     ToolCallStartEvent,
@@ -81,6 +85,10 @@ _LINE_COUNTER = re.compile(r"[^\w\n]{0,4}(?:[^\W\d_]+ )?#?\d+[*_]{0,2}[.:)][*_]{
 REASONING_LOOP_COUNTED_WORDS = 5
 REASONING_LOOP_COUNTED_LINES = 100
 REASONING_LOOP_COUNTED_DISTINCT = 2
+#: The words that make a line of a reply's text prose, where no full stop does.
+TEXT_LOOP_WORDS = 4
+_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+_FENCE = re.compile(r"`{3,}|~{3,}")
 
 #: Characters a turn may think before its first tool call, when the environment
 #: sets it. Characters can be counted live from the stream, while
@@ -293,6 +301,56 @@ class ReasoningLoopDetector:
             "distinct": distinct,
         }
         return True
+
+
+class TextLoopDetector(ReasoningLoopDetector):
+    """Report when a reply's text has started looping.
+
+    Unlike thinking, text is what was asked for, and may rightly repeat: a grid,
+    records of data, a rule of dashes. So code between fences is not looked at,
+    and what repeats must be prose."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fence = ""
+
+    def _add(self, line: str) -> bool:
+        if self._fence:
+            if line.startswith(self._fence) and not line.strip(self._fence[0]):
+                self._fence = ""
+            return False
+        if fence := _FENCE.match(line):
+            self._fence = fence.group()
+            return False
+        return super()._add(line)
+
+    def _counts_up(self, line: str) -> bool:
+        return not self._fence and super()._counts_up(line)
+
+    def _run_loops(self) -> bool:
+        if self._fence or not super()._run_loops():
+            return False
+        return len(_WORD.findall(str(self.details["unit"]) * 2)) > 1
+
+    def _sentences_loop(self, text: str) -> bool:
+        return not self._fence and super()._sentences_loop(text)
+
+    def _found(self, line: str, repeats: int, *, lines: int, distinct: int) -> bool:
+        if not _is_prose(line) and not any(
+            count >= REASONING_LOOP_REPEATS and _is_prose(repeated)
+            for repeated, count in self._window_counts.items()
+        ):
+            return False
+        return super()._found(line, repeats, lines=lines, distinct=distinct)
+
+
+def _is_prose(line: str) -> bool:
+    """Whether `line` reads as a sentence, however short, and not as data or code."""
+    words = [
+        word for word in line.split() if _WORD.fullmatch(word.strip("\"'`*_.,:;!?()。！？，、"))
+    ]
+    ends = line.rstrip("\"'`*_)").endswith((".", "!", "?", "。", "！", "？"))
+    return len(words) >= (1 if ends else TEXT_LOOP_WORDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,7 +596,8 @@ async def cut_looping_reasoning(
     context_chars_per_token: float = CHARS_PER_TOKEN,
 ) -> AsyncIterator[AssistantMessageEvent]:
     """Pass a response's events on, ending it as a length stop if its reasoning
-    loops, or if it thinks more than `budget` characters before a tool call.
+    or its text loops, or if it thinks more than `budget` characters, before a
+    tool call.
 
     The characters are counted from the streamed thinking deltas, since
     servers report usage only at the end. A budget cut reports the budget in
@@ -550,6 +609,9 @@ async def cut_looping_reasoning(
     the text streamed so far at `context_chars_per_token`.
     """
     detector = ReasoningLoopDetector()
+    # The reply's text is watched as its thinking is: a small model that
+    # thinks in its reply can go round there too (`LOOP_IN_TEXT`).
+    written = TextLoopDetector()
     watching = True
     thought_chars = 0
     try:
@@ -558,27 +620,36 @@ async def cut_looping_reasoning(
             if isinstance(event, AssistantRetryEvent):
                 # A retried attempt's thinking was dropped; the next is counted
                 # afresh, and is not taken for a loop for repeating it.
-                detector = ReasoningLoopDetector()
+                detector, written = ReasoningLoopDetector(), TextLoopDetector()
                 thought_chars = 0
                 continue
             if isinstance(event, ToolCallStartEvent):
                 watching = False
-            if not (watching and isinstance(event, ThinkingDeltaEvent)):
+            if not watching:
                 continue
-            thought_chars += len(event.delta)
-            if detector.feed(event.delta):
+            if isinstance(event, TextDeltaEvent):
+                if not written.feed(event.delta):
+                    continue
                 diagnostic = AssistantMessageDiagnostic(
-                    type=REASONING_LOOP_CUT, details=detector.details
+                    type=REASONING_LOOP_CUT, details={**written.details, "in": LOOP_IN_TEXT}
                 )
-            elif budget is not None and thought_chars > budget:
-                diagnostic = AssistantMessageDiagnostic(
-                    type=REASONING_BUDGET_CUT,
-                    details={
-                        "chars": budget,
-                        "tokens": max(1, round(budget / chars_per_token)),
-                        "chars_per_token": round(chars_per_token, 3),
-                    },
-                )
+            elif isinstance(event, ThinkingDeltaEvent):
+                thought_chars += len(event.delta)
+                if detector.feed(event.delta):
+                    diagnostic = AssistantMessageDiagnostic(
+                        type=REASONING_LOOP_CUT, details=detector.details
+                    )
+                elif budget is not None and thought_chars > budget:
+                    diagnostic = AssistantMessageDiagnostic(
+                        type=REASONING_BUDGET_CUT,
+                        details={
+                            "chars": budget,
+                            "tokens": max(1, round(budget / chars_per_token)),
+                            "chars_per_token": round(chars_per_token, 3),
+                        },
+                    )
+                else:
+                    continue
             else:
                 continue
             partial = event.partial
@@ -590,6 +661,10 @@ async def cut_looping_reasoning(
             if isinstance(block, ThinkingContent):
                 yield ThinkingEndEvent(
                     content_index=event.content_index, content=block.thinking, partial=partial
+                )
+            elif isinstance(block, TextContent):
+                yield TextEndEvent(
+                    content_index=event.content_index, content=block.text, partial=partial
                 )
             usage = _cut_usage(partial, request_tokens, context_chars_per_token)
             if usage is not partial.usage:

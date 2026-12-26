@@ -196,6 +196,26 @@ reference](https://docs.z.ai/guides/capabilities/thinking) and [chat-completion
 schema](https://docs.z.ai/api-reference/llm/chat-completion) for the authoritative
 wire contract.
 
+### DeepSeek
+
+`/login deepseek` saves a key for DeepSeek's own API. The model's output limit
+is sent as `max_tokens`, the name DeepSeek reads, so it replaces the lower limit
+the server applies when none is given.
+
+With thinking on, DeepSeek asks for the reasoning of every earlier reply to be
+sent back when a request has tools. Tau does so, also in a session begun with
+another provider, and sends an empty one for a reply that had none. This follows
+DeepSeek's docs and has not been tried on its live API. If it refuses such a
+session, turn it off in your `catalog.toml`:
+
+```toml
+schema_version = 1
+
+[[providers]]
+name = "deepseek"
+compat = { reasoningContentOnEveryReply = false }
+```
+
 ### Hugging Face Inference Providers
 
 Log in with `/login huggingface` or set `HF_TOKEN`. Tau's Hugging Face model
@@ -729,6 +749,14 @@ any thinking too. If it was writing a tool call, the reply ends as an error and
 the partial call does not run. Answer text that arrived is not asked for again:
 the reply ends as an error that keeps it, but on chat completions it is kept as
 the answer, since some servers send neither marker.
+
+A chat completions reply that ends with a finish reason saying the server gave
+up (`insufficient_system_resource`, `aborted`, or `error` with no message of the
+server's own) did not finish either. It is retried if no answer had begun, and
+otherwise ends as an error that keeps the text.
+
+An answer stopped by the provider's content filter is kept, marked as cut off,
+and the model is not asked to go on.
 
 An error the server sends inside the stream, or a plain JSON body from a server
 that ignores streaming, ends the reply as an error with the server's own message

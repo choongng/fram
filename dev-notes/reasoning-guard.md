@@ -9,6 +9,15 @@ budget. `guards.py` then queues a follow-up asking the model to act.
 - **Loop cut.** `ReasoningLoopDetector` looks for repeated lines and sentences.
   The looped passage is dropped from later requests, so the model doesn't
   continue it.
+- **Text loop cut.** A small model that thinks in its reply can loop there too,
+  up to the output limit. The reply's text, up to its first tool call, goes
+  through a second detector. A cut is a `REASONING_LOOP_CUT` whose details say
+  `"in": "text"` (`text_loop_cut`). When the turn is sent back, its text becomes
+  one line (`LOOPED_TEXT`), since a small model copies the words it went round.
+  Text may rightly repeat where thinking does not, so its detector
+  (`TextLoopDetector`) skips fenced code and wants the repeated line to be
+  prose: a grid, records of data or a rule of dashes is no loop. A loop inside a
+  fence, or of short lines with no full stop, still runs to the output limit.
 - **Counted loops.** A model can go round one sentence and number each round
   ("Turn 12: I looked at the note and saved it."), so no line is written twice.
   A hundred lines in a row are a loop when they are only one or two different

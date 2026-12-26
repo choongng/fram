@@ -1772,7 +1772,7 @@ def _detected_compat(provider: ProviderConfig, model: str) -> dict[str, Any]:
     )
     is_openai_responses = _provider_api(provider, model) == "openai-responses"
     is_nonstandard = is_cerebras or is_grok or is_together or is_deepseek or is_zai or is_moonshot
-    use_max_tokens = is_moonshot or is_together
+    use_max_tokens = is_moonshot or is_together or is_deepseek
     is_anthropic_api = urlsplit(base_url).hostname == urlsplit(DEFAULT_ANTHROPIC_BASE_URL).hostname
     return {
         "supportsStore": not is_nonstandard,
@@ -1812,6 +1812,11 @@ def _detected_compat(provider: ProviderConfig, model: str) -> dict[str, Any]:
         # templates and gateways, so a system note is user text unless a route
         # says it takes one.
         "supportsSystemNotes": False,
+        # DeepSeek's own API refuses a request with tools in thinking mode when
+        # an earlier reply lacks `reasoning_content`. The catalogs'
+        # `requiresReasoningContentOnAssistantMessages` is not read for this: it
+        # is also set on gateways, which take these requests as they are.
+        "reasoningContentOnEveryReply": is_deepseek,
     }
 
 

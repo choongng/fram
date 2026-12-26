@@ -24,7 +24,9 @@ from tau_agent.messages import (
     ThinkingContent,
     ToolCall,
     UserMessage,
+    content_filtered,
     reasoning_loop_cut,
+    text_loop_cut,
 )
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
@@ -149,6 +151,12 @@ LOOP_CUT_NUDGE = (
     "Your last reply hit the output limit before you acted, and its reasoning was "
     "dropped. Do not work the whole problem out again in your head: take the next "
     "concrete step now with a tool call, or answer briefly."
+)
+#: The follow-up to a turn whose text looped: that text is left out of the request.
+TEXT_LOOP_CUT_NUDGE = (
+    "Your last reply was stopped because it had started to repeat itself, and was "
+    "left out. Do not write it out again: take the next concrete step now with a "
+    "tool call, or answer briefly."
 )
 #: The follow-up to a turn cut at its thinking budget. Sent as a system note
 #: (`SYSTEM_NOTE`): a local server cannot change the thinking level for one
@@ -360,6 +368,9 @@ class OutputLimitNudges:
         if message.stop_reason != "length" or message.tool_calls:
             self._in_a_row = self._budget_cuts_in_a_row = 0
             return None
+        if content_filtered(message) and message.text.strip():
+            # What it said stands: asked to go on, it would be filtered again.
+            return None
         text = self._follow_up(message)
         budget_cut = text in (BUDGET_CUT_NUDGE, BUDGET_CUT_WRITE_NUDGE)
         if (
@@ -380,6 +391,8 @@ class OutputLimitNudges:
 
     def _follow_up(self, message: AssistantMessage) -> str:
         """What to ask after `message`, by how it was cut off."""
+        if text_loop_cut(message):
+            return TEXT_LOOP_CUT_NUDGE
         if reasoning_loop_cut(message):
             return LOOP_CUT_NUDGE
         if not any(d.type == REASONING_BUDGET_CUT for d in message.diagnostics or []):

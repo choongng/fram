@@ -464,7 +464,8 @@ async def test_after_compaction_the_open_handles_are_listed(tmp_path: Path) -> N
         [
             # Long enough that what a compaction keeps leaves the first
             # envelope to summarize.
-            _say("one " * 3000),
+            # Varied: a reply that repeats itself is cut as a loop.
+            _say(" ".join(f"word{n}" for n in range(3000))),
             _call("chat_reply", {"handle": "c2", "text": "x"}, "a"),
             _call("chat_reply", {"handle": "c1", "text": "still here"}, "b"),
             _say("done"),

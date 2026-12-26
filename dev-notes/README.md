@@ -32,6 +32,8 @@ User-facing documentation lives in `website/content/` and is published at
   `finishReason` before Tau reports successful completion.
 - `startup-thinking-level-fallback.md` — why startup resolves a valid thinking
   level per model instead of assuming the global `medium` default.
+- `deepseek-direct.md` — what requests to DeepSeek's own API do differently, and
+  what is still to be checked live.
 - `models-dev-catalog.md` — Pi-compatible build-time models.dev catalog
   generation, offline fallback, and snapshot refresh workflow.
 - `llama-cpp-phase-5.md` — built-in llama.cpp connection, safe state, `/local`,

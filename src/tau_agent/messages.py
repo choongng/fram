@@ -156,6 +156,9 @@ class AssistantMessageDiagnostic(WireModel):
 #: The diagnostic on a turn ended at the output limit because its reasoning
 #: looped rather than because it ran out: its reasoning is not replayed.
 REASONING_LOOP_CUT = "reasoning_loop_cut"
+#: What a `REASONING_LOOP_CUT`'s details hold under "in" when the turn's text
+#: looped, not its thinking: its text is not replayed either.
+LOOP_IN_TEXT = "text"
 #: The diagnostic on a turn stopped (as a length stop) because its thinking
 #: before its first tool call ran past the budget. Its details hold the budget:
 #: `{"chars": n, "tokens": n, "chars_per_token": x}`.
@@ -163,6 +166,9 @@ REASONING_BUDGET_CUT = "reasoning_budget_cut"
 #: The diagnostic on a turn ended at the output limit because the arguments of
 #: the tool call it was writing had started repeating one block of text.
 TOOL_CALL_LOOP_CUT = "tool_call_loop_cut"
+#: The diagnostic on a turn stopped (as a length stop) by the provider's content
+#: filter: it did not run out of room, and going on would meet the filter again.
+CONTENT_FILTERED = "content_filtered"
 
 
 StopReason = Literal["stop", "length", "toolUse", "error", "aborted"]
@@ -349,6 +355,16 @@ def reasoning_loop_cut(message: AssistantMessage) -> bool:
     )
 
 
+def text_loop_cut(message: AssistantMessage) -> bool:
+    """Whether the guard ended this turn at the output limit because its text
+    looped (`LOOP_IN_TEXT`)."""
+    return message.stop_reason == "length" and any(
+        diagnostic.type == REASONING_LOOP_CUT
+        and (diagnostic.details or {}).get("in") == LOOP_IN_TEXT
+        for diagnostic in message.diagnostics or []
+    )
+
+
 def reasoning_budget_cut(message: AssistantMessage) -> bool:
     """Whether this turn was ended at the output limit because its thinking ran
     past its budget."""
@@ -363,3 +379,8 @@ def tool_call_loop_cut(message: AssistantMessage) -> bool:
     return message.stop_reason == "length" and any(
         diagnostic.type == TOOL_CALL_LOOP_CUT for diagnostic in message.diagnostics or []
     )
+
+
+def content_filtered(message: AssistantMessage) -> bool:
+    """Whether the provider's content filter ended this turn."""
+    return any(diagnostic.type == CONTENT_FILTERED for diagnostic in message.diagnostics or [])

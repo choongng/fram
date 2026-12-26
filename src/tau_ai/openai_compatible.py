@@ -630,6 +630,11 @@ class _StreamParser(Protocol):
         ...
 
 
+#: Finish reasons that say the server gave up on the reply: DeepSeek's two, and
+#: OpenRouter's for an upstream that failed, where no `error` object says more.
+INTERRUPTED_FINISH_REASONS = frozenset({"insufficient_system_resource", "aborted", "error"})
+
+
 class _ChatStreamParser:
     """Parser for OpenAI `/chat/completions` SSE chunks."""
 
@@ -643,7 +648,8 @@ class _ChatStreamParser:
         self._content_parts: list[str] = []
         self._thinking_parts: list[str] = []
         self._thinking_signature: str | None = None
-        self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
+        # Each call with its index, in the order they began.
+        self._tool_calls: list[tuple[int, _ToolCallBuilder]] = []
         self._finish_reason: str | None = None
         self._done = False
         self._loop_cut: AssistantMessageDiagnostic | None = None
@@ -658,14 +664,41 @@ class _ChatStreamParser:
         thinking, or with a tool call still being written. A server that drops
         a request (a local one making room for another, say) closes the stream
         so. Text with neither marker is taken as a finished answer, since some
-        servers omit both."""
+        servers omit both. A finish reason that says the server gave up is a
+        cut whatever came before it."""
+        if self._finish_reason in INTERRUPTED_FINISH_REASONS:
+            return True
         if self._done or self._finish_reason:
             return False
-        return not self._content_parts or bool(self._tool_call_builders)
+        return not self._content_parts or bool(self._tool_calls)
 
     @property
     def writing_tool_call(self) -> bool:
-        return bool(self._tool_call_builders)
+        return bool(self._tool_calls)
+
+    def _tool_call_for(self, delta: Mapping[str, Any]) -> _ToolCallBuilder:
+        """The call `delta` goes on with, or a new one.
+
+        `index` says which, but some servers leave it out, send null, or number
+        every call of a reply 0, so a delta that plainly opens another call
+        gets one of its own."""
+        try:
+            index = int(delta["index"])
+        except (KeyError, TypeError, ValueError):
+            index = None
+        call_id = delta.get("id")
+        if index is not None:
+            same = [builder for at, builder in self._tool_calls if at == index]
+        else:
+            builders = [builder for _, builder in self._tool_calls]
+            same = [builder for builder in builders if call_id and builder.id == call_id]
+            same = same or builders
+            index = self._tool_calls[-1][0] if self._tool_calls else 0
+        if same and not same[-1].ended_before(delta):
+            return same[-1]
+        builder = _ToolCallBuilder()
+        self._tool_calls.append((index, builder))
+        return builder
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
@@ -729,8 +762,7 @@ class _ChatStreamParser:
 
         for tool_call_delta in _tool_call_deltas(delta):
             self.emitted_content = True
-            index = int(tool_call_delta.get("index", 0))
-            builder = self._tool_call_builders.setdefault(index, _ToolCallBuilder())
+            builder = self._tool_call_for(tool_call_delta)
             builder.add_delta(tool_call_delta)
             loop = builder.repeating() if self._cut_argument_loops else None
             if loop is not None:
@@ -743,7 +775,8 @@ class _ChatStreamParser:
         return events, False
 
     def finalize(self) -> list[ProviderEvent]:
-        tool_calls = [builder.build() for _, builder in sorted(self._tool_call_builders.items())]
+        in_order = sorted(self._tool_calls, key=lambda call: call[0])
+        tool_calls = [builder.build() for _, builder in in_order]
         events: list[ProviderEvent] = [
             ProviderToolCallEvent(tool_call=tool_call) for tool_call in tool_calls
         ]
@@ -969,6 +1002,24 @@ class _ToolCallBuilder:
         self._checked_at = self._chars
         return repeating_tail("".join(self.arguments_parts))
 
+    def ended_before(self, delta: Mapping[str, Any]) -> bool:
+        """Whether `delta` opens another call, this one being whole.
+
+        A new id alone does not say so: some servers send a fresh one with
+        every piece of the same call. It must name a tool too, after arguments
+        that are complete, or for another tool if there are none yet."""
+        call_id, function = delta.get("id"), delta.get("function")
+        name = function.get("name") if isinstance(function, Mapping) else None
+        if not name or not call_id or not self.id or call_id == self.id:
+            return False
+        last = next((part for part in reversed(self.arguments_parts) if part.strip()), None)
+        if last is None:
+            return bool(self.name) and name != self.name
+        # Checked first, so arguments still under way are not parsed each time.
+        return (
+            last.rstrip().endswith("}") and _loads_object("".join(self.arguments_parts)) is not None
+        )
+
     def add_delta(self, delta: Mapping[str, Any]) -> None:
         call_id = delta.get("id")
         if isinstance(call_id, str) and call_id:
@@ -1106,6 +1157,10 @@ def _build_chat_payload(
             ),
         ],
     }
+    if resolved_compat.get("reasoningContentOnEveryReply") is True:
+        _use_reasoning_content(
+            payload["messages"], fill=omit_reasoning or reasoning_effort not in {None, "none"}
+        )
     if prompt_cache_key is not None:
         payload["prompt_cache_key"] = prompt_cache_key
     if cache_prompt:
@@ -1397,7 +1452,7 @@ def _normalize_finish_reason(status: str | None, *, has_tool_calls: bool) -> str
     if has_tool_calls:
         return "tool_calls"
     if status == FILTERED_INCOMPLETE:
-        return "length"
+        return FILTERED_INCOMPLETE
     return "stop"
 
 
@@ -1489,6 +1544,21 @@ def _messages_to_openai_chat(
     if pending_tool_images:
         converted.append(_openai_tool_image_message(pending_tool_images))
     return converted
+
+
+def _use_reasoning_content(messages: JSONValue, *, fill: bool) -> None:
+    """Put each reply's reasoning under `reasoning_content`, the one name
+    DeepSeek's API reads, whatever server it came from. With `fill`, a reply
+    that has none gets an empty one, since the API asks for the field on all."""
+    assert isinstance(messages, list)
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for name in ("reasoning", "thinking"):
+            if name in message:
+                message["reasoning_content"] = message.pop(name)
+        if fill:
+            message.setdefault("reasoning_content", "")
 
 
 def _openai_tool_image_message(images: list[ImageContent]) -> dict[str, JSONValue]:
