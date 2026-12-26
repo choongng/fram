@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from json import JSONDecodeError, dumps, loads
+from json import dumps, loads
 from platform import machine, release, system
 from typing import Any, Literal, cast
 
@@ -52,6 +52,9 @@ from tau_ai.openai_cache import openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
+    STREAM_CUT_IN_ANSWER,
+    STREAM_CUT_IN_TOOL_CALL,
+    StreamCutShortError,
     provider_retry_event,
     retry_delay_seconds,
     wait_for_retry,
@@ -328,7 +331,11 @@ class OpenAICodexProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason="network error",
+                            reason=(
+                                str(exc)
+                                if isinstance(exc, StreamCutShortError)
+                                else "network error"
+                            ),
                             data={
                                 "error": str(exc),
                                 "error_type": type(exc).__name__,
@@ -697,6 +704,19 @@ async def _codex_provider_events(
             finish_reason = _finish_reason_from_response(event)
             usage = _usage_from_response(event) or usage
             break
+    else:
+        # The stream closed with no event that ends the response. What arrived
+        # must not run or pass for a whole answer. With nothing said yet, the
+        # request can be made again.
+        if signal is not None and signal.is_cancelled():
+            return
+        if active_tools or tool_calls:
+            yield ProviderErrorEvent(message=STREAM_CUT_IN_TOOL_CALL)
+            return
+        if content_parts:
+            yield ProviderErrorEvent(message=STREAM_CUT_IN_ANSWER)
+            return
+        raise StreamCutShortError
 
     content = assistant_content("".join(content_parts), tool_calls)
     if thinking_parts:
