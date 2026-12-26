@@ -7,6 +7,7 @@ from contextlib import aclosing
 from typing import Any, cast
 
 from tau_agent.messages import (
+    CONTENT_FILTERED,
     AssistantMessage,
     AssistantMessageDiagnostic,
     TextContent,
@@ -84,6 +85,8 @@ def _copy_replay_metadata(target: AssistantMessage, source: AssistantMessage) ->
 #: A Responses-API reply stopped by a content filter. Unlike the output limit,
 #: it says nothing about whether the last tool call was cut.
 FILTERED_INCOMPLETE = "incomplete:content_filter"
+#: The finish reasons of a reply stopped by a content filter.
+FILTERED_REASONS = frozenset({FILTERED_INCOMPLETE, "content_filter"})
 
 
 def responses_status(response: Mapping[str, Any]) -> str | None:
@@ -108,7 +111,7 @@ def _finish_reason(value: str | None, *, has_tools: bool) -> str:
         return "length"
     if has_tools or value in {"tool_calls", "tool_use", "toolUse"}:
         return "toolUse"
-    if value == FILTERED_INCOMPLETE:
+    if value in FILTERED_REASONS:
         return "length"
     return "stop"
 
@@ -259,6 +262,11 @@ async def canonicalize_provider_stream(
                     event.finish_reason,
                     has_tools=bool(final.tool_calls),
                 )  # type: ignore[assignment]
+                if final.stop_reason == "length" and event.finish_reason in FILTERED_REASONS:
+                    final.diagnostics = [
+                        *(final.diagnostics or []),
+                        AssistantMessageDiagnostic(type=CONTENT_FILTERED),
+                    ]
                 yield AssistantDoneEvent(reason=final.stop_reason, message=final)  # type: ignore[arg-type]
                 terminal = True
             elif isinstance(event, ProviderErrorEvent):

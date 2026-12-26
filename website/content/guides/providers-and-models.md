@@ -730,6 +730,14 @@ the partial call does not run. Answer text that arrived is not asked for again:
 the reply ends as an error that keeps it, but on chat completions it is kept as
 the answer, since some servers send neither marker.
 
+A chat completions reply that ends with a finish reason saying the server gave
+up (`insufficient_system_resource`, `aborted`, or `error` with no message of the
+server's own) did not finish either. It is retried if no answer had begun, and
+otherwise ends as an error that keeps the text.
+
+An answer stopped by the provider's content filter is kept, marked as cut off,
+and the model is not asked to go on.
+
 An error the server sends inside the stream, or a plain JSON body from a server
 that ignores streaming, ends the reply as an error with the server's own message
 and is not retried. The exception is Anthropic's transient stream errors

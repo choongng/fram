@@ -10,7 +10,9 @@ import pytest
 
 from tau_agent import AgentMessage, AssistantMessage, ProviderRetryEvent, UserMessage
 from tau_agent.loop import run_agent_loop
+from tau_agent.messages import content_filtered
 from tau_ai import OpenAICompatibleConfig, OpenAICompatibleProvider
+from tau_coding.guards import OutputLimitNudges
 from tau_coding.session_types import is_context_overflow_error
 
 pytestmark = pytest.mark.anyio
@@ -151,3 +153,38 @@ async def test_a_json_body_instead_of_a_stream_is_an_error_not_retried() -> None
     assert requests == 1 and retries == []
     assert reply.stop_reason == "error"
     assert "not an event stream: streaming is not supported" in (reply.error_message or "")
+
+
+def _gave_up(reason: str) -> dict[str, object]:
+    return {"choices": [{"delta": {}, "finish_reason": reason}]}
+
+
+@pytest.mark.parametrize("reason", ["insufficient_system_resource", "aborted", "error"])
+async def test_a_reply_the_server_gave_up_on_is_not_taken_as_finished(reason: str) -> None:
+    gave_up = _gave_up(reason)
+
+    # Nothing said yet: asked again.
+    reply, requests, _ = await _reply(
+        [_body([THINKING, gave_up], done=True), _body([ANSWER], done=True)]
+    )
+    assert requests == 2 and reply.stop_reason == "stop"
+
+    # Part of an answer: an error that keeps it.
+    reply, requests, _ = await _reply([_body([TEXT, gave_up], done=True)])
+    assert requests == 1 and reply.stop_reason == "error"
+    assert reply.text == "The release added..."
+    assert reply.error_message == "the stream ended before the model finished its answer"
+
+    # Part of a tool call: an error, and the call does not run.
+    reply, requests, _ = await _reply([_body([TOOL_START, gave_up], done=True)])
+    assert requests == 1 and reply.stop_reason == "error"
+    assert not reply.tool_calls
+
+
+async def test_an_answer_stopped_by_a_content_filter_is_marked_as_cut_off() -> None:
+    reply, requests, _ = await _reply([_body([TEXT, _gave_up("content_filter")], done=True)])
+    assert requests == 1 and reply.stop_reason == "length"
+    assert reply.text == "The release added..."
+    # It did not run out of room, so it is not asked to go on.
+    assert content_filtered(reply)
+    assert OutputLimitNudges(lambda: []).after_turn(reply) is None

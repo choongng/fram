@@ -630,6 +630,11 @@ class _StreamParser(Protocol):
         ...
 
 
+#: Finish reasons that say the server gave up on the reply: DeepSeek's two, and
+#: OpenRouter's for an upstream that failed, where no `error` object says more.
+INTERRUPTED_FINISH_REASONS = frozenset({"insufficient_system_resource", "aborted", "error"})
+
+
 class _ChatStreamParser:
     """Parser for OpenAI `/chat/completions` SSE chunks."""
 
@@ -658,7 +663,10 @@ class _ChatStreamParser:
         thinking, or with a tool call still being written. A server that drops
         a request (a local one making room for another, say) closes the stream
         so. Text with neither marker is taken as a finished answer, since some
-        servers omit both."""
+        servers omit both. A finish reason that says the server gave up is a
+        cut whatever came before it."""
+        if self._finish_reason in INTERRUPTED_FINISH_REASONS:
+            return True
         if self._done or self._finish_reason:
             return False
         return not self._content_parts or bool(self._tool_call_builders)
@@ -1397,7 +1405,7 @@ def _normalize_finish_reason(status: str | None, *, has_tool_calls: bool) -> str
     if has_tool_calls:
         return "tool_calls"
     if status == FILTERED_INCOMPLETE:
-        return "length"
+        return FILTERED_INCOMPLETE
     return "stop"
 
 

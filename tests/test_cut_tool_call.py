@@ -267,7 +267,7 @@ def test_a_content_filter_does_not_mark_a_tool_call_as_cut() -> None:
     status = responses_status(response)
 
     assert responses_finish_reason(status, has_tool_calls=True) == "tool_calls"
-    assert responses_finish_reason(status, has_tool_calls=False) == "length"
+    assert responses_finish_reason(status, has_tool_calls=False) == status
     assert stream_finish_reason(status, has_tools=True) == "toolUse"
     assert stream_finish_reason(status, has_tools=False) == "length"
     limit = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}

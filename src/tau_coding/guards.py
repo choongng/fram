@@ -24,6 +24,7 @@ from tau_agent.messages import (
     ThinkingContent,
     ToolCall,
     UserMessage,
+    content_filtered,
     reasoning_loop_cut,
 )
 from tau_agent.tools import AgentTool, AgentToolResult
@@ -359,6 +360,9 @@ class OutputLimitNudges:
                 self._unanswered_this_run += 1
         if message.stop_reason != "length" or message.tool_calls:
             self._in_a_row = self._budget_cuts_in_a_row = 0
+            return None
+        if content_filtered(message) and message.text.strip():
+            # What it said stands: asked to go on, it would be filtered again.
             return None
         text = self._follow_up(message)
         budget_cut = text in (BUDGET_CUT_NUDGE, BUDGET_CUT_WRITE_NUDGE)

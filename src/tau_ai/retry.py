@@ -34,8 +34,9 @@ STREAM_CUT_IN_ANSWER = "the stream ended before the model finished its answer"
 
 class StreamCutShortError(httpx2.RemoteProtocolError):
     """A stream ended before the model finished (a chat stream with no `[DONE]`
-    and no finish reason, a Responses stream with no terminal event), before
-    any answer. Retried like a dropped connection."""
+    and no finish reason, or one that says the server gave up, a Responses
+    stream with no terminal event), before any answer. Retried like a dropped
+    connection."""
 
     def __init__(self) -> None:
         super().__init__(STREAM_CUT_SHORT)

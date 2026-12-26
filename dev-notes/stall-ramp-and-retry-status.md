@@ -70,6 +70,16 @@ With a tool call still being written, the reply ends as an error and the partial
 call never runs. Text that arrived with neither marker is kept as the answer, as
 before, since some servers send neither.
 
+A finish reason can also say that the server gave up: DeepSeek's
+`insufficient_system_resource` and `aborted`, and the `error` OpenRouter gives
+for an upstream that failed (`INTERRUPTED_FINISH_REASONS`). Where an `error`
+object comes with it, that is reported instead, as below. `cut_short` is then
+true whatever arrived, text included, so the request is retried if nothing was
+said and is an error that keeps the text if something was. `content_filter` with
+no tool call is marked `length`, as it is on a Responses stream. Both carry a
+`CONTENT_FILTERED` diagnostic, so an answer the filter stopped does not get the
+output-limit follow-up: it had room left, and would be filtered again.
+
 Two server answers that used to look like a cut are errors in their own right. A
 top-level `error` in a chat stream chunk becomes a `ProviderErrorEvent` with the
 server's text, so `is_context_overflow_error` can match it; a 200 response with
