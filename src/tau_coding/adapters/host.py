@@ -302,16 +302,30 @@ class AdapterHost:
     async def poll_once(self) -> int:
         """Poll every adapter once and route what it reports. Returns the count."""
         count = 0
-        for adapter in self._registry:
-            events, cursor = await adapter.poll(self.store.cursor(adapter.name))
-            for event in events:
-                if event.scope.adapter != adapter.name:
-                    _logger.warning("adapter %r reported an event for %r", adapter.name, event)
-                    continue
-                await self.dispatch(event)
-                count += 1
-            # Saved once the events are recorded, so a crash re-reads them.
-            self.store.save_cursor(adapter.name, cursor)
+        loop = asyncio.get_running_loop()
+        saves: list[asyncio.Future[None]] = []
+        try:
+            for adapter in self._registry:
+                before = self.store.cursor(adapter.name)
+                events, cursor = await adapter.poll(before)
+                for event in events:
+                    if event.scope.adapter != adapter.name:
+                        _logger.warning("adapter %r reported an event for %r", adapter.name, event)
+                        continue
+                    await self.dispatch(event)
+                    count += 1
+                # Saved once the events are recorded, so a crash re-reads them,
+                # and only when it moved. A save waits for the disk, which can
+                # take seconds on a busy machine, so it is done in a thread.
+                if cursor != before:
+                    saves.append(
+                        loop.run_in_executor(None, self.store.save_cursor, adapter.name, cursor)
+                    )
+        finally:
+            # Waited for together at the end, so that a run shared by several
+            # adapters starts with what all of them reported.
+            if saves:
+                await asyncio.shield(asyncio.gather(*saves))
         return count
 
     def principals(self) -> PrincipalTable:

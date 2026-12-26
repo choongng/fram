@@ -114,7 +114,7 @@ def prepare_edit_arguments(arguments: object) -> Mapping[str, object]:
     if isinstance(edits_value, str):
         try:
             parsed = json.loads(edits_value)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, list):
             prepared["edits"] = parsed

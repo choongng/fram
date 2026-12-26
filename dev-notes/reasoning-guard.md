@@ -9,6 +9,12 @@ budget. `guards.py` then queues a follow-up asking the model to act.
 - **Loop cut.** `ReasoningLoopDetector` looks for repeated lines and sentences.
   The looped passage is dropped from later requests, so the model doesn't
   continue it.
+- **Counted loops.** A model can go round one sentence and number each round
+  ("Turn 12: I looked at the note and saved it."), so no line is written twice.
+  A hundred lines in a row are a loop when they are only one or two different
+  ones, a counter before five words or more left aside. A shorter list of checks
+  that all find the same, a list with three or more verdicts, table rows, sums
+  and "Test 12: passed" down a list are not loops.
 - **Budget cut.** A per-turn budget in characters. The reasoning is kept, so the
   next reply can build on it. A token budget converts to characters at the
   model's measured thinking ratio.

@@ -469,7 +469,7 @@ class ProjectTrustStore:
             return {}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ProjectTrustError(
                 f"Could not read project trust store {self.path}: {exc}"
             ) from exc

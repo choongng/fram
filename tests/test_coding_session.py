@@ -437,7 +437,9 @@ async def test_session_export_writes_jsonl_to_destination_directory(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_prompt_logs_unexpected_agent_call_exception(tmp_path: Path) -> None:
+async def test_a_provider_exception_ends_the_prompt_as_an_error_and_is_logged(
+    tmp_path: Path,
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     tau_paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
     session = await CodingSession.load(
@@ -453,21 +455,24 @@ async def test_prompt_logs_unexpected_agent_call_exception(tmp_path: Path) -> No
         )
     )
 
-    with pytest.raises(RuntimeError, match="provider exploded"):
-        await _collect_session_events(session.prompt("Hello"))
+    await _collect_session_events(session.prompt("Hello"))
 
+    reply = session.messages[-1]
+    assert isinstance(reply, AssistantMessage)
+    assert reply.stop_reason == "error"
+    assert "provider exploded" in (reply.error_message or "")
     log_path = tau_paths.agent_calls_log_path
     assert session.last_diagnostic_log_path == log_path
     entry = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
-    assert entry["kind"] == "exception"
-    assert entry["phase"] == "agent_loop"
+    assert entry["kind"] == "assistant_error"
     assert entry["provider_name"] == "fake-provider"
     assert entry["model"] == "fake"
     assert entry["session_id"] == "session-1"
     assert entry["cwd"] == str(tmp_path)
-    assert entry["exception"]["type"] == "RuntimeError"
-    assert entry["exception"]["message"] == "provider exploded"
-    assert "provider exploded" in entry["exception"]["traceback"]
+    exception = entry["error"]["exception"]
+    assert exception["type"] == "RuntimeError"
+    assert exception["message"] == "provider exploded"
+    assert "in iterator" in exception["traceback"]
     assert "Hello" not in log_path.read_text(encoding="utf-8")
 
 

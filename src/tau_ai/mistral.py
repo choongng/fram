@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
-from json import JSONDecodeError, dumps, loads
+from json import dumps, loads
 from typing import Any, Protocol
 
 import httpx2
@@ -41,6 +41,9 @@ from tau_ai.http_errors import provider_http_error_message
 from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
+    STREAM_CUT_IN_ANSWER,
+    STREAM_CUT_IN_TOOL_CALL,
+    StreamCutShortError,
     provider_retry_event,
     retry_delay_seconds,
     wait_for_retry,
@@ -176,6 +179,22 @@ class MistralConversationsProvider:
                                 yield parser_event
                             if stop:
                                 break
+                        if signal is not None and signal.is_cancelled():
+                            return
+                        if not parser.finished:
+                            if parser.answer_started:
+                                # What arrived must not run or pass for a whole
+                                # answer, and asking again would repeat it.
+                                yield ProviderErrorEvent(
+                                    message=(
+                                        STREAM_CUT_IN_TOOL_CALL
+                                        if parser.writing_tool_call
+                                        else STREAM_CUT_IN_ANSWER
+                                    ),
+                                    data={"attempts": attempt + 1},
+                                )
+                                return
+                            raise StreamCutShortError
                         for parser_event in parser.finalize():
                             yield parser_event
                         return
@@ -189,7 +208,11 @@ class MistralConversationsProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason="network error",
+                            reason=(
+                                str(exc)
+                                if isinstance(exc, StreamCutShortError)
+                                else "network error"
+                            ),
                             data={"error": str(exc), "error_type": type(exc).__name__},
                         )
                         attempt += 1
@@ -227,9 +250,24 @@ class _MistralStreamParser:
         self._thinking_parts: list[str] = []
         self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
         self._finish_reason: str | None = None
+        self._done = False
+
+    @property
+    def finished(self) -> bool:
+        """Whether the server said the reply was over: `[DONE]` or a finish reason."""
+        return self._done or self._finish_reason is not None
+
+    @property
+    def answer_started(self) -> bool:
+        return bool(self._content_parts or self._tool_call_builders)
+
+    @property
+    def writing_tool_call(self) -> bool:
+        return bool(self._tool_call_builders)
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
+            self._done = True
             return [], True
         chunk = _loads_object(event)
         if chunk is None:
@@ -284,13 +322,13 @@ class _ToolCallBuilder:
 
     def add_delta(self, delta: Mapping[str, Any]) -> None:
         call_id = delta.get("id")
-        if isinstance(call_id, str) and call_id != "null":
+        if isinstance(call_id, str) and call_id and call_id != "null":
             self.id = call_id
         function = delta.get("function")
         if not isinstance(function, Mapping):
             return
         name = function.get("name")
-        if isinstance(name, str):
+        if isinstance(name, str) and name:
             self.name = name
         arguments = function.get("arguments")
         if isinstance(arguments, str):
@@ -471,7 +509,7 @@ def _parse_sse_line(line: str) -> str | None:
 def _loads_object(value: str) -> dict[str, JSONValue] | None:
     try:
         loaded = loads(value)
-    except JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return loaded if isinstance(loaded, dict) else None
 

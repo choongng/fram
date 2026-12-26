@@ -70,6 +70,17 @@ REASONING_LOOP_WINDOW = 64
 REASONING_LOOP_RUN_CHARS = 2_000
 REASONING_LOOP_RUN_UNIT = 40
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+#: A counter that begins a line, with at most a word before it: "12." or
+#: "Turn 12:". A loop that counts writes no line twice, so it is a loop too when
+#: the last REASONING_LOOP_COUNTED_LINES lines hold at most
+#: REASONING_LOOP_COUNTED_DISTINCT different ones, a line with a counter before
+#: REASONING_LOOP_COUNTED_WORDS words or more being taken without it. The run is
+#: long because a sound list of checks may give most of its items one verdict.
+#: "Test 12: passed" down a list is no loop at any length.
+_LINE_COUNTER = re.compile(r"[^\w\n]{0,4}(?:[^\W\d_]+ )?#?\d+[*_]{0,2}[.:)][*_]{0,2}\s+")
+REASONING_LOOP_COUNTED_WORDS = 5
+REASONING_LOOP_COUNTED_LINES = 100
+REASONING_LOOP_COUNTED_DISTINCT = 2
 
 #: Characters a turn may think before its first tool call, when the environment
 #: sets it. Characters can be counted live from the stream, while
@@ -136,6 +147,15 @@ def parse_reasoning_guard(value: str) -> ReasoningGuardSetting:
     raise ValueError(f"Expected on, off or a positive number of characters, got {value.strip()!r}.")
 
 
+def _uncounted(line: str) -> str:
+    """`line` without its counter where a sentence follows, else as it is."""
+    counter = _LINE_COUNTER.match(line)
+    if counter is None:
+        return line
+    rest = line[counter.end() :]
+    return rest if len(rest.split()) >= REASONING_LOOP_COUNTED_WORDS else line
+
+
 class ReasoningLoopDetector:
     """Report, as reasoning streams in, when it has started looping."""
 
@@ -152,6 +172,7 @@ class ReasoningLoopDetector:
         self._top = 0
         self._window: deque[str] = deque()
         self._window_counts: Counter[str] = Counter()
+        self._counted: deque[str] = deque(maxlen=REASONING_LOOP_COUNTED_LINES)
         self.details: dict[str, JSONValue] = {}
 
     def feed(self, delta: str) -> bool:
@@ -164,7 +185,7 @@ class ReasoningLoopDetector:
             self._sentence, self._sentences = [], 0
             self._sentence_counts.clear()
             for line in ended:
-                if self._add(line.strip()):
+                if self._add(line.strip()) or self._counts_up(line.strip()):
                     return True
         if rest:
             self._line.append(rest)
@@ -203,6 +224,19 @@ class ReasoningLoopDetector:
                     repeated, count, lines=REASONING_LOOP_WINDOW, distinct=len(self._window_counts)
                 )
         return False
+
+    def _counts_up(self, line: str) -> bool:
+        """Whether the latest lines are one or two, but for their counters."""
+        if not line:
+            return False
+        self._counted.append(_uncounted(line))
+        if len(self._counted) < REASONING_LOOP_COUNTED_LINES:
+            return False
+        distinct = set(self._counted)
+        if len(distinct) > REASONING_LOOP_COUNTED_DISTINCT:
+            return False
+        repeated, count = Counter(self._counted).most_common(1)[0]
+        return self._found(repeated, count, lines=len(self._counted), distinct=len(distinct))
 
     def _run_loops(self) -> bool:
         """Whether the line being written is one short unit over and over."""

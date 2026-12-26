@@ -1164,7 +1164,7 @@ def _parse_sse_line(line: str) -> str | None:
 def _loads_object(text: str) -> dict[str, Any] | None:
     try:
         value = loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 

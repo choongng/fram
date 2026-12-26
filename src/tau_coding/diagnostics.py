@@ -69,6 +69,9 @@ class AgentCallDiagnosticLogger:
         provider = _provider_error_details(message)
         if provider:
             error["provider"] = provider
+        exception = _provider_exception(message)
+        if exception:
+            error["exception"] = exception
         entry["error"] = error
         self._append(entry)
         return self.path
@@ -131,6 +134,19 @@ def _provider_error_details(message: AssistantMessage) -> dict[str, Any]:
             if event_details:
                 details["event"] = event_details
         return details
+    return {}
+
+
+def _provider_exception(message: AssistantMessage) -> dict[str, str]:
+    """The exception a provider let out, if that is what ended the reply."""
+    for diagnostic in message.diagnostics or []:
+        if diagnostic.type == "provider_error" and diagnostic.error is not None:
+            error = diagnostic.error
+            return {
+                "type": error.name or "",
+                "message": error.message,
+                "traceback": error.stack or "",
+            }
     return {}
 
 

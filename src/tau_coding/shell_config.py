@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from json import JSONDecodeError, loads
+from json import loads
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +66,7 @@ def load_shell_settings(paths: TauPaths | None = None) -> ShellSettings:
         return ShellSettings()
     try:
         raw = loads(path.read_text(encoding="utf-8"))
-    except JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ShellConfigError(f"Shell settings are not valid JSON: {path}") from exc
     if not isinstance(raw, dict):
         raise ShellConfigError("Shell settings must be a JSON object")

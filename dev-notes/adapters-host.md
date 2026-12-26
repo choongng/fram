@@ -53,7 +53,10 @@ or provider error stays unfinished and is recorded in `AdapterHost.failures`.
   scope is woken again. Delivered events are removed from the backlog by
   content, so events recorded meanwhile stay.
 - The host saves an adapter's cursor only after its events are recorded. An
-  adapter may report the same state twice, so policies must be idempotent.
+  adapter may report the same state twice, so policies must be idempotent. The
+  save waits for the disk, which can take many seconds on a busy machine, so it
+  runs in a thread, and an unchanged cursor is not saved at all. `poll_once`
+  returns once the saves are done. A cancel does not stop a save that has begun.
 
 ## Principals, memory and the audience rule
 

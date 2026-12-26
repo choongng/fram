@@ -215,6 +215,10 @@ from its last run, or that has not run before, since it may have changed files
 too. A call refused once is still refused after such a clear as soon as it gives
 the same result again, unless it gave a different one in between.
 
+A `bash` command that sleeps, such as `sleep 30; tail job.log`, may give the
+same result five times, since that says only that the job is still running.
+After ten waits with nothing new, it counts as any other command.
+
 Tau also refuses a `bash` command that runs one of the session's tools as a
 program, unless a program by that name exists on your `PATH`.
 

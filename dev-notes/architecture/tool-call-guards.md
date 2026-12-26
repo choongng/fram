@@ -43,6 +43,15 @@ and the same test run again is therefore not a repeat, while two commands taken
 in turn with unchanging results are still caught, one round later than other
 tools.
 
+A command that waits, as `sleep 30; tail job.log` does, polls a job, and the
+same result says only that the job goes on. Such a command may give the same
+result five times before it is refused, and the refusal says to wait longer in
+one command. A wait also makes other calls' earlier results stop counting, so
+`sleep 30` and `tail job.log` sent as two calls work the same way. After ten
+waits with no new result from any call, a wait counts as any other call does, so
+waits of different lengths taken in turn end too. A `sleep` in a heredoc or in
+quotes does not count as a wait.
+
 Both hooks must be set again when a session adopts a replacement harness after
 `/new` or `/resume`, or the hook stays bound to the discarded session.
 
