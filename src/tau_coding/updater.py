@@ -356,7 +356,7 @@ def installed_direct_url() -> str | None:
         return None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return "an unrecognized direct source"
     url = data.get("url") if isinstance(data, dict) else None
     return url if isinstance(url, str) and url else "an unrecognized direct source"

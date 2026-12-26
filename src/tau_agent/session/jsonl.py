@@ -28,7 +28,7 @@ def entry_from_json_line(line: str, *, line_number: int | None = None) -> Sessio
         payload = json.loads(line)
         migrated = _migrate_session_entry(payload, legacy_label_target_id=None)
         return _SESSION_ENTRY_ADAPTER.validate_python(migrated)
-    except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+    except (ValidationError, TypeError, ValueError, RecursionError) as exc:
         raise SessionJsonlError(f"Invalid session entry{location}: {exc}") from exc
 
 
@@ -46,7 +46,7 @@ def entries_from_json_lines(lines: list[str]) -> list[SessionEntry]:
             continue
         try:
             decoded.append((index, json.loads(line)))
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise SessionJsonlError(f"Invalid session entry on line {index}: {exc}") from exc
 
     legacy_target_id = _legacy_label_target_id([value for _line, value in decoded])

@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from functools import cache, partial
 from importlib.resources import files
-from json import JSONDecodeError, loads
+from json import loads
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -555,7 +555,7 @@ def parse_custom_tui_themes(
             if file.text is None:
                 raise OSError(file.error)
             data = loads(file.text)
-        except (OSError, JSONDecodeError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             diagnostics.append(
                 ResourceDiagnostic(
                     kind="invalid-theme",

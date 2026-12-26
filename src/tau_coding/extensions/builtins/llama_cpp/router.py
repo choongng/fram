@@ -257,7 +257,7 @@ def _forward_download_progress(
 ) -> None:
     try:
         event = json.loads(data)
-    except (json.JSONDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return
     if not isinstance(event, Mapping):
         return

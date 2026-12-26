@@ -1179,7 +1179,7 @@ def _split_tool_call_id(value: str) -> tuple[str, str | None]:
 def _loads_object(value: str) -> dict[str, JSONValue] | None:
     try:
         loaded = loads(value)
-    except JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(loaded, dict):
         return loaded

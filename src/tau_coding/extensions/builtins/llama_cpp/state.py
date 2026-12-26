@@ -222,7 +222,7 @@ class LlamaCppStateStore:
             return None, {}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise LlamaCppStateError(f"Could not read llama.cpp state: {exc}") from exc
         if not isinstance(payload, dict):
             raise LlamaCppStateError("Llama.cpp state must be a JSON object")

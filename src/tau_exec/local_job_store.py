@@ -705,12 +705,7 @@ def _read_job(directory: Path) -> JobRecord:
     manifest = directory / MANIFEST_NAME
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (
-        OSError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        ValueError,
-    ) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         # Nothing could be read, so the row has only the directory to name it.
         return _unreadable(directory, f"manifest unreadable: {exc}")
     if not isinstance(data, dict):
@@ -776,7 +771,7 @@ def _read_marker(
 ) -> tuple[int | None, float | None, str | None] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None

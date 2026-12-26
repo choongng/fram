@@ -14,7 +14,7 @@ import hashlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import replace
-from json import JSONDecodeError, dumps, loads
+from json import dumps, loads
 from typing import Any, Protocol
 
 import httpx2
@@ -1588,7 +1588,7 @@ def _parse_sse_line(line: str) -> str | None:
 def _loads_object(value: str) -> dict[str, JSONValue] | None:
     try:
         loaded = loads(value)
-    except JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(loaded, dict):
         return loaded

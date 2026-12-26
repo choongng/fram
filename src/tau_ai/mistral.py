@@ -471,7 +471,7 @@ def _parse_sse_line(line: str) -> str | None:
 def _loads_object(value: str) -> dict[str, JSONValue] | None:
     try:
         loaded = loads(value)
-    except JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return loaded if isinstance(loaded, dict) else None
 
