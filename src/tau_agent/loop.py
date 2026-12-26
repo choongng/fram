@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+import traceback
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import aclosing
 from inspect import isawaitable
 from time import monotonic_ns
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from tau_agent.cache_hints import long_lived_conversation
 from tau_agent.events import (
@@ -27,7 +29,9 @@ from tau_agent.events import (
 from tau_agent.messages import (
     AgentMessage,
     AssistantContent,
+    AssistantDiagnosticError,
     AssistantMessage,
+    AssistantMessageDiagnostic,
     ResponseTiming,
     TextContent,
     ThinkingContent,
@@ -450,25 +454,61 @@ async def _assistant_events(
     signal: CancellationToken | None,
     session_id: str | None,
 ) -> AsyncIterator[AgentEvent]:
-    source: AsyncIterator[AssistantMessageEvent] = provider.stream_response(
-        model=model,
-        system=system,
-        messages=messages,
-        tools=tools,
-        signal=signal,
-        session_id=session_id,
-    )
-    started = False
+    """Send one request and pass its reply on as message events.
+
+    The reply always ends in a `MessageEndEvent`. A cancel while the provider
+    is silent ends it as aborted, and an exception the provider lets out ends
+    it as an error, each with what had arrived.
+    """
+
+    def request() -> AsyncIterator[AssistantMessageEvent]:
+        return provider.stream_response(
+            model=model,
+            system=system,
+            messages=messages,
+            tools=tools,
+            signal=signal,
+            session_id=session_id,
+        )
+
+    async with aclosing(_until_aborted(request, signal)) as source:
+        async for event in _reply_events(source, model=model, signal=signal):
+            yield event
+
+
+async def _reply_events(
+    source: AsyncIterator[AssistantMessageEvent],
+    *,
+    model: str,
+    signal: CancellationToken | None,
+) -> AsyncIterator[AgentEvent]:
+    started = finished = False
+    partial = AssistantMessage(content=[], model=model)
     provider_elapsed_ns = 0
     first_output_elapsed_ns: int | None = None
-    source_iterator = source.__aiter__()
     while True:
         wait_started_ns = monotonic_ns()
+        failure: AssistantMessage | None = None
         try:
-            event = await anext(source_iterator)
+            event = await anext(source)
         except StopAsyncIteration:
             break
+        except _StreamAborted:
+            failure = partial.model_copy(
+                update={"stop_reason": "aborted", "error_message": "Operation aborted"}
+            )
+        except Exception as exc:  # noqa: BLE001 - a provider must not end the run unanswered
+            failure = _stream_failure(partial, exc)
         provider_elapsed_ns += max(0, monotonic_ns() - wait_started_ns)
+        if failure is not None:
+            if finished:
+                # The reply was already whole: only the stream's end went wrong.
+                break
+            failure.timing = _response_timing(first_output_elapsed_ns, provider_elapsed_ns)
+            if not started:
+                yield MessageStartEvent(message=failure)
+            yield MessageEndEvent(message=failure)
+            break
         if first_output_elapsed_ns is None and isinstance(
             event,
             (
@@ -482,8 +522,10 @@ async def _assistant_events(
             first_output_elapsed_ns = provider_elapsed_ns
         if isinstance(event, AssistantStartEvent):
             started = True
+            partial = event.partial
             yield MessageStartEvent(message=event.partial)
         elif isinstance(event, AssistantDoneEvent):
+            finished = True
             event.message.timing = _response_timing(
                 first_output_elapsed_ns,
                 provider_elapsed_ns,
@@ -492,6 +534,7 @@ async def _assistant_events(
                 yield MessageStartEvent(message=event.message)
             yield MessageEndEvent(message=event.message)
         elif isinstance(event, AssistantErrorEvent):
+            finished = True
             if event.reason == "error" and signal is not None and signal.is_cancelled():
                 # A stream cut by a cancel stops with no terminal event, which
                 # the provider bridge reports as its own error. The caller
@@ -513,6 +556,7 @@ async def _assistant_events(
             # as its own status event for frontends to show. The time to first
             # output is taken from the attempt whose output is kept.
             first_output_elapsed_ns = None
+            partial = partial.model_copy(update={"content": []})
             yield ProviderRetryEvent(
                 attempt=event.attempt,
                 max_attempts=event.max_attempts,
@@ -520,10 +564,106 @@ async def _assistant_events(
                 message=event.message,
             )
         else:
+            partial = event.partial
             yield MessageUpdateEvent(
                 message=event.partial,
                 assistant_message_event=event,
             )
+
+
+def _stream_failure(partial: AssistantMessage, exc: Exception) -> AssistantMessage:
+    """`partial`, ended as an error by an exception the provider let out."""
+    diagnostic = AssistantMessageDiagnostic(
+        type="provider_error",
+        error=AssistantDiagnosticError(
+            name=type(exc).__name__,
+            message=str(exc),
+            stack="".join(traceback.format_exception(exc)),
+        ),
+    )
+    return partial.model_copy(
+        update={
+            "stop_reason": "error",
+            "error_message": f"Provider stream failed: {type(exc).__name__}: {exc}",
+            "diagnostics": [*(partial.diagnostics or []), diagnostic],
+        }
+    )
+
+
+#: How long a stream given up on may take to close its connection.
+_STREAM_CLOSE_SECONDS = 1.0
+
+
+class _StreamAborted(Exception):
+    """The run was aborted while its provider was silent."""
+
+
+async def _until_aborted(
+    request: Callable[[], AsyncIterator[AssistantMessageEvent]],
+    signal: CancellationToken | None,
+) -> AsyncGenerator[AssistantMessageEvent]:
+    """Pass on the events of `request`'s stream, raising `_StreamAborted` when
+    `signal` is cancelled while the stream is silent.
+
+    A provider looks at the signal between the lines it receives, so while a
+    server says nothing, as when it reads a long prompt, a cancel would wait
+    for its next line. Here the wait is given up and the stream closed.
+
+    One task reads the whole stream, since a stream may hold a timeout that has
+    to be left in the task that entered it. It reads an event only when asked
+    for one, as if the caller read the stream itself.
+    """
+    if signal is None:
+        async for event in request():
+            yield event
+        return
+    asked = asyncio.Event()
+    given_up = False
+    answer: asyncio.Future[AssistantMessageEvent]
+
+    async def read() -> None:
+        await asked.wait()
+        source = request()
+        try:
+            async for event in source:
+                if given_up:  # The stream went on after its cancel.
+                    return
+                asked.clear()
+                answer.set_result(event)
+                await asked.wait()
+        finally:
+            aclose = getattr(source, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+    reader = asyncio.create_task(read())
+    waited: set[asyncio.Future[Any]]
+    try:
+        while True:
+            answer = asyncio.get_running_loop().create_future()
+            asked.set()
+            while not answer.done():
+                waited = {answer, reader}
+                await asyncio.wait(
+                    waited,
+                    timeout=_ABORT_POLL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if answer.done():
+                    break
+                if reader.done():
+                    reader.result()
+                    return
+                if signal.is_cancelled():
+                    raise _StreamAborted
+            yield answer.result()
+    finally:
+        given_up = True
+        if not reader.done():
+            reader.cancel()
+            await asyncio.wait({reader}, timeout=_STREAM_CLOSE_SECONDS)
+        if reader.done() and not reader.cancelled():
+            reader.exception()  # Looked at, so that asyncio does not log it.
 
 
 async def timed_response(
@@ -667,8 +807,8 @@ async def _checked_arguments(
     return arguments, argument_problems(tool.parameters, arguments)
 
 
-#: How often a pending preparer's wait looks at the cancellation signal, which
-#: can be asked whether it is cancelled but cannot be awaited.
+#: How often a wait on a provider or a preparer looks at the cancellation signal,
+#: which can be asked whether it is cancelled but cannot be awaited.
 _ABORT_POLL_SECONDS = 0.05
 
 

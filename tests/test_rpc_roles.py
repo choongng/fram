@@ -6,6 +6,7 @@ import anyio
 import pytest
 
 from rpc_helpers import GatedProvider, WireClient
+from tau_agent import AgentStartEvent
 from tau_coding import CodingSession
 from tau_coding.extensions import LoopAPI
 from tau_coding.extensions.loader import LoadedExtension
@@ -582,20 +583,17 @@ async def test_dialog_events_and_an_error_event_are_numbered_like_any_other(
     assert [record["seq"] for record in records] == sorted(record["seq"] for record in records)  # type: ignore[type-var]
 
 
-class _BrokenProvider:
-    """A provider that fails in a way nobody planned for."""
-
-    async def stream_response(self, **kwargs: object):  # type: ignore[no-untyped-def]
-        del kwargs
-        raise KeyError("no such thing")
-        yield  # pragma: no cover - makes this an async generator
-
-
 @pytest.mark.anyio
-async def test_a_provider_that_raises_what_nobody_planned_for_ends_no_server(
-    tmp_path: Path,
+async def test_a_prompt_that_raises_what_nobody_planned_for_ends_no_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    session = await load_session(tmp_path, _BrokenProvider())
+    session = await load_session(tmp_path, GatedProvider(tool_turn_streams()))
+
+    async def broken(*_args: object, **_kwargs: object):  # type: ignore[no-untyped-def]
+        yield AgentStartEvent()
+        raise KeyError("no such thing")
+
+    monkeypatch.setattr(session._harness, "prompt_message", broken)
     core = RpcCore(session)
 
     async with core.running(), anyio.create_task_group() as tasks:
