@@ -196,6 +196,26 @@ reference](https://docs.z.ai/guides/capabilities/thinking) and [chat-completion
 schema](https://docs.z.ai/api-reference/llm/chat-completion) for the authoritative
 wire contract.
 
+### DeepSeek
+
+`/login deepseek` saves a key for DeepSeek's own API. The model's output limit
+is sent as `max_tokens`, the name DeepSeek reads, so it replaces the lower limit
+the server applies when none is given.
+
+With thinking on, DeepSeek asks for the reasoning of every earlier reply to be
+sent back when a request has tools. Tau does so, also in a session begun with
+another provider, and sends an empty one for a reply that had none. This follows
+DeepSeek's docs and has not been tried on its live API. If it refuses such a
+session, turn it off in your `catalog.toml`:
+
+```toml
+schema_version = 1
+
+[[providers]]
+name = "deepseek"
+compat = { reasoningContentOnEveryReply = false }
+```
+
 ### Hugging Face Inference Providers
 
 Log in with `/login huggingface` or set `HF_TOKEN`. Tau's Hugging Face model

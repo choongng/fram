@@ -1157,6 +1157,10 @@ def _build_chat_payload(
             ),
         ],
     }
+    if resolved_compat.get("reasoningContentOnEveryReply") is True:
+        _use_reasoning_content(
+            payload["messages"], fill=omit_reasoning or reasoning_effort not in {None, "none"}
+        )
     if prompt_cache_key is not None:
         payload["prompt_cache_key"] = prompt_cache_key
     if cache_prompt:
@@ -1540,6 +1544,21 @@ def _messages_to_openai_chat(
     if pending_tool_images:
         converted.append(_openai_tool_image_message(pending_tool_images))
     return converted
+
+
+def _use_reasoning_content(messages: JSONValue, *, fill: bool) -> None:
+    """Put each reply's reasoning under `reasoning_content`, the one name
+    DeepSeek's API reads, whatever server it came from. With `fill`, a reply
+    that has none gets an empty one, since the API asks for the field on all."""
+    assert isinstance(messages, list)
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for name in ("reasoning", "thinking"):
+            if name in message:
+                message["reasoning_content"] = message.pop(name)
+        if fill:
+            message.setdefault("reasoning_content", "")
 
 
 def _openai_tool_image_message(images: list[ImageContent]) -> dict[str, JSONValue]:
