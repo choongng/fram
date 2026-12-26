@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -334,11 +335,55 @@ async def test_an_unfinished_run_resumes_in_the_mode_it_began(tmp_path: Path) ->
     assert sorted(tool.name for tool in tools) == ["decline", "engage", "reply"]
 
 
+async def test_a_slow_cursor_save_holds_up_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = FakeChat()
+    host, _provider = _host(tmp_path, chat, [_say("ok")])
+    save, saving, disk = host.store.save_cursor, threading.Event(), threading.Event()
+
+    def slow(adapter: str, cursor: str | None) -> None:
+        saving.set()
+        assert disk.wait(10)
+        save(adapter, cursor)
+
+    monkeypatch.setattr(host.store, "save_cursor", slow)
+    chat.say("t1", "hello")
+    polling = asyncio.create_task(host.poll_once())
+    try:
+        while not saving.is_set():
+            await asyncio.sleep(0.001)
+        # The loop goes on while the disk does not answer.
+        assert not polling.done()
+    finally:
+        disk.set()
+    assert await polling == 1
+    assert host.store.cursor("chat") == "1"
+    await host.wait_idle()
+
+
+async def test_a_poll_that_moves_no_cursor_saves_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = FakeChat()
+    host, _provider = _host(tmp_path, chat, [_say("ok")])
+    chat.say("t1", "hello")
+    await host.poll_once()
+    await host.wait_idle()
+    saved: list[str | None] = []
+    monkeypatch.setattr(host.store, "save_cursor", lambda _adapter, cursor: saved.append(cursor))
+
+    await host.poll_once()
+
+    assert saved == []
+
+
 async def test_a_run_waiting_for_a_slot_survives_a_crash(tmp_path: Path) -> None:
     chat = FakeChat()
     host, _provider = _host(tmp_path, chat, [], max_concurrent=1)
     chat.say("t1", "first")
     chat.say("t2", "second")
+    await host._semaphore.acquire()
     await host.poll_once()
     # The process stops before either run gets the one slot.
     tasks = [run.task for run in host._runs.values() if run.task is not None]
@@ -440,11 +485,13 @@ async def test_an_event_for_a_waiting_run_joins_its_backlog(tmp_path: Path) -> N
     host, provider = _host(tmp_path, chat, [_say("a"), _say("b")], max_concurrent=1)
     chat.say("t1", "first")
     chat.say("t2", "busy")
+    await host._semaphore.acquire()
     await host.poll_once()
     # Both runs wait for the one slot; t1's has not read its backlog yet.
     host.store.update(ScopeRef("chat", "t1"), disposition="engaged")
     chat.say("t1", "second")
     await host.poll_once()
+    host._semaphore.release()
     await host.wait_idle()
 
     assert len(provider.calls) == 2
