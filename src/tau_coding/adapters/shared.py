@@ -27,10 +27,10 @@ terms that fit any adapter, then each adapter's `guidance` (what its handles
 name, how the model is heard there), then the type's own instructions.
 
 **Speaking.** An adapter whose people hear the model only through a tool names
-it as `speaks`. A run given its events that ends in words without calling it is
-told once, by a reminder that names the tool and the handles, that no one heard
-them: a small model often answers in text, and then copies that from the
-transcript.
+it as `speaks`. A run given its events in a place that ends in words without
+calling it there is told once, by a reminder that names the tool and the
+handles, that no one heard them: a small model often answers in text, and then
+copies that from the transcript.
 
 **Members.** A scope is admitted, and its tools called, only if everyone who
 can see it is within the type's `members`: an adapter that cannot list a
@@ -78,7 +78,13 @@ from html import escape
 from pathlib import Path
 
 from tau_agent.events import MessageEndEvent
-from tau_agent.messages import AssistantMessage, CustomMessage, TextContent, ToolResultMessage
+from tau_agent.messages import (
+    AssistantMessage,
+    CustomMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+)
 from tau_agent.session import JsonlSessionStorage
 from tau_agent.tools import (
     AgentTool,
@@ -167,8 +173,8 @@ class _Ran:
     """The text of the model's last message."""
     stop: str
     """The last message's stop reason: "stop" when the model ended its turn."""
-    posted: set[str]
-    """The tools it called that did not fail."""
+    acted: set[tuple[ScopeRef, str]]
+    """The places it acted on without an error, each with the tool it used."""
     handles: list[str]
     """The handles of every envelope it was given, the first and those steered in."""
 
@@ -205,7 +211,8 @@ class SharedAdapter:
     speaks: str = ""
     """The tool, by its own name such as "reply", through which this adapter's
     people hear the model, if its run's text is not posted. A run given this
-    adapter's events that ends in words without calling it is told so once."""
+    adapter's events in a place that ends in words without calling it there is
+    told so once."""
 
 
 @dataclass(slots=True)
@@ -872,11 +879,14 @@ class SharedInstance:
     def _unheard(self, details: Mapping[str, JSONValue], ran: _Ran) -> str | None:
         """What to tell a run that ended in words no one it was given hears.
 
-        A run that was given a speaking adapter's events, posted nothing with
-        that adapter's speaking tool, and ended in words other than "done" may
-        have meant them for someone. A small model does this often, and then
-        copies it from the transcript. Not when the owner spoke or a job
-        reported, since the owner reads that text, nor when the run was stopped.
+        A run that was given a speaking adapter's events in a place, posted
+        nothing there, and ended in words other than "done" may have meant them
+        for someone there. A small model does this often, and then copies it
+        from the transcript. Not when the owner spoke or a job reported, since
+        the owner reads that text, nor when the run was stopped.
+
+        It is by place, not by adapter: a run given two channels may answer one
+        with the tool, and the other in its last words.
         """
         if ran.failed is not None or ran.stop != "stop" or _ends_done(ran.text):
             return None
@@ -887,21 +897,25 @@ class SharedInstance:
             entry = self.handles.get(handle)
             if entry is None or entry.closed:
                 continue
+            adapter = self._adapters.get(entry.adapter)
+            if adapter is None or not adapter.speaks:
+                continue
+            if (entry.ref, f"{entry.adapter}_{adapter.speaks}") in ran.acted:
+                continue
             listed = given.setdefault(entry.adapter, [])
             if handle not in listed:
                 listed.append(handle)
         unheard = [
-            f"`{name}_{adapter.speaks}` (handle "
-            + " or ".join(f'"{handle}"' for handle in given[name])
+            f"`{name}_{self._adapters[name].speaks}` (handle "
+            + " or ".join(f'"{handle}"' for handle in listed)
             + ")"
-            for name, adapter in sorted(self._adapters.items())
-            if adapter.speaks and name in given and f"{name}_{adapter.speaks}" not in ran.posted
+            for name, listed in sorted(given.items())
         ]
         if not unheard:
             return None
         return (
-            "Nothing you wrote was posted: writing words out does not post them, and "
-            "no one hears the text you end a turn with. To answer, call the tool "
+            "The words you just ended your turn with were not posted: writing words "
+            "out does not post them, and no one hears them. To answer, call the tool "
             f"{' or '.join(unheard)} with your words as its text, once for each "
             'channel, then end with "done". If no one needed an answer, just end '
             'with "done".'
@@ -918,7 +932,9 @@ class SharedInstance:
         failed: str | None = None
         text = ""
         stop = ""
-        posted: set[str] = set()
+        acted: set[tuple[ScopeRef, str]] = set()
+        called: dict[str, object] = {}
+        """The handle each tool call named, by the call's id."""
         handles = _handles(details)
         try:
             async for event in session.prompt(
@@ -937,6 +953,11 @@ class SharedInstance:
                     continue
                 message = event.message
                 if isinstance(message, AssistantMessage):
+                    called.update(
+                        (block.id, block.arguments.get(HANDLE))
+                        for block in message.content
+                        if isinstance(block, ToolCall)
+                    )
                     stop = message.stop_reason
                     text = "".join(
                         block.text for block in message.content if isinstance(block, TextContent)
@@ -947,8 +968,10 @@ class SharedInstance:
                         else None
                     )
                 elif isinstance(message, ToolResultMessage):
-                    if not message.is_error:
-                        posted.add(message.tool_name)
+                    handle = called.get(message.tool_call_id)
+                    entry = self.handles.get(handle) if isinstance(handle, str) else None
+                    if entry is not None and not message.is_error:
+                        acted.add((entry.ref, message.tool_name))
                 elif isinstance(message, CustomMessage) and message.custom_type == ENVELOPE_TYPE:
                     handles.extend(_handles(message.details))
                     # Saved before it is passed on: its events are in the
@@ -968,7 +991,7 @@ class SharedInstance:
             self._said[:0] = [text for said in self._said_in_flight.values() for text in said]
             self._said_in_flight.clear()
             await self._close_settled_hosts()
-        return _Ran(failed, text, stop, posted, handles)
+        return _Ran(failed, text, stop, acted, handles)
 
     async def _close_settled_hosts(self) -> None:
         """Close the scope hosts of scopes with nothing left to deliver.
