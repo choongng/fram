@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 import tau_coding.sandbox.executor as sandbox_executor
+import tau_coding.sandbox.podman as podman
 from tau_coding.sandbox import SandboxError, SandboxSettings, start_sandbox, workspace_token_key
 from tau_coding.sandbox.executor import (
     NotASocket,
@@ -615,6 +616,63 @@ async def test_a_container_that_cannot_be_removed_keeps_its_directory(
         await peer.stop(0)
     assert directory.exists()
     assert not peer.ended
+
+
+def test_a_tree_deeper_than_the_stack_and_the_open_files_is_deleted(tmp_path: Path) -> None:
+    left = tmp_path / "left"
+    left.mkdir()
+    # Built from the inside out, since a path this long cannot be named.
+    for _ in range(5000):
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        (outer / "file").write_text("x")
+        left.chmod(0o700)
+        left.rename(outer / "a")
+        (outer / "a").chmod(0o500)
+        outer.rename(left)
+
+    delete_tree(left)
+
+    assert not left.exists()
+
+
+def test_deleting_a_tree_stops_at_its_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    left = tmp_path / "left"
+    left.mkdir()
+    (left / "file").write_text("x")
+
+    delete_tree(left, seconds=-1.0)
+    assert left.exists() and "took too long" in caplog.text
+
+    delete_tree(left)
+    assert not left.exists()
+
+
+def test_a_directory_swapped_for_a_link_while_deleting_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "keep").write_text("x")
+    outside.chmod(0o500)
+    left = tmp_path / "left"
+    (left / "a").mkdir(parents=True)
+    delete_files = podman._delete_files
+
+    def swap(directory: int, deadline: float) -> list[str]:
+        below = delete_files(directory, deadline)
+        if "a" in below:
+            (left / "a").rmdir()
+            (left / "a").symlink_to(outside)
+        return below
+
+    monkeypatch.setattr(podman, "_delete_files", swap)
+    delete_tree(left)
+
+    assert (outside / "keep").exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
 
 
 def test_deleting_what_a_container_left_follows_no_link(tmp_path: Path) -> None:

@@ -15,9 +15,9 @@ import math
 import os
 import re
 import secrets
-import shutil
 import stat
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -564,26 +564,70 @@ def private_dir(path: Path) -> None:
         path.chmod(0o700)
 
 
-def delete_tree(path: Path) -> None:
+DELETE_SECONDS = 300.0
+"""How long `delete_tree` may take by default: a stop or a sweep waits for it,
+and a container still running could go on making files."""
+
+
+def delete_tree(path: Path, seconds: float = DELETE_SECONDS) -> None:
     """Delete what a container left in `path`, opening up what it made unwritable.
 
     The container may still be changing what is there, so nothing is
-    followed: each directory is opened without following a link before it is
-    made writable and read, and `shutil.rmtree` deletes through open
-    directories too.
+    followed: each directory is opened without following a link, and what is
+    in it is deleted through that. The directories in it are first moved up
+    into `path` itself, so a tree of any depth takes two open files and no
+    recursion. What is left after an error or `seconds` is logged, for a later
+    sweep.
     """
     try:
         if not path.is_dir() or path.is_symlink():
             path.unlink(missing_ok=True)
             return
-        _open_up(None, str(path))
-        shutil.rmtree(path)
-    except (OSError, RecursionError) as error:
+        _empty(path, time.monotonic() + seconds)
+        path.rmdir()
+    except OSError as error:
         _log.warning("%s could not all be deleted (%s); a later sweep tries again", path, error)
 
 
-def _open_up(parent: int | None, name: str) -> None:
-    """Make the directory `name` (in `parent`, an open directory) and all below it writable."""
+def _empty(path: Path, deadline: float) -> None:
+    """Delete everything in the directory `path`."""
+    prefix = f"delete-{secrets.token_hex(8)}-"
+    moved = 0
+    top = _open_directory(None, str(path))
+    try:
+        waiting = _delete_files(top, deadline)
+        while waiting:
+            name = waiting.pop()
+            directory = _open_directory(top, name)
+            try:
+                for below in _delete_files(directory, deadline):
+                    moved += 1
+                    above = f"{prefix}{moved}"
+                    # A directory is moved only if it may be written, for its "..".
+                    os.close(_open_directory(directory, below))
+                    os.rename(below, above, src_dir_fd=directory, dst_dir_fd=top)
+                    waiting.append(above)
+            finally:
+                os.close(directory)
+            os.rmdir(name, dir_fd=top)
+    finally:
+        os.close(top)
+
+
+def _delete_files(directory: int, deadline: float) -> list[str]:
+    """Delete all but the directories in the open `directory`, and return those."""
+    with os.scandir(directory) as found:
+        entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in found]
+    for name, is_directory in entries:
+        if time.monotonic() > deadline:
+            raise TimeoutError("it took too long")
+        if not is_directory:
+            os.unlink(name, dir_fd=directory)
+    return [name for name, is_directory in entries if is_directory]
+
+
+def _open_directory(parent: int | None, name: str) -> int:
+    """Open the directory `name` (in `parent`, an open directory), made writable, not a link."""
     flags = os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
     handle = os.open(name, flags | os.O_PATH, dir_fd=parent)
     try:
@@ -592,14 +636,7 @@ def _open_up(parent: int | None, name: str) -> None:
         os.chmod(f"/proc/self/fd/{handle}", 0o700)
     finally:
         os.close(handle)
-    directory = os.open(name, flags | os.O_RDONLY, dir_fd=parent)
-    try:
-        with os.scandir(directory) as entries:
-            below = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
-        for entry in below:
-            _open_up(directory, entry)
-    finally:
-        os.close(directory)
+    return os.open(name, flags | os.O_RDONLY, dir_fd=parent)
 
 
 __all__ = [
