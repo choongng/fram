@@ -848,7 +848,7 @@ kind = "openai-compatible"
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 credential_name = "deepseek"
-models = ["deepseek-v4-flash", "deepseek-v4-pro"]
+models = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]
 default_model = "deepseek-v4-pro"
 docs_url = "https://api-docs.deepseek.com"
 api = "openai-completions"
@@ -857,9 +857,23 @@ thinking_default = "off"
 thinking_parameter = "reasoning_effort"
 
 [providers.context_windows]
+deepseek-flash = 1048576
 deepseek-v4-flash = 1000000
 deepseek-v4-pro = 1000000
 
+# Prices are DeepSeek's off-peak ones; its peak hours cost twice as much.
+[providers.model_metadata.deepseek-flash]
+name = "DeepSeek V4.1 Flash"
+reasoning = true
+input = ["text", "image"]
+context_window = 1048576
+max_tokens = 393216
+compat = { requiresReasoningContentOnAssistantMessages = true, thinkingFormat = "deepseek" }
+cost = { input = 0.15, output = 0.6, cacheRead = 0.003, cacheWrite = 0 }
+thinking_level_map = { low = "low", high = "high", max = "max" }
+unsupported_thinking_levels = ["off", "minimal", "medium", "xhigh"]
+
+# The old name: DeepSeek serves and bills it as deepseek-flash.
 [providers.model_metadata.deepseek-v4-flash]
 name = "DeepSeek V4 Flash"
 reasoning = true
@@ -867,7 +881,7 @@ input = ["text"]
 context_window = 1000000
 max_tokens = 384000
 compat = { requiresReasoningContentOnAssistantMessages = true, thinkingFormat = "deepseek" }
-cost = { input = 0.14, output = 0.28, cacheRead = 0.0028, cacheWrite = 0 }
+cost = { input = 0.15, output = 0.6, cacheRead = 0.003, cacheWrite = 0 }
 thinking_level_map = { high = "high", xhigh = "max" }
 unsupported_thinking_levels = ["minimal", "low", "medium"]
 
@@ -878,7 +892,7 @@ input = ["text"]
 context_window = 1000000
 max_tokens = 384000
 compat = { requiresReasoningContentOnAssistantMessages = true, thinkingFormat = "deepseek" }
-cost = { input = 0.435, output = 0.87, cacheRead = 0.003625, cacheWrite = 0 }
+cost = { input = 0.66, output = 1.98, cacheRead = 0.022, cacheWrite = 0 }
 thinking_level_map = { high = "high", xhigh = "max" }
 unsupported_thinking_levels = ["minimal", "low", "medium"]
 
