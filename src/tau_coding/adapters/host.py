@@ -644,7 +644,9 @@ class AdapterHost:
         if isinstance(message, AssistantMessage):
             calls = [block for block in message.content if isinstance(block, ToolCall)]
             for call in calls:
-                _logger.info("%s: calls %s %s", label, call.name, brief(str(call.arguments)))
+                _logger.info(
+                    "%s: calls %s %s", label, brief(call.name, 60), brief(str(call.arguments))
+                )
             text = "".join(b.text for b in message.content if isinstance(b, TextContent))
             if message.stop_reason == "error":
                 _logger.warning(
@@ -654,7 +656,8 @@ class AdapterHost:
                 _logger.info("%s: says %s", label, brief(text))
         elif isinstance(message, ToolResultMessage) and message.is_error:
             text = "".join(b.text for b in message.content if isinstance(b, TextContent))
-            _logger.warning("%s: %s failed: %s", label, message.tool_name, brief(text))
+            name = brief(message.tool_name, 60)
+            _logger.warning("%s: %s failed: %s", label, name, brief(text))
 
     async def _run_session(
         self,
