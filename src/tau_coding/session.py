@@ -2850,28 +2850,40 @@ class CodingSession:
         return settings is not None and settings.timed_compact is True
 
     def _last_cached_reply(self) -> tuple[int, AssistantMessage] | None:
-        """The last reply and its index, when its request wrote the 1-hour cache.
+        """The last reply and its index, when its cache entry lasts an hour.
 
         Only then is there an entry a keepalive can read: a 1-hour request is
         not served from a 5-minute entry, and other providers record no cache
-        lifetime at all.
+        lifetime at all. The lifetime is what the server reported writing, at
+        the last request that wrote: a request's TTL only asks for one, which
+        the server may not give, and a read restates nothing, the entry keeping
+        the lifetime it was written with. A reply with no report goes by what
+        its request asked for.
         """
         if _cache_refresher(self._harness.config.provider) is None:
             return None
         messages = self._harness.messages
+        last: tuple[int, AssistantMessage] | None = None
         for index in range(len(messages) - 1, -1, -1):
             message = messages[index]
             if not isinstance(message, AssistantMessage):
                 continue
             usage = message.usage
-            if (
-                usage.cache_ttl != "1h"
-                or usage.cache_read + usage.cache_write == 0
-                or message.model != self.model
-            ):
-                return None
-            return index, message
-        return None
+            if last is None:
+                if (
+                    usage.cache_ttl != "1h"
+                    or usage.cache_read + usage.cache_write == 0
+                    or message.model != self.model
+                ):
+                    return None
+                last = (index, message)
+            elif message.model != self.model or usage.cache_ttl != "1h":
+                break
+            if usage.cache_write > 0:
+                if usage.cache_write_1h is None:
+                    break
+                return last if usage.cache_write_1h * 2 > usage.cache_write else None
+        return last
 
     def idle_cache_policy(self) -> IdleCachePolicy:
         """What the session will do over an idle, as its settings resolve now.
