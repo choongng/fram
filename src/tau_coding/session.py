@@ -264,6 +264,7 @@ from tau_coding.session_recall import (
     numbered_branch,
     split_compaction_index,
     with_compaction_index,
+    without_copied_index,
 )
 from tau_coding.session_stats import SessionStats, calculate_session_stats
 from tau_coding.session_types import (
@@ -7236,11 +7237,13 @@ class CodingSession:
                 caption_request=asks,
                 refs=refs if len(refs) == len(summarized_ids) else None,
             )
-        captions, summary = parse_captions(generated.text)
+        captions, _rest = parse_captions(generated.text)
         apply_captions(forest, captions)
         return replace(
             generated,
-            text=with_compaction_index(render_index(forest), _hold_summary_to_budget(summary)),
+            text=with_compaction_index(
+                render_index(forest), _hold_summary_to_budget(_summary_body(generated.text))
+            ),
             index=[node.model_dump(mode="json", exclude_defaults=True) for node in forest],
         )
 
@@ -7317,7 +7320,7 @@ class CodingSession:
         if final is None or final.tool_calls:
             return None
         text = _summary_reply_text(final.text, stop_reason=final.stop_reason)
-        if not parse_captions(text)[1]:
+        if not _summary_body(text):
             return None
         return _GeneratedSummary(
             text=text,
@@ -7387,7 +7390,7 @@ class CodingSession:
             final_text if final_text is not None else "".join(text_parts),
             stop_reason=stop_reason,
         )
-        if not parse_captions(text)[1]:
+        if not _summary_body(text):
             raise RuntimeError("Compaction summarization returned an empty summary")
         return _GeneratedSummary(
             text=text,
@@ -7637,9 +7640,15 @@ def _summary_reply_text(text: str, *, stop_reason: str | None) -> str:
     (`parse_captions` drops an unclosed block) and is refused like an empty one.
     """
     text = text.strip()
-    if stop_reason == "length" and parse_captions(text)[1]:
+    if stop_reason == "length" and _summary_body(text):
         text += COMPACTION_SUMMARY_CUT_OFF
     return text
+
+
+def _summary_body(reply: str) -> str:
+    """The summary in a reply: what is left without its captions block and
+    without an index the model copied. Empty when the reply holds no summary."""
+    return without_copied_index(parse_captions(reply)[1])
 
 
 class LateSession:

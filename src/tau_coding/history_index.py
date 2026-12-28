@@ -56,6 +56,7 @@ EDITING_TOOLS = frozenset({"edit", "write"})
 
 _CAPTION_LINE = re.compile(r"^\s*[-*]?\s*#(\d+)(?:\s*(?:-|–)\s*#(\d+))?\s*[:\-–]\s*(.+?)\s*$")
 CAPTIONS_FENCE = "captions"
+_CAPTION_TAGS = re.compile(r"</?caption>")
 
 
 class NodeFacts(WireModel):
@@ -202,8 +203,9 @@ def parse_captions(text: str) -> tuple[dict[tuple[int, int], str], str]:
         if match is not None:
             first = int(match.group(1))
             last = int(match.group(2) or first)
-            caption = match.group(3)
-            if caption.strip() and caption.strip() != "<caption>":
+            # A model may keep the placeholder's tags around what it wrote.
+            caption = _CAPTION_TAGS.sub("", match.group(3)).strip()
+            if caption:
                 captions[(min(first, last), max(first, last))] = caption
     rest = (text[: fence.start()] + text[fence.end() :]).strip()
     return captions, rest
