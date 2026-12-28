@@ -59,6 +59,11 @@ optimizations. `--min-p 0` disables llama.cpp's default min-p sampler.
 features. Check the model card and run `/local` → Doctor rather than applying
 those flags to every model.
 
+Some newer llama.cpp builds keep old reasoning in the prompt by default, with no
+`--reasoning-preserve` given. Gemma 4 then reads all its earlier thinking on
+every turn, which costs context and can make it loop: start its server with
+`--no-reasoning-preserve`, if `llama-server --help` lists it.
+
 The default endpoint is `http://127.0.0.1:8080`. Tau does not install, start,
 stop, or scan for llama.cpp. In compatible router mode it can explicitly ask the
 independent server to download a model; Tau never writes or deletes model files.
