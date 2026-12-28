@@ -175,7 +175,8 @@ Tau separates provider metadata from runtime preferences:
   finishes its preview at the next message.
 
 The built-in llama.cpp backend stores only its normalized endpoint and safe
-server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`.
+server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`, and
+those of each named server at `~/.tau/state/extensions/llama.cpp.d/<name>.json`.
 Optional credentials remain in `credentials.json` or `LLAMA_API_KEY`; dynamic
 llama.cpp provider definitions are not written to `catalog.toml` or
 `providers.json`. Starred llama.cpp entries in `providers.json` contain only the
@@ -291,6 +292,21 @@ Some chat templates and gateways refuse a system message that is not first, or
 move it to the top of the prompt. If the server answers that follow-up with an
 error, turn the value off. As with the prefill, models that the built-in
 llama.cpp extension adds take no compat values.
+
+### Prompt progress
+
+`supportsPromptProgress` (default `false`) asks llama.cpp's `llama-server` to
+stream its progress while it reads the prompt (`return_progress`). A server
+sends nothing until its first token, and reading a long prompt it has not cached
+can take longer than the stall timer's first wait (60 s), so the request is
+taken for stalled and sent again, to be read again from the start. With the
+value set, each batch read is a chunk, and only a server that really stops is
+called stalled. Set it per model, for a llama.cpp route:
+
+```toml
+[providers.model_metadata."gemma4-12b-q4"]
+compat = { supportsPromptProgress = true }
+```
 
 ### Anthropic prompt-cache compat keys
 
@@ -458,6 +474,11 @@ Provider preferences live in `~/.tau/providers.json`:
   cycle forward / backward. Star them in the Models dialog (`/model`). The key
   keeps Pi's word, scoped, but it is Tau's own: Pi stores its list as
   `enabledModels` in its `settings.json`, so nothing is shared.
+- `default_dynamic_model` (`{ "provider": "llama.cpp-gpu", "model": "qwen" }`)
+  is the default for new sessions when it is a model of a llama.cpp server, and
+  wins over `default_provider`. `dynamic_thinking_defaults` maps such a
+  provider's ID to the thinking level chosen for each of its models. Tau writes
+  both, and drops them when the server is removed.
 - `providers.json` uses `schema_version: 2` and stores preferences only. Provider
   capabilities—model lists, context windows, transports, metadata, and thinking
   support—always come from the current effective catalog.

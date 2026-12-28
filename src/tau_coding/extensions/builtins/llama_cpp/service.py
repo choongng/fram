@@ -6,7 +6,7 @@ import asyncio
 import secrets
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal, cast
@@ -40,6 +40,7 @@ from tau_coding.extensions.providers import (
     ResolvedProviderAuth,
 )
 from tau_coding.local_backends import (
+    ConfigureLocalBackend,
     LocalAction,
     LocalArtifactOption,
     LocalBackend,
@@ -65,6 +66,13 @@ from .huggingface import (
     search_gguf_repositories,
     validate_repository_reference,
 )
+from .props import (
+    ServedDetails,
+    fetch_served_details,
+    is_llama_swap,
+    served_compat,
+    with_details,
+)
 from .router import (
     LlamaCppRouterError,
     RouterCapability,
@@ -72,7 +80,6 @@ from .router import (
     detect_router,
     list_router_models,
     mutate_router_model,
-    props_input_modalities,
     reported_input_modalities,
     watch_router_download_progress,
 )
@@ -131,7 +138,7 @@ class _LlamaCppAuth:
     """Generation-referenced optional auth; secrets never enter the provider."""
 
     credential_ref: str | None = None
-    env_var: str = LLAMA_CPP_API_KEY_ENV
+    env_var: str | None = LLAMA_CPP_API_KEY_ENV
 
     async def resolve(self, context: ProviderAuthContext) -> ResolvedProviderAuth:
         if self.credential_ref:
@@ -142,7 +149,7 @@ class _LlamaCppAuth:
                     source="stored credential",
                     omit_authorization_header=False,
                 )
-        environment_value = context.environment.get(self.env_var)
+        environment_value = context.environment.get(self.env_var) if self.env_var else None
         if environment_value:
             return ResolvedProviderAuth(
                 api_key=environment_value,
@@ -159,7 +166,15 @@ class _HttpFailure(LlamaCppError):
 
 
 class LlamaCppService:
-    """Own endpoint state, discovery, diagnostics, and provider construction."""
+    """Own endpoint state, discovery, diagnostics, and provider construction.
+
+    One service serves one server. The unnamed one is the built-in
+    ``llama.cpp`` provider, which also takes its endpoint and key from the
+    environment. A named one is a provider of its own, ``llama.cpp-<name>``,
+    and uses only what was saved for it: the environment's key belongs to one
+    server and is not sent to the others. ``add_server`` sets up another
+    named server, and ``referenced_credentials`` tells which keys any server uses.
+    """
 
     def __init__(
         self,
@@ -172,7 +187,14 @@ class LlamaCppService:
         register_provider: Callable[[DynamicProvider], None] | None = None,
         update_provider: Callable[[DynamicProvider], bool] | None = None,
         register_backend: Callable[[LocalBackend], None] | None = None,
+        name: str | None = None,
+        add_server: ConfigureLocalBackend | None = None,
+        referenced_credentials: Callable[[], frozenset[str]] | None = None,
+        forget_provider: Callable[[str], None] | None = None,
     ) -> None:
+        self.name = name
+        self._add_server = add_server
+        self._forget_provider = forget_provider
         self.state_store = state_store or LlamaCppStateStore()
         self.credential_store: CredentialStore = (
             credential_store
@@ -184,6 +206,12 @@ class LlamaCppService:
             import os
 
             self.environment = dict(os.environ)
+        if name is not None:
+            for variable in (LLAMA_CPP_ENDPOINT_ENV, LLAMA_CPP_API_KEY_ENV):
+                self.environment.pop(variable, None)
+        self._referenced_credentials = (
+            referenced_credentials or self.state_store.referenced_credentials
+        )
         self.client = client
         self.timeout_seconds = timeout_seconds
         self._register_provider = register_provider
@@ -210,7 +238,19 @@ class LlamaCppService:
         self._endpoint_error: str | None = None
         endpoint = self._resolve_effective_endpoint(active)
         self._endpoint = endpoint or normalize_llama_cpp_endpoint(LLAMA_CPP_DEFAULT_ENDPOINT)
-        self._cleanup_orphans()
+        if name is None:
+            # Once is enough: the unnamed service looks at every server's keys.
+            self._cleanup_orphans()
+
+    @property
+    def provider_id(self) -> str:
+        """The id of the server's provider, and of its local backend."""
+        return llama_cpp_provider_id(self.name)
+
+    @property
+    def display_name(self) -> str:
+        suffix = f" ({self.name})" if self.name is not None else ""
+        return LLAMA_CPP_DISPLAY_NAME + suffix
 
     @property
     def configured(self) -> bool:
@@ -251,13 +291,13 @@ class LlamaCppService:
             None if self._stale_selected_model is not None else _selected_model(active, models)
         )
         return DynamicProvider(
-            id=LLAMA_CPP_PROVIDER_ID,
-            display_name=LLAMA_CPP_DISPLAY_NAME,
+            id=self.provider_id,
+            display_name=self.display_name,
             models=models,
             default_model=default,
             transport=OpenAICompatibleTransport(
                 base_url=self.endpoint.inference_base,
-                auth=_LlamaCppAuth(active.credential_ref if active else None),
+                auth=self._auth(),
                 # Backend discovery should fail quickly, but first-token latency
                 # for large local prompts routinely exceeds that 5s probe bound.
                 timeout_seconds=DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
@@ -267,6 +307,14 @@ class LlamaCppService:
             ),
             refresh_models=self.refresh_provider_models,
             stable_scoped_references=True,
+            learns_from_use=True,
+        )
+
+    def _auth(self) -> _LlamaCppAuth:
+        active = self._active_state
+        return _LlamaCppAuth(
+            active.credential_ref if active else None,
+            env_var=LLAMA_CPP_API_KEY_ENV if self.name is None else None,
         )
 
     async def refresh_provider_models(
@@ -295,6 +343,12 @@ class LlamaCppService:
         signal: CancellationToken | None = None,
     ) -> LlamaCppDiscovery:
         """Probe only the already-selected endpoint and parse standard models."""
+        if self.name is not None and (self._active_state is None or self._endpoint_error):
+            # The default endpoint is the unnamed server's, never a stand-in.
+            raise LlamaCppError(
+                f"The saved settings of {self.display_name} cannot be used. "
+                "Remove this server and add it again."
+            )
         headers = _auth_headers(auth)
         owned_client = self.client is None
         client = self.client or create_async_client(timeout=self.timeout_seconds)
@@ -312,7 +366,7 @@ class LlamaCppService:
             if capability.compatible:
                 router_models = await list_router_models(client, self.endpoint.server_root, headers)
                 self._router_models = router_models
-                models = _router_provider_models(router_models)
+                models = self._with_remembered(_router_provider_models(router_models))
                 return LlamaCppDiscovery(
                     self.endpoint,
                     models,
@@ -325,10 +379,15 @@ class LlamaCppService:
                 client, self.endpoint.inference_base + "/models", headers, signal
             )
             payload = _json_object(response, "/v1/models")
-            models = _parse_models(payload)
-            if len(models) == 1 and models[0].input_modalities is None:
-                # Older llama.cpp builds report vision only in /props.
-                models = (await self._inputs_from_props(client, headers, models[0]),)
+            listed = _parse_models(payload)
+            details = await fetch_served_details(
+                client,
+                self.endpoint.server_root,
+                headers,
+                model_ids=[model.id for model in listed],
+                llama_swap=is_llama_swap(payload),
+            )
+            models = self._with_remembered(listed, details)
             return LlamaCppDiscovery(
                 self.endpoint,
                 models,
@@ -367,8 +426,11 @@ class LlamaCppService:
         values: Mapping[str, str],
         context: LocalOperationContext,
     ) -> LocalConfigureResult:
-        """Commit endpoint and optional credential as one safe-state transaction."""
-        del context
+        """Commit endpoint and optional credential as one safe-state transaction.
+
+        A new named server is registered only once it has been asked for its
+        models, and cancelling that leaves nothing of it.
+        """
         try:
             endpoint = normalize_llama_cpp_endpoint(values.get("endpoint", ""))
         except LlamaCppEndpointError as exc:
@@ -453,8 +515,17 @@ class LlamaCppService:
         cleanup_error = self._delete_unreferenced_credentials(
             old_active.credential_ref if old_active else None
         )
-        self._publish_provider()
-        discovery = await self._try_discover_current()
+        adding = self.name is not None and old_active is None
+        if not adding:
+            self._publish_provider()
+        try:
+            discovery = await self._try_discover_current()
+        except asyncio.CancelledError:
+            if adding:
+                await self.remove(context)
+            raise
+        if adding and discovery is None:
+            self._publish_provider()
         status = (
             self._status_from_discovery(discovery)
             if discovery is not None
@@ -476,7 +547,7 @@ class LlamaCppService:
         return LocalConfigureResult(
             committed=True,
             backend_status=status,
-            message="llama.cpp settings saved.",
+            message=f"{self.display_name} settings saved.",
             diagnostics=tuple(diagnostics),
             credential_orphaned=bool(cleanup_error),
         )
@@ -903,7 +974,7 @@ class LlamaCppService:
         self._router_models = models
         discovery = LlamaCppDiscovery(
             self.endpoint,
-            _router_provider_models(models),
+            self._with_remembered(_router_provider_models(models)),
             router_capability=self._router_capability,
             router_models=models,
         )
@@ -1041,39 +1112,62 @@ class LlamaCppService:
             committed=True,
         )
 
-    def backend(self) -> LocalBackend:
-        return LocalBackend(
-            id=LLAMA_CPP_BACKEND_ID,
-            provider_id=LLAMA_CPP_PROVIDER_ID,
-            display_name=LLAMA_CPP_DISPLAY_NAME,
-            configure_spec=LocalConfigureSpec(
-                fields=(
-                    LocalConfigField(
-                        "endpoint",
-                        "llama.cpp endpoint",
-                        "text",
-                        required=True,
-                        placeholder=f"{LLAMA_CPP_DEFAULT_ENDPOINT} or .../v1",
-                    ),
-                    LocalConfigField(
-                        "api_key",
-                        "API key (optional)",
-                        "secret",
-                        required=False,
-                        placeholder="Leave empty for no authentication",
+    async def remove(self, context: LocalOperationContext) -> LocalOperationResult:
+        """Delete a named server's settings and key; the server is not touched."""
+        del context
+        try:
+            refs = self.state_store.discard()
+        except LlamaCppStateError as exc:
+            return LocalOperationResult(diagnostics=(LocalDiagnostic(str(exc), "error", "remove"),))
+        self._active_state = None
+        self._last_discovery = None
+        orphaned = [ref for ref in refs if self._delete_unreferenced_credentials(ref)]
+        # Otherwise the next start asks for a default model that is gone.
+        if self._forget_provider is not None:
+            with suppress(OSError, ValueError):
+                self._forget_provider(self.provider_id)
+        return LocalOperationResult(
+            message=f"Removed {self.display_name}.",
+            diagnostics=(
+                (
+                    LocalDiagnostic(
+                        "Its stored API key could not be deleted yet; "
+                        "that is tried again at the next start.",
+                        "warning",
+                        "credentials",
                     ),
                 )
+                if orphaned
+                else ()
             ),
+            committed=True,
+            credential_orphaned=bool(orphaned),
+        )
+
+    def backend(self) -> LocalBackend:
+        named = self.name is not None
+        return LocalBackend(
+            id=self.provider_id,
+            provider_id=self.provider_id,
+            display_name=self.display_name,
+            configure_spec=LocalConfigureSpec(fields=_CONNECTION_FIELDS),
             configure=self.configure,
             status=self.status,
             refresh=self.refresh,
             doctor=self.doctor,
-            reset=self.reset,
+            reset=None if named else self.reset,
             load_model=self.load_model,
             unload_model=self.unload_model,
             download_model=self.download_model,
             search_models=self.search_models,
-            recommended=True,
+            recommended=not named,
+            add_server_spec=(
+                LocalConfigureSpec(fields=(_NAME_FIELD, *_CONNECTION_FIELDS))
+                if self._add_server is not None
+                else None
+            ),
+            add_server=self._add_server,
+            remove_server=self.remove if named else None,
         )
 
     def _resolve_effective_endpoint(
@@ -1101,7 +1195,7 @@ class LlamaCppService:
 
     def _cleanup_orphans(self) -> None:
         try:
-            referenced = self.state_store.referenced_credentials()
+            referenced = self._referenced_credentials()
             names = self.credential_store.names(prefix=LLAMA_CPP_CREDENTIAL_PREFIX)
             orphaned: list[str] = []
             for name in names:
@@ -1119,7 +1213,7 @@ class LlamaCppService:
         if not old_ref:
             return None
         try:
-            if old_ref not in self.state_store.referenced_credentials():
+            if old_ref not in self._referenced_credentials():
                 self.credential_store.delete(old_ref)
         except Exception:
             return "The new configuration is active, but the previous credential needs cleanup."
@@ -1142,6 +1236,9 @@ class LlamaCppService:
             or self._active_state.endpoint != discovery.endpoint.server_root
         ):
             # Environment endpoints are intentionally not copied to safe state.
+            return
+        if self.name is not None and not self.state_store.path.exists():
+            # Another process removed this server: saving would bring it back.
             return
         previous_selected = self._active_state.selected_model
         selected = _selected_model(self._active_state, discovery.models)
@@ -1250,7 +1347,7 @@ class LlamaCppService:
             "configure",
             "refresh",
             "doctor",
-            "reset",
+            *self._reset_action(),
             "load_model",
             "unload_model",
             "download_model",
@@ -1317,7 +1414,7 @@ class LlamaCppService:
         cached: bool = False,
         stale: bool = False,
     ) -> LocalBackendStatus:
-        actions: list[LocalAction] = ["configure", "refresh", "doctor", "reset"]
+        actions: list[LocalAction] = ["configure", "refresh", "doctor", *self._reset_action()]
         if selected is not None:
             actions.append("use")
         return LocalBackendStatus(
@@ -1336,6 +1433,10 @@ class LlamaCppService:
             stale=stale,
         )
 
+    def _reset_action(self) -> tuple[LocalAction, ...]:
+        """Reset is the unnamed server's; a named one is removed instead."""
+        return ("reset",) if self.name is None else ()
+
     async def _probe_stream(
         self,
         auth: ResolvedProviderAuth,
@@ -1348,7 +1449,7 @@ class LlamaCppService:
             OpenAICompatibleConfig(
                 api_key=auth.api_key or "",
                 base_url=self.endpoint.inference_base,
-                provider_name=LLAMA_CPP_PROVIDER_ID,
+                provider_name=self.provider_id,
                 timeout_seconds=self.timeout_seconds,
                 max_retries=0,
                 stream_stall=False,
@@ -1404,7 +1505,7 @@ class LlamaCppService:
             OpenAICompatibleConfig(
                 api_key=auth.api_key or "",
                 base_url=self.endpoint.inference_base,
-                provider_name=LLAMA_CPP_PROVIDER_ID,
+                provider_name=self.provider_id,
                 timeout_seconds=self.timeout_seconds,
                 max_retries=0,
                 stream_stall=False,
@@ -1451,28 +1552,27 @@ class LlamaCppService:
                 ),
             )
 
-    async def _inputs_from_props(
+    def _with_remembered(
         self,
-        client: httpx2.AsyncClient,
-        headers: Mapping[str, str],
-        model: ProviderModel,
-    ) -> ProviderModel:
-        """Return ``model`` with the inputs that ``/props`` reports, if it reports any.
+        models: tuple[ProviderModel, ...],
+        details: Mapping[str, ServedDetails] = MappingProxyType({}),
+    ) -> tuple[ProviderModel, ...]:
+        """Add to each model what its server says of it, or said earlier.
 
-        llama.cpp builds before October 2026 report vision only in ``/props``.
-        On a standard server it describes the one loaded model. A failed or
-        unusable response leaves the model unchanged.
+        A llama-swap host describes only the models it has loaded, so what one
+        discovery learned is kept for the next.
         """
-        try:
-            response = await client.get(self.endpoint.server_root + "/props", headers=dict(headers))
-        except asyncio.CancelledError:
-            raise
-        except httpx2.HTTPError:
-            return model
-        if response.status_code != 200:
-            return model
-        modalities = props_input_modalities(_safe_json(response))
-        return model if modalities is None else replace(model, input_modalities=modalities)
+        active = self._active_state
+        if active is not None and active.endpoint == self.endpoint.server_root:
+            known = tuple(_provider_model(model) for model in active.models)
+        elif self._last_discovery is not None and self._last_discovery.endpoint == self.endpoint:
+            known = self._last_discovery.models
+        else:
+            known = ()
+        remembered = {model.id: model for model in known}
+        return tuple(
+            with_details(model, details.get(model.id), remembered.get(model.id)) for model in models
+        )
 
     async def _get(
         self,
@@ -1510,6 +1610,32 @@ class LlamaCppService:
         return response
 
 
+_NAME_FIELD = LocalConfigField(
+    "name", "Name", "text", required=True, placeholder="Such as gpu-box; used in the provider id"
+)
+_CONNECTION_FIELDS = (
+    LocalConfigField(
+        "endpoint",
+        "llama.cpp endpoint",
+        "text",
+        required=True,
+        placeholder=f"{LLAMA_CPP_DEFAULT_ENDPOINT} or .../v1",
+    ),
+    LocalConfigField(
+        "api_key",
+        "API key (optional)",
+        "secret",
+        required=False,
+        placeholder="Leave empty for no authentication",
+    ),
+)
+
+
+def llama_cpp_provider_id(name: str | None) -> str:
+    """The provider and backend id of a named server, or of the unnamed one."""
+    return LLAMA_CPP_PROVIDER_ID if name is None else f"{LLAMA_CPP_PROVIDER_ID}-{name}"
+
+
 def normalize_llama_cpp_endpoint(value: str) -> LlamaCppEndpoint:
     """Normalize a server root or OpenAI-compatible ``/v1`` URL safely."""
     if not isinstance(value, str) or not value.strip():
@@ -1544,8 +1670,7 @@ def _auth_headers(auth: ResolvedProviderAuth) -> dict[str, str]:
 
 
 async def _resolve_auth_for_backend(service: LlamaCppService) -> ResolvedProviderAuth:
-    active = service._active_state
-    return await _LlamaCppAuth(active.credential_ref if active else None).resolve(
+    return await service._auth().resolve(
         ProviderAuthContext(
             credentials=service.credential_store,
             environment=service.environment,
@@ -1606,7 +1731,7 @@ def _parse_models(payload: Mapping[str, object]) -> tuple[ProviderModel, ...]:
                 api="openai-completions",
                 context_window=context_window,
                 input_modalities=modalities,
-                # No output-limit, reasoning, cost, or tool-support guesses.
+                # No output-limit, cost, or tool-support guesses.
                 compat=_safe_model_compat(item),
             )
         )
@@ -1635,6 +1760,8 @@ def _provider_model(model: LlamaCppStoredModel) -> ProviderModel:
             if model.input_modalities is not None
             else None
         ),
+        thinking_levels=model.thinking_levels,
+        compat=served_compat(model.thinking_levels),
     )
 
 
@@ -1644,6 +1771,7 @@ def _stored_model(model: ProviderModel) -> LlamaCppStoredModel:
         display_name=model.display_name,
         context_window=model.context_window,
         input_modalities=model.input_modalities,
+        thinking_levels=model.thinking_levels,
     )
 
 
@@ -1774,5 +1902,6 @@ __all__ = [
     "LlamaCppEndpointError",
     "LlamaCppError",
     "LlamaCppService",
+    "llama_cpp_provider_id",
     "normalize_llama_cpp_endpoint",
 ]

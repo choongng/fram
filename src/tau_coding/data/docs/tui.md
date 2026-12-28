@@ -122,7 +122,8 @@ confirmation with model details before work begins. Downloading shows a
 full-width block bar and router-reported byte counts, including after reopening
 `/local` during a transfer. The actions section exposes Hugging Face
 search/download, explicit active-download cancellation, status, refresh, Doctor,
-and reset.
+and reset. It also adds another llama.cpp server by name; a named server has
+Remove in place of reset.
 
 Configuration fields are structured text, secret, or choice values. Secret input
 is not echoed into diagnostics or session history. Backends perform async

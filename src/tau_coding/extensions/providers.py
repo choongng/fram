@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from inspect import isawaitable
 from types import MappingProxyType
 from typing import Protocol
@@ -19,7 +19,7 @@ from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
 )
 from tau_coding.provider_catalog import ModelInput, ProviderApi
-from tau_coding.thinking import ThinkingLevel
+from tau_coding.thinking import THINKING_LEVELS, UPSTREAM_THINKING_LEVEL, ThinkingLevel
 
 _PROVIDER_APIS = frozenset(
     {
@@ -31,7 +31,9 @@ _PROVIDER_APIS = frozenset(
         "mistral-conversations",
     }
 )
-_THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+#: `default` is a level a model must list to offer: nothing is sent, and its
+#: server decides.
+_THINKING_LEVELS = frozenset({UPSTREAM_THINKING_LEVEL, *THINKING_LEVELS})
 
 type ModelCost = Mapping[str, float]
 type ImmutableJSONValue = (
@@ -351,6 +353,11 @@ class DynamicProvider:
     endpoints, credentials, and discovered metadata are never persisted, and
     references resolve only while this trusted source is loaded and its live
     or safely cached snapshot contains the model.
+
+    ``learns_from_use`` says that ``refresh_models`` can describe a model
+    better once it has answered, as a server that loads models on demand can.
+    A session then refreshes the provider after the first answer of a model
+    whose window, inputs or thinking levels are not all known.
     """
 
     id: str
@@ -362,6 +369,7 @@ class DynamicProvider:
     runtime_auth: ProviderAuth = field(default_factory=NoAuth, repr=False)
     refresh_models: RefreshModels | None = field(default=None, repr=False)
     stable_scoped_references: bool = False
+    learns_from_use: bool = False
 
     def __post_init__(self) -> None:
         _require_identifier(self.id, "Provider id")
@@ -392,6 +400,8 @@ class DynamicProvider:
             raise DynamicProviderError(
                 "Dynamic provider stable scoped references flag must be boolean"
             )
+        if not isinstance(self.learns_from_use, bool):
+            raise DynamicProviderError("Dynamic provider learns from use flag must be boolean")
 
     @property
     def auth(self) -> ProviderAuth:
@@ -402,17 +412,7 @@ class DynamicProvider:
 
     def with_snapshot(self, snapshot: ProviderModelSnapshot) -> DynamicProvider:
         """Return this definition with one validated complete snapshot."""
-        return DynamicProvider(
-            id=self.id,
-            display_name=self.display_name,
-            models=snapshot.models,
-            default_model=snapshot.default_model,
-            transport=self.transport,
-            runtime_factory=self.runtime_factory,
-            runtime_auth=self.runtime_auth,
-            refresh_models=self.refresh_models,
-            stable_scoped_references=self.stable_scoped_references,
-        )
+        return replace(self, models=snapshot.models, default_model=snapshot.default_model)
 
 
 async def resolve_provider_auth(

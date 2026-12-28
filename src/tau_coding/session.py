@@ -36,7 +36,13 @@ from tau_agent.messages import (
     sum_usage,
 )
 from tau_agent.provider import ModelProvider
-from tau_agent.provider_events import AssistantDoneEvent, AssistantErrorEvent, TextDeltaEvent
+from tau_agent.provider_events import (
+    AssistantDoneEvent,
+    AssistantErrorEvent,
+    AssistantRetryEvent,
+    AssistantStartEvent,
+    TextDeltaEvent,
+)
 from tau_agent.session import (
     BranchSummaryEntry,
     CompactionEntry,
@@ -199,7 +205,9 @@ from tau_coding.provider_config import (
     resolve_provider_selection,
     resolve_startup_thinking_level,
     resolve_upstream_thinking_level,
+    save_default_dynamic_model,
     save_default_provider_model,
+    save_dynamic_thinking_level,
     save_provider_thinking_level,
     toggle_saved_scoped_model,
     toggle_saved_stable_scoped_model,
@@ -212,6 +220,7 @@ from tau_coding.provider_runtime import (
     create_dynamic_model_provider,
     create_model_provider,
     outbound_huggingface_inference_provider,
+    update_dynamic_model_runtime,
 )
 from tau_coding.reasoning_guard import (
     LEVEL_REASONING_CHARS,
@@ -1354,11 +1363,14 @@ class CodingSession:
                 owns_initial_provider=True,
             )
             if pending_initial_entries:
+                initial_level = _initial_dynamic_thinking_level(config)
                 pending_initial_entries = tuple(
                     entry.model_copy(
                         update={"model": config.model, "provider": config.provider_name}
                     )
                     if isinstance(entry, ModelChangeEntry)
+                    else entry.model_copy(update={"thinking_level": initial_level})
+                    if initial_level is not None and isinstance(entry, ThinkingLevelChangeEntry)
                     else entry
                     for entry in pending_initial_entries
                 )
@@ -1505,7 +1517,9 @@ class CodingSession:
             session._apply_runtime_model_catalogs()
             session._apply_thinking_level_override()
             session._sync_thinking_level_to_active_model()
-            if not config.owns_initial_provider and config.provider is not None:
+            if config.dynamic_provider is not None or (
+                not config.owns_initial_provider and config.provider is not None
+            ):
                 session._refresh_runtime_provider()
             await session._refresh_runtime_model_limits()
             extension_runtime.bind(session)
@@ -2130,6 +2144,13 @@ class CodingSession:
         if not levels:
             return None
         fallback = self._launch_config.thinking_level
+        dynamic_model = self._active_dynamic_model
+        if dynamic_model is not None:
+            return _starting_dynamic_thinking_level(
+                dynamic_model,
+                launched=fallback,
+                remembered=self._remembered_dynamic_level(self.provider_name, self.model),
+            )
         provider = self._selected_provider_config()
         level = (
             fallback
@@ -3661,7 +3682,10 @@ class CodingSession:
                 "Escape to interrupt before switching models."
             )
         if choice.provider_name == self.provider_name and choice.model == self.model:
-            if persist_default and self._config.dynamic_provider is None:
+            if persist_default and (
+                self._config.dynamic_provider is None
+                or self._effective_stable_dynamic_scoped_provider(choice.provider_name)
+            ):
                 # Runtime provenance survives removal of a dynamic registry layer.
                 # An explicit preference can change even when the runtime does not.
                 self._persist_default_model_choice()
@@ -3728,7 +3752,10 @@ class CodingSession:
         if old_provider is not candidate:
             with suppress(Exception):
                 await self._close_replaced_provider(old_provider)
-        if selected_config is not None and persist_default:
+        if persist_default and (
+            selected_config is not None
+            or self._effective_stable_dynamic_scoped_provider(choice.provider_name)
+        ):
             self._persist_default_model_choice()
         return ModelSelectionResult(choice, changed=True)
 
@@ -3759,16 +3786,21 @@ class CodingSession:
                 raise ProviderConfigError(
                     f"Model is not available for provider {choice.provider_name}: {choice.model}"
                 )
+            thinking_level = _dynamic_thinking_level(
+                dynamic_model,
+                current=self._thinking_level if thinking_level is None else thinking_level,
+                remembered=(
+                    self._remembered_dynamic_level(choice.provider_name, choice.model)
+                    if thinking_level is None
+                    else None
+                ),
+            )
             provider = await create_dynamic_model_provider(
                 dynamic,
                 model=choice.model,
                 credential_store=self._credential_store,
+                thinking_level=thinking_level,
             )
-            if thinking_level is None:
-                thinking_level = self._thinking_level
-            levels = dynamic_model.thinking_levels
-            if levels is not None and thinking_level not in levels:
-                thinking_level = levels[0] if levels else DEFAULT_THINKING_LEVEL
             return _BuiltProvider(
                 provider=provider,
                 thinking_level=thinking_level,
@@ -3880,15 +3912,17 @@ class CodingSession:
                 )
             except ProviderConfigError:
                 saved = None
+            thinking_default = saved.thinking_defaults.get(choice.model) if saved else None
+            if durable_settings is not None and saved is None:
+                remembered = durable_settings.dynamic_thinking_defaults
+                thinking_default = remembered.get(choice.provider_name, {}).get(choice.model)
             described.append(
                 ModelSettingsInfo(
                     can_star=_succeeds(
                         self._scoped_toggle, choice, available=available, scoped=scoped
                     ),
-                    can_set_thinking_default=_succeeds(self._thinking_default_provider, choice),
-                    thinking_default=(
-                        saved.thinking_defaults.get(choice.model) if saved is not None else None
-                    ),
+                    can_set_thinking_default=_succeeds(self._thinking_default_writer, choice),
+                    thinking_default=thinking_default,
                 )
             )
         return tuple(described)
@@ -3949,11 +3983,11 @@ class CodingSession:
             else toggle_saved_stable_scoped_model
         )
 
-    def _thinking_default_provider(self, choice: ModelChoice) -> ProviderConfig:
-        """The saved provider `set_thinking_default` would write `choice`'s default to.
+    def _thinking_default_writer(self, choice: ModelChoice) -> Callable[..., ProviderSettings]:
+        """What saves `choice`'s default thinking level for `set_thinking_default`.
 
-        Raises when there is none: the session saves no provider settings,
-        the provider is dynamic, or the saved provider does not list the
+        Raises when nothing does: the session saves no provider settings, an
+        extension registered the provider, or the provider does not list the
         model or gives it no thinking levels.
         """
         if self._provider_settings is None:
@@ -3962,9 +3996,16 @@ class CodingSession:
             raise ProviderConfigError("This session does not save provider settings")
         effective = self._provider_registry.effective(choice.provider_name)
         if effective is not None and isinstance(effective.definition, DynamicProvider):
-            raise ProviderConfigError(
-                f"Dynamic provider {choice.provider_name} has no saved thinking defaults"
-            )
+            if not self._effective_stable_dynamic_scoped_provider(choice.provider_name):
+                raise ProviderConfigError(
+                    f"Dynamic provider {choice.provider_name} has no saved thinking defaults"
+                )
+            models = {item.id: item for item in effective.definition.models}
+            if choice.model not in models or not models[choice.model].thinking_levels:
+                raise ProviderConfigError(
+                    f"{choice.provider_name}:{choice.model} has no thinking levels"
+                )
+            return save_dynamic_thinking_level
         durable_settings = self._durable_settings_for_write()
         if durable_settings is None:
             raise ProviderConfigError("Provider settings are not available for this session")
@@ -3978,17 +4019,30 @@ class CodingSession:
             raise ProviderConfigError(
                 f"{choice.provider_name}:{choice.model} has no thinking levels"
             )
-        return provider
+        return save_provider_thinking_level
 
     def set_thinking_default(self, choice: ModelChoice, level: ThinkingLevel | None) -> None:
         """Save `choice`'s default thinking level without making it active; None clears it.
 
-        Refused where `_thinking_default_provider` finds no saved provider
-        for it, and for a level the model does not offer.
+        Refused where `_thinking_default_writer` finds nowhere to save it,
+        and for a level the model does not offer.
         """
-        self._thinking_default_provider(choice)
+        save = self._thinking_default_writer(choice)
+        if save is save_dynamic_thinking_level and level is not None:
+            effective = self._provider_registry.effective(choice.provider_name)
+            assert effective is not None and isinstance(effective.definition, DynamicProvider)
+            levels = next(
+                item.thinking_levels
+                for item in effective.definition.models
+                if item.id == choice.model
+            )
+            if level not in (levels or ()):
+                raise ProviderConfigError(
+                    f'Thinking mode "{level}" is not available for '
+                    f"{choice.provider_name}:{choice.model}"
+                )
         durable_settings = self._durable_settings_for_write()
-        updated_settings = save_provider_thinking_level(
+        updated_settings = save(
             provider_name=choice.provider_name,
             model=choice.model,
             thinking_level=level,
@@ -4051,6 +4105,15 @@ class CodingSession:
             self._preview_thinking = "off"
             self._preview_thinking_explicit = False
             self._preview_thinking_choice = choice
+        elif not keep_explicit and (dynamic_model := self._active_dynamic_model) is not None:
+            selected = _dynamic_thinking_level(
+                dynamic_model,
+                current=self._thinking_level,
+                remembered=self._remembered_dynamic_level(choice.provider_name, choice.model),
+            )
+            if selected != self._thinking_level:
+                self._preview_thinking = selected
+                self._preview_thinking_choice = choice
         elif not keep_explicit:
             provider = self._selected_provider_config()
             preferred = (
@@ -4390,7 +4453,36 @@ class CodingSession:
             current=self._thinking_level,
         )
 
+    def _remembered_dynamic_level(self, provider_name: str, model: str) -> ThinkingLevel | None:
+        """The level saved for a dynamic provider's model; a startup override beats it."""
+        if self._provider_settings is None or self._config.thinking_level_override is not None:
+            return None
+        levels = self._provider_settings.dynamic_thinking_defaults.get(provider_name, {})
+        return levels.get(model)
+
+    def _committed_dynamic_model(self) -> tuple[DynamicProvider, ProviderModel] | None:
+        """The running model's dynamic definition, whatever the picker previews."""
+        effective = self._provider_registry.effective(self._provider_name)
+        if effective is None or not isinstance(effective.definition, DynamicProvider):
+            return None
+        dynamic = effective.definition
+        model_id = self._harness.config.model
+        model = next((item for item in dynamic.models if item.id == model_id), None)
+        return None if model is None else (dynamic, model)
+
     def _sync_thinking_level_to_active_model(self) -> None:
+        committed = self._committed_dynamic_model()
+        if committed is not None:
+            _dynamic, dynamic_model = committed
+            if self._thinking_level not in (dynamic_model.thinking_levels or ()):
+                self._thinking_level = _dynamic_thinking_level(
+                    dynamic_model,
+                    current=self._thinking_level,
+                    remembered=self._remembered_dynamic_level(
+                        self._provider_name, dynamic_model.id
+                    ),
+                )
+            return
         provider = self._active_provider_config()
         if provider is None:
             return
@@ -4403,6 +4495,11 @@ class CodingSession:
         )
 
     def _sync_image_support(self) -> None:
+        committed = self._committed_dynamic_model()
+        if committed is not None:
+            inputs = committed[1].input_modalities
+            self._image_support.supported = None if inputs is None else "image" in inputs
+            return
         provider = self._active_provider_config() or self._runtime_provider_config
         self._image_support.supported = (
             provider_model_supports_images(provider, self._harness.config.model)
@@ -4417,6 +4514,15 @@ class CodingSession:
 
     def _persist_default_model_choice(self) -> None:
         if self._durable_provider_settings is None or not self._saves_provider_settings():
+            return
+        if self._effective_stable_dynamic_scoped_provider(self.provider_name):
+            self._durable_provider_settings = save_default_dynamic_model(
+                provider_name=self.provider_name,
+                model=self.model,
+                paths=self._resource_paths.home_paths,
+                fallback_settings=self._durable_provider_settings,
+            )
+            self._apply_runtime_model_catalogs()
             return
         durable_provider = self._durable_provider_settings.get_provider(self.provider_name)
         if self.model not in durable_provider.models and not isinstance(
@@ -4435,6 +4541,17 @@ class CodingSession:
 
     def _persist_thinking_level_choice(self) -> None:
         if self._provider_settings is None or not self._saves_provider_settings():
+            return
+        if self._effective_stable_dynamic_scoped_provider(self.provider_name):
+            if self._thinking_level in self.available_thinking_levels:
+                self._durable_provider_settings = save_dynamic_thinking_level(
+                    provider_name=self.provider_name,
+                    model=self.model,
+                    thinking_level=self._thinking_level,
+                    paths=self._resource_paths.home_paths,
+                    fallback_settings=self._durable_provider_settings,
+                )
+                self._apply_runtime_model_catalogs()
             return
         provider = self._active_provider_config()
         if provider is None or self._thinking_level not in provider_thinking_levels(
@@ -4640,6 +4757,15 @@ class CodingSession:
 
     def _refresh_runtime_provider(self) -> None:
         if self._runtime_provider_config is None:
+            committed = self._committed_dynamic_model()
+            if committed is not None:
+                dynamic, dynamic_model = committed
+                update_dynamic_model_runtime(
+                    self._harness.config.provider,
+                    dynamic,
+                    model=dynamic_model.id,
+                    thinking_level=self._thinking_level,
+                )
             return
         provider, provider_config = self._build_runtime_provider(
             inference_provider=outbound_huggingface_inference_provider(
@@ -4695,6 +4821,9 @@ class CodingSession:
         if key in self._served_windows_asked:
             return
         self._served_windows_asked.add(key)
+        if self._learning_dynamic_provider() is not None:
+            await self._learn_dynamic_model()
+            return
         provider = self._served_window_provider()
         if provider is None or self._declared_context_window() is not None:
             return
@@ -4716,6 +4845,64 @@ class CodingSession:
         except Exception as exc:  # the window is still used; only saving it failed
             self._model_limits_discovery_error = f"window {window} not saved: {exc}"
 
+    def _learning_dynamic_provider(self) -> DynamicProvider | None:
+        """The active dynamic provider, when a loaded model tells it more."""
+        dynamic = self._active_dynamic_provider
+        if dynamic is None or not dynamic.learns_from_use or environ.get("TAU_OFFLINE") is not None:
+            return None
+        return dynamic
+
+    async def _learn_dynamic_model(self) -> None:
+        """Ask again about a model whose server tells more once it is loaded.
+
+        The provider remembers what it learns, so this is for the first use
+        of a model. Nothing here may fail the turn.
+        """
+        committed = self._committed_dynamic_model()
+        if committed is None:
+            return
+        _dynamic, known = committed
+        if None not in (known.context_window, known.input_modalities, known.thinking_levels):
+            return
+        try:
+            await self._provider_registry.refresh(
+                self._provider_name, allow_network=True, timeout_seconds=5.0
+            )
+        except Exception as exc:  # any failure to ask is the server's, not the turn's
+            self._model_limits_discovery_error = str(exc)
+            return
+        await self._adopt_learned_model(known)
+
+    async def _adopt_learned_model(self, known: ProviderModel) -> None:
+        """Use what a refresh found out about the running model since `known`."""
+        committed = self._committed_dynamic_model()
+        if committed is None or committed[1] == known:
+            return
+        learned = committed[1]
+        level_learned = known.thinking_levels is None and bool(learned.thinking_levels)
+        if level_learned:
+            # Until now the server was sent no level, so it goes on deciding.
+            self._thinking_level = _dynamic_thinking_level(
+                learned,
+                current=UPSTREAM_THINKING_LEVEL,
+                remembered=self._remembered_dynamic_level(self._provider_name, learned.id),
+            )
+        self._refresh_runtime_provider()
+        self._sync_image_support()
+        self._invalidate_context_usage_cache()
+        if level_learned and self._thinking_level != self._state.thinking_level:
+            # Otherwise a resumed session goes back to the level it was
+            # launched with, which the model may list and this one never sent.
+            entry = ThinkingLevelChangeEntry(
+                parent_id=self._last_parent_id, thinking_level=self._thinking_level
+            )
+            await self._append_session_entry(entry)
+            self._last_parent_id = entry.id
+            await self._refresh_persisted_state(leaf_id=entry.id)
+            await self._extension_runtime.emit_event(
+                ThinkingLevelChangedEvent(level=self._thinking_level)
+            )
+
     async def probe_model_window(self, model: str | None = None) -> str:
         """Ask the provider's server for `model`'s window, loading it if it must.
 
@@ -4731,7 +4918,8 @@ class CodingSession:
         if environ.get("TAU_OFFLINE") is not None:
             return f"Not probing {label}: TAU_OFFLINE is set."
         provider = self._served_window_provider()
-        if provider is None:
+        dynamic = self._learning_dynamic_provider()
+        if provider is None and dynamic is None:
             return (
                 f"Not probing {label}: only a custom OpenAI-compatible provider's server "
                 "is asked; this provider's windows come from the catalog."
@@ -4744,9 +4932,54 @@ class CodingSession:
             return f"Not probing {label}: a probe is already running."
         self._window_probe_running = True
         try:
+            if dynamic is not None:
+                return await self._probe_dynamic_model(dynamic, model, label)
+            assert provider is not None
             return await self._probe_model_window(provider, model, label)
         finally:
             self._window_probe_running = False
+
+    async def _probe_dynamic_model(self, dynamic: DynamicProvider, model: str, label: str) -> str:
+        """Load `model` with a one-token request, then ask the provider again."""
+        if not any(item.id == model for item in dynamic.models):
+            return f"Not probing {label}: the provider does not list this model."
+        committed = self._committed_dynamic_model()
+        try:
+            runtime = await create_dynamic_model_provider(
+                dynamic, model=model, credential_store=self._credential_store
+            )
+            try:
+                async for event in runtime.stream_response(
+                    model=model, system="", messages=[UserMessage(content=".")], tools=[]
+                ):
+                    if isinstance(event, AssistantErrorEvent):
+                        return f"Could not probe {label}: {event.error.error_message}"
+                    if not isinstance(event, AssistantStartEvent | AssistantRetryEvent):
+                        break  # it answers, so it is loaded
+            finally:
+                await runtime.aclose()
+            refreshed = await self._provider_registry.refresh(
+                dynamic.id, allow_network=True, timeout_seconds=5.0
+            )
+        except Exception as exc:  # reported to the user, who asked
+            return f"Could not probe {label}: {exc}"
+        found = next(
+            (item for item in (refreshed.provider or dynamic).models if item.id == model), None
+        )
+        if refreshed.status != "published" or found is None:
+            return f"Could not probe {label}: the server did not list it again."
+        if committed is not None:
+            await self._adopt_learned_model(committed[1])
+        self._stated_context_windows.pop((dynamic.id, model), None)
+        self._invalidate_context_usage_cache()
+        window = f"{found.context_window:,} tokens" if found.context_window else "not reported"
+        inputs = ", ".join(found.input_modalities or ()) or "not reported"
+        levels = (
+            "not reported"
+            if found.thinking_levels is None
+            else ", ".join(found.thinking_levels) or "none"
+        )
+        return f"{label}: window {window}; inputs {inputs}; thinking levels {levels}."
 
     async def _probe_model_window(
         self, provider: OpenAICompatibleProviderConfig, model: str, label: str
@@ -5504,6 +5737,15 @@ class CodingSession:
                     item.name == provider_name for item in self._durable_provider_settings.providers
                 ):
                     self._persist_default_model_choice()
+            elif self._effective_stable_dynamic_scoped_provider(provider_name):
+                self._persist_default_model_choice()
+        elif (
+            self._provider_settings is not None
+            and (saved := self._provider_settings.default_dynamic_model) is not None
+        ):
+            # A default whose server has been removed leaves this session's model.
+            if self._effective_stable_dynamic_scoped_provider(saved.provider):
+                provider_name, model = saved.provider, saved.model
         elif self._provider_settings is not None:
             selection = resolve_provider_selection(self._provider_settings)
             provider_name = selection.provider.name
@@ -6227,12 +6469,6 @@ class CodingSession:
                         self._learn_stated_context_window(event.message)
                     elif self._should_auto_failover_huggingface_route(event.message):
                         route_failure_message = event.message
-                elif (
-                    isinstance(event, MessageEndEvent)
-                    and isinstance(event.message, AssistantMessage)
-                    and event.message.stop_reason != "aborted"
-                ):
-                    await self._learn_served_window_after_answer()
                 if isinstance(event, AgentEndEvent):
                     yield SessionAgentEndEvent(
                         messages=event.messages,
@@ -6244,6 +6480,13 @@ class CodingSession:
                     yield event
                 async for signal in self._signals_after(event):
                     yield signal
+                if (
+                    isinstance(event, MessageEndEvent)
+                    and isinstance(event.message, AssistantMessage)
+                    and event.message.stop_reason not in ("error", "aborted")
+                ):
+                    # Last, so that a server slow to say does not hold the answer back.
+                    await self._learn_served_window_after_answer()
             if overflow_message is not None:
                 session_event_1 = CompactionStartEvent(reason="overflow")
                 await self._extension_runtime.emit_event(session_event_1)
@@ -8202,6 +8445,7 @@ async def _prepare_provider_selection(
                     f"Model is not available for provider {provider_name}: {model}"
                 )
             try:
+                # The session sends its level once its state has been replayed.
                 runtime = await create_dynamic_model_provider(
                     dynamic,
                     model=model,
@@ -8467,6 +8711,25 @@ def _initial_thinking_level_for_config(
     )
 
 
+def _initial_dynamic_thinking_level(config: CodingSessionConfig) -> ThinkingLevel | None:
+    """The level a new session on a dynamic model starts at.
+
+    None when the level is already decided: by a startup override, or because
+    the provider is a configured one.
+    """
+    dynamic = config.dynamic_provider
+    if dynamic is None or config.thinking_level_override is not None:
+        return None
+    model = next((item for item in dynamic.models if item.id == config.model), None)
+    if model is None:
+        return None
+    settings = config.provider_settings
+    remembered = {} if settings is None else settings.dynamic_thinking_defaults.get(dynamic.id, {})
+    return _starting_dynamic_thinking_level(
+        model, launched=config.thinking_level, remembered=remembered.get(model.id)
+    )
+
+
 def _provider_config_for_name(
     config: CodingSessionConfig,
     provider_name: str,
@@ -8593,6 +8856,41 @@ def _succeeds(attempt: Callable[..., object], *arguments: object, **options: obj
     except ProviderConfigError:
         return False
     return True
+
+
+def _dynamic_thinking_level(
+    model: ProviderModel, *, current: ThinkingLevel, remembered: ThinkingLevel | None
+) -> ThinkingLevel:
+    """The level a dynamic provider's model starts at.
+
+    Its remembered level, else the current one, moved when the model does not
+    offer it: to `default`, where the server decides, or its first level.
+    """
+    levels = model.thinking_levels
+    if levels is None:
+        return current
+    if not levels:
+        return DEFAULT_THINKING_LEVEL
+    for level in (remembered, current, UPSTREAM_THINKING_LEVEL):
+        if level in levels:
+            return level
+    return levels[0]
+
+
+def _starting_dynamic_thinking_level(
+    model: ProviderModel, *, launched: ThinkingLevel, remembered: ThinkingLevel | None
+) -> ThinkingLevel:
+    """The level a session starts a dynamic provider's model at.
+
+    `launched` is the level the session's host gave. When that is only the
+    built-in one, a model that offers `default` starts there, which is also
+    where a model goes whose levels are learned once it has been used.
+    """
+    if launched == DEFAULT_THINKING_LEVEL and UPSTREAM_THINKING_LEVEL in (
+        model.thinking_levels or ()
+    ):
+        launched = UPSTREAM_THINKING_LEVEL
+    return _dynamic_thinking_level(model, current=launched, remembered=remembered)
 
 
 def _coerced_thinking_level(

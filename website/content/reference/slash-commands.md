@@ -32,12 +32,12 @@ any other, so a command shown without arguments refuses one.
 | `/tree` | Branch from an earlier point in the session tree |
 | `/name <new name>` | Rename the current session and, in supported terminals, the terminal tab title |
 | `/model` | Refresh provider catalogs and open the [Models dialog](/guides/tui/#models-and-starring): choose the active model, star models for the Ctrl+P / Shift+Ctrl+P quick-cycle, and set each model's default thinking level |
-| `/model-probe [model]` | Ask a custom provider's server for the current or named model's [context window](/guides/providers-and-models/#context-windows-from-the-server), loading the model if it must, and save it to `~/.tau/catalog.toml` |
+| `/model-probe [model]` | Ask a custom provider's server for the current or named model's [context window](/guides/providers-and-models/#context-windows-from-the-server), loading the model if it must, and save it to `~/.tau/catalog.toml`. For a llama.cpp server added in `/local`, its image input and thinking levels too, saved with the server |
 | `/tools` | Browse active tools and open their full descriptions |
 | `/theme [name]` | Show or set the TUI theme |
 | `/login [provider]` | Connect a built-in provider with OAuth or an API key; Anthropic uses `anthropic-subscription` or `anthropic-api` |
 | `/providers` | List your providers; edit one, or ask a custom server what it serves and add its models; interactive-only |
-| `/local` | Choose and manage a registered local backend; interactive-only. Compatible llama.cpp routers add explicit load/unload, Hugging Face GGUF search, and server-side download actions with confirmation and reconciliation. |
+| `/local` | Choose and manage a registered local backend; interactive-only. Compatible llama.cpp routers add explicit load/unload, Hugging Face GGUF search, and server-side download actions with confirmation and reconciliation. More llama.cpp servers can be added by name, and removed. |
 | `/sidebar` | Toggle the sidebar for this session without changing `tui.json` |
 | `/logout [provider]` | Remove saved credentials for a built-in or custom provider |
 | `/reload` | Reload local skills, prompts, extensions, and project context |

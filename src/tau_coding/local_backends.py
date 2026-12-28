@@ -46,6 +46,8 @@ LocalAction = Literal[
     "unload_model",
     "download_model",
     "search_models",
+    "add_server",
+    "remove_server",
 ]
 LocalDiagnosticSeverity = Literal["info", "warning", "error"]
 
@@ -392,6 +394,8 @@ class LocalOperationResult:
     credential_orphaned: bool = False
     confirmation: LocalConfirmationRequest | None = None
     search_results: tuple[LocalSearchResult, ...] = ()
+    #: The backend an ``add_server`` operation registered.
+    added_backend_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.message is not None and not isinstance(self.message, str):
@@ -433,6 +437,8 @@ class LocalConfigureResult:
     field_errors: Mapping[str, str] = field(default_factory=dict)
     diagnostics: tuple[LocalDiagnostic, ...] = ()
     credential_orphaned: bool = False
+    #: The backend an ``add_server`` callback registered.
+    added_backend_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +493,14 @@ SearchModels = ManageModel
 
 @dataclass(frozen=True, slots=True)
 class LocalBackend:
-    """Provider-neutral local backend capability declaration."""
+    """Provider-neutral local backend capability declaration.
+
+    ``add_server`` sets up another server of the same kind from the values of
+    ``add_server_spec``: it registers a provider and a backend of its own and
+    names that backend in its result. ``remove_server`` deletes what the
+    backend saved for its server; once it reports the removal committed, the
+    host takes the backend and its provider out of the registries.
+    """
 
     id: str
     provider_id: str
@@ -503,6 +516,9 @@ class LocalBackend:
     download_model: DownloadModel | None = None
     search_models: SearchModels | None = None
     recommended: bool = False
+    add_server_spec: LocalConfigureSpec | None = None
+    add_server: ConfigureLocalBackend | None = None
+    remove_server: ResetLocalBackend | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.id, "Local backend id")
@@ -523,9 +539,17 @@ class LocalBackend:
             self.unload_model,
             self.download_model,
             self.search_models,
+            self.add_server,
+            self.remove_server,
         ):
             if callback is not None and not callable(callback):
                 raise LocalBackendError("Local backend capability must be callable")
+        if self.add_server_spec is not None and not isinstance(
+            self.add_server_spec, LocalConfigureSpec
+        ):
+            raise LocalBackendError("Local backend add_server_spec is unsupported")
+        if (self.add_server is None) != (self.add_server_spec is None):
+            raise LocalBackendError("Local backend add_server and its spec come together")
 
     def read_configure_spec(self) -> LocalConfigureSpec:
         value = self.configure_spec() if callable(self.configure_spec) else self.configure_spec
@@ -718,6 +742,37 @@ class LocalBackendRegistry:
     ) -> LocalOperationResult:
         view = self._require_view(backend_id)
         spec = view.backend.read_configure_spec()
+        return await self._submit(
+            view, "configure", spec, view.backend.configure, values, progress=progress
+        )
+
+    async def add_server(
+        self,
+        backend_id: str,
+        values: Mapping[str, str],
+        *,
+        progress: ProgressCallback | None = None,
+    ) -> LocalOperationResult:
+        """Set up another server of a backend's kind, as a backend of its own."""
+        view = self._require_view(backend_id)
+        spec, add_server = view.backend.add_server_spec, view.backend.add_server
+        if spec is None or add_server is None:
+            return LocalOperationResult(
+                diagnostics=(LocalDiagnostic("This action is unavailable.", "warning"),)
+            )
+        return await self._submit(view, "add_server", spec, add_server, values, progress=progress)
+
+    async def _submit(
+        self,
+        view: LocalBackendView,
+        action: LocalAction,
+        spec: LocalConfigureSpec,
+        callback: ConfigureLocalBackend,
+        values: Mapping[str, str],
+        *,
+        progress: ProgressCallback | None,
+    ) -> LocalOperationResult:
+        """Check submitted values against their spec, then run a callback on them."""
         config_values, errors = _validate_values(spec, values)
         if errors:
             return LocalOperationResult(field_errors=errors)
@@ -726,11 +781,34 @@ class LocalBackendRegistry:
         )
         return await self._run(
             view,
-            "configure",
-            lambda context: _invoke(view.backend.configure, config_values, context),
+            action,
+            lambda context: _invoke(callback, config_values, context),
             progress=progress,
             secrets=secret_values,
         )
+
+    async def remove_server(
+        self, backend_id: str, *, progress: ProgressCallback | None = None
+    ) -> LocalOperationResult:
+        """Delete a backend's server, then drop the backend and its provider."""
+        view = self._require_view(backend_id)
+        remove_server = view.backend.remove_server
+        if remove_server is None or not view.use_available:
+            return LocalOperationResult(
+                diagnostics=(LocalDiagnostic("This action is unavailable.", "warning"),)
+            )
+        result = await self._run(
+            view,
+            "remove_server",
+            lambda context: _invoke(remove_server, context),
+            progress=progress,
+        )
+        if result.committed and not result.stale:
+            # Only now: dropping the backend cancels what it still runs, which
+            # would have included its own removal.
+            self.unregister(backend_id, view.token.source_id)
+            self._providers.unregister(view.backend.provider_id, view.token.source_id)
+        return result
 
     async def status(
         self, backend_id: str, *, progress: ProgressCallback | None = None
@@ -971,6 +1049,7 @@ class LocalBackendRegistry:
                     committed=value.committed,
                     field_errors=value.field_errors,
                     credential_orphaned=value.credential_orphaned,
+                    added_backend_id=value.added_backend_id,
                 ),
                 secrets,
             )
@@ -996,6 +1075,7 @@ class LocalBackendRegistry:
                     credential_orphaned=value.credential_orphaned,
                     confirmation=value.confirmation,
                     search_results=value.search_results,
+                    added_backend_id=value.added_backend_id,
                 ),
                 secrets,
             )
@@ -1241,6 +1321,7 @@ def _safe_operation_result(
             )
             for item in result.search_results
         ),
+        added_backend_id=result.added_backend_id,
     )
 
 

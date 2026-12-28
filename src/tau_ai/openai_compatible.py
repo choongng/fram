@@ -117,6 +117,29 @@ class OpenAICompatibleProvider:
         """Replace the host callback that observes completed response headers."""
         self._config = replace(self._config, response_headers_observer=observer)
 
+    def set_model_controls(
+        self,
+        *,
+        reasoning_effort: str | None,
+        include_reasoning_effort_none: bool,
+        omit_reasoning: bool,
+        supports_images: bool,
+        compat: Mapping[str, JSONValue],
+    ) -> None:
+        """Change what later requests ask of the model; one under way is not affected.
+
+        For a host whose user changes the thinking level, or that learns what
+        a local model supports only once its server has loaded it.
+        """
+        self._config = replace(
+            self._config,
+            reasoning_effort=reasoning_effort,
+            include_reasoning_effort_none=include_reasoning_effort_none,
+            omit_reasoning=omit_reasoning,
+            supports_images=supports_images,
+            compat=compat,
+        )
+
     def stream_response(
         self,
         *,
@@ -1171,6 +1194,10 @@ def _build_chat_payload(
         payload["cache_prompt"] = True
     if id_slot is not None:
         payload["id_slot"] = id_slot
+    if resolved_compat.get("supportsPromptProgress") is True:
+        # llama.cpp streams a chunk per batch while it reads the prompt: a
+        # long one read afresh is not taken for a stalled server (tau_ai.stall).
+        payload["return_progress"] = True
     if supports_usage:
         payload["stream_options"] = {"include_usage": True}
     if supports_store:

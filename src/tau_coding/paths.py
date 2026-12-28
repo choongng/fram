@@ -121,6 +121,11 @@ class TauPaths:
         return self.extension_state_dir / "llama.cpp.json"
 
     @property
+    def llama_cpp_servers_dir(self) -> Path:
+        """Return the directory with one state file per named llama.cpp server."""
+        return self.extension_state_dir / "llama.cpp.d"
+
+    @property
     def user_skills_dir(self) -> Path:
         """Return Tau's user-level skills directory."""
         return self.home / "skills"

@@ -503,6 +503,10 @@ class _FitPart:
         """The rows the part would take uncapped, up to its usual cap."""
         widget = self.widget
         gutter = widget.styles.gutter
+        height = widget.styles.height
+        if height is not None and height.unit is Unit.CELLS:
+            # Its height is set, whatever it holds now.
+            return max(self.least, min(self.most, int(height.value)))
         inner = widget.content_size.width or max(1, width - gutter.width)
         content = widget.get_content_height(screen.size, screen.size, inner)
         return max(self.least, min(self.most, content + gutter.height))

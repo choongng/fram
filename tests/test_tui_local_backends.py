@@ -1111,3 +1111,105 @@ async def test_a_typed_ahead_enter_on_a_loaded_model_uses_it() -> None:
         assert calls == ["refresh"]
 
     await registry.aclose()
+
+
+def _server_registry() -> LocalBackendRegistry:
+    """A registry whose backend can add servers, which can then be removed."""
+    registry = _registry()
+    spec = LocalConfigureSpec(fields=(LocalConfigField("name", "Name", "text", required=True),))
+
+    async def ready(context):
+        del context
+        return LocalBackendStatus(state="ready", actions=("refresh",))
+
+    async def remove(context):
+        del context
+        return LocalOperationResult(message="Removed it.", committed=True)
+
+    def server(backend_id: str, provider_id: str, **kwargs) -> LocalBackend:
+        return LocalBackend(
+            id=backend_id,
+            provider_id=provider_id,
+            display_name=f"Server {backend_id}",
+            configure_spec=LocalConfigureSpec(),
+            configure=lambda values, context: LocalConfigureResult(committed=True),
+            status=ready,
+            refresh=ready,
+            add_server_spec=spec,
+            add_server=add,
+            **kwargs,
+        )
+
+    async def add(values, context):
+        del context
+        name = values["name"]
+        registry._providers.register(
+            "source",
+            DynamicProvider(
+                id=name,
+                display_name=name,
+                models=(),
+                transport=OpenAICompatibleTransport(base_url="http://b.test/v1", auth=NoAuth()),
+            ),
+        )
+        registry.register("source", server(name, name, remove_server=remove))
+        return LocalConfigureResult(committed=True, message="Added it.", added_backend_id=name)
+
+    registry.register("source", server("backend", "provider"))
+    return registry
+
+
+def _action_labels(screen: LocalBackendScreen) -> list[str]:
+    menu = screen.query_one("#local-action-menu", ListView)
+    return [item.query_one(Label).render().plain for item in menu.children]
+
+
+async def _choose_action(screen: LocalBackendScreen, pilot, label: str) -> None:
+    menu = screen.query_one("#local-action-menu", ListView)
+    menu.focus()
+    menu.index = _action_labels(screen).index(label)
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+async def test_a_server_is_added_shown_and_removed() -> None:
+    registry = _server_registry()
+    app = _Host()
+
+    async with app.run_test(size=(100, 50)) as pilot:
+        screen = await _open_panel(app, pilot, registry)
+        title = screen.query_one("#local-backend-title", Static)
+        assert title.render().plain == "Local backend: Server backend"
+        assert "Remove this server…" not in _action_labels(screen)
+
+        await _choose_action(screen, pilot, "Add another server…")
+        form = app.screen
+        assert isinstance(form, LocalConfigureScreen)
+        assert form.query_one("#local-configure-title", Static).render().plain == (
+            "Add another server"
+        )
+        await pilot.press(*"gpu", "enter")
+        for _ in range(4):
+            await pilot.pause()
+
+        # The same screen now shows the new server.
+        assert app.screen is screen
+        assert screen.backend_id == "gpu"
+        assert title.render().plain == "Local backend: Server gpu"
+
+        await _choose_action(screen, pilot, "Remove this server…")
+        assert isinstance(app.screen, ChoiceDialog)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert registry.effective("gpu") is not None
+
+        await _choose_action(screen, pilot, "Remove this server…")
+        app.screen.dismiss("confirm")
+        for _ in range(4):
+            await pilot.pause()
+
+        assert registry.effective("gpu") is None
+        assert registry.effective("backend") is not None
+        assert screen not in app.screen_stack
+    await registry.aclose()

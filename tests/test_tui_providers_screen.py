@@ -361,3 +361,47 @@ async def test_the_app_does_not_open_the_screen_during_a_run(
         await pilot.pause()
         assert not isinstance(app.screen, ProvidersScreen)
         assert notifications == ["Providers can be changed only between runs."]
+
+
+@pytest.mark.parametrize("size", [(120, 40), (80, 24), (60, 18)])
+async def test_the_layout_stays_put_while_the_highlight_moves(size: tuple[int, int]) -> None:
+    client = FakeProviders()
+    many = tuple(f"a-rather-long-model-name-{index}" for index in range(20))
+    client.providers = [
+        replace(BOX, name="bare", display_name="Bare", api_key_env="", models=("only",)),
+        BOX,
+        replace(ANTHROPIC, name="many", display_name="Many", models=many),
+        ANTHROPIC,
+    ]
+    screen = ProvidersScreen(client, theme=TAU_DARK_THEME)
+    parts = ("#providers-screen", "#providers-list", "#providers-detail", "#providers-buttons")
+
+    async with _app(screen).run_test(size=size) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+
+        def layout() -> list[Any]:
+            return [screen.query_one(part).region for part in parts]
+
+        first = layout()
+        for provider in client.providers:
+            assert screen.highlighted == provider
+            assert layout() == first
+            await pilot.press("down")
+            await pilot.pause()
+        if size == (120, 40):
+            # A tall terminal gives the pane the height set for the longest
+            # provider, though a shorter one is shown when it is laid out.
+            detail = screen.query_one("#providers-detail")
+            assert detail.styles.height is not None
+            assert detail.region.height == detail.styles.height.value
+        # The buttons are inside the box, not pushed out of it.
+        assert first[3].bottom < first[0].bottom
+
+        # A probe's line has its row too.
+        screen.query_one("#providers-list", ListView).index = 1
+        screen.probing = "box"
+        screen._show_highlighted()
+        await pilot.pause()
+        assert "Asking box" in _detail(screen)
+        assert layout() == first

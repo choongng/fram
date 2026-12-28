@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import cast
 
 from tau_coding.paths import TauPaths
+from tau_coding.thinking import THINKING_LEVELS, UPSTREAM_THINKING_LEVEL, ThinkingLevel
 
 LLAMA_CPP_STATE_SCHEMA_VERSION = 1
 LLAMA_CPP_CREDENTIAL_PREFIX = "llama.cpp:"
@@ -33,6 +34,7 @@ class LlamaCppStoredModel:
     display_name: str | None = None
     context_window: int | None = None
     input_modalities: tuple[str, ...] | None = None
+    thinking_levels: tuple[ThinkingLevel, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id or self.id != self.id.strip():
@@ -54,6 +56,14 @@ class LlamaCppStoredModel:
                 raise LlamaCppStateError("Stored input modalities are unsupported")
             if len(set(self.input_modalities)) != len(self.input_modalities):
                 raise LlamaCppStateError("Stored input modalities must be unique")
+        if self.thinking_levels is not None:
+            if any(
+                level not in {UPSTREAM_THINKING_LEVEL, *THINKING_LEVELS}
+                for level in self.thinking_levels
+            ):
+                raise LlamaCppStateError("Stored thinking levels are unsupported")
+            if len(set(self.thinking_levels)) != len(self.thinking_levels):
+                raise LlamaCppStateError("Stored thinking levels must be unique")
 
     def to_json(self) -> dict[str, object]:
         value: dict[str, object] = {"id": self.id}
@@ -63,6 +73,8 @@ class LlamaCppStoredModel:
             value["context_window"] = self.context_window
         if self.input_modalities is not None:
             value["input_modalities"] = list(self.input_modalities)
+        if self.thinking_levels is not None:
+            value["thinking_levels"] = list(self.thinking_levels)
         return value
 
 
@@ -178,6 +190,21 @@ class LlamaCppStateStore:
         with self._locked():
             _, endpoints = self._read_unlocked()
             refs = tuple(sorted(_credential_refs(endpoints.values())))
+            if self.path.exists():
+                self.path.unlink()
+                _fsync_directory(self.path.parent)
+            return refs
+
+    def discard(self) -> tuple[str, ...]:
+        """Delete the file even if it cannot be read, returning its credentials.
+
+        The credentials named in a file that cannot be read are not returned.
+        """
+        with self._locked():
+            refs: tuple[str, ...] = ()
+            with suppress(LlamaCppStateError):
+                _, endpoints = self._read_unlocked()
+                refs = tuple(sorted(_credential_refs(endpoints.values())))
             if self.path.exists():
                 self.path.unlink()
                 _fsync_directory(self.path.parent)
@@ -332,17 +359,25 @@ def _state_from_json(raw: Mapping[str, object]) -> LlamaCppIntegrationState:
 def _model_from_json(raw: object) -> LlamaCppStoredModel:
     if not isinstance(raw, dict):
         raise LlamaCppStateError("Malformed stored llama.cpp model")
-    allowed = {"id", "display_name", "context_window", "input_modalities"}
+    allowed = {"id", "display_name", "context_window", "input_modalities", "thinking_levels"}
     if set(raw) - allowed:
         raise LlamaCppStateError("Unknown field in stored llama.cpp model")
     modalities = raw.get("input_modalities")
     if modalities is not None and not isinstance(modalities, list):
         raise LlamaCppStateError("Malformed stored input modalities")
+    levels = raw.get("thinking_levels")
+    if levels is not None and (
+        not isinstance(levels, list) or not all(isinstance(level, str) for level in levels)
+    ):
+        raise LlamaCppStateError("Malformed stored thinking levels")
     return LlamaCppStoredModel(
         id=cast(str, raw.get("id")),
         display_name=cast(str | None, raw.get("display_name")),
         context_window=cast(int | None, raw.get("context_window")),
         input_modalities=tuple(modalities) if modalities is not None else None,
+        thinking_levels=(
+            cast(tuple[ThinkingLevel, ...], tuple(levels)) if levels is not None else None
+        ),
     )
 
 

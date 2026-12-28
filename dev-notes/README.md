@@ -53,5 +53,7 @@ User-facing documentation lives in `website/content/` and is published at
   and the `workspace_restarted` event that tells extensions and frontends.
 - `exec-port-fields.md` — the opt-in `exec` additions a workspace port needs:
   `unset`, stderr apart, `contained` and a `scratch` `TMPDIR`.
+- `named-llama-cpp-servers.md` — several llama.cpp servers, each a provider of its own, and how a local backend adds and removes them.
+- `llama-cpp-served-details.md` — window, images and thinking levels read from `/props`, through llama-swap too, and local models as the saved default.
 
 The roadmap is tracked in [GitHub issue #1](https://github.com/huggingface/tau/issues/1).

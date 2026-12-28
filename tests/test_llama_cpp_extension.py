@@ -918,7 +918,9 @@ async def test_print_mode_explicit_dynamic_startup_uses_cached_state(
     )
     assert ok is True
     assert "hello" in capsys.readouterr().out
-    assert [request.url.path for request in requests] == ["/v1/chat/completions"]
+    # The saved state is enough to start. What it lacks is asked for only once
+    # the model has answered.
+    assert requests[0].url.path == "/v1/chat/completions"
 
 
 @pytest.mark.anyio

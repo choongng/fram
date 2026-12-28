@@ -10517,3 +10517,58 @@ async def test_a_dynamic_provider_has_no_saved_thinking_default(
     assert (info.can_set_thinking_default, info.thinking_default) == (False, None)
     assert not (tau_paths.home / "providers.json").exists()
     await session.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_session_outlives_the_removal_of_the_provider_it_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # As when a named llama.cpp server is removed in `/local`.
+    class Closable(FakeProvider):
+        async def aclose(self) -> None:
+            pass
+
+    def says(text: str) -> FakeProvider:
+        message = AssistantMessage(content=text)
+        return Closable([[assistant_start(model="gemma"), assistant_done(message=message)]])
+
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=says("Still here."),
+            model="gemma",
+            system="Test",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+            provider_name="gone",
+            provider_settings=ProviderSettings(),
+            extensions_enabled=False,
+        )
+    )
+    registry = session.extension_runtime.provider_registry
+    for name in ("gone", "kept"):
+        registry.register(
+            "test",
+            DynamicProvider(
+                id=name,
+                display_name=name,
+                models=(ProviderModel("gemma"),),
+                transport=OpenAICompatibleTransport("http://localhost:8080/v1"),
+            ),
+        )
+    assert not session.has_stale_active_model
+    assert registry.unregister("gone", "test")
+
+    assert session.has_stale_active_model
+    assert ModelChoice("gone", "gemma") not in session.available_model_choices
+    await _collect_session_events(session.prompt("Hello?"))
+    assert session.messages[-1].text == "Still here."
+
+    async def create_dynamic(provider: DynamicProvider, **kwargs: object) -> FakeProvider:
+        return says("Hello from kept.")
+
+    monkeypatch.setattr(coding_session_module, "create_dynamic_model_provider", create_dynamic)
+    session.preview_model_choice(ModelChoice("kept", "gemma"))
+    await _collect_session_events(session.prompt("And now?"))
+    assert session.messages[-1].text == "Hello from kept."
+    assert session.provider_name == "kept"
+    await session.aclose()

@@ -53,12 +53,15 @@ from tau_coding.provider_config import (
     OpenAICompatibleProviderConfig,
     ProviderConfig,
     ProviderConfigError,
+    ProviderSelection,
     ProviderSettings,
+    explaining_saved_default,
     load_provider_settings,
     provider_kind,
     resolve_provider_selection,
     resolve_startup_thinking_level,
     save_provider_settings,
+    startup_model_choice,
     upsert_openai_compatible_provider,
 )
 from tau_coding.provider_runtime import (
@@ -1464,6 +1467,10 @@ async def run_openai_rpc_mode(
     settings = load_provider_settings()
     shell_settings = load_shell_settings()
     manager = SessionManager()
+    if resume_session_id is None:
+        provider_name, model = startup_model_choice(
+            settings, provider_name=provider_name, model=model
+        )
     record = _print_session_record(
         manager,
         resume_session_id=resume_session_id,
@@ -1476,30 +1483,38 @@ async def run_openai_rpc_mode(
     explicit_selection = provider_name is not None or model is not None
     selected_provider = provider_name if explicit_selection else record.provider_name
     selected_model = model if explicit_selection else record.model
+    selection: ProviderSelection | None = None
     try:
         selection = resolve_provider_selection(
             settings, provider_name=selected_provider, model=selected_model
         )
     except ProviderConfigError:
-        if (selected_provider or settings.default_provider) != "openai-codex":
+        configured = selected_provider or settings.default_provider
+        if configured == "openai-codex":
+            # Bootstrap with the static default; the staged loader discovers and
+            # validates the requested/resumed live-only model before activating it.
+            selection = resolve_provider_selection(settings, provider_name="openai-codex")
+        elif not selected_model or any(item.name == configured for item in settings.providers):
             raise
-        # Bootstrap with the static default; the staged loader discovers and
-        # validates the requested/resumed live-only model before activating it.
-        selection = resolve_provider_selection(settings, provider_name="openai-codex")
+        # Any other name may be a dynamic provider, such as a llama.cpp server.
+        # Only the staged loader knows those, and it refuses an unknown one.
     inference_provider = (
         record.inference_provider
         if resume_session_id is not None
+        and selection is not None
         and record.provider_name == "huggingface"
         and selection.provider.name == "huggingface"
         and record.model == selection.model
         else selection.provider.inference_providers.get(selection.model)
-        if isinstance(selection.provider, OpenAICompatibleProviderConfig)
+        if selection is not None
+        and isinstance(selection.provider, OpenAICompatibleProviderConfig)
         and selection.provider.name == "huggingface"
         else None
     )
     inference_provider_mode = (
         record.inference_provider_mode
         if resume_session_id is not None
+        and selection is not None
         and record.provider_name == "huggingface"
         and selection.provider.name == "huggingface"
         and record.model == selection.model
@@ -1507,54 +1522,63 @@ async def run_openai_rpc_mode(
         if inference_provider is not None
         else "automatic"
     )
-    provider = create_model_provider(
-        selection.provider,
-        # The staged loader resolves saved live Codex defaults before activation.
-        model=selection.model if selection.model in selection.provider.models else None,
-        inference_provider=outbound_huggingface_inference_provider(
-            inference_provider,
-            inference_provider_mode,
-        ),
-        thinking_level=(
-            resolve_startup_thinking_level(
-                selection.provider,
-                selection.model,
-                cli_override=thinking_level_override,
-            )
-            if selection.model in selection.provider.models
-            else None
-        ),
-    )
-    session = await CodingSession.load(
-        CodingSessionConfig(
-            provider=provider,
-            model=selected_model or selection.model,
-            requested_provider=selected_provider if explicit_selection else None,
-            requested_model=selected_model if explicit_selection else None,
-            session_provider_name=record.provider_name,
-            thinking_level_override=thinking_level_override,
-            auto_compact_token_threshold=auto_compact_token_threshold,
-            cwd=record.cwd,
-            storage=jsonl_session_storage(record.path),
-            session_id=record.id,
-            session_manager=manager,
-            provider_name=selection.provider.name,
-            inference_provider=inference_provider,
-            inference_provider_mode=inference_provider_mode,
-            provider_settings=settings,
-            runtime_provider_config=selection.provider,
-            shell_command_prefix=shell_settings.shell_command_prefix,
-            workspace_placement=workspace_placement or shell_settings.workspace_placement,
-            tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
-            extension_paths=extension_paths,
-            extensions_enabled=extensions_enabled,
-            project_extensions_enabled=project_extensions_enabled,
-            custom_system_prompt=custom_system_prompt,
-            append_system_prompt=append_system_prompt,
-            trust_override=trust_override,
-            trust_default=shell_settings.default_project_trust,
+    provider = (
+        None
+        if selection is None
+        else create_model_provider(
+            selection.provider,
+            # The staged loader resolves saved live Codex defaults before activation.
+            model=selection.model if selection.model in selection.provider.models else None,
+            inference_provider=outbound_huggingface_inference_provider(
+                inference_provider,
+                inference_provider_mode,
+            ),
+            thinking_level=(
+                resolve_startup_thinking_level(
+                    selection.provider,
+                    selection.model,
+                    cli_override=thinking_level_override,
+                )
+                if selection.model in selection.provider.models
+                else None
+            ),
         )
     )
+    with explaining_saved_default(settings, provider_name=provider_name):
+        session = await CodingSession.load(
+            CodingSessionConfig(
+                provider=provider,
+                model=selected_model or (selection.model if selection is not None else ""),
+                requested_provider=selected_provider if explicit_selection else None,
+                requested_model=selected_model if explicit_selection else None,
+                session_provider_name=record.provider_name,
+                thinking_level_override=thinking_level_override,
+                auto_compact_token_threshold=auto_compact_token_threshold,
+                cwd=record.cwd,
+                storage=jsonl_session_storage(record.path),
+                session_id=record.id,
+                session_manager=manager,
+                provider_name=(
+                    selection.provider.name
+                    if selection is not None
+                    else selected_provider or settings.default_provider
+                ),
+                inference_provider=inference_provider,
+                inference_provider_mode=inference_provider_mode,
+                provider_settings=settings,
+                runtime_provider_config=None if selection is None else selection.provider,
+                shell_command_prefix=shell_settings.shell_command_prefix,
+                workspace_placement=workspace_placement or shell_settings.workspace_placement,
+                tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
+                extension_paths=extension_paths,
+                extensions_enabled=extensions_enabled,
+                project_extensions_enabled=project_extensions_enabled,
+                custom_system_prompt=custom_system_prompt,
+                append_system_prompt=append_system_prompt,
+                trust_override=trust_override,
+                trust_default=shell_settings.default_project_trust,
+            )
+        )
     # Standard output is the protocol's; why the workspace is not where the
     # settings put it goes to standard error, as it does in print mode.
     for diagnostic in session.resource_diagnostics:
@@ -1566,7 +1590,10 @@ async def run_openai_rpc_mode(
         else:
             await run(session)
     finally:
-        await provider.aclose()
+        if provider is not None:
+            await provider.aclose()
+        else:
+            await session.aclose()  # which owns the provider its loader made
 
 
 def print_mode_diagnostic_lines(diagnostics: Iterable[ResourceDiagnostic]) -> list[str]:
@@ -1614,6 +1641,10 @@ async def run_openai_print_mode(
     settings = load_provider_settings()
     shell_settings = load_shell_settings()
     manager = session_manager or SessionManager()
+    if resume_session_id is None:
+        provider_name, model = startup_model_choice(
+            settings, provider_name=provider_name, model=model
+        )
     record = _print_session_record(
         manager,
         resume_session_id=resume_session_id,
@@ -1859,39 +1890,42 @@ async def run_print_mode(
     Returns False when the agent emits a non-recoverable error so CLI callers
     can fail non-interactive runs while still rendering the error message.
     """
-    prepared = await prepare_coding_session(
-        CodingSessionConfig(
-            provider=provider,
-            model=model,
-            thinking_level_override=thinking_level_override,
-            max_turns=max_turns,
-            auto_compact_token_threshold=auto_compact_token_threshold,
-            cwd=cwd,
-            storage=storage or _MemorySessionStorage(),
-            resource_paths=resource_paths,
-            session_id=session_id,
-            session_manager=session_manager,
-            provider_name=provider_name,
-            inference_provider=inference_provider,
-            inference_provider_mode=inference_provider_mode,
-            provider_settings=provider_settings,
-            runtime_provider_config=runtime_provider_config,
-            requested_provider=requested_provider,
-            requested_model=requested_model,
-            session_provider_name=session_provider_name,
-            shell_command_prefix=shell_command_prefix,
-            workspace_placement=workspace_placement,
-            tool_result_inline_tokens=tool_result_inline_tokens,
-            extension_paths=extension_paths,
-            extensions_enabled=extensions_enabled,
-            project_extensions_enabled=project_extensions_enabled,
-            custom_system_prompt=custom_system_prompt,
-            append_system_prompt=append_system_prompt,
-            trust_override=trust_override,
-            trust_default=trust_default,
-        ),
-        session_loader=CodingSession,
-    )
+    with explaining_saved_default(
+        provider_settings or ProviderSettings(), provider_name=requested_provider
+    ):
+        prepared = await prepare_coding_session(
+            CodingSessionConfig(
+                provider=provider,
+                model=model,
+                thinking_level_override=thinking_level_override,
+                max_turns=max_turns,
+                auto_compact_token_threshold=auto_compact_token_threshold,
+                cwd=cwd,
+                storage=storage or _MemorySessionStorage(),
+                resource_paths=resource_paths,
+                session_id=session_id,
+                session_manager=session_manager,
+                provider_name=provider_name,
+                inference_provider=inference_provider,
+                inference_provider_mode=inference_provider_mode,
+                provider_settings=provider_settings,
+                runtime_provider_config=runtime_provider_config,
+                requested_provider=requested_provider,
+                requested_model=requested_model,
+                session_provider_name=session_provider_name,
+                shell_command_prefix=shell_command_prefix,
+                workspace_placement=workspace_placement,
+                tool_result_inline_tokens=tool_result_inline_tokens,
+                extension_paths=extension_paths,
+                extensions_enabled=extensions_enabled,
+                project_extensions_enabled=project_extensions_enabled,
+                custom_system_prompt=custom_system_prompt,
+                append_system_prompt=append_system_prompt,
+                trust_override=trust_override,
+                trust_default=trust_default,
+            ),
+            session_loader=CodingSession,
+        )
     # Informational print commands must not publish the staged initial
     # transcript; /system explicitly promises not to save anything.
     if (stripped_prompt := prompt.strip()) == "/system" or stripped_prompt.startswith("/system "):

@@ -6,7 +6,7 @@ import asyncio
 from asyncio import AbstractEventLoop, get_running_loop
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from inspect import isawaitable
 from os import environ
 from typing import Protocol
@@ -67,7 +67,12 @@ from tau_coding.provider_config import (
 )
 from tau_coding.request_gate import ConcurrencyLimitedProvider
 from tau_coding.session_manager import InferenceProviderMode
-from tau_coding.thinking import ThinkingLevel, normalize_thinking_level, reasoning_effort_for_level
+from tau_coding.thinking import (
+    UPSTREAM_THINKING_LEVEL,
+    ThinkingLevel,
+    normalize_thinking_level,
+    reasoning_effort_for_level,
+)
 
 
 def outbound_huggingface_inference_provider(
@@ -96,14 +101,67 @@ class ClosableModelProvider(ModelProvider, Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class _ModelControls:
+    """The request settings a dynamic model's metadata and thinking level decide."""
+
+    reasoning_effort: str | None
+    include_reasoning_effort_none: bool
+    omit_reasoning: bool
+    supports_images: bool
+
+
+def _dynamic_model_controls(
+    model: ProviderModel, thinking_level: ThinkingLevel | None
+) -> _ModelControls:
+    # A level is sent only for a model that lists it. For `default`, for no
+    # level and for unknown levels nothing is sent, and the server decides.
+    sent = thinking_level if thinking_level in (model.thinking_levels or ()) else None
+    off = sent == "off"
+    upstream = sent == UPSTREAM_THINKING_LEVEL
+    return _ModelControls(
+        reasoning_effort=(
+            None if sent is None or off or upstream else reasoning_effort_for_level(sent)
+        ),
+        include_reasoning_effort_none=off,
+        omit_reasoning=upstream,
+        supports_images="image" in (model.input_modalities or ()),
+    )
+
+
+def update_dynamic_model_runtime(
+    runtime: object,
+    provider: DynamicProvider,
+    *,
+    model: str,
+    thinking_level: ThinkingLevel | None,
+) -> None:
+    """Bring a runtime this module made up to date with its model and level.
+
+    A runtime an extension's own factory made is left alone: it takes no level.
+    """
+    if provider.runtime_factory is not None or not isinstance(runtime, OpenAICompatibleProvider):
+        return
+    found = next((item for item in provider.models if item.id == model), None)
+    if found is not None:
+        runtime.set_model_controls(
+            **asdict(_dynamic_model_controls(found, thinking_level)),
+            compat=json_compatible_mapping(found.compat),
+        )
+
+
 async def create_dynamic_model_provider(
     provider: DynamicProvider,
     *,
     model: str,
     credential_store: CredentialReader | None = None,
     environment: Mapping[str, str] | None = None,
+    thinking_level: ThinkingLevel | None = None,
 ) -> ClosableModelProvider:
     """Create a candidate runtime from a process-local provider definition.
+
+    `thinking_level` is sent when the model lists it; an extension's own
+    runtime factory takes none.
 
     Authentication is resolved only here, immediately before construction.
     This path never converts or writes the dynamic definition to durable
@@ -168,10 +226,7 @@ async def create_dynamic_model_provider(
         max_retry_delay_seconds=transport.max_retry_delay_seconds,
         api=selected_api,
         max_tokens=selected_model.max_tokens,
-        supports_images=(
-            selected_model.input_modalities is not None
-            and "image" in selected_model.input_modalities
-        ),
+        **asdict(_dynamic_model_controls(selected_model, thinking_level)),
         compat=json_compatible_mapping(selected_model.compat),
         provider_name=provider.id,
         omit_authorization_header=auth.omit_authorization_header,

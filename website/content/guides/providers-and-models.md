@@ -526,8 +526,9 @@ Phase 1 established the contracts and registry mechanics. The `/local` host now
 provides the generic TUI flow for registered dynamic local backends. Dynamic
 providers still do not become durable catalog entries or automatic startup
 fallbacks: configure a backend, then choose its provider/model explicitly. The
-trusted built-in llama.cpp provider is the narrow starred-model exception: Tau
-may persist only its stable provider ID plus exact model ID. An unloaded/stale
+trusted built-in llama.cpp provider is the narrow exception: Tau may persist its
+stable provider ID plus exact model ID, as a starred model or as the default for
+new sessions, and the thinking level chosen for a model. An unloaded/stale
 reference remains visible as unavailable and cannot trigger load or download.
 User and project dynamic providers cannot opt into durable references. See the
 [local backends guide](/guides/local-inference/) and
@@ -595,8 +596,10 @@ The configured endpoint and safe model snapshot are stored under
 `~/.tau/state/extensions/llama.cpp.json`; secrets stay in the credential store.
 A cached snapshot allows explicit startup during temporary server downtime.
 `/local` never scans ports or processes, stops the external server, or deletes
-model files. See the [complete llama.cpp guide](/guides/local-inference/)
-for endpoint precedence, Doctor, reset, and troubleshooting.
+model files. To use several servers, add named ones in `/local`: each is a
+provider of its own, `llama.cpp-<name>`. See the [complete llama.cpp
+guide](/guides/local-inference/) for endpoint precedence, Doctor, reset, and
+troubleshooting.
 
 An older manually configured provider named `llama-cpp` remains separate and is
 not migrated. Configure the built-in `llama.cpp` layer through `/local`, and use
@@ -651,6 +654,10 @@ silently redirect a provider's `base_url` or credentials to an unexpected
 service.
 
 ### Context windows from the server
+
+This is about custom providers in `catalog.toml`. A server added in `/local`
+[reports more](/guides/local-inference/#what-tau-learns-from-the-server), and
+needs no catalog entry.
 
 A local server's window is the one it was started with, so the same model on two
 hosts can have two windows. Tau learns it from the server rather than guessing

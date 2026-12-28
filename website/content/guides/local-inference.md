@@ -63,6 +63,11 @@ settings. `--min-p 0` disables llama.cpp's default min-p sampler.
 Check the model card and run `/local` → Doctor instead of applying those flags
 to every model.
 
+Some newer llama.cpp builds keep old reasoning in the prompt by default, with no
+`--reasoning-preserve` given. Gemma 4 then reads all its earlier thinking on
+every turn, which costs context and can make it loop: start its server with
+`--no-reasoning-preserve`, if `llama-server --help` lists it.
+
 The default endpoint is `http://127.0.0.1:8080`. Tau does not install, start,
 stop, or scan for llama.cpp. Keep the server running while Tau uses it. In
 compatible router mode, Tau can explicitly ask that independent server to
@@ -109,6 +114,66 @@ A stored key wins over `LLAMA_API_KEY`. Without a key Tau sends no
 `Authorization` header. Keys never enter the llama.cpp state file, sessions,
 exports, or diagnostics. See [Project trust and security](/guides/project-trust/#security-boundary).
 
+### Several servers
+
+To use more than one llama.cpp server, open `/local`, choose `llama.cpp`, then
+**Add another server…**. Give it a name, its address, and its key if it has one.
+A name is up to 32 lowercase letters, digits, hyphens and underscores.
+
+Each named server is a provider of its own, `llama.cpp-<name>`. Its models are
+listed under that provider in `/model`, and it has its own entry in `/local`:
+
+```bash
+tau --provider llama.cpp-gpu-box --model <model-id>
+```
+
+`LLAMA_BASE_URL` and `LLAMA_API_KEY` apply only to the unnamed `llama.cpp`
+server, so its key is never sent to the others. A named server uses the address
+and key saved for it. Its settings are in
+`~/.tau/state/extensions/llama.cpp.d/<name>.json`, and its key is in
+`~/.tau/credentials.json`.
+
+A named server has **Remove this server…** in place of Reset. Removing deletes
+its saved settings and its stored key; the server itself is not touched. A
+conversation that is using the server keeps its connection until you choose
+another model. Another Tau that is already running sees added and removed
+servers after it restarts.
+
+### What Tau learns from the server
+
+Tau reads a model's context window, image input and thinking levels from the
+server, so a llama.cpp server needs no entry in `catalog.toml`. The model list
+gives some of this. The rest is in `/props`, which describes only a model that
+is loaded.
+
+Tau never loads a model just to describe it. A model nobody has loaded yet shows
+no thinking levels, and is sent none, until its first answer. Tau then asks the
+server again, offers the levels, and remembers what it learned for later
+sessions. `/model-probe [model]` does the same without a conversation: it loads
+the model with a one-token request, which may unload another one.
+
+The levels are those the model's chat template takes. With `default`, where a
+new model starts, Tau sends nothing about thinking and the server's own setting
+decides. `off` turns thinking off. A model that can only turn thinking on or off
+has `medium` for on. The level you choose is remembered for each model.
+
+Tau does not learn output limits, and does not know how long a server keeps its
+prompt cache.
+
+### llama-swap
+
+The llama.cpp backend also works with
+[llama-swap](https://github.com/mostlygeek/llama-swap): add its address as you
+would a llama.cpp server's. All its models are listed, and choosing one that is
+not running makes llama-swap start it on the first message. Tau asks llama-swap
+which models are running, and reads `/props` of those alone.
+
+llama.cpp's own router is not asked this way: with several models in its list,
+Tau offers no thinking levels for them yet.
+
+This support is built into the llama.cpp backend for now. Loading and unloading
+from `/local` is only for llama.cpp's own router.
+
 ## Choose a model
 
 After setup, `/model` shows server-reported model IDs and display names. Start
@@ -126,6 +191,12 @@ headless startup requires the exact `--model`; Tau never silently chooses a
 different explicit model. Local inference is not an automatic global-provider
 fallback.
 
+A model you choose from a llama.cpp server, named or not, becomes the default
+for new sessions, as any other model does. If the server is down, a new session
+still starts on it from what Tau remembers. If the default cannot be used at
+all, Tau says so and does not go on to another provider, which might be a paid
+one. Removing a server clears a default that points to it.
+
 Image input follows what the server reports. A model whose `/v1/models` entry
 lists `image` in `architecture.input_modalities` (llama.cpp reports this when it
 was started with a vision projector, `--mmproj`) receives images, for example
@@ -139,7 +210,8 @@ The safe integration snapshot is stored at
 `~/.tau/state/extensions/llama.cpp.json`. It contains only the normalized
 endpoint, selected model reference, allowlisted model metadata, and a timestamp.
 The file is versioned, locked, atomically replaced, and private. Dynamic provider
-definitions are never copied into `catalog.toml` or `providers.json`.
+definitions are never copied into `catalog.toml` or `providers.json`, which holds
+only which model is the default and the thinking level chosen for each.
 
 ## Router model management
 
