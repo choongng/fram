@@ -19,9 +19,19 @@ import tau_exec.local
 import tau_exec.local_process
 from coding_tool_helpers import local_coding_tools
 from fifo_helpers import writerless_fifo
-from tau_agent import ImageContent
+from pi_event_helpers import assistant_done
+from tau_agent import (
+    AgentHarness,
+    AgentHarnessConfig,
+    AssistantMessage,
+    ImageContent,
+    ToolCall,
+    ToolExecutionEndEvent,
+    ToolResultMessage,
+)
 from tau_agent.tool_arguments import argument_problems
 from tau_agent.tools import ToolReportedError
+from tau_ai import FakeProvider
 from tau_coding import (
     ImageSupportState,
     create_bash_tool,
@@ -579,6 +589,41 @@ async def test_bash_tool_falls_back_to_sh_and_says_so_without_bash(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("args", "is_error", "output"),
+    [
+        ({"command": "printf ok"}, False, "ok"),
+        ({"command": "printf failed; exit 7"}, True, "Command exited with code 7"),
+        ({"command": "sleep 1", "timeout": 0.01}, True, "Command timed out"),
+    ],
+)
+async def test_bash_status_reaches_event_and_provider_history(
+    tmp_path: Path, args: dict[str, object], is_error: bool, output: str
+) -> None:
+    call = ToolCall(id="cmd", name="bash", arguments=args)
+    provider = FakeProvider(
+        [
+            [assistant_done(AssistantMessage(content=[call]))],
+            [assistant_done(AssistantMessage(content="Done"))],
+        ]
+    )
+    harness = AgentHarness(
+        AgentHarnessConfig(
+            provider=provider, model="fake", system="", tools=[create_bash_tool(cwd=tmp_path)]
+        )
+    )
+    events = [event async for event in harness.prompt("Run")]
+    end = next(event for event in events if isinstance(event, ToolExecutionEndEvent))
+    result = provider.calls[1][2][-1]
+    assert isinstance(result, ToolResultMessage)
+    assert end.is_error is result.is_error is is_error
+    assert output in result.text
+    assert result.details == end.result.details
+    assert result.details["command"] == args["command"]
+    assert "isError" not in end.result.model_dump(by_alias=True)
+
+
+@pytest.mark.anyio
 async def test_bash_tool_reports_timeout(tmp_path: Path) -> None:
     tool = create_bash_tool(cwd=tmp_path)
 
@@ -691,7 +736,7 @@ async def test_bash_tool_cancellation_kills_shell_children(tmp_path: Path) -> No
     result = await task
     duration = monotonic() - start
 
-    assert result.details is not None
+    assert result.is_error
     assert result.details is not None
     assert result.details["cancelled"] is True
     assert "cancelled" in result.text

@@ -729,7 +729,15 @@ class _ChatStreamParser:
         if isinstance(chunk_usage, Mapping):
             self._usage = _parse_chunk_usage(chunk_usage)
 
+        # A gateway can fail after HTTP 200, even after streaming tool arguments.
+        # Never finalize buffered calls from a failed response.
         choice = _first_choice(chunk)
+        # (An error on the chunk itself is handled above, and a finish reason of
+        # "error" with nothing said by `cut_short`, which may retry.)
+        if choice is not None and choice.get("error"):
+            self.fatal = True
+            message = provider_error_detail_from_mapping(choice) or "Provider stream error"
+            return [ProviderErrorEvent(message=message, data={"event": chunk})], True
         if choice is None:
             return [], False
 
@@ -1299,7 +1307,10 @@ def _messages_to_responses_input(
 ) -> list[JSONValue]:
     items: list[JSONValue] = []
     for message in messages:
-        if isinstance(message, UserMessage):
+        if isinstance(message, CustomMessage) and not message.content:
+            continue
+        # A harness instruction, such as a system note, goes as user input.
+        if isinstance(message, (UserMessage, CustomMessage)):
             text, images = text_and_images(
                 message.content,
                 supports_images=supports_images,
@@ -1355,9 +1366,6 @@ def _messages_to_responses_input(
                     "output": output,
                 }
             )
-        elif isinstance(message, CustomMessage) and message.text:
-            # A harness instruction, such as a system note, goes as user text.
-            items.append({"role": "user", "content": message.text})
     return items
 
 

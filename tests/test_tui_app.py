@@ -1099,7 +1099,7 @@ def test_session_sidebar_brand_includes_current_version() -> None:
 
     console.print(_sidebar_brand(theme=TAU_DARK_THEME))
 
-    assert "τ = 2π  0.4.13" in console.export_text()
+    assert "τ = 2π  0.4.14" in console.export_text()
 
 
 def test_session_sidebar_uses_prominent_title_and_accented_section_headers() -> None:
@@ -1900,6 +1900,22 @@ async def test_textual_markdown_widget_uses_theme_link_style() -> None:
     assert block.styles.link_style_hover.underline is True
     assert [(span.start, span.end) for span in link_spans] == [(5, 9)]
     assert block.content.plain[5:9] == "docs"
+
+
+@pytest.mark.anyio
+async def test_transcript_renders_local_file_uris_as_absolute_links() -> None:
+    source = "[doc](file:///tmp/a%20b.md#L2) `[code](file:///tmp/a)` [remote](file://host/a)"
+    app = TauTuiApp(FakeSession([AssistantMessage(content=source)]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        content = app.query_one(TauMarkdownBlock).content
+
+    assert content.plain == "doc [code](file:///tmp/a) [remote](file://host/a)"
+    assert [
+        span.style.meta["@click"]
+        for span in content.spans
+        if isinstance(span.style, TextualStyle) and "@click" in span.style.meta
+    ] == ["link('/tmp/a%20b.md#L2')"]
 
 
 @pytest.mark.anyio

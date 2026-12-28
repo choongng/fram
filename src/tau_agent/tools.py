@@ -24,6 +24,9 @@ class AgentToolResult(WireModel):
     content: list[TextContent | ImageContent] = Field(default_factory=list)
     details: JSONValue = None
     added_tool_names: list[str] | None = None
+    # Preserve output and details on failure. The event and transcript carry
+    # the final post-hook isError flag, not the nested result on the wire.
+    is_error: bool = Field(default=False, exclude=True)
     # Runtime-only: skip automatic follow-up when every final batch result opts in.
     terminate: bool | None = None
     # Runtime-only, never serialized: where the tool's own side kept the whole
@@ -130,7 +133,7 @@ class AgentTool:
 class ToolReportedError(Exception):
     """A tool ran and its result reports a failure.
 
-    Raising is how a tool tells the loop its result is an error. A plain
+    The loop treats it as a returned result with `is_error` set. A plain
     exception leaves the loop only a message to show the model. This one
     carries the whole result, so its images, `details`, `terminate` and
     `added_tool_names` reach the session as they would for a success. The

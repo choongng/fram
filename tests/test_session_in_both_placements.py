@@ -740,7 +740,7 @@ async def test_a_scripted_session_replays_alike_in_both_placements(tmp_path: Pat
         True,
         True,
         False,
-        False,
+        True,
         False,
         False,
     ]

@@ -626,9 +626,10 @@ class ToolCallGuards:
         elif call.name in changing and not is_error:
             step = REPEATED_CHANGE_STEP
         # Only the quoted part counts: output that names a tool further down,
-        # such as a search hit in code, asks for nothing.
+        # such as a search hit in code, asks for nothing. Nor does a failed
+        # command: its error is only an exit status.
         elif (
-            is_error
+            (is_error and call.name != "bash")
             or shown is not result
             or _named_call(head, {tool.name for tool in self._tools()}) is not None
         ):

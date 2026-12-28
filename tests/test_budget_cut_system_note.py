@@ -75,6 +75,10 @@ def test_a_system_note_reaches_a_responses_request_as_user_text() -> None:
         CustomMessage(custom_type=SYSTEM_NOTE, content="Think briefly."),
     ]
 
-    for convert in (_messages_to_responses_input, _codex_input):
-        converted = convert(messages, supports_images=False)
-        assert converted[-1] == {"role": "user", "content": "Think briefly."}, convert
+    responses = _messages_to_responses_input(messages, supports_images=False)
+    assert responses[-1] == {"role": "user", "content": "Think briefly."}
+    codex = _codex_input(messages, supports_images=False)
+    assert codex[-1] == {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Think briefly."}],
+    }

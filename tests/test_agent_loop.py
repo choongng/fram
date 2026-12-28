@@ -379,7 +379,8 @@ async def test_a_provider_error_without_a_cancel_stays_an_error() -> None:
 
 
 @pytest.mark.anyio
-async def test_cancel_while_a_tool_runs_issues_no_further_request() -> None:
+@pytest.mark.parametrize("failed", [False, True])
+async def test_cancel_while_a_tool_runs_issues_no_further_request(failed: bool) -> None:
     signal = SimpleCancellationToken()
 
     async def execute(
@@ -388,9 +389,14 @@ async def test_cancel_while_a_tool_runs_issues_no_further_request() -> None:
         signal_arg: CancellationToken | None = None,
         on_update=None,  # noqa: ANN001
     ) -> AgentToolResult:
-        # Like bash when the user cancels a running command.
+        # Like bash when the user cancels a running command. Its output is not
+        # why the run stopped, so the final message does not repeat it.
         signal.cancel()
-        return AgentToolResult(content=[TextContent(text="Command cancelled")])
+        return AgentToolResult(
+            content=[TextContent(text="Command cancelled")],
+            details={"cancelled": True},
+            is_error=failed,
+        )
 
     tool_call = ToolCall(id="call-1", name="bash", arguments={"command": "sleep 60"})
     first = AssistantMessage(content=[tool_call], model="fake")

@@ -454,7 +454,10 @@ def _messages_to_responses_input(
     items: list[JSONValue] = []
     assistant_index = 0
     for message in messages:
-        if isinstance(message, UserMessage):
+        if isinstance(message, CustomMessage) and not message.content:
+            continue
+        # A harness instruction, such as a system note, goes as user input.
+        if isinstance(message, (UserMessage, CustomMessage)):
             text, images = text_and_images(
                 message.content,
                 supports_images=supports_images,
@@ -525,9 +528,6 @@ def _messages_to_responses_input(
                     "output": output,
                 }
             )
-        elif isinstance(message, CustomMessage) and message.text:
-            # A harness instruction, such as a system note, goes as user text.
-            items.append({"role": "user", "content": message.text})
     return items
 
 

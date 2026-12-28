@@ -2181,9 +2181,12 @@ class ExtensionRuntime:
         problems = argument_problems(tool.parameters, arguments)
         if problems:
             raise ToolReportedError(_tool_error(invalid_arguments_message(tool.name, problems)))
-        return await self._hooked_call(
+        result = await self._hooked_call(
             tool, f"person-{uuid4().hex[:12]}", arguments, stop, None, blocked_raises=True
         )
+        if result.is_error:
+            raise ToolReportedError(result)
+        return result
 
     def send_user_message(self, content: str, *, deliver_as: str = "follow_up") -> None:
         """Deliver a user message into the active run, or start one when idle."""

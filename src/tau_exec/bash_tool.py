@@ -214,6 +214,7 @@ def bash_tool(
 
         return ToolOutcome(
             content=[TextPart(text)],
+            is_error=timed_out or cancelled or status.exit_code != 0,
             details={
                 "command": command,
                 "exit_code": status.exit_code,

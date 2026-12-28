@@ -1517,7 +1517,8 @@ tau.send_custom_message(
   deliver_as="follow_up", trigger_turn=True, exclude_from_context=False)`
   behaves like `send_user_message` (the `content` still enters the model's
   context), but the transcript renders it through the matching renderer.
-  During a run it is queued, as `deliver_as` says. On an idle session
+  OpenAI Responses and Codex receive the content as user input, without
+  `custom_type` or `details`. During a run it is queued, as `deliver_as` says. On an idle session
   `trigger_turn=True` starts a turn, and `trigger_turn=False` adds the message
   to the conversation and saves it at once, without a turn. Sent from an
   `input` handler, it is shown at once too; sent at another time, it is shown

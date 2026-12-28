@@ -208,8 +208,12 @@ async def test_a_failure_an_executor_tool_reports_reaches_the_loop_as_an_error(
     runtime = _runtime(tmp_path, count=COUNT_TOOL)
     [tool] = runtime.extension_tools
 
+    result = await tool.execute("call-1", {"path": "missing.txt"})
+    assert result.is_error
+    assert result.text == "no file at missing.txt"
+    # `run_tool` has no loop to read the flag, so it raises.
     with pytest.raises(ToolReportedError, match="no file at missing.txt") as reported:
-        await tool.execute("call-1", {"path": "missing.txt"})
+        await runtime.run_extension_tool("count", {"path": "missing.txt"})
     assert reported.value.result.text == "no file at missing.txt"
     with pytest.raises(ToolInputError, match="path must not be empty"):
         await tool.execute("call-2", {"path": ""})

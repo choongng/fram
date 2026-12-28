@@ -128,8 +128,10 @@ Runs under `bash` from `PATH` on macOS and Linux, or `/bin/sh` when bash is not
 installed (see [Shell settings](/reference/configuration/#shell-settings)).
 Combines stdout and stderr and succeeds on exit code `0`. Large output is
 reduced to its **tail**, and the full text is saved to a file named in the
-result (see [Large tool results](/guides/context/#large-tool-results)). On
-POSIX, a timeout kills the whole process group.
+result (see [Large tool results](/guides/context/#large-tool-results)). Nonzero
+exits, timeouts and cancelled commands are marked as errors in the transcript
+and in the tool execution end event, with the captured output and exit details
+preserved. On POSIX, a timeout kills the whole process group.
 
 A call without `timeout` is stopped after 600 seconds, and the result says the
 default was hit so the model can retry with a larger value. Set

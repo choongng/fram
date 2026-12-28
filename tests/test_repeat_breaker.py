@@ -787,12 +787,13 @@ def test_only_the_latest_refusals_are_remembered() -> None:
     assert guards.problem(reads[-1]) is not None
 
 
-def test_a_repeated_search_is_told_to_use_its_output() -> None:
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_repeated_search_is_told_to_use_its_output(failed: bool) -> None:
     guards = ToolCallGuards(tools=lambda: [], stop_run=lambda: None)
     grep = ToolCall(id="g", name="bash", arguments={"command": "grep -n execute a.py"})
     out = _out("12: execute()")
-    guards.record(grep, out, out, False)
-    guards.record(grep, out, out, False)
+    guards.record(grep, out, out, failed)
+    guards.record(grep, out, out, failed)
 
     problem = guards.problem(grep)
 

@@ -8,10 +8,9 @@ tool that runs in the loop's own process.
 
 Three things are translated on the way:
 
-- a `ToolOutcome` becomes an `AgentToolResult`. An outcome that reports a
-  failure (`is_error`) is raised as `ToolReportedError`, because raising is the
-  one way a tool tells the loop its result is an error. The exception carries
-  the whole result, so the failure keeps its images and `details`;
+- a `ToolOutcome` becomes an `AgentToolResult`, its `is_error` included, so a
+  failure keeps its output, images and `details`. A call that had to be given
+  up has no outcome, and raises `ToolReportedError`;
 - the loop's cancellation token, which can only be asked, sets the call's
   `CancelSignal`, which a tool can wait on. A tool that has not answered
   `CANCEL_GRACE_SECONDS` later has its task cancelled, and one that ignores
@@ -145,10 +144,7 @@ def executor_tool_proxy(
         if not call.done() or call.cancelled():
             text = "Operation aborted" if spec.abort_on_cancel else _still_running_text(spec.name)
             raise ToolReportedError(AgentToolResult(content=[TextContent(text=text)], details={}))
-        outcome = call.result()
-        if outcome.is_error:
-            raise ToolReportedError(tool_result(outcome))
-        return tool_result(outcome)
+        return tool_result(call.result())
 
     async def prepare(arguments: object) -> Mapping[str, JSONValue]:
         prepared = await executor.prepare_arguments(
@@ -181,6 +177,7 @@ def tool_result(outcome: ToolOutcome) -> AgentToolResult:
             for part in outcome.content
         ],
         details=outcome.details,
+        is_error=outcome.is_error,
         added_tool_names=list(outcome.added_tool_names) or None,
         terminate=True if outcome.terminate else None,
         kept_at=outcome.kept_at,
