@@ -212,6 +212,8 @@ _ACTION_VERBS: Mapping[str, str] = {
     "refresh": "refreshes",
     "doctor": "runs Doctor",
     "reset": "resets the server",
+    "add_server": "adds a server",
+    "remove_server": "removes the server",
     "cancel_download": "cancels the download",
 }
 
@@ -280,7 +282,7 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="local-backend-screen"):
-            yield Static("Local backend", id="local-backend-title")
+            yield Static(self._title(), id="local-backend-title", markup=False)
             yield Static("Looking for a local server…", id="local-backend-status")
             # Each list's heading is its border title, which saves the rows a
             # short terminal needs for the buttons.
@@ -306,6 +308,27 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
                 (DialogButton("Close", CANCEL, "cancel"),),
                 id="local-backend-buttons",
             )
+
+    def _title(self) -> str:
+        view = self.registry.effective(self.backend_id)
+        name = f": {view.backend.display_name}" if view is not None else ""
+        return f"Local backend{name}"
+
+    async def _show_backend(self, backend_id: str) -> None:
+        """Turn the screen to another backend, letting go of this one."""
+        if self._progress_unsubscribe is not None:
+            self._progress_unsubscribe()
+            self._progress_unsubscribe = None
+        if self._download_watch_task is not None:
+            self._download_watch_task.cancel()
+            self._download_watch_task = None
+        self.backend_id = backend_id
+        self.status = None
+        self._selected_model_id = None
+        self._progress_fraction = None
+        self.query_one("#local-backend-title", Static).update(self._title())
+        self.query_one("#local-backend-status", Static).update("")
+        await self._render_sections(None)
 
     async def on_mount(self) -> None:
         await self._render_sections(None)
@@ -521,6 +544,10 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             self._start_operation("doctor")
         elif token == "reset":
             self._confirm_reset()
+        elif token == "add_server":
+            self._open_add_server()
+        elif token == "remove_server":
+            self._confirm_remove_server()
         elif token in {"download_model", "search_models"}:
             self._open_model_action(cast(LocalAction, token))
         elif token == "cancel_download":
@@ -532,6 +559,49 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             return
         # on_unmount owns cancellation; let Textual begin the screen pop first.
         self.dismiss(None)
+
+    def _stop_refresh(self) -> None:
+        """Stop a probe, so that nobody waits for one that cannot answer."""
+        if self._active_action == "refresh" and self._worker is not None:
+            self.registry.cancel(self.backend_id, "refresh")
+            self._worker.cancel()
+
+    def _open_add_server(self) -> None:
+        view = self.registry.effective(self.backend_id)
+        if view is None or view.backend.add_server_spec is None:
+            self._show_message("This backend is no longer available.", "error")
+            return
+        self._stop_refresh()
+        self.app.push_screen(
+            LocalConfigureScreen(
+                view.backend.add_server_spec, theme=self.theme, title="Add another server"
+            ),
+            callback=self._handle_add_server,
+        )
+
+    def _handle_add_server(self, values: LocalConfigValues | None) -> None:
+        if values is not None:
+            self._start_operation("add_server", values=values)
+
+    def _confirm_remove_server(self) -> None:
+        view = self.registry.effective(self.backend_id)
+        if view is None:
+            self._show_message("This backend is no longer available.", "error")
+            return
+        self._stop_refresh()
+        self.app.push_screen(
+            ChoiceDialog(
+                f"Remove {view.backend.display_name}?",
+                "Its saved address and stored API key are deleted, and its models "
+                "leave the model list. The server itself is not touched.",
+                confirm_buttons("Remove", destructive=True),
+            ),
+            callback=self._handle_remove_confirmation,
+        )
+
+    def _handle_remove_confirmation(self, choice: str | None) -> None:
+        if choice == CONFIRM:
+            self._start_operation("remove_server")
 
     def _open_configure(self) -> None:
         # Do not make users wait for an unavailable default probe before they
@@ -748,6 +818,18 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
                     self.backend_id,
                     progress=cast(ProgressCallback, progress),
                 )
+            elif action == "add_server":
+                assert values is not None
+                result = await self.registry.add_server(
+                    self.backend_id,
+                    values,
+                    progress=cast(ProgressCallback, progress),
+                )
+            elif action == "remove_server":
+                result = await self.registry.remove_server(
+                    self.backend_id,
+                    progress=cast(ProgressCallback, progress),
+                )
             elif action in {"load_model", "unload_model", "download_model"}:
                 assert model_id is not None
                 manage_action = cast(
@@ -791,6 +873,8 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         if result.cancelled:
             self._show_message("Action cancelled.", "warning")
             return
+        if result.added_backend_id is not None:
+            await self._show_backend(result.added_backend_id)
         if result.backend_status is not None:
             self.status = result.backend_status
             await self._render_status(result.backend_status)
@@ -830,6 +914,8 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             self._show_message(message, diagnostic.severity)
         if result.credential_orphaned:
             self._set_progress("Credential cleanup needs attention.")
+        if action == "remove_server" and result.committed and self._on_top():
+            self.dismiss(None)  # there is nothing left to show
 
     def _download_search_result(self, model_id: str | None) -> None:
         if model_id is not None:
@@ -973,6 +1059,12 @@ class LocalBackendScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         self._action_items = tuple(
             (action, label) for action, label in action_labels if action in actions
         )
+        # These depend on the kind of backend, not on what its server says.
+        view = self.registry.effective(self.backend_id)
+        if view is not None and view.backend.add_server is not None:
+            self._action_items += (("add_server", "Add another server…"),)
+        if view is not None and view.backend.remove_server is not None:
+            self._action_items += (("remove_server", "Remove this server…"),)
         if self._active_action == "download_model" or self.registry.operation_running(
             self.backend_id, "download_model"
         ):
@@ -1092,9 +1184,16 @@ class LocalConfigureScreen(FitsTerminal, ButtonActions, ModalScreen[LocalConfigV
         Binding("ctrl+s", "save", "Save", show=False),
     ]
 
-    def __init__(self, spec: LocalConfigureSpec, *, theme: TuiTheme) -> None:
+    def __init__(
+        self,
+        spec: LocalConfigureSpec,
+        *,
+        theme: TuiTheme,
+        title: str = "Configure local backend",
+    ) -> None:
         super().__init__()
         self.spec = spec
+        self.form_title = title
         self.theme = theme
         self._field_ids = {
             field.key: f"local-config-input-{index}" for index, field in enumerate(spec.fields)
@@ -1102,7 +1201,7 @@ class LocalConfigureScreen(FitsTerminal, ButtonActions, ModalScreen[LocalConfigV
 
     def compose(self) -> ComposeResult:
         with Vertical(id="local-configure-screen"):
-            yield Static("Configure local backend", id="local-configure-title")
+            yield Static(self.form_title, id="local-configure-title")
             # The fields scroll, so the buttons stay in the box.
             with VerticalScroll(id="local-configure-fields", can_focus=False):
                 for field in self.spec.fields:

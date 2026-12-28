@@ -105,6 +105,31 @@ A stored key takes precedence over `LLAMA_API_KEY`. Without a key Tau sends no
 `Authorization` header. Keys are never written to the llama.cpp state file,
 sessions, exports, or diagnostics.
 
+## Several servers
+
+To use more than one llama.cpp server, open `/local`, choose `llama.cpp`, then
+**Add another server…**. Give it a name, its address, and its key if it has one.
+A name is up to 32 lowercase letters, digits, hyphens and underscores.
+
+Each named server is a provider of its own, `llama.cpp-<name>`. Its models are
+listed under that provider in `/model`, and it has its own entry in `/local`:
+
+```bash
+tau --provider llama.cpp-gpu-box --model <model-id>
+```
+
+`LLAMA_BASE_URL` and `LLAMA_API_KEY` apply only to the unnamed `llama.cpp`
+server, so its key is never sent to the others. A named server uses the address
+and key saved for it. Its settings are in
+`~/.tau/state/extensions/llama.cpp.d/<name>.json`, and its key is in
+`~/.tau/credentials.json`.
+
+A named server has **Remove this server…** in place of Reset. Removing deletes
+its saved settings and its stored key; the server itself is not touched. A
+conversation that is using the server keeps its connection until you choose
+another model. Another Tau that is already running sees added and removed
+servers after it restarts.
+
 ## Select and use a model
 
 After setup:

@@ -10,6 +10,7 @@ from tau_coding.credentials import FileCredentialStore, credentials_path
 from tau_coding.paths import TauPaths
 
 from .router import LLAMA_CPP_ROUTER_MAX_BUILD, LLAMA_CPP_ROUTER_MIN_BUILD
+from .servers import LlamaCppServers
 from .service import (
     DEFAULT_LLAMA_CPP_TIMEOUT_SECONDS,
     LLAMA_CPP_API_KEY_ENV,
@@ -42,7 +43,7 @@ def setup_loop(
     tau: LoopAPI,
     context: BuiltInExtensionContext | None = None,
 ) -> None:
-    """Register the trusted provider and provider-neutral local backend.
+    """Register a trusted provider and local backend for each saved server.
 
     Which model answers is the loop's business, so this is the extension's
     only entry point: it publishes no workspace tool and draws nothing.
@@ -52,17 +53,12 @@ def setup_loop(
         credential_store=FileCredentialStore(credentials_path(TauPaths())),
         environment=dict(os.environ),
     )
-    service = LlamaCppService(
-        state_store=LlamaCppStateStore(paths=dependencies.paths),
-        credential_store=dependencies.credential_store,
-        environment=dependencies.environment,
-        client=dependencies.http_client,
+    LlamaCppServers(
+        dependencies,
         register_provider=tau.register_provider,
         update_provider=tau.update_provider,
         register_backend=tau.register_local_backend,
-    )
-    tau.register_provider(service.provider())
-    tau.register_local_backend(service.backend())
+    ).register_all()
 
 
 __all__ = [

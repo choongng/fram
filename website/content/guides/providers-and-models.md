@@ -595,8 +595,10 @@ The configured endpoint and safe model snapshot are stored under
 `~/.tau/state/extensions/llama.cpp.json`; secrets stay in the credential store.
 A cached snapshot allows explicit startup during temporary server downtime.
 `/local` never scans ports or processes, stops the external server, or deletes
-model files. See the [complete llama.cpp guide](/guides/local-inference/)
-for endpoint precedence, Doctor, reset, and troubleshooting.
+model files. To use several servers, add named ones in `/local`: each is a
+provider of its own, `llama.cpp-<name>`. See the [complete llama.cpp
+guide](/guides/local-inference/) for endpoint precedence, Doctor, reset, and
+troubleshooting.
 
 An older manually configured provider named `llama-cpp` remains separate and is
 not migrated. Configure the built-in `llama.cpp` layer through `/local`, and use

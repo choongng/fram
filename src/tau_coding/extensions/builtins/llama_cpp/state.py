@@ -183,6 +183,21 @@ class LlamaCppStateStore:
                 _fsync_directory(self.path.parent)
             return refs
 
+    def discard(self) -> tuple[str, ...]:
+        """Delete the file even if it cannot be read, returning its credentials.
+
+        The credentials named in a file that cannot be read are not returned.
+        """
+        with self._locked():
+            refs: tuple[str, ...] = ()
+            with suppress(LlamaCppStateError):
+                _, endpoints = self._read_unlocked()
+                refs = tuple(sorted(_credential_refs(endpoints.values())))
+            if self.path.exists():
+                self.path.unlink()
+                _fsync_directory(self.path.parent)
+            return refs
+
     def referenced_credentials(self) -> frozenset[str]:
         with self._locked():
             _, endpoints = self._read_unlocked()

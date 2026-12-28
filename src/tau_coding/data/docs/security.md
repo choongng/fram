@@ -33,7 +33,8 @@ API keys are collected through secret fields. A stored key is kept in Tau's
 private credential store and referenced by an opaque integration-owned name.
 `LLAMA_API_KEY` is an environment fallback. If neither is present, Tau omits
 `Authorization`; it never synthesizes a fake local key. Stored credentials win
-over the environment value.
+over the environment value. Named servers, `llama.cpp-<name>`, never get the
+environment's key: it belongs to one server.
 
 The llama.cpp state file contains only the normalized endpoint, exact
 server-reported model IDs, allowlisted display/context/modality metadata, the

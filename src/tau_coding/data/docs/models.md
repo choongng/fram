@@ -54,6 +54,10 @@ cached snapshot can keep an explicit startup usable during temporary server
 downtime. An unavailable local backend is never an implicit fallback for a new
 ordinary session.
 
+More servers can be added by name in `/local`. Each is a provider of its own,
+`llama.cpp-<name>`, with its snapshot under
+`~/.tau/state/extensions/llama.cpp.d/`.
+
 ## Durable and dynamic providers
 
 Catalog providers are durable user/application configuration. Extension provider
