@@ -23,6 +23,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.events import Key, ScreenResume
 from textual.screen import ModalScreen
+from textual.visual import visualize
 from textual.widgets import Input, Label, ListItem, ListView, Select, SelectionList, Static
 
 from tau_coding.provider_admin import (
@@ -140,6 +141,36 @@ class ProvidersScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
             await listing.extend(ListItem(Label(self._row(info))) for info in providers)
             listing.index = index if providers else None
         self._show_highlighted()
+        self.call_after_refresh(self._fit_heights)
+
+    def _fit_heights(self) -> None:
+        self._reserve_detail()
+        super()._fit_heights()
+
+    def _reserve_detail(self) -> None:
+        """Give the pane the rows its longest provider needs, whichever it shows.
+
+        With a height of its own for each provider, the pane would resize the
+        dialog, and so move the list, at every step through it.
+        """
+        with suppress(NoMatches):
+            detail = self.query_one("#providers-detail", Static)
+            width = detail.content_size.width
+            if not self.providers or not width:
+                detail.styles.height = "auto"
+                return
+            detail.styles.height = min(
+                self.FIT_HEIGHTS["#providers-detail"],
+                max(
+                    visualize(
+                        # A probe adds a line to what a server's pane says.
+                        detail,
+                        self._describe(info, probing=info.probeable),
+                        markup=False,
+                    ).get_height(detail.styles.get_rules(), width)
+                    for info in self.providers
+                ),
+            )
 
     @property
     def highlighted(self) -> ProviderInfo | None:
@@ -166,7 +197,7 @@ class ProvidersScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         text.append("  " + " · ".join(notes), style=muted)
         return text
 
-    def _describe(self, info: ProviderInfo) -> Text:
+    def _describe(self, info: ProviderInfo, *, probing: bool) -> Text:
         muted = self.theme.muted_text
         text = Text()
         text.append(info.display_name, style="bold")
@@ -189,7 +220,7 @@ class ProvidersScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
         shown = ", ".join(info.models[:_MODELS_SHOWN])
         more = len(info.models) - _MODELS_SHOWN
         line("Models", shown + (f" and {more} more" if more > 0 else ""))
-        if self.probing == info.name:
+        if probing:
             text.append(f"Asking {info.name} what it serves…", style=muted)
         elif not info.probeable:
             text.append("Its models come from the catalog.", style=muted)
@@ -202,7 +233,7 @@ class ProvidersScreen(FitsTerminal, ButtonActions, ModalScreen[None]):
     def _show_highlighted(self) -> None:
         info = self.highlighted
         if info is not None:
-            self._detail(self._describe(info))
+            self._detail(self._describe(info, probing=self.probing == info.name))
         elif self.loaded:
             self._detail(Text("No providers."))
         self._show_buttons()
