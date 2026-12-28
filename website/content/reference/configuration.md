@@ -76,11 +76,11 @@ launching `tau`.
 Tau also reads user-level `.agents` resources: `~/.agents/skills/`,
 `~/.agents/prompts/`, `~/.agents/AGENTS.md`.
 
-`settings.json` may contain `"defaultProjectTrust": "ask" | "always" |
-"never"`. It is user-global only; a project cannot choose its own trust
-policy. The default is `ask`. Interactive `ask` opens the trust modal; headless
-`ask` safely declines. `trust.json` is managed atomically by Tau; do not add
-relative paths or unknown fields. See [Project trust](/guides/project-trust/).
+`settings.json` may contain `"defaultProjectTrust": "ask" | "always" | "never"`.
+It is user-global only; a project cannot choose its own trust policy. The
+default is `ask`. Interactive `ask` opens the trust modal; headless `ask` safely
+declines. `trust.json` is managed atomically by Tau; do not add relative paths
+or unknown fields. See [Project trust](/guides/project-trust/).
 
 `settings.json` may also set `"toolResultInlineTokens"`, a positive token count:
 tool results larger than it are saved to a file and only a window of them stays
