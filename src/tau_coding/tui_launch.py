@@ -24,10 +24,12 @@ from tau_coding.provider_config import (
     ProviderConfig,
     ProviderConfigError,
     ProviderSelection,
+    explaining_saved_default,
     load_provider_settings,
     provider_has_usable_credentials,
     resolve_provider_selection,
     resolve_startup_thinking_level,
+    startup_model_choice,
 )
 from tau_coding.provider_runtime import (
     ClosableModelProvider,
@@ -282,6 +284,10 @@ async def run_tui_app(
         manager,
         session_id=session_id,
     )
+    if session_id is None:
+        provider_name, model = startup_model_choice(
+            provider_settings, provider_name=provider_name, model=model
+        )
     selection: ProviderSelection | None = None
     try:
         selection = _resolve_tui_startup_selection(
@@ -391,44 +397,45 @@ async def run_tui_app(
                 )
             index_on_first_persist = manager.get_session(record.id) is None
 
-        prepared = await prepare_coding_session(
-            CodingSessionConfig(
-                provider=initial_provider,
-                model=record.model or selected_model,
-                cwd=record.cwd,
-                storage=jsonl_session_storage(record.path),
-                session_id=record.id,
-                session_manager=manager,
-                provider_name=selected_provider_name,
-                inference_provider=inference_provider,
-                inference_provider_mode=inference_provider_mode,
-                requested_provider=provider_name if explicit_selection else None,
-                requested_model=model if explicit_selection else None,
-                session_provider_name=record.provider_name,
-                provider_settings=provider_settings,
-                runtime_provider_config=runtime_provider_config,
-                auto_compact_token_threshold=auto_compact_token_threshold,
-                index_on_first_persist=index_on_first_persist,
-                long_lived=True,
-                shell_command_prefix=shell_settings.shell_command_prefix,
-                workspace_placement=(workspace_placement or shell_settings.workspace_placement),
-                tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
-                extension_paths=extension_paths,
-                extensions_enabled=extensions_enabled,
-                project_extensions_enabled=project_extensions_enabled,
-                custom_system_prompt=custom_system_prompt,
-                cli_append_system_prompt_paths=append_system_prompt_paths,
-                append_system_prompt=append_system_prompt,
-                thinking_level_override=thinking_level_override,
-                trust_override=trust_override,
-                trust_default=shell_settings.default_project_trust,
-                trust_interactive=True,
-                trust_prompt=prompt_project_trust,
-                defer_authoritative_writes=True,
-                owns_initial_provider=initial_provider is not None,
-            ),
-            session_loader=CodingSession,
-        )
+        with explaining_saved_default(provider_settings, provider_name=provider_name):
+            prepared = await prepare_coding_session(
+                CodingSessionConfig(
+                    provider=initial_provider,
+                    model=record.model or selected_model,
+                    cwd=record.cwd,
+                    storage=jsonl_session_storage(record.path),
+                    session_id=record.id,
+                    session_manager=manager,
+                    provider_name=selected_provider_name,
+                    inference_provider=inference_provider,
+                    inference_provider_mode=inference_provider_mode,
+                    requested_provider=provider_name if explicit_selection else None,
+                    requested_model=model if explicit_selection else None,
+                    session_provider_name=record.provider_name,
+                    provider_settings=provider_settings,
+                    runtime_provider_config=runtime_provider_config,
+                    auto_compact_token_threshold=auto_compact_token_threshold,
+                    index_on_first_persist=index_on_first_persist,
+                    long_lived=True,
+                    shell_command_prefix=shell_settings.shell_command_prefix,
+                    workspace_placement=(workspace_placement or shell_settings.workspace_placement),
+                    tool_result_inline_tokens=shell_settings.tool_result_inline_tokens,
+                    extension_paths=extension_paths,
+                    extensions_enabled=extensions_enabled,
+                    project_extensions_enabled=project_extensions_enabled,
+                    custom_system_prompt=custom_system_prompt,
+                    cli_append_system_prompt_paths=append_system_prompt_paths,
+                    append_system_prompt=append_system_prompt,
+                    thinking_level_override=thinking_level_override,
+                    trust_override=trust_override,
+                    trust_default=shell_settings.default_project_trust,
+                    trust_interactive=True,
+                    trust_prompt=prompt_project_trust,
+                    defer_authoritative_writes=True,
+                    owns_initial_provider=initial_provider is not None,
+                ),
+                session_loader=CodingSession,
+            )
         try:
             session = await prepared.adopt()
         except ValueError:

@@ -117,6 +117,29 @@ class OpenAICompatibleProvider:
         """Replace the host callback that observes completed response headers."""
         self._config = replace(self._config, response_headers_observer=observer)
 
+    def set_model_controls(
+        self,
+        *,
+        reasoning_effort: str | None,
+        include_reasoning_effort_none: bool,
+        omit_reasoning: bool,
+        supports_images: bool,
+        compat: Mapping[str, JSONValue],
+    ) -> None:
+        """Change what later requests ask of the model; one under way is not affected.
+
+        For a host whose user changes the thinking level, or that learns what
+        a local model supports only once its server has loaded it.
+        """
+        self._config = replace(
+            self._config,
+            reasoning_effort=reasoning_effort,
+            include_reasoning_effort_none=include_reasoning_effort_none,
+            omit_reasoning=omit_reasoning,
+            supports_images=supports_images,
+            compat=compat,
+        )
+
     def stream_response(
         self,
         *,

@@ -17,6 +17,7 @@ from tau_coding.local_backends import (
     LocalDiagnostic,
     LocalOperationContext,
 )
+from tau_coding.provider_config import forget_dynamic_provider
 
 from .service import LlamaCppService
 from .state import LlamaCppStateStore
@@ -96,6 +97,9 @@ class LlamaCppServers:
             return LlamaCppStateStore(paths=paths)
         return LlamaCppStateStore(paths.llama_cpp_servers_dir / f"{name}.json")
 
+    def _forget_provider(self, provider_id: str) -> None:
+        forget_dynamic_provider(provider_id, self._dependencies.paths)
+
     def _service(self, name: str | None) -> LlamaCppService:
         return LlamaCppService(
             state_store=self._store(name),
@@ -108,6 +112,7 @@ class LlamaCppServers:
             name=name,
             add_server=self.add,
             referenced_credentials=self.referenced_credentials,
+            forget_provider=self._forget_provider,
         )
 
 

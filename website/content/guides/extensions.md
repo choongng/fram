@@ -610,6 +610,13 @@ reachable until it actually finishes; it cannot publish after source replacement
 retirement. Timeout, malformed output, and other failures retain the current
 snapshot.
 
+A server that loads models on demand cannot describe one it has not loaded. Set
+`learns_from_use=True` on the provider if `refresh_models` can say more once a
+model has answered: a session then refreshes the provider after the first answer
+of a model whose window, inputs or thinking levels are not all known. A model
+whose `thinking_levels` include `default` starts there, and is sent no thinking
+field at that level.
+
 Dynamic definitions are runtime overlays—not durable configuration. Tau never
 copies them into `catalog.toml`, `providers.json`, sessions, or generic extension
 storage. Provider source ownership comes from the canonical entry path assigned by

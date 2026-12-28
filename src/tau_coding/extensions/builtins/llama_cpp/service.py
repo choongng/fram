@@ -6,7 +6,7 @@ import asyncio
 import secrets
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal, cast
@@ -66,6 +66,13 @@ from .huggingface import (
     search_gguf_repositories,
     validate_repository_reference,
 )
+from .props import (
+    ServedDetails,
+    fetch_served_details,
+    is_llama_swap,
+    served_compat,
+    with_details,
+)
 from .router import (
     LlamaCppRouterError,
     RouterCapability,
@@ -73,7 +80,6 @@ from .router import (
     detect_router,
     list_router_models,
     mutate_router_model,
-    props_input_modalities,
     reported_input_modalities,
     watch_router_download_progress,
 )
@@ -184,9 +190,11 @@ class LlamaCppService:
         name: str | None = None,
         add_server: ConfigureLocalBackend | None = None,
         referenced_credentials: Callable[[], frozenset[str]] | None = None,
+        forget_provider: Callable[[str], None] | None = None,
     ) -> None:
         self.name = name
         self._add_server = add_server
+        self._forget_provider = forget_provider
         self.state_store = state_store or LlamaCppStateStore()
         self.credential_store: CredentialStore = (
             credential_store
@@ -299,6 +307,7 @@ class LlamaCppService:
             ),
             refresh_models=self.refresh_provider_models,
             stable_scoped_references=True,
+            learns_from_use=True,
         )
 
     def _auth(self) -> _LlamaCppAuth:
@@ -357,7 +366,7 @@ class LlamaCppService:
             if capability.compatible:
                 router_models = await list_router_models(client, self.endpoint.server_root, headers)
                 self._router_models = router_models
-                models = _router_provider_models(router_models)
+                models = self._with_remembered(_router_provider_models(router_models))
                 return LlamaCppDiscovery(
                     self.endpoint,
                     models,
@@ -370,10 +379,15 @@ class LlamaCppService:
                 client, self.endpoint.inference_base + "/models", headers, signal
             )
             payload = _json_object(response, "/v1/models")
-            models = _parse_models(payload)
-            if len(models) == 1 and models[0].input_modalities is None:
-                # Older llama.cpp builds report vision only in /props.
-                models = (await self._inputs_from_props(client, headers, models[0]),)
+            listed = _parse_models(payload)
+            details = await fetch_served_details(
+                client,
+                self.endpoint.server_root,
+                headers,
+                model_ids=[model.id for model in listed],
+                llama_swap=is_llama_swap(payload),
+            )
+            models = self._with_remembered(listed, details)
             return LlamaCppDiscovery(
                 self.endpoint,
                 models,
@@ -960,7 +974,7 @@ class LlamaCppService:
         self._router_models = models
         discovery = LlamaCppDiscovery(
             self.endpoint,
-            _router_provider_models(models),
+            self._with_remembered(_router_provider_models(models)),
             router_capability=self._router_capability,
             router_models=models,
         )
@@ -1108,6 +1122,10 @@ class LlamaCppService:
         self._active_state = None
         self._last_discovery = None
         orphaned = [ref for ref in refs if self._delete_unreferenced_credentials(ref)]
+        # Otherwise the next start asks for a default model that is gone.
+        if self._forget_provider is not None:
+            with suppress(OSError, ValueError):
+                self._forget_provider(self.provider_id)
         return LocalOperationResult(
             message=f"Removed {self.display_name}.",
             diagnostics=(
@@ -1534,28 +1552,27 @@ class LlamaCppService:
                 ),
             )
 
-    async def _inputs_from_props(
+    def _with_remembered(
         self,
-        client: httpx2.AsyncClient,
-        headers: Mapping[str, str],
-        model: ProviderModel,
-    ) -> ProviderModel:
-        """Return ``model`` with the inputs that ``/props`` reports, if it reports any.
+        models: tuple[ProviderModel, ...],
+        details: Mapping[str, ServedDetails] = MappingProxyType({}),
+    ) -> tuple[ProviderModel, ...]:
+        """Add to each model what its server says of it, or said earlier.
 
-        llama.cpp builds before October 2026 report vision only in ``/props``.
-        On a standard server it describes the one loaded model. A failed or
-        unusable response leaves the model unchanged.
+        A llama-swap host describes only the models it has loaded, so what one
+        discovery learned is kept for the next.
         """
-        try:
-            response = await client.get(self.endpoint.server_root + "/props", headers=dict(headers))
-        except asyncio.CancelledError:
-            raise
-        except httpx2.HTTPError:
-            return model
-        if response.status_code != 200:
-            return model
-        modalities = props_input_modalities(_safe_json(response))
-        return model if modalities is None else replace(model, input_modalities=modalities)
+        active = self._active_state
+        if active is not None and active.endpoint == self.endpoint.server_root:
+            known = tuple(_provider_model(model) for model in active.models)
+        elif self._last_discovery is not None and self._last_discovery.endpoint == self.endpoint:
+            known = self._last_discovery.models
+        else:
+            known = ()
+        remembered = {model.id: model for model in known}
+        return tuple(
+            with_details(model, details.get(model.id), remembered.get(model.id)) for model in models
+        )
 
     async def _get(
         self,
@@ -1714,7 +1731,7 @@ def _parse_models(payload: Mapping[str, object]) -> tuple[ProviderModel, ...]:
                 api="openai-completions",
                 context_window=context_window,
                 input_modalities=modalities,
-                # No output-limit, reasoning, cost, or tool-support guesses.
+                # No output-limit, cost, or tool-support guesses.
                 compat=_safe_model_compat(item),
             )
         )
@@ -1743,6 +1760,8 @@ def _provider_model(model: LlamaCppStoredModel) -> ProviderModel:
             if model.input_modalities is not None
             else None
         ),
+        thinking_levels=model.thinking_levels,
+        compat=served_compat(model.thinking_levels),
     )
 
 
@@ -1752,6 +1771,7 @@ def _stored_model(model: ProviderModel) -> LlamaCppStoredModel:
         display_name=model.display_name,
         context_window=model.context_window,
         input_modalities=model.input_modalities,
+        thinking_levels=model.thinking_levels,
     )
 
 

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from json import dumps, loads
 from os import environ
@@ -385,6 +386,15 @@ class ProviderSettings:
         default_factory=lambda: builtin_provider_configs()
     )
     scoped_models: tuple[ScopedModelConfig, ...] = ()
+    #: The saved default when it is a model of a trusted built-in dynamic
+    #: provider, such as a named llama.cpp server. It comes before
+    #: `default_provider`, which must name a provider these settings hold.
+    default_dynamic_model: ScopedModelConfig | None = None
+    #: Remembered thinking levels of dynamic providers' models, by provider id
+    #: and model id. Static providers keep theirs in their own preferences.
+    dynamic_thinking_defaults: Mapping[str, Mapping[str, ThinkingLevel]] = field(
+        default_factory=dict
+    )
 
     def get_provider(self, name: str | None = None) -> ProviderConfig:
         """Return a configured provider by name."""
@@ -396,7 +406,7 @@ class ProviderSettings:
 
     def to_json(self) -> dict[str, Any]:
         """Serialize runtime preferences to JSON-compatible data."""
-        return {
+        data: dict[str, Any] = {
             "schema_version": PROVIDER_SETTINGS_SCHEMA_VERSION,
             "default_provider": self.default_provider,
             "provider_preferences": {
@@ -404,6 +414,14 @@ class ProviderSettings:
             },
             "scoped_models": [model.to_json() for model in self.scoped_models],
         }
+        if self.default_dynamic_model is not None:
+            data["default_dynamic_model"] = self.default_dynamic_model.to_json()
+        if self.dynamic_thinking_defaults:
+            data["dynamic_thinking_defaults"] = {
+                provider: dict(levels)
+                for provider, levels in self.dynamic_thinking_defaults.items()
+            }
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,6 +602,74 @@ def save_default_provider_model(
     return updated
 
 
+def save_default_dynamic_model(
+    *,
+    provider_name: str,
+    model: str,
+    paths: TauPaths | None = None,
+    fallback_settings: ProviderSettings | None = None,
+) -> ProviderSettings:
+    """Save a dynamic provider's model as the default, without its definition.
+
+    Callers must restrict this path to trusted built-in dynamic providers, as
+    for `toggle_saved_stable_scoped_model`.
+    """
+    settings = _load_provider_settings_for_write(paths, fallback_settings=fallback_settings)
+    target = ScopedModelConfig(provider=provider_name, model=model)
+    if settings.default_dynamic_model == target:
+        return settings
+    updated = replace(settings, default_dynamic_model=target)
+    save_provider_settings(updated, paths)
+    return updated
+
+
+def save_dynamic_thinking_level(
+    *,
+    provider_name: str,
+    model: str,
+    thinking_level: ThinkingLevel | None,
+    paths: TauPaths | None = None,
+    fallback_settings: ProviderSettings | None = None,
+) -> ProviderSettings:
+    """Remember a dynamic provider model's thinking level; None forgets it."""
+    settings = _load_provider_settings_for_write(paths, fallback_settings=fallback_settings)
+    defaults = {name: dict(levels) for name, levels in settings.dynamic_thinking_defaults.items()}
+    levels = defaults.setdefault(provider_name, {})
+    if thinking_level is None:
+        levels.pop(model, None)
+    else:
+        levels[model] = normalize_thinking_level(thinking_level)
+    if not levels:
+        del defaults[provider_name]
+    if defaults == settings.dynamic_thinking_defaults:
+        return settings
+    updated = replace(settings, dynamic_thinking_defaults=defaults)
+    save_provider_settings(updated, paths)
+    return updated
+
+
+def forget_dynamic_provider(provider_name: str, paths: TauPaths | None = None) -> None:
+    """Drop what the settings remember of a dynamic provider that was removed."""
+    resolved_paths = paths or TauPaths()
+    if not provider_settings_path(resolved_paths).exists():
+        return
+    settings = load_provider_settings(resolved_paths)
+    default = settings.default_dynamic_model
+    updated = replace(
+        settings,
+        default_dynamic_model=(
+            None if default is not None and default.provider == provider_name else default
+        ),
+        dynamic_thinking_defaults={
+            name: levels
+            for name, levels in settings.dynamic_thinking_defaults.items()
+            if name != provider_name
+        },
+    )
+    if updated != settings:
+        save_provider_settings(updated, resolved_paths)
+
+
 def save_provider_thinking_level(
     *,
     provider_name: str,
@@ -705,10 +791,11 @@ def set_default_provider_model(
     providers = tuple(
         updated_provider if item.name == provider_name else item for item in settings.providers
     )
-    return ProviderSettings(
+    return replace(
+        settings,
         default_provider=provider_name,
         providers=providers,
-        scoped_models=settings.scoped_models,
+        default_dynamic_model=None,
     )
 
 
@@ -741,11 +828,7 @@ def set_provider_thinking_level(
     providers = tuple(
         updated_provider if item.name == provider_name else item for item in settings.providers
     )
-    return ProviderSettings(
-        default_provider=settings.default_provider,
-        providers=providers,
-        scoped_models=settings.scoped_models,
-    )
+    return replace(settings, providers=providers)
 
 
 def upsert_openai_compatible_provider(
@@ -772,10 +855,11 @@ def upsert_provider(
     providers_by_name[provider.name] = provider
     default_provider = provider.name if set_default else settings.default_provider
     providers = tuple(providers_by_name[name] for name in sorted(providers_by_name))
-    updated = ProviderSettings(
+    updated = replace(
+        settings,
         default_provider=default_provider,
         providers=providers,
-        scoped_models=settings.scoped_models,
+        default_dynamic_model=None if set_default else settings.default_dynamic_model,
     )
     updated.get_provider(default_provider)
     return updated
@@ -798,11 +882,7 @@ def _with_builtin_catalog_models(
     default_provider = settings.default_provider
     if default_provider not in {provider.name for provider in providers}:
         default_provider = providers[0].name if providers else DEFAULT_PROVIDER_NAME
-    return ProviderSettings(
-        default_provider=default_provider,
-        providers=providers,
-        scoped_models=settings.scoped_models,
-    )
+    return replace(settings, default_provider=default_provider, providers=providers)
 
 
 def _migrate_legacy_provider_settings(
@@ -1293,6 +1373,15 @@ def provider_settings_from_json(
         )
     default_provider = _string(data.get("default_provider"), "default_provider")
     scoped_models = _scoped_models_from_json(data.get("scoped_models"))
+    dynamic_default = data.get("default_dynamic_model")
+    default_dynamic_model = (
+        None
+        if dynamic_default is None
+        else _scoped_model_from_json(dynamic_default, "default_dynamic_model")
+    )
+    dynamic_thinking_defaults = _dynamic_thinking_defaults_from_json(
+        data.get("dynamic_thinking_defaults")
+    )
     if "provider_preferences" in data:
         providers = _providers_with_preferences(
             data.get("provider_preferences"),
@@ -1302,6 +1391,8 @@ def provider_settings_from_json(
             default_provider=default_provider,
             providers=providers,
             scoped_models=scoped_models,
+            default_dynamic_model=default_dynamic_model,
+            dynamic_thinking_defaults=dynamic_thinking_defaults,
         )
 
     providers_data = data.get("providers")
@@ -1533,13 +1624,69 @@ def _scoped_models_from_json(value: object) -> tuple[ScopedModelConfig, ...]:
     for item in value:
         if not isinstance(item, dict):
             raise ProviderConfigError("Provider scoped_models entries must be objects")
-        provider = _string(item.get("provider"), "scoped_models.provider")
-        model = _string(item.get("model"), "scoped_models.model")
-        key = (provider, model)
+        reference = _scoped_model_from_json(item, "scoped_models")
+        key = (reference.provider, reference.model)
         if key not in seen:
-            scoped.append(ScopedModelConfig(provider=provider, model=model))
+            scoped.append(reference)
             seen.add(key)
     return tuple(scoped)
+
+
+def _scoped_model_from_json(value: object, field_name: str) -> ScopedModelConfig:
+    if not isinstance(value, dict):
+        raise ProviderConfigError(f"Provider settings field must be an object: {field_name}")
+    return ScopedModelConfig(
+        provider=_string(value.get("provider"), f"{field_name}.provider"),
+        model=_string(value.get("model"), f"{field_name}.model"),
+    )
+
+
+def _dynamic_thinking_defaults_from_json(value: object) -> dict[str, dict[str, ThinkingLevel]]:
+    name = "dynamic_thinking_defaults"
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(isinstance(item, dict) for item in value.values()):
+        raise ProviderConfigError(f"Provider settings field must map objects: {name}")
+    return {
+        provider: _raw_thinking_defaults_dict(levels, f"{name}.{provider}")
+        for provider, levels in value.items()
+    }
+
+
+def startup_model_choice(
+    settings: ProviderSettings, *, provider_name: str | None, model: str | None
+) -> tuple[str | None, str | None]:
+    """Return the provider and model to ask for when a new session starts.
+
+    What the user asked for, else the saved dynamic default. `--model` alone
+    is a model of the default provider, here as for a static default. The
+    static default is not returned: asking for nothing already means it.
+    """
+    default = settings.default_dynamic_model
+    if provider_name is not None or default is None:
+        return provider_name, model
+    return default.provider, model or default.model
+
+
+@contextmanager
+def explaining_saved_default(
+    settings: ProviderSettings, *, provider_name: str | None
+) -> Iterator[None]:
+    """Say how to start anyway when the saved dynamic default cannot be used.
+
+    `provider_name` is the one the session starts with. Fram does not go on to
+    another provider by itself, since that one may be paid.
+    """
+    try:
+        yield
+    except ProviderConfigError as exc:
+        default = settings.default_dynamic_model
+        if default is None or default.provider != provider_name:
+            raise
+        raise ProviderConfigError(
+            f"{exc}\n{default.provider}:{default.model} is the saved default model. Start with "
+            "--provider and --model to use another, then choose a new default with /model."
+        ) from exc
 
 
 def resolve_provider_selection(

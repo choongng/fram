@@ -51,8 +51,9 @@ snapshot is stored under `~/.tau/state/extensions/llama.cpp.json`; its optional
 secret is stored separately in `~/.tau/credentials.json`. Dynamic definitions
 are never copied into `catalog.toml`, `providers.json`, or session files. A
 cached snapshot can keep an explicit startup usable during temporary server
-downtime. An unavailable local backend is never an implicit fallback for a new
-ordinary session.
+downtime. A local model chosen in `/model` is saved as the default for new
+sessions, but an unavailable local backend is never an implicit fallback, and
+nothing is a fallback for it.
 
 More servers can be added by name in `/local`. Each is a provider of its own,
 `llama.cpp-<name>`, with its snapshot under
@@ -99,14 +100,14 @@ Provider/model selection precedence is explicit CLI selection, the resumed
 transcript's provider-aware model entry, the session record for legacy sessions,
 a durable default, and then a usable durable provider. A model chosen in the
 interactive `/model` picker is previewed until the next message, then committed
-and saved as the durable default provider model in `~/.tau/providers.json`.
-An explicitly selected thinking level is committed at the same boundary and
+and saved as the durable default provider model in `~/.tau/providers.json`. An
+explicitly selected thinking level is committed at the same boundary and
 remembered for that provider/model pair; model-driven compatibility coercions
 are not saved. Explicit CLI `--model` and `--thinking` startup remain
-per-invocation and do not update durable defaults. Dynamic local providers are
-selected only by explicit startup, a resumed local session, or an in-session
-`/model`/`/local` action. The old `llama-cpp` catalog provider is not migrated;
-configure the built-in `llama.cpp` layer separately through `/local`.
+per-invocation and do not update durable defaults. A model of the built-in
+llama.cpp backend can be the saved default and keep a thinking level; one of an
+extension's provider cannot. The old `llama-cpp` catalog provider is not
+migrated; configure the built-in `llama.cpp` layer separately through `/local`.
 
 ## Hugging Face routing
 

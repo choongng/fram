@@ -175,7 +175,8 @@ Tau separates provider metadata from runtime preferences:
   finishes its preview at the next message.
 
 The built-in llama.cpp backend stores only its normalized endpoint and safe
-server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`.
+server-reported model snapshot at `~/.tau/state/extensions/llama.cpp.json`, and
+those of each named server at `~/.tau/state/extensions/llama.cpp.d/<name>.json`.
 Optional credentials remain in `credentials.json` or `LLAMA_API_KEY`; dynamic
 llama.cpp provider definitions are not written to `catalog.toml` or
 `providers.json`. Starred llama.cpp entries in `providers.json` contain only the
@@ -473,6 +474,11 @@ Provider preferences live in `~/.tau/providers.json`:
   cycle forward / backward. Star them in the Models dialog (`/model`). The key
   keeps Pi's word, scoped, but it is Tau's own: Pi stores its list as
   `enabledModels` in its `settings.json`, so nothing is shared.
+- `default_dynamic_model` (`{ "provider": "llama.cpp-gpu", "model": "qwen" }`)
+  is the default for new sessions when it is a model of a llama.cpp server, and
+  wins over `default_provider`. `dynamic_thinking_defaults` maps such a
+  provider's ID to the thinking level chosen for each of its models. Tau writes
+  both, and drops them when the server is removed.
 - `providers.json` uses `schema_version: 2` and stores preferences only. Provider
   capabilities—model lists, context windows, transports, metadata, and thinking
   support—always come from the current effective catalog.
