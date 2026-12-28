@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tau_agent import AssistantMessage, ToolCall
 from tau_agent.messages import ToolResultMessage, UserMessage, assistant_content
 from tau_agent.session import MessageEntry
@@ -23,9 +25,11 @@ from tau_coding.history_index import (
 )
 from tau_coding.session_recall import (
     COMPACTION_INDEX_HEADING,
+    INDEX_NOTE,
     NumberedEntry,
     split_compaction_index,
     with_compaction_index,
+    without_copied_index,
 )
 
 
@@ -203,3 +207,86 @@ def test_split_compaction_index_finds_the_summary_after_it() -> None:
 
     assert index == render_index(forest)
     assert summary == "## Goal\nShip it"
+
+
+def test_a_caption_kept_in_its_placeholder_s_tags_loses_them() -> None:
+    reply = (
+        "```captions\n#1-#4: <caption>Did the work.</caption>\n#5-#8: <caption>\n"
+        "#9: <caption> Asked why. </caption>\n```\nrest"
+    )
+    captions, summary = parse_captions(reply)
+    assert captions == {(1, 4): "Did the work.", (9, 9): "Asked why."}
+    assert summary == "rest"
+
+
+def test_an_index_the_model_copied_into_its_summary_is_dropped() -> None:
+    copied = (
+        f"{COMPACTION_INDEX_HEADING}\nNewest history is listed turn by turn.\n\n"
+        '#1-#4 [part, 2 turns] Did the work. | 1 bash\n#5 user: "hi"\n\n'
+        "## People\n- ana\n\n## Learned\n- (none)"
+    )
+    assert without_copied_index(copied) == "## People\n- ana\n\n## Learned\n- (none)"
+    assert without_copied_index("## People\n- ana") == "## People\n- ana"
+    # A copy after the summary's own sections runs to the end.
+    after = f'## People\n- ana\n\n{COMPACTION_INDEX_HEADING}\n#1 user: "x"'
+    assert without_copied_index(after) == "## People\n- ana"
+
+
+def test_a_copied_index_ends_where_its_lines_do() -> None:
+    lines = '#1-#4 [part, 2 turns] Did the work. | 1 bash\n#5 user: "hi"'
+    copy = f"{COMPACTION_INDEX_HEADING}\n{INDEX_NOTE}\n\n{lines}"
+    # A summary written without headings is not taken for the rest of the copy.
+    assert without_copied_index(f"{copy}\n\nAna asked about the release.") == (
+        "Ana asked about the release."
+    )
+    assert without_copied_index(f"{copy}\nAna asked about the release.\n#6 is where.") == (
+        "Ana asked about the release.\n#6 is where."
+    )
+    # A fence the model put around its copy goes with it, and no other does.
+    assert without_copied_index(f"```\n{copy}\n```\n\n## People\n- ana") == "## People\n- ana"
+    assert without_copied_index(f"{copy}\n\n```\nls\n```") == "```\nls\n```"
+    # The heading as a model may restyle it.
+    assert without_copied_index(f"**Index of compacted entries:**\n{lines}\n\n## People") == (
+        "## People"
+    )
+    # A copy without its note, straight into the summary's first section.
+    assert without_copied_index(f"{COMPACTION_INDEX_HEADING}\n## People\n- ana") == (
+        "## People\n- ana"
+    )
+    assert without_copied_index(copy) == ""
+
+
+@pytest.mark.parametrize(
+    "own",
+    [
+        "#4521 is the upstream issue.",
+        "- #3: rename the flag\n- #4: drop the alias",
+        "Ana asked about the release.",
+    ],
+)
+def test_a_summary_s_own_lines_after_a_copied_index_are_kept(own: str) -> None:
+    copy = f'{COMPACTION_INDEX_HEADING}\n{INDEX_NOTE}\n\n#1-#4 user: "hi"'
+
+    assert without_copied_index(f"{copy}\n\n{own}") == own
+    # Straight under the heading, it is not taken for the index's note.
+    assert without_copied_index(f"{COMPACTION_INDEX_HEADING}\n{own}") == own
+
+
+def test_every_form_of_index_line_is_known_in_a_copy() -> None:
+    lines = [
+        "#1-#90 [part, 12 turns] (no caption)",
+        "#91-#120 [chapter, 6 turns] Did it. | 1 bash",
+        "#121-#130 [section, 3 turns] Did more.",
+        "#131 (turn continued) -> read `a`",
+        '#132-#140 user: "hi"',
+        "#141 user ran `ls`",
+    ]
+
+    assert without_copied_index("\n".join([COMPACTION_INDEX_HEADING, *lines])) == ""
+
+
+def test_a_code_block_that_ends_before_a_copied_index_stays_closed() -> None:
+    block = "```\nls\n```"
+
+    copied = f'{block}\n{COMPACTION_INDEX_HEADING}\n#1 user: "hi"\n\n## People'
+    assert without_copied_index(copied) == f"{block}\n## People"

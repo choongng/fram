@@ -76,6 +76,12 @@ sessions, and any other session after its first idle. `_cache_ttl` in
 request after an idle anyway, so keeping its 5-minute entry alive would buy
 nothing.
 
+The request's TTL only asks for a lifetime. When the server reports what it
+wrote (`usage.cache_write_1h`), the last request that wrote decides: if most of
+it went to the 5-minute cache, there is no 1-hour entry to keep, and nothing is
+done. A read reports no lifetime, and the entry keeps the one it was written
+with.
+
 It also needs a process that stays up while the session is idle. The TUI,
 `--mode rpc` and `serve` do. A print run exits when its run ends, so the flags
 are refused with `-p`.

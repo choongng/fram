@@ -117,6 +117,47 @@ async def test_the_summary_is_a_continuation_of_the_cached_conversation(tmp_path
 
 
 @pytest.mark.anyio
+async def test_a_summary_holds_one_index_when_the_model_copies_it(tmp_path: Path) -> None:
+    reply = (
+        "```captions\n#1-#2: Did task 0.\n```\n"
+        f'{COMPACTION_INDEX_HEADING}\n#1-#2 user: "task 0"\n\n## Goal\nShip it'
+    )
+    provider = _Recording([_reply(AssistantMessage(content=reply))])
+    session = await _session(tmp_path, provider)
+
+    await session.compact()
+
+    summary = session.messages[0].text
+    assert summary.count(COMPACTION_INDEX_HEADING) == 1
+    assert (
+        split_compaction_index(summary.removeprefix("Previous conversation summary:\n"))[1]
+        == "## Goal\nShip it"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+async def test_a_reply_that_is_only_a_copied_index_is_not_a_summary(
+    tmp_path: Path, stop_reason: str
+) -> None:
+    """Captions and a copy of the index hold no summary, cut off or not: the
+    separate request is asked instead of storing an index with nothing after it."""
+    copy = f'```captions\n#1-#2: Did task 0.\n```\n{COMPACTION_INDEX_HEADING}\n#1-#2 user: "task 0"'
+    provider = FakeProvider(
+        [
+            _reply(AssistantMessage(content=copy, stop_reason=stop_reason)),
+            _reply(AssistantMessage(content="## Goal\nFallback summary")),
+        ]
+    )
+    session = await _session(tmp_path, provider)
+
+    await session.compact()
+
+    assert len(provider.calls) == 2
+    assert session.messages[0].text.endswith("## Goal\nFallback summary")
+
+
+@pytest.mark.anyio
 async def test_the_summary_request_follows_a_reply_that_was_reasoning_alone(
     tmp_path: Path,
 ) -> None:

@@ -105,7 +105,10 @@ turn      #181-#186  user: "..." -> edit `session.py`; bash `pytest` (error) [ba
   fill-in block, one `#first-#last: <caption>` line per new node, widest range
   first, each listed with what it holds. Asked for an enclosing range in a plain
   list, a model tends to caption its parts instead; with the fill-in block it
-  captions every range. Code keeps the captions whose ranges match exactly.
+  captions every range. Code keeps the captions whose ranges match exactly. Tags
+  a model keeps from the placeholder are removed. So is an index it copies into
+  its summary, since the harness puts the current one there; a reply that holds
+  nothing else is not a summary.
 - **Merging:** each compaction appends its chapter, and two neighbouring roots
   of the same level merge into a node one level up, like a binary counter. So
   there are about log2(compactions) roots, and every merge is known, and

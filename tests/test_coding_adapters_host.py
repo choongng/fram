@@ -208,6 +208,24 @@ async def test_a_new_thread_is_triaged_and_engaged(tmp_path: Path) -> None:
     assert host.failures == []
 
 
+async def test_a_tool_name_from_the_model_reaches_the_log_escaped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log is read in a terminal, which would obey the escapes in a name."""
+    chat = FakeChat()
+    host, _provider = _host(tmp_path, chat, [_call("no\x1b[2Jtool\nINFO forged"), _say("done")])
+    chat.say("t1", "hi")
+
+    with caplog.at_level("INFO"):
+        await host.poll_once()
+        await host.wait_idle()
+
+    logged = [record.getMessage() for record in caplog.records]
+    assert any("calls no" in line for line in logged)
+    assert any("failed" in line for line in logged)
+    assert all("\x1b" not in line and "\n" not in line for line in logged)
+
+
 async def test_a_declined_thread_records_until_a_mention(tmp_path: Path) -> None:
     chat = FakeChat()
     host, provider = _host(tmp_path, chat, [_say("not for me"), _call("engage"), _say("ok")])

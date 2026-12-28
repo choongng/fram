@@ -1073,3 +1073,62 @@ async def test_shared_instances_pass_their_cache_switches_to_the_sessions_they_o
         assert not session.timed_compaction_enabled
     finally:
         await session.aclose()
+
+
+def _written(write: int, write_1h: int | None) -> AssistantMessage:
+    return AssistantMessage(
+        content="hi",
+        model="fake",
+        provider="fake",
+        usage=Usage(
+            input=10,
+            cache_read=50_000,
+            cache_write=write,
+            cache_write_1h=write_1h,
+            output=2,
+            cache_ttl="1h",
+        ),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("write_1h", "anchored"), [(1_000, True), (0, False), (None, True)])
+async def test_the_hour_entry_is_the_one_the_server_reported_writing(
+    tmp_path: Path, write_1h: int | None, anchored: bool
+) -> None:
+    # Asked for an hour, the server may write five minutes; with no report,
+    # the request's TTL is all there is to go by.
+    session = await _session(tmp_path, _written(1_000, write_1h))
+    try:
+        assert (session.idle_cache_anchor() is not None) is anchored
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("write_1h", "anchored"), [(1_000, True), (0, False)])
+async def test_a_read_keeps_the_lifetime_of_the_last_write(
+    tmp_path: Path, write_1h: int, anchored: bool
+) -> None:
+    provider = _RefreshingProvider(
+        [
+            [assistant_start(), text_delta("hi"), assistant_done(reply)]
+            for reply in (_written(1_000, write_1h), _written(0, None))
+        ]
+    )
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
+            cwd=tmp_path,
+        )
+    )
+    try:
+        for text in ("hello", "again"):
+            async for _event in session.prompt(text):
+                pass
+        assert (session.idle_cache_anchor() is not None) is anchored
+    finally:
+        await session.aclose()

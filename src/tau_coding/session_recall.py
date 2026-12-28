@@ -424,6 +424,67 @@ def split_compaction_index(summary: str) -> tuple[str, str]:
     return "\n".join(lines[:position]), "\n".join(lines[position:]).lstrip("\n")
 
 
+_INDEX_HEADING_TEXT = COMPACTION_INDEX_HEADING.lstrip("# ").casefold()
+# The forms `render_index` and `index_turn_line` write, and not any line that
+# starts with a number: a summary has "#12 is the release issue" of its own.
+_INDEX_LINE = re.compile(
+    r"\s*(?:[-*]\s*)?#\d+(?:\s*[-–]\s*#?\d+)?\s+"
+    r"(?:\[(?:section|chapter|part)\b|\(turn continued\)|user(?::| ran\b))"
+)
+_FENCE = re.compile(r"\s*(?:```|~~~)")
+
+
+def without_copied_index(summary: str) -> str:
+    """`summary` without an index the model copied into it.
+
+    The harness puts the index before the summary; a copy in the model's text
+    would be a second, stale one. A copy is its heading, the note under it and
+    the index lines and blank lines that follow, with the code fence around
+    them if the model put one. A paragraph under the heading is the note if it
+    is `INDEX_NOTE` or index lines follow it. The copy ends at the first line
+    that is none of those, so a summary written without headings is kept.
+    """
+    lines = summary.split("\n")
+    kept: list[str] = []
+
+    def past(position: int, *, index: bool) -> int:
+        """The first line from `position` on that is not blank, nor, with `index`, an index line."""
+        while position < len(lines) and (
+            not lines[position].strip() or (index and _INDEX_LINE.match(lines[position]))
+        ):
+            position += 1
+        return position
+
+    position = 0
+    while position < len(lines):
+        line = lines[position]
+        position += 1
+        if line.strip().strip("#*: ").casefold() != _INDEX_HEADING_TEXT:
+            kept.append(line)
+            continue
+        start = end = past(position, index=False)
+        while end < len(lines) and lines[end].strip():
+            if lines[end].startswith("#") or _INDEX_LINE.match(lines[end]):
+                break
+            if _FENCE.match(lines[end]):
+                break
+            end += 1
+        after = past(end, index=False)
+        listed = after < len(lines) and _INDEX_LINE.match(lines[after]) is not None
+        note = " ".join(" ".join(lines[start:end]).split())
+        if note and note != INDEX_NOTE and not listed:
+            position = start
+            continue
+        position = past(end, index=True)
+        # An odd number of fences so far: the last one opened a block.
+        fences = sum(_FENCE.match(earlier) is not None for earlier in kept)
+        if kept and _FENCE.match(kept[-1]) and fences % 2:
+            kept.pop()
+            if position < len(lines) and _FENCE.match(lines[position]):
+                position += 1
+    return "\n".join(kept).strip()
+
+
 def with_compaction_index(index: str, summary: str) -> str:
     """Put a compaction index before the summary text it belongs to."""
     return f"{index}\n\n{summary}" if index else summary

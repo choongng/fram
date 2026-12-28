@@ -19,6 +19,7 @@ from tau_coding.provider_config import (
     OpenAICompatibleProviderConfig,
     openai_compatible_config_from_provider,
     provider_config_from_catalog_entry,
+    provider_thinking_levels,
 )
 from tau_coding.thinking import ThinkingLevel
 
@@ -124,3 +125,11 @@ def test_an_openrouter_request_is_as_before(monkeypatch: pytest.MonkeyPatch) -> 
     assert first["reasoning"] == "from OpenRouter" and "reasoning_content" not in first
     assert second["reasoning_content"] == "from DeepSeek"
     assert "reasoning_content" not in third
+
+
+def test_the_flash_model_is_offered_with_its_own_thinking_levels() -> None:
+    provider = _provider("deepseek")
+
+    assert "deepseek-flash" in provider.models
+    levels = provider_thinking_levels(provider, model="deepseek-flash")
+    assert [level for level in levels if level != "default"] == ["low", "high", "max"]

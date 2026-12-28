@@ -778,7 +778,34 @@ async def test_a_run_that_ends_in_words_no_one_hears_is_told_once(tmp_path: Path
     assert chat.outbox == [("t1", "hey ada!")]
     assert len(run.provider.calls) == 3
     [reminder] = _reminders(run.provider.calls[1][2])
-    assert '`chat_reply` (handle "c1")' in reminder and "was posted" in reminder
+    assert '`chat_reply` (handle "c1")' in reminder and "were not posted" in reminder
+
+
+async def test_a_place_left_unanswered_is_reminded_of_after_a_post_elsewhere(
+    tmp_path: Path,
+) -> None:
+    """A post in one place does not answer another, given in the same run."""
+    chat = _chat()
+    run = _run(
+        tmp_path,
+        [chat],
+        [
+            _call("chat_reply", {"handle": "c1", "text": "hey ada!"}, "a"),
+            _say("The core message is patience."),
+            _call("chat_reply", {"handle": "c2", "text": "The core message is patience."}, "b"),
+            _say("done"),
+        ],
+        speaks={"chat": "reply"},
+    )
+    chat.say("t1", "hi")
+    chat.say("t2", "what's the core message?")
+    await _settle(run)
+
+    assert run.instance.failures == []
+    assert chat.outbox == [("t1", "hey ada!"), ("t2", "The core message is patience.")]
+    assert len(run.provider.calls) == 4
+    [reminder] = _reminders(run.provider.calls[2][2])
+    assert '`chat_reply` (handle "c2")' in reminder and '"c1"' not in reminder
 
 
 @pytest.mark.parametrize(
