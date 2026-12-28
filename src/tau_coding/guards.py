@@ -151,7 +151,7 @@ MAX_OUTPUT_LIMIT_CONTINUATIONS_PER_RUN = 6
 #: The follow-up to a turn the reasoning-loop guard cut, whose reasoning is not
 #: replayed.
 LOOP_CUT_NUDGE = (
-    "Your last reply hit the output limit before you acted, and its reasoning was "
+    "Your last reply was stopped: its reasoning was repeating itself, and was "
     "dropped. Do not work the whole problem out again in your head: take the next "
     "concrete step now with a tool call, or answer briefly."
 )
