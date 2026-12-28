@@ -1171,6 +1171,10 @@ def _build_chat_payload(
         payload["cache_prompt"] = True
     if id_slot is not None:
         payload["id_slot"] = id_slot
+    if resolved_compat.get("supportsPromptProgress") is True:
+        # llama.cpp streams a chunk per batch while it reads the prompt: a
+        # long one read afresh is not taken for a stalled server (tau_ai.stall).
+        payload["return_progress"] = True
     if supports_usage:
         payload["stream_options"] = {"include_usage": True}
     if supports_store:

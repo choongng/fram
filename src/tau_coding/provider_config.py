@@ -1812,6 +1812,9 @@ def _detected_compat(provider: ProviderConfig, model: str) -> dict[str, Any]:
         # templates and gateways, so a system note is user text unless a route
         # says it takes one.
         "supportsSystemNotes": False,
+        # llama.cpp's prompt progress chunks: no other server is known to
+        # take `return_progress`.
+        "supportsPromptProgress": False,
         # DeepSeek's own API refuses a request with tools in thinking mode when
         # an earlier reply lacks `reasoning_content`. The catalogs'
         # `requiresReasoningContentOnAssistantMessages` is not read for this: it

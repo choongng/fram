@@ -689,6 +689,48 @@ async def test_local_server_opt_in_sends_cache_prompt_and_a_stable_slot_per_sess
     assert "id_slot" not in payloads[3]
 
 
+@pytest.mark.anyio
+async def test_prompt_progress_is_asked_for_only_where_compat_says_so() -> None:
+    """A 17k-token prompt read afresh by llama.cpp sent nothing for over 60 s,
+    and each retry read it again (2026-12-10)."""
+    requests: list[httpx2.Request] = []
+    progress = (
+        'data: {"choices":[{"delta":{"role":"assistant","content":null}}],'
+        '"prompt_progress":{"total":3000,"cache":0,"processed":2048,"time_ms":900}}\n\n'
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            text=progress
+            + 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        for compat in ({}, {"supportsPromptProgress": True}):
+            provider = OpenAICompatibleProvider(
+                OpenAICompatibleConfig(
+                    api_key="k", base_url="http://localhost:8080/v1", compat=compat
+                ),
+                client=client,
+            )
+            events = await _collect(
+                provider.stream_response(
+                    model="local-model",
+                    system="You are Tau.",
+                    messages=[UserMessage(content="Say ok")],
+                    tools=[],
+                )
+            )
+            done = events[-1]
+            assert isinstance(done, AssistantDoneEvent)
+            assert done.message.text == "ok"
+
+    assert [loads(r.content).get("return_progress") for r in requests] == [None, True]
+
+
 def test_llama_slot_for_session_is_zero_with_one_slot_and_none_when_unset() -> None:
     assert llama_slot_for_session("any-session", 1) == 0
     assert llama_slot_for_session("any-session", None) is None

@@ -292,6 +292,21 @@ move it to the top of the prompt. If the server answers that follow-up with an
 error, turn the value off. As with the prefill, models that the built-in
 llama.cpp extension adds take no compat values.
 
+### Prompt progress
+
+`supportsPromptProgress` (default `false`) asks llama.cpp's `llama-server` to
+stream its progress while it reads the prompt (`return_progress`). A server
+sends nothing until its first token, and reading a long prompt it has not cached
+can take longer than the stall timer's first wait (60 s), so the request is
+taken for stalled and sent again, to be read again from the start. With the
+value set, each batch read is a chunk, and only a server that really stops is
+called stalled. Set it per model, for a llama.cpp route:
+
+```toml
+[providers.model_metadata."gemma4-12b-q4"]
+compat = { supportsPromptProgress = true }
+```
+
 ### Anthropic prompt-cache compat keys
 
 Providers using the `anthropic-messages` API accept three `compat` booleans
