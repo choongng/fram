@@ -358,6 +358,31 @@ async def test_text_tool_call_without_opening_tag_is_followed_up(tmp_path: Path)
         assert _follow_ups(session) == []
 
 
+@pytest.mark.parametrize(
+    ("text", "asked"),
+    [
+        # V4.1's form, V4's, and with the bars in ASCII.
+        ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="note">\n', True),
+        ('<｜DSML｜tool_calls>\n<｜DSML｜invoke name="note">\n', True),
+        ('<|DSML| calls>\n<|DSML| invoke name="note">\n', True),
+        ("DeepSeek wraps its calls in <｜DSML｜ calls> and <｜DSML｜ invoke> tags.", False),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_deepseek_call_written_as_text_is_followed_up(
+    tmp_path: Path, text: str, asked: bool
+) -> None:
+    session, provider, ran = await _text_session(
+        tmp_path, [_says(text), _calls_note({"text": "run it"}), _says("Report.")]
+    )
+
+    await _run(session)
+
+    assert len(_follow_ups(session)) == int(asked)
+    assert len(provider.calls) == (3 if asked else 1)
+    assert ran == ([{"text": "run it"}] if asked else [])
+
+
 @pytest.mark.anyio
 async def test_reply_naming_the_tag_in_prose_is_not_followed_up(tmp_path: Path) -> None:
     prose = "Some templates wrap a call in <tool_call> tags; this reply only names them."

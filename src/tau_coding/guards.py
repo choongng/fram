@@ -92,10 +92,13 @@ TEMPLATE_ARGUMENT_TOKEN = re.compile(
 )
 #: The same tokens in a reply's text. Without the tag, a call counts by its
 #: function opening on a parameter, or its function close on the tag's close, so
-#: a bare `<function=x>` does not.
+#: a bare `<function=x>` does not. DeepSeek's DSML counts by its opening of a
+#: named call: `<｜DSML｜invoke name="read">`, with a space before `invoke` from
+#: V4.1 on.
 TEMPLATE_TOOL_CALL_TOKEN = re.compile(
     TEMPLATE_ARGUMENT_TOKEN.pattern
     + r"|<function=[\w.-]+>\s*<parameter=|</function>\s*</tool_call>"
+    + r"|<[｜|]DSML[｜|]\s*invoke\s+name=\"[^\"\n]+\""
 )
 #: How the sent call closed just before a leaked template tail: a string's end
 #: quote, bare, escaped or the template's own, and the call's closing brace.
