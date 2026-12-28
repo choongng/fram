@@ -52,7 +52,7 @@ distribution that wants its own folders can set `TAU_HOME`, and
 - `.tau` project folders (by default) and `[tool.tau]` extension metadata
 - OAuth originators and the Codex `User-Agent` (`tau_ai`)
 - the extension API's `tau` object, RPC source identifiers and protocol errors
-- `updater.py` and the update-check notice, which are about `tau-ai` on PyPI (a
+- `updater.py` and the update-check notice, which are about `tau` on PyPI (a
   redistribution should turn these off)
 
 Docstrings and comments are not display text and still say Tau.

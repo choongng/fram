@@ -1,13 +1,13 @@
 """The ``fram`` command: Tau's CLI, run from the ``fram-agent`` distribution.
 
 Tau's sources are bundled unchanged, so the few places where Tau assumes it was
-installed as ``tau-ai`` are adjusted here, before Tau's CLI is imported:
+installed as ``tau`` are adjusted here, before Tau's CLI is imported:
 
 - ``--version`` names Fram's version and the Tau release it is based on.
-- ``update`` is refused: Tau's updater would install ``tau-ai`` from PyPI.
+- ``update`` is refused: Tau's updater would install ``tau`` from PyPI.
   ``update --models`` still works, so that is what ``--help`` lists.
 - The startup update check is off by default, since it compares against
-  ``tau-ai`` on PyPI.
+  ``tau`` on PyPI.
 - Fram keeps its own configuration and sessions in ``~/.fram``: ``TAU_HOME``
   defaults there instead of ``~/.tau``, and project resources live in
   ``.fram`` folders: ``TAU_PROJECT_DIRNAME`` defaults to ``.fram``. Explicit
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 SUBAGENTS_EXTENSION = "tau_subagents"
 
 _REINSTALL_ADVICE = (
-    "fram update is not supported: Tau's updater installs tau-ai from PyPI.\n"
+    "fram update is not supported: Tau's updater installs tau from PyPI.\n"
     "Upgrade with: uv tool upgrade fram-agent  (or reinstall from your Fram index)"
 )
 

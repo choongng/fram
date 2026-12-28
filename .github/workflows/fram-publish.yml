@@ -2,7 +2,7 @@ name: Publish fram-agent
 
 # Fram's release: publishing a GitHub release tagged v<version> uploads the
 # fram-agent wheel to PyPI through trusted publishing (no token). Upstream's
-# publish.yml builds tau-ai and is left unchanged; disable it on Fram's
+# publish.yml builds tau and is left unchanged; disable it on Fram's
 # repository. See dev-notes/fram-packaging.md.
 
 on:

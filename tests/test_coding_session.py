@@ -28,7 +28,7 @@ from tau_agent import (
     Usage,
     UserMessage,
 )
-from tau_agent.events import TurnEndEvent
+from tau_agent.events import MessageStartEvent, TurnEndEvent
 from tau_agent.harness import SimpleCancellationToken
 from tau_agent.messages import AssistantMessageDiagnostic, assistant_content
 from tau_agent.provider_events import AssistantErrorEvent
@@ -1650,7 +1650,15 @@ async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -
     leaf_entries = [entry for entry in entries if entry.type == "leaf"]
     assert [entry.message for entry in message_entries] == list(session.messages)
     assert leaf_entries == []
-    assert not any(isinstance(event, QueueUpdateEvent) for event in run_events)
+    # The run announces the queue once more, right as it reads the steer, so clients
+    # stop showing it as waiting.
+    queue_reads = [event for event in run_events if isinstance(event, QueueUpdateEvent)]
+    assert queue_reads == [QueueUpdateEvent()]
+    read_at = run_events.index(queue_reads[0])
+    steer_start = run_events[read_at - 1]
+    assert isinstance(steer_start, MessageStartEvent)
+    assert isinstance(steer_start.message, UserMessage)
+    assert steer_start.message.text == "Queued steering"
 
 
 @pytest.mark.anyio
@@ -7276,6 +7284,37 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
     result = await session.run_terminal_command("greet", add_to_context=False)
 
     assert result.output == "resumed-alias"
+
+
+@pytest.mark.anyio
+async def test_session_resume_preserves_cli_append_system_prompt_paths(tmp_path: Path) -> None:
+    manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
+    first_cwd = tmp_path / "first"
+    second_cwd = tmp_path / "second"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    first_record = manager.create_session(cwd=first_cwd, model="fake", title="First")
+    second_record = manager.create_session(cwd=second_cwd, model="fake", title="Second")
+    second_storage = JsonlSessionStorage(second_record.path)
+    append_paths = (tmp_path / "team-rules.md",)
+    session = await CodingSession.load(
+        CodingSessionConfig(
+            provider=FakeProvider([]),
+            model="fake",
+            system="You are Tau.",
+            storage=JsonlSessionStorage(first_record.path),
+            cwd=first_record.cwd,
+            session_id=first_record.id,
+            session_manager=manager,
+            cli_append_system_prompt_paths=append_paths,
+        )
+    )
+    await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
+    await second_storage.append(ModelChangeEntry(model="fake"))
+
+    await session.resume(second_record.id)
+
+    assert session.cli_append_system_prompt_paths == append_paths
 
 
 @pytest.mark.anyio

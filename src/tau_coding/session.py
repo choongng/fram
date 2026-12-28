@@ -875,6 +875,7 @@ class CodingSessionConfig:
     # Shared preparation keeps transcript/trust/index writes staged until
     # PreparedCodingSession.adopt() reaches its durable commit point.
     defer_authoritative_writes: bool = False
+    cli_append_system_prompt_paths: tuple[Path, ...] = ()
 
 
 class CodingSession:
@@ -1059,6 +1060,8 @@ class CodingSession:
         self._restart_emits: set[asyncio.Task[None]] = set()
         self._stop_observing_restarts = self._observe_restarts(self._workspace)
         self._children = ChildSessions(self)
+        # The queue as last announced, so a run reading from it announces the change.
+        self._announced_queue: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
 
     @classmethod
     async def load(cls, config: CodingSessionConfig) -> CodingSession:
@@ -2251,6 +2254,11 @@ class CodingSession:
         return (*custom_paths, *self._append_system_prompt_paths)
 
     @property
+    def cli_append_system_prompt_paths(self) -> tuple[Path, ...]:
+        """Return file arguments supplied through ``--append-system-prompt``."""
+        return self._config.cli_append_system_prompt_paths
+
+    @property
     def context_token_estimate(self) -> int:
         """Return the best available token count for the active provider context."""
         return self.context_usage.total_tokens
@@ -3317,10 +3325,28 @@ class CodingSession:
 
     def queue_update_event(self) -> QueueUpdateEvent:
         """Return the current queue state as a coding-session event."""
-        return QueueUpdateEvent(
+        event = QueueUpdateEvent(
             steering=self.queued_steering_messages,
             follow_up=self.queued_follow_up_messages,
         )
+        self._announced_queue = (event.steering, event.follow_up)
+        return event
+
+    async def _queue_read_update(self, event: AgentEvent) -> QueueUpdateEvent | None:
+        """A queue update when the run just took a queued message off the queue.
+
+        Steers and follow-ups are announced when queued. The run takes them off just
+        before their message starts; without this, a client would keep showing them as
+        waiting until the run ends.
+        """
+        if not isinstance(event, MessageStartEvent) or isinstance(event.message, AssistantMessage):
+            return None
+        queued = (self.queued_steering_messages, self.queued_follow_up_messages)
+        if queued == self._announced_queue:
+            return None
+        update = self.queue_update_event()
+        await self._extension_runtime.emit_event(update)
+        return update
 
     def clear_queued_messages(self) -> QueuedMessages:
         """Clear queued steering and follow-up messages."""
@@ -3495,7 +3521,9 @@ class CodingSession:
         return context_chars_per_token(self._served_model_profile())
 
     async def _signals_after(self, event: AgentEvent) -> AsyncIterator[CodingSessionEvent]:
-        """Yield session diagnostics that one agent event gives rise to."""
+        """Yield the session's own events that one agent event gives rise to."""
+        if (queue_read := await self._queue_read_update(event)) is not None:
+            yield queue_read
         if isinstance(event, AgentStartEvent):
             # The run's loop holds the guard from here; later reads of the
             # provider (compaction, naming) get the bare one.
@@ -5318,6 +5346,7 @@ class CodingSession:
                 system=self._config.system,
                 custom_system_prompt=self._config.custom_system_prompt,
                 append_system_prompt=self._config.append_system_prompt,
+                cli_append_system_prompt_paths=self._config.cli_append_system_prompt_paths,
                 context_files=self._config.context_files,
                 resource_paths=self._config.resource_paths,
                 session_id=record.id,

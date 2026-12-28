@@ -232,7 +232,10 @@ async def test_a_silent_stream_is_ended_by_the_stall_timer(
     assert getattr(error, "type", None) == "error", error
     message = error.error  # type: ignore[attr-defined]
     assert message.stop_reason == "error"
-    assert message.error_message == "the server sent nothing for 0.2 s"
+    assert message.error_message == (
+        "OpenAI-compatible provider request for model fake failed: "
+        "the server sent nothing for 0.2 s"
+    )
     assert requests == 1
 
     # Only thinking arrived before it went quiet: nothing was said yet, so it

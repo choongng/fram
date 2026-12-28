@@ -175,6 +175,7 @@ class SessionSnapshot:
     prompt_templates: tuple[PromptTemplate, ...] = ()
     context_files: tuple[ProjectContextFile, ...] = ()
     system_prompt_files: tuple[Path, ...] = ()
+    cli_append_system_prompt_paths: tuple[Path, ...] = ()
     context_token_estimate: int = 0
     has_provider_context_usage: bool = False
     auto_compact_token_threshold: int | None = None

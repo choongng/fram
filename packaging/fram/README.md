@@ -46,8 +46,8 @@ names the Tau release it is based on.
 
 Fram bundles Tau's own packages (`tau_ai`, `tau_agent`, `tau_coding`) under
 their usual import names, so Tau extensions keep working. Because of that, it
-replaces `tau-ai` in any environment it is installed into. Installing it as a uv
-tool keeps it in an environment of its own.
+replaces `tau` (`tau-ai` before 0.5) in any environment it is installed into.
+Installing it as a uv tool keeps it in an environment of its own.
 
 Upgrade with:
 
@@ -56,7 +56,7 @@ uv tool upgrade fram-agent
 ```
 
 (`fram update` is not currently supported, because Tau's updater would install
-`tau-ai`. `fram update --models` still refreshes the model catalogs.)
+`tau`. `fram update --models` still refreshes the model catalogs.)
 
 Fram keeps its configuration and sessions in `~/.fram`, and reads project
 resources from `.fram/` folders. Set `TAU_HOME` to use another home, including

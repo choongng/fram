@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
+from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -335,6 +336,7 @@ class FakeSession:
         self.context_files = (
             ProjectContextFile(path=str(self.cwd / "AGENTS.md"), content="Follow rules."),
         )
+        self.cli_append_system_prompt_paths: tuple[Path, ...] = ()
         self.system_prompt_files: tuple[Path, ...] = ()
         self.context_token_estimate = 12034
         self.has_provider_context_usage = True
@@ -947,6 +949,7 @@ def test_session_sidebar_limits_context_files_to_five() -> None:
         ProjectContextFile(path=str(session.cwd / f"context-{index}.md"), content="Rules")
         for index in range(1, 8)
     )
+    session.cli_append_system_prompt_paths = (session.cwd / "append.md",)
     console = Console(record=True, width=80)
 
     console.print(render_session_sidebar(session))
@@ -956,7 +959,21 @@ def test_session_sidebar_limits_context_files_to_five() -> None:
         assert f"• context-{index}.md" in output
     assert "context-6.md" not in output
     assert "context-7.md" not in output
+    assert "• append.md" in output
     assert "...(2 more)" in output
+
+
+def test_session_sidebar_lists_cli_append_prompt_files_with_context() -> None:
+    session = FakeSession()
+    session.cli_append_system_prompt_paths = (session.cwd / "extra-guidance.md",)
+    console = Console(record=True, width=80)
+
+    console.print(render_session_sidebar(session))
+
+    output = console.export_text()
+    assert "context" in output
+    assert "• AGENTS.md" in output
+    assert "• extra-guidance.md" in output
 
 
 def test_session_sidebar_lists_active_system_prompt_files() -> None:
@@ -1099,7 +1116,7 @@ def test_session_sidebar_brand_includes_current_version() -> None:
 
     console.print(_sidebar_brand(theme=TAU_DARK_THEME))
 
-    assert "τ = 2π  0.4.14" in console.export_text()
+    assert f"τ = 2π  {version('tau')}" in console.export_text()
 
 
 def test_session_sidebar_uses_prominent_title_and_accented_section_headers() -> None:
@@ -5895,6 +5912,28 @@ async def test_tui_sidebar_context_file_opens_in_main_editor_and_saves(tmp_path:
         await pilot.pause()
         assert app.query_one("#transcript", TranscriptView).display
         assert app.query_one("#prompt", PromptInput).has_focus
+
+
+@pytest.mark.anyio
+async def test_tui_sidebar_append_prompt_file_opens_in_main_editor(tmp_path: Path) -> None:
+    append_path = tmp_path / "extra-guidance.md"
+    append_path.write_text("Extra guidance.\n", encoding="utf-8")
+    session = FakeSession()
+    session.cwd = tmp_path
+    session.context_files = ()
+    session.cli_append_system_prompt_paths = (append_path,)
+    app = TauTuiApp(session, tui_settings=TuiSettings(sidebar_visible=True))
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.click("#sidebar-context-content .sidebar-file-item")
+        await pilot.pause()
+
+        editor = app.query_one("#sidebar-file-editor", SidebarFileEditor)
+        assert editor.path == append_path
+        assert editor.kind == "Context"
+        assert editor.query_one("#sidebar-file-editor-input", TextArea).text == (
+            "Extra guidance.\n"
+        )
 
 
 @pytest.mark.anyio

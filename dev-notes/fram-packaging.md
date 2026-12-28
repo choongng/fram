@@ -16,7 +16,7 @@ Everything lives under `packaging/fram/`:
   three parts are the Tau release Fram bundles; the fourth counts Fram releases
   on top of it.
 - `src/fram/cli.py` is the `fram` entry point. It adjusts the few places where
-  Tau assumes it was installed as `tau-ai`, then runs Tau's CLI.
+  Tau assumes it was installed as `tau`, then runs Tau's CLI.
 - `src/fram/branding.py` holds Fram's name, command and marks. The wheel
   declares it as a `tau_coding.branding` entry point (see "Branding" below).
 - `publish.sh` builds the wheel and uploads it with `uv publish`, to the index
@@ -28,15 +28,15 @@ Everything lives under `packaging/fram/`:
 
 ## Why the entry point adjusts Tau
 
-Tau's sources are bundled unchanged, but they look themselves up as `tau-ai`,
-which is not installed under `fram`. The entry point makes these adjustments:
+Tau's sources are bundled unchanged, but they look themselves up as `tau`, which
+is not installed under `fram`. The entry point makes these adjustments:
 
 1. `--version` would print `tau 0+unknown`. `fram --version` prints
    `fram 0.4.8.1 (tau 0.4.8)` instead.
-2. `tau update` installs `tau-ai` from PyPI, which would replace nothing and
+2. `tau update` installs `tau` from PyPI, which would replace nothing and
    install the wrong program. `fram update` is refused with upgrade advice.
    `fram update --models` still refreshes model catalogs.
-3. The startup update check compares against `tau-ai` on PyPI. `fram` sets
+3. The startup update check compares against `tau` on PyPI. `fram` sets
    `TAU_NO_UPDATE_CHECK=1` unless the environment already sets it.
 4. Tau's version lookup (`tau_coding.version._DISTRIBUTION_NAME`) is pointed at
    `fram-agent`, so the TUI header and the release-notes state show Fram's
@@ -57,8 +57,8 @@ unchanged. If an upstream merge renames it, the end-to-end test fails.
 ## Using the same import names
 
 The wheel ships `tau_ai`, `tau_agent` and `tau_coding` under their usual names,
-so Tau extensions keep working. As a result, `fram` and `tau-ai` cannot share
-one Python environment. Install `fram-agent` as a tool:
+so Tau extensions keep working. As a result, `fram` and `tau` (`tau-ai` before
+0.5) cannot share one Python environment. Install `fram-agent` as a tool:
 
 ```bash
 uv tool install fram-agent
@@ -202,7 +202,7 @@ PyPI never accepts the same version twice, even after a release is deleted, so a
 failed upload of `0.4.8.1` is retried as `0.4.8.2`.
 
 Upstream's `.github/workflows/publish.yml` also runs on a published release. It
-builds `tau-ai` from the root `pyproject.toml`, so it is disabled in the
+builds `tau` from the root `pyproject.toml`, so it is disabled in the
 repository's Actions settings rather than edited, which keeps the file unchanged
 for upstream merges. Its PyPI upload would fail anyway, since PyPI trusts only
 `fram-publish.yml` for `fram-agent`.
@@ -238,7 +238,7 @@ checks:
   `fram install`, not `tau install`.
 - The TUI's title is "Fram".
 - The installed `fram` reports its own version.
-- `tau-ai` is not installed in the tool environment.
+- Neither `tau` nor `tau-ai` is installed in the tool environment.
 - The bundled tau-subagents loads as a package extension with its license,
   `FRAM_NO_SUBAGENTS=1` leaves it out, a checkout given with `-e` replaces it,
   and `tau-job` runs a job.

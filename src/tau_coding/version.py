@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
-_DISTRIBUTION_NAME = "tau-ai"
+PYPI_PACKAGE_NAME = "tau"
+#: The installed distribution whose version this is; the fram command changes it.
+_DISTRIBUTION_NAME = PYPI_PACKAGE_NAME
 _UNKNOWN_VERSION = "0+unknown"
 
 

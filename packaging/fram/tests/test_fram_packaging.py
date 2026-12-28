@@ -171,7 +171,7 @@ def test_fram_home_defaults_to_dot_fram_unless_tau_home_is_set(
     import tau_coding.version
 
     # adopt_fram_identity changes these process-wide; restore them afterwards.
-    monkeypatch.setattr(tau_coding.version, "_DISTRIBUTION_NAME", "tau-ai")
+    monkeypatch.setattr(tau_coding.version, "_DISTRIBUTION_NAME", "tau")
     monkeypatch.setattr(tau_coding, "__version__", tau_coding.__version__)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("TAU_NO_UPDATE_CHECK", "1")
@@ -197,7 +197,7 @@ def test_fram_project_folders_default_to_dot_fram(
     import tau_coding.version
     from tau_coding.paths import TauPaths
 
-    monkeypatch.setattr(tau_coding.version, "_DISTRIBUTION_NAME", "tau-ai")
+    monkeypatch.setattr(tau_coding.version, "_DISTRIBUTION_NAME", "tau")
     monkeypatch.setattr(tau_coding, "__version__", tau_coding.__version__)
     monkeypatch.setenv("TAU_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("TAU_NO_UPDATE_CHECK", "1")
@@ -258,7 +258,8 @@ def test_wheel_installs_a_working_fram_from_a_local_index(tmp_path: Path) -> Non
         "import importlib.metadata as m, pathlib, fram.cli, tau_coding.version as v;"
         "fram.cli.adopt_fram_identity();"
         "print(v.current_version());"
-        "print([d.metadata['Name'] for d in m.distributions() if d.metadata['Name'] == 'tau-ai']);"
+        "names = [d.metadata['Name'] for d in m.distributions()];"
+        "print([name for name in names if name in ('tau', 'tau-ai')]);"
         "from tau_coding.tui.app import TauTuiApp; print(TauTuiApp.TITLE);"
         "from tau_coding.paths import TauPaths; print(TauPaths().home);"
         "print(TauPaths().project_tau_dir(pathlib.Path('/p')))"

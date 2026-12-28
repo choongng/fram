@@ -63,9 +63,9 @@ uv tool install fram-agent
 fram --version
 ```
 
-Fram bundles Tau's packages, so it replaces `tau-ai` in any environment it is
-installed into. Installing it as a uv tool keeps it in an environment of its
-own.
+Fram bundles Tau's packages, so it replaces `tau` (`tau-ai` before 0.5) in any
+environment it is installed into. Installing it as a uv tool keeps it in an
+environment of its own.
 
 Upgrade with:
 
@@ -74,7 +74,7 @@ uv tool upgrade fram-agent
 ```
 
 (`fram update` is not currently supported, because Tau's updater would install
-`tau-ai`. `fram update --models` still refreshes the model catalogs.)
+`tau`. `fram update --models` still refreshes the model catalogs.)
 
 ## Quickstart
 

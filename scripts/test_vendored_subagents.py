@@ -1,6 +1,6 @@
 """Run tau-subagents' own tests against the Tau that Fram bundles.
 
-The vendored suite runs against upstream tau-ai and against Fram's Tau, which
+The vendored suite runs against upstream Tau and against Fram's Tau, which
 can diverge from it; this catches a divergence that breaks the extension Fram
 ships.
 

@@ -57,11 +57,11 @@ from tau_ai.http import PROVIDER_LINE_LIMIT, create_async_client, is_json_respon
 from tau_ai.http_errors import (
     provider_error_detail_from_mapping,
     provider_http_error_detail,
-    provider_http_error_message,
 )
 from tau_ai.loop_cuts import looping_tool_arguments_cut
 from tau_ai.openai_cache import is_direct_openai_url, openai_prompt_cache_key
 from tau_ai.provider import CancellationToken
+from tau_ai.provider_errors import provider_exception_error_event, provider_http_error_event
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     STREAM_CUT_IN_ANSWER,
@@ -356,18 +356,12 @@ class OpenAICompatibleProvider:
                                 if not await wait_for_retry(delay, signal=signal):
                                     return
                                 continue
-                            yield ProviderErrorEvent(
-                                message=provider_http_error_message(
-                                    provider_name=self._config.provider_name,
-                                    status_code=response.status_code,
-                                    body=body_text,
-                                    model=model,
-                                ),
-                                data={
-                                    "status_code": response.status_code,
-                                    "body": body_text,
-                                    "attempts": attempt + 1,
-                                },
+                            yield provider_http_error_event(
+                                provider_name=self._config.provider_name,
+                                status_code=response.status_code,
+                                body=body_text,
+                                attempts=attempt + 1,
+                                model=model,
                                 response_provider=response_provider,
                             )
                             return
@@ -472,9 +466,11 @@ class OpenAICompatibleProvider:
                         if not await wait_for_retry(delay, signal=signal):
                             return
                         continue
-                    yield ProviderErrorEvent(
-                        message=str(exc),
-                        data={"attempts": attempt + 1},
+                    yield provider_exception_error_event(
+                        provider_name=self._config.provider_name,
+                        exc=exc,
+                        attempts=attempt + 1,
+                        model=model,
                     )
                     return
 

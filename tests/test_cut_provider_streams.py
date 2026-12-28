@@ -147,7 +147,10 @@ async def test_a_stream_that_only_ever_thinks_ends_as_an_error(name: str) -> Non
     events, _requests = await _stream(name, _THINKING[name])
 
     assert isinstance(events[-1], AssistantErrorEvent)
-    assert events[-1].error.error_message == "the stream ended before the model finished"
+    message = events[-1].error.error_message
+    assert message is not None
+    assert "request for model model-x failed" in message
+    assert message.endswith(": the stream ended before the model finished")
 
 
 @pytest.mark.anyio

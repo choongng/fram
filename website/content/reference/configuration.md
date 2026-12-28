@@ -56,6 +56,7 @@ launching `tau`.
 ├── models-store.json   # refreshed models.dev catalog cache
 ├── codex-models-store.json # account-scoped Codex model snapshot
 ├── credentials.json    # saved API keys / OAuth tokens (0600, atomic writes)
+├── credentials.json.lock # serializes OAuth refreshes across Tau processes
 ├── state/extensions/    # built-in integration state, including llama.cpp
 ├── settings.json       # general settings (trust default, shell prefix)
 ├── trust.json          # versioned project-input trust decisions
@@ -429,7 +430,12 @@ Provider preferences live in `~/.tau/providers.json`:
   otherwise successful HTTP 200 response. Anthropic retries `api_error`,
   `overloaded_error`, and `rate_limit_error`; OpenAI Codex retries transient
   events such as `server_is_overloaded`. In-stream errors remain terminal after
-  partial content to prevent duplicate output or tool calls. Existing session
+  partial content to prevent duplicate output or tool calls. When the retries
+  run out, the final error names what the last attempt saw: the exception type
+  and text (for example `ReadTimeout`), the HTTP status and provider message, or
+  the stream error code and message, plus the attempt count. The same text
+  appears in the TUI, RPC events, the session file, and
+  `~/.tau/logs/agent-calls.jsonl`. Existing session
   records that contain a Hugging Face route but predate route-mode metadata are
   treated as fixed, preventing an upgrade from overriding a potentially explicit
   user selection.

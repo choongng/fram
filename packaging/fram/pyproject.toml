@@ -1,7 +1,7 @@
 # The 'fram-agent' distribution, which installs the 'fram' command: Tau's
 # sources from ../../src, the tau-subagents extension from
 # ../../vendor/tau-subagents, and the small 'fram' entry package. Upstream's
-# pyproject.toml (tau-ai) is left unchanged so that merging Tau releases never
+# pyproject.toml (tau) is left unchanged so that merging Tau releases never
 # conflicts here. See dev-notes/fram-packaging.md.
 #
 # Build wheels only (`uv build --wheel`): the sources are outside this folder,

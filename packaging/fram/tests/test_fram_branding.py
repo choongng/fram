@@ -26,7 +26,7 @@ TAU_NAME = re.compile(r"\bTau\b|(?<![\w./-])tau(?=[.,:;!?)\]]*(?:[\s`'\"]|$))|τ
 # Files whose every mention is identity or accurate about Tau itself.
 KEPT_FILES = {
     "tau_coding/branding.py",  # Tau's own defaults
-    "tau_coding/updater.py",  # updates tau-ai from PyPI; fram refuses `update`
+    "tau_coding/updater.py",  # updates tau from PyPI; fram refuses `update`
 }
 KEPT_DIRS = ("tau_ai/",)  # provider layer: Codex originator and User-Agent
 
@@ -36,7 +36,8 @@ KEPT_EXACT = {
     ("tau_coding/extensions/loader.py", "(tau)` entry point"),  # the extension signature
     ("tau_coding/oauth.py", "tau"),  # OAuth originator
     ("tau_coding/rpc.py", "tau"),  # RPC source identifier
-    ("tau_coding/update_check.py", "Tau "),  # tau-ai PyPI notice; fram turns it off
+    ("tau_coding/version.py", "tau"),  # the name on PyPI; fram looks up its own
+    ("tau_coding/update_check.py", "Tau "),  # tau PyPI notice; fram turns it off
     ("tau_coding/update_check.py", "). Run `tau update` to upgrade."),
 }
 

@@ -289,6 +289,9 @@ _READERS: dict[str, Callable[[Any], object]] = {
     "prompt_templates": lambda s: tuple(s.prompt_templates),
     "context_files": lambda s: tuple(s.context_files),
     "system_prompt_files": lambda s: tuple(s.system_prompt_files),
+    "cli_append_system_prompt_paths": lambda s: tuple(
+        getattr(s, "cli_append_system_prompt_paths", ())
+    ),
     "context_token_estimate": lambda s: s.context_token_estimate,
     "has_provider_context_usage": lambda s: s.has_provider_context_usage,
     "auto_compact_token_threshold": lambda s: s.auto_compact_token_threshold,
@@ -710,6 +713,12 @@ class LocalSessionClient:
                 if workspace is not None:
                     return workspace, str(resource.path)
             return None, absolute
+        # Files given on the command line, which are always the host's.
+        for given in getattr(session, "cli_append_system_prompt_paths", ()):
+            named = Path(given).expanduser()
+            absolute = str(named if named.is_absolute() else cwd / named)
+            if path in (str(given), absolute):
+                return None, absolute
         raise PermissionError(f"Not a resource of this session: {path}")
 
     async def read_theme_files(self) -> tuple[ThemeFile, ...]:

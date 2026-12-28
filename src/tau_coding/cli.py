@@ -714,7 +714,9 @@ def main(
         if system_prompt is not None
         else None
     )
-    resolved_append_system_prompt = _resolve_append_system_prompts(append_system_prompt or ())
+    append_system_prompt_values = append_system_prompt or ()
+    resolved_append_system_prompt = _resolve_append_system_prompts(append_system_prompt_values)
+    append_system_prompt_paths = _existing_prompt_paths(append_system_prompt_values)
 
     if (
         not rpc_requested
@@ -812,6 +814,7 @@ def main(
             )
             tui_runner = _with_options(
                 run_openai_tui,
+                append_system_prompt_paths=append_system_prompt_paths or None,
                 thinking_level_override=thinking_level_override,
                 workspace_placement=workspace_placement,
             )
@@ -928,6 +931,7 @@ async def run_openai_tui(
     append_system_prompt: str | None = None,
     trust_override: TrustOverride | None = None,
     *,
+    append_system_prompt_paths: tuple[Path, ...] = (),
     thinking_level_override: ThinkingLevel | None = None,
     workspace_placement: WorkspacePlacement | None = None,
 ) -> str | None:
@@ -950,6 +954,7 @@ async def run_openai_tui(
         extension_paths=extension_paths,
         extensions_enabled=extensions_enabled,
         project_extensions_enabled=project_extensions_enabled,
+        append_system_prompt_paths=append_system_prompt_paths,
         custom_system_prompt=custom_system_prompt,
         append_system_prompt=append_system_prompt,
         trust_override=trust_override,
@@ -1279,6 +1284,23 @@ def _resolve_append_system_prompts(values: tuple[str, ...] | list[str]) -> str |
     return "\n\n".join(
         _resolve_prompt_input(value, option="--append-system-prompt") for value in values
     )
+
+
+def _existing_prompt_paths(values: tuple[str, ...] | list[str]) -> tuple[Path, ...]:
+    """Return absolute paths for prompt arguments that name existing files."""
+    paths: list[Path] = []
+    for value in values:
+        try:
+            path = Path(value).expanduser()
+        except RuntimeError:
+            continue
+        try:
+            if path.exists():
+                paths.append(path.absolute())
+        except OSError:
+            # Prompt resolution reports inspection errors before this helper runs.
+            continue
+    return tuple(paths)
 
 
 def _merge_stdin_prompt(prompt: str) -> str:

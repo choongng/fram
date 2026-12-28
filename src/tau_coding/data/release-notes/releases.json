@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.5.0",
+    "date": "2026-12-17",
+    "sections": {
+      "Changed": [
+        "Show files passed with --append-system-prompt in the sidebar, including after /resume."
+      ],
+      "Fixed": [
+        "Refresh the queue when a run consumes a steer or follow-up.",
+        "Show the cause of provider failures instead of a generic error."
+      ]
+    }
+  },
+  {
     "version": "0.4.14",
     "date": "2026-12-12",
     "sections": {

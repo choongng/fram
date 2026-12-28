@@ -204,6 +204,10 @@ class SessionState:
         return cast("tuple[Path, ...]", self._read("system_prompt_files"))
 
     @property
+    def cli_append_system_prompt_paths(self) -> tuple[Path, ...]:
+        return cast("tuple[Path, ...]", self._read("cli_append_system_prompt_paths"))
+
+    @property
     def context_token_estimate(self) -> int:
         return cast("int", self._read("context_token_estimate"))
 
